@@ -16,6 +16,10 @@ L0 is the laptop coordinator. The crate name is `surmount-coordinator-gui`. L0 q
 
 The Hierarchical fast path on L1 is four acts: one already-named command, one already-named file read, the asked-for short report, and one already-named one-line edit. "Just a quick look" is not that path. The fast path does not appear in the task description given to an L2. Nested sampling figures in FORK are informative. They are not a cap. A finished nested agent is a same-turn next action. Silence after a finish looks like a stall. Detail: [`FORK.md`](FORK.md) § *Hierarchical subagents (specification 0016)*.
 
+### Remaining failing tests run in parallel (operator 2026-11-28)
+
+When a full check still has more than one failing named test, L1 starts one L2 per failing test in the same turn. If those tests share a file, extract the write set into new files so the L2s have disjoint paths. Stage each new untracked path with `git add -- <path>` only. Do not park two remaining fails behind one conservative land. Do not start `just check-remote` on an unfinished land. Dual-pin: host `~/.grok/AGENTS.md` same heading; [`FORK.md`](FORK.md) § *Hierarchical subagents (specification 0016)*.
+
 Speaker labels are Operator and Agent. Nested agents are L1, L2, and L3. Do not use kinship words for a layer. Do not compare layers to operating system process trees. Files that pass work between layers are reports under `~/.agents/reports/` on the host, not in this repository.
 
 ### Nested explore and implement start after Approve

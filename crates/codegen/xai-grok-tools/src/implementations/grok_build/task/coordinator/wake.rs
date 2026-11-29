@@ -64,6 +64,13 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             let _ = ingress.request.respond_to.send(outcome);
             return;
         }
+        if self.failed_wake_runner_still_tearing_down(&subagent_id) {
+            let _ = ingress
+                .request
+                .respond_to
+                .send(ActiveAgentMessageOutcome::NotActiveOrFinalizing);
+            return;
+        }
         if self.completed.get(&subagent_id).is_some_and(|completed| {
             !completed
                 .terminal_published
@@ -196,20 +203,18 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                     Some(wake_origin),
                     completed,
                 );
-                // Hold the live oneshot only until the child notes. A skipped
-                // metadata note takes it back out and the receive handler
-                // accepts that oneshot. It is not left in `spawn_ready`.
-                // A wake that does not note stays parked so a later reject
-                // can still return NotActiveOrFinalizing.
+                // Park until a skip note admits this id, or a failed settle
+                // rejects it. Do not take every spawn_ready row. Drain starts
+                // the worker and takes notes already in internal_rx. It does
+                // not wait for SettleDeferredStart that has not been requested
+                // yet. Later skip/abort/reject notes are handled on the actor
+                // poll path after this send returns. The displaced Completed
+                // snapshot survives Started so abort / rejected deferred can
+                // restore it. Ordinary completed-child wakes terminalize
+                // there; drain does not restore them. Do not Fail, reject, or
+                // Drop the parked continue because drain ended.
                 self.spawn_ready.push(parked);
-                let ready_runs = self.poll_ready_runs();
                 self.drain_internal_until_skipped_metadata_note(&subagent_id);
-                if self.child_noted_skipped_metadata(&subagent_id) {
-                    for parked in self.spawn_ready.take(&subagent_id) {
-                        self.deliver_live_skipped_metadata_oneshot(parked);
-                    }
-                }
-                self.settle_polled_runs(ready_runs);
             }
             AdmissionDecision::Enqueue => {
                 self.notify_limit(

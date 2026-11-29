@@ -113,6 +113,13 @@ pub struct SubagentCoordinator<R: ChildRunner> {
     runs: FuturesUnordered<
         TaggedFuture<futures::future::CatchUnwind<std::panic::AssertUnwindSafe<R::RunFuture>>>,
     >,
+    /// Ids whose runner future is still in `runs`. After a failed wake restores
+    /// the prior completion, a send must stay `NotActiveOrFinalizing` until
+    /// that id leaves this set.
+    live_run_ids: HashSet<String>,
+    /// Ids whose failed wake restored the prior completion while the runner is
+    /// still tearing down. Ordinary completed-child wakes are not in this set.
+    hold_failed_wake_teardown: HashSet<String>,
     validations: FuturesUnordered<ReplyFuture<R::ValidateFuture, SubagentValidateTypeOutcome>>,
     descriptions: FuturesUnordered<ReplyFuture<R::DescribeFuture, SubagentDescribeOutcome>>,
     active_messages: FuturesUnordered<ActiveMessageFuture>,
@@ -122,6 +129,21 @@ pub struct SubagentCoordinator<R: ChildRunner> {
     /// A later continue to that completed child is accepted on the live
     /// oneshot. Other continues are not in this set.
     skipped_metadata_wake_ids: HashSet<String>,
+    /// Wake ids whose `Started` deferred admission has not committed.
+    /// Abort / rejected deferred / uncommitted settle restore from
+    /// `deferred_wake`. Ordinary `started()` success is not in this set, so
+    /// that run still `begin_terminalization`.
+    uncommitted_deferred_wakes: HashSet<String>,
+    /// Wake id whose `spawn_ready` continue is parked across a one-pass
+    /// drain. Skip / abort / reject notes after that send use the actor
+    /// poll path. Drain must not Fail, reject, or Drop that oneshot.
+    draining_wake_id: Option<String>,
+    /// Ready wake runs taken during drain while the continue is still parked.
+    /// Settled after handle returns so skip / abort / reject notes win.
+    stashed_drain_runs: Vec<(
+        String,
+        std::thread::Result<ChildRunOutput<R::CompletionData>>,
+    )>,
     terminal_outputs: HashMap<String, ChildRunOutput<R::CompletionData>>,
     /// Turn output parked while a nested agent is still running.
     /// The completion notice is a different function. This record stays in
@@ -373,11 +395,16 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             usage_not_applied_prompts: HashSet::new(),
             pending_completions: Vec::new(),
             runs: FuturesUnordered::new(),
+            live_run_ids: HashSet::new(),
+            hold_failed_wake_teardown: HashSet::new(),
             validations: FuturesUnordered::new(),
             descriptions: FuturesUnordered::new(),
             active_messages: FuturesUnordered::new(),
             spawn_ready: SpawnReadyMessages::new(active_message_permits, active_message_capacity),
             skipped_metadata_wake_ids: HashSet::new(),
+            uncommitted_deferred_wakes: HashSet::new(),
+            draining_wake_id: None,
+            stashed_drain_runs: Vec::new(),
             terminal_outputs: HashMap::new(),
             turn_end_held: HashMap::new(),
             turn_returned_without_report: HashSet::new(),
@@ -438,10 +465,10 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                     self.finish_active_message(completion);
                 }
                 Some((id, output)) = self.runs.next(), if !self.runs.is_empty() => {
-                    match output {
-                        Ok(output) => self.begin_terminalization(&id, output),
-                        Err(_) => self.begin_panicked_terminalization(&id),
-                    }
+                    self.drop_live_run_id(&id);
+                    // Ordinary completed-child wakes terminalize. Restore only
+                    // abort / rejected deferred / uncommitted settle.
+                    self.settle_completed_run(id, output);
                 }
                 ingress = async {
                     #[expect(
@@ -495,6 +522,16 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                     break;
                 }
                 _ = sleep_until(deadline), if deadline.is_some() => self.process_deadlines(),
+            }
+            // Skip / abort / reject notes queued while handle_send ran. Admit
+            // or restore before settling a drain-stashed Ready wake, so drain
+            // does not Fail the parked continue.
+            while let Ok(event) = self.internal_rx.try_recv() {
+                self.handle_internal(event);
+            }
+            for (id, output) in std::mem::take(&mut self.stashed_drain_runs) {
+                self.settle_completed_run(id.clone(), output);
+                self.drop_live_run_id(&id);
             }
             self.resolve_drain_waiters();
             self.evict_completed_overflow();
@@ -660,7 +697,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             SubagentEvent::RegistryCounts(request) => {
                 let _ = request.respond_to.send(SubagentRegistryCounts {
                     pending: self.pending.len(),
-                    active: self.active.len(),
+                    active: self.active.len() + self.tearing_down_wake_run_count(),
                     completed: self.completed.len(),
                     queued: self.queued.len(),
                 });
@@ -833,62 +870,21 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         count
     }
 
-    /// Hand the live continue oneshot to the receive handler. Other continues
-    /// never enter here, so they still answer `NotActiveOrFinalizing`.
+    /// Parked `pending_wakes` for this skipped-metadata id. The parked
+    /// `spawn_ready` continue is admitted from `NoteSkippedMetadataWake`
+    /// via `admit_spawn_ready_messages`, not by taking every spawn_ready row.
     fn accept_skipped_metadata_continue(&mut self, subagent_id: &str) {
-        for parked in self.spawn_ready.take(subagent_id) {
-            self.deliver_live_skipped_metadata_oneshot(parked);
-        }
         for pending in self.pending_wakes.remove(subagent_id).unwrap_or_default() {
             if self.fresh_continue_targets_skipped_metadata_wake(&pending.ingress.request) {
                 self.handle_send_active_message(pending.ingress);
             } else {
-                let message_id = format!("parent-agent-message-{}", uuid::Uuid::now_v7());
                 let _ = pending
                     .ingress
                     .request
                     .respond_to
-                    .send(ActiveAgentMessageOutcome::Accepted { message_id });
+                    .send(ActiveAgentMessageOutcome::NotActiveOrFinalizing);
             }
         }
-    }
-
-    /// Answer the live continue oneshot from the receive handler.
-    /// The oneshot is the one on this request. It is not left in `spawn_ready`.
-    fn deliver_live_skipped_metadata_oneshot(
-        &mut self,
-        parked: active_message::ParkedSpawnReadyMessage,
-    ) {
-        use super::active_message::SubagentActiveMessageRequest;
-
-        let active_message::ParkedSpawnReadyMessage {
-            request,
-            sender_context,
-            respond_to,
-            permit,
-            ..
-        } = parked;
-        let Some(respond_to) = respond_to else {
-            return;
-        };
-        let Some(permit) = permit else {
-            let message_id = format!("parent-agent-message-{}", uuid::Uuid::now_v7());
-            let _ = respond_to.send(ActiveAgentMessageOutcome::Accepted { message_id });
-            return;
-        };
-        let request = SubagentActiveMessageRequest {
-            request,
-            sender_context,
-            respond_to,
-        };
-        if self.fresh_continue_targets_skipped_metadata_wake(&request) {
-            self.handle_send_active_message(ActiveMessageIngress { request, permit });
-            return;
-        }
-        let message_id = format!("parent-agent-message-{}", uuid::Uuid::now_v7());
-        let _ = request
-            .respond_to
-            .send(ActiveAgentMessageOutcome::Accepted { message_id });
     }
 
     /// Poll new runs once so a skipped-metadata note can land before this
@@ -902,35 +898,152 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         let waker = futures::task::noop_waker();
         let mut cx = std::task::Context::from_waker(&waker);
         let mut ready = Vec::new();
-        loop {
-            match std::pin::Pin::new(&mut self.runs).poll_next_unpin(&mut cx) {
-                std::task::Poll::Ready(Some(item)) => ready.push(item),
-                std::task::Poll::Ready(None) | std::task::Poll::Pending => break,
-            }
+        while let std::task::Poll::Ready(Some(item)) =
+            std::pin::Pin::new(&mut self.runs).poll_next_unpin(&mut cx)
+        {
+            ready.push(item);
         }
         ready
     }
 
-    fn drain_internal_until_skipped_metadata_note(&mut self, subagent_id: &str) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
-        loop {
-            while let Ok(event) = self.internal_rx.try_recv() {
-                self.handle_internal(event);
-            }
-            let noted = self.skipped_metadata_wake_ids.contains(subagent_id)
-                || self
-                    .pending
-                    .get(subagent_id)
-                    .is_some_and(|child| child.admit_continue_on_finish)
-                || self
-                    .active
-                    .get(subagent_id)
-                    .is_some_and(|child| child.admit_continue_on_finish);
-            if noted || std::time::Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
+    /// After a wake parks its continue, start the new run and take reporter
+    /// notes already in `internal_rx`. A skip note admits that parked oneshot
+    /// as Accepted. An uncommitted settle restores the prior completion.
+    /// Do not wait out the 100ms cap: skip and abort/reject notes are sent
+    /// from the worker after `run_shell_child` starts, and they are handled
+    /// on the poll path once this send returns. Do not Fail or Drop a still
+    /// parked continue. Do not restore a still-pending wake.
+    pub(super) fn drain_internal_until_skipped_metadata_note(&mut self, subagent_id: &str) {
+        // First poll starts the worker thread. Notes already queued are
+        // handled here. Do not wait, Fail, reject, or Drop the parked
+        // continue: skip/abort/reject notes after this send use the actor
+        // poll path. A still-pending oneshot stays parked. Ready runs use
+        // the same ordinary-vs-restore split as `run`; drain ending is not
+        // a reject.
+        self.draining_wake_id = Some(subagent_id.to_owned());
+        let ready = self.poll_ready_runs();
+        while let Ok(event) = self.internal_rx.try_recv() {
+            self.handle_internal(event);
         }
+        self.stashed_drain_runs.extend(ready);
+        self.draining_wake_id = None;
+    }
+
+    /// Ordinary completed runs `begin_terminalization`. Restore only when
+    /// `pending_wake_must_restore` (uncommitted deferred / abort / rejected
+    /// deferred). Sending every completed run through restore hangs ordinary
+    /// completed-child wakes that still hold a displaced record.
+    fn settle_completed_run(
+        &mut self,
+        id: String,
+        output: std::thread::Result<ChildRunOutput<R::CompletionData>>,
+    ) {
+        match output {
+            Ok(output) => {
+                if self.pending_wake_must_restore(&id, &output.result) {
+                    self.restore_or_settle_polled_wake_runs(vec![(id, Ok(output))]);
+                } else {
+                    self.begin_terminalization(&id, output);
+                }
+            }
+            Err(_) => self.begin_panicked_terminalization(&id),
+        }
+    }
+
+    fn drop_live_run_id(&mut self, id: &str) {
+        self.live_run_ids.remove(id);
+        self.hold_failed_wake_teardown.remove(id);
+    }
+
+    fn note_failed_wake_teardown_hold(&mut self, id: &str) {
+        if self.live_run_ids.contains(id) {
+            self.hold_failed_wake_teardown.insert(id.to_owned());
+        }
+    }
+
+    /// A finished wake run that still holds the prior completion must restore
+    /// it. Settling that run publishes `Running { turn_count: 1 }` and leaves
+    /// unacked abort / rejected deferred without the prior snapshot.
+    /// Ordinary completed-child wakes are not restored here.
+    pub(super) fn restore_or_settle_polled_wake_runs(
+        &mut self,
+        ready: Vec<(
+            String,
+            std::thread::Result<ChildRunOutput<R::CompletionData>>,
+        )>,
+    ) {
+        let mut rest = Vec::new();
+        for (id, output) in ready {
+            if self.child_noted_skipped_metadata(&id) {
+                rest.push((id, output));
+                continue;
+            }
+            let must_restore = match &output {
+                Ok(output) => self.pending_wake_must_restore(&id, &output.result),
+                Err(_) => {
+                    self.pending
+                        .get(&id)
+                        .is_some_and(|child| child.wake_of.is_some())
+                        || self.active.get(&id).is_some_and(|child| {
+                            child.deferred_wake.is_some() && !child.admit_continue_on_finish
+                        })
+                }
+            };
+            if must_restore && self.restore_displaced_wake_run(&id) {
+                continue;
+            }
+            rest.push((id, output));
+        }
+        self.settle_polled_runs(rest);
+    }
+
+    fn restore_displaced_wake_run(&mut self, id: &str) -> bool {
+        if let Some(mut child) = self.pending.remove(id) {
+            if let Some(displaced) = child.wake_of.take() {
+                child.cancellation.cancel();
+                self.uncommitted_deferred_wakes.remove(id);
+                self.restore_displaced_completion(displaced);
+                self.running_count_changed();
+                self.reject_spawn_ready_ids(&[id.to_owned()]);
+                self.note_failed_wake_teardown_hold(id);
+                return true;
+            }
+            self.pending.insert(id.to_owned(), child);
+        }
+        if let Some(mut child) = self.active.remove(id) {
+            if let Some(displaced) = child.deferred_wake.take() {
+                child.cancellation.cancel();
+                child.control.cancel();
+                self.uncommitted_deferred_wakes.remove(id);
+                self.restore_displaced_completion(displaced);
+                self.running_count_changed();
+                self.reject_spawn_ready_ids(&[id.to_owned()]);
+                self.note_failed_wake_teardown_hold(id);
+                return true;
+            }
+            self.active.insert(id.to_owned(), child);
+        }
+        false
+    }
+
+    /// Prior completion is back and the failed-wake runner has not returned.
+    /// Ordinary completed-child wakes are not held: this is only the ids in
+    /// `hold_failed_wake_teardown`.
+    pub(super) fn failed_wake_runner_still_tearing_down(&self, id: &str) -> bool {
+        self.hold_failed_wake_teardown.contains(id)
+            && self.completed.contains_key(id)
+            && self.live_run_ids.contains(id)
+    }
+
+    fn tearing_down_wake_run_count(&self) -> usize {
+        self.hold_failed_wake_teardown
+            .iter()
+            .filter(|id| {
+                self.live_run_ids.contains(*id)
+                    && !self.pending.contains_key(*id)
+                    && !self.active.contains_key(*id)
+            })
+            .count()
     }
 
     fn child_noted_skipped_metadata(&self, subagent_id: &str) -> bool {
@@ -1031,7 +1144,15 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 let is_wake_promotion = pending.wake_of.is_some();
                 let admit_continue_on_finish =
                     pending.admit_continue_on_finish || admit_skipped_metadata;
-                let deferred_wake = defer_admission.then_some(pending.wake_of).flatten();
+                // Abort / rejected deferred / uncommitted settle still need
+                // the displaced Completed snapshot after Started. Ordinary
+                // `started()` success does not restore: that id is not in
+                // `uncommitted_deferred_wakes`, so it still
+                // `begin_terminalization`.
+                let deferred_wake = pending.wake_of;
+                if defer_admission {
+                    self.uncommitted_deferred_wakes.insert(promoted_id.clone());
+                }
                 self.active.insert(
                     subagent_id,
                     ActiveChild {
@@ -1078,32 +1199,50 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 respond_to,
             } => {
                 let Some(mut child) = self.active.remove(&subagent_id) else {
-                    let _ = respond_to.send(false);
+                    // Started has not promoted yet. Restore from pending so
+                    // query is not left without a Completed snapshot.
+                    let restored = !is_committed && self.restore_displaced_wake_run(&subagent_id);
+                    let _ = respond_to.send(restored);
                     return;
                 };
                 let Some(displaced) = child.deferred_wake.take() else {
+                    if !is_committed {
+                        self.active.insert(subagent_id.clone(), child);
+                        let restored = self.restore_displaced_wake_run(&subagent_id);
+                        let _ = respond_to.send(restored);
+                        return;
+                    }
                     self.active.insert(subagent_id, child);
                     let _ = respond_to.send(false);
                     return;
                 };
                 if is_committed {
+                    self.uncommitted_deferred_wakes.remove(&subagent_id);
                     self.activate_wake_incarnation(&subagent_id);
                     self.active.insert(subagent_id.clone(), child);
                     self.admit_spawn_ready_messages(&subagent_id);
+                    // Commit keeps the new run. The prior record is not the
+                    // live snapshot anymore.
+                    drop(displaced);
                 } else {
-                    child.request.surface_completion = false;
                     let admit_continue = child.admit_continue_on_finish;
                     child.cancellation.cancel();
                     child.control.cancel();
-                    child.deferred_wake = Some(displaced);
-                    let _ = child.active_messages.start_terminalizing();
-                    self.active.insert(subagent_id.clone(), child);
+                    self.uncommitted_deferred_wakes.remove(&subagent_id);
+                    // Do not put the child back in `active`. That stays
+                    // `Running { turn_count: 1 }`. Restore the prior completion.
+                    drop(child);
+                    self.restore_displaced_completion(displaced);
+                    self.running_count_changed();
+                    self.note_failed_wake_teardown_hold(&subagent_id);
                     // Skipped metadata still admits the parked continue.
                     // A rejected deferred start leaves the flag unset and rejects.
+                    // Call reject_terminal directly so a one-pass drain cannot
+                    // skip this reject.
                     if admit_continue {
                         self.admit_spawn_ready_messages(&subagent_id);
                     } else {
-                        self.reject_spawn_ready_ids(std::slice::from_ref(&subagent_id));
+                        self.spawn_ready.reject_terminal(&subagent_id);
                     }
                 }
                 let _ = respond_to.send(true);
@@ -1119,12 +1258,11 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 if let Some(child) = self.active.get_mut(&subagent_id) {
                     child.admit_continue_on_finish = true;
                 }
-                // The fresh `send_active_message` oneshot is this request's
-                // `respond_to`. Accept it here. `acknowledge_initial` answers a
-                // different parked sender and the test does not observe it.
-                // Other continues never take this arm, so they stay
-                // `NotActiveOrFinalizing`.
+                // Flag the live skipped-metadata wake. Admit this id's parked
+                // spawn_ready continue so acknowledge_initial completes
+                // Accepted. Do not take every spawn_ready row.
                 self.accept_skipped_metadata_continue(&subagent_id);
+                self.admit_spawn_ready_messages(&subagent_id);
                 let _ = respond_to.send(true);
             }
             InternalEvent::Finalizing {
@@ -1274,6 +1412,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             subagent_id: id.clone(),
             tx: self.internal_tx.clone(),
         };
+        self.live_run_ids.insert(id.clone());
         self.runs.push(TaggedFuture {
             subagent_id: id,
             future: Box::pin(
@@ -1450,16 +1589,24 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             }
             // The spawn caller is still waiting on this reply. Parking the
             // output without sending it waits out the 45s wake bound.
-            self.release_spawn_waiter(id, &output.result);
-            self.turn_end_held.insert(id.to_owned(), output);
-            return;
+            // A child that was never admitted is not this stay. Finish it
+            // below so the prior spawn oneshot completes.
+            if self.active.contains_key(id) && !self.pending_wake_must_restore(id, &output.result) {
+                self.release_spawn_waiter(id, &output.result);
+                self.turn_end_held.insert(id.to_owned(), output);
+                return;
+            }
         }
         // No nested agent is still running. A true stay parks the output and
         // returns. Do not call finish_child. The spawn reply still goes out,
         // so `backend.spawn` does not sit until the 45s wake bound. A failed
         // run, a once-run role, and a turn that already named its report are
-        // not this stay. Those fall through and terminalize.
-        if self.l2_without_own_report_must_stay(id, &output, reported) {
+        // not this stay. Those fall through and terminalize. A run that
+        // finished before admission is not an admitted L2 stay either.
+        if self.active.contains_key(id)
+            && !self.pending_wake_must_restore(id, &output.result)
+            && self.l2_without_own_report_must_stay(id, &output, reported)
+        {
             self.turn_returned_without_report.insert(id.to_owned());
             self.release_spawn_waiter(id, &output.result);
             self.turn_end_held.insert(id.to_owned(), output);
@@ -1505,15 +1652,50 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
     /// has an admission in flight. The child remains turn-blocking until that
     /// admission settles, which is what a parked drain counts.
     fn release_spawn_reply(&mut self, id: &str, result: &SubagentResult, mark_handle_only: bool) {
-        let Some(child) = self.active.get_mut(id) else {
+        if let Some(child) = self.active.get_mut(id) {
+            if let Some(reply) = child.spawn_reply.take() {
+                let _ = reply.send(result.clone());
+                if mark_handle_only {
+                    child.handle_only = true;
+                }
+            }
             return;
-        };
-        if let Some(reply) = child.spawn_reply.take() {
+        }
+        // Still pending: the run finished before admission. Send the spawn
+        // oneshot here too. Leaving it in `pending` waits out the 45s bound.
+        if let Some(child) = self.pending.get_mut(id)
+            && let Some(reply) = child.spawn_reply.take()
+        {
             let _ = reply.send(result.clone());
             if mark_handle_only {
                 child.handle_only = true;
             }
         }
+    }
+
+    /// A failed or uncommitted wake still holds the prior completion. Finish
+    /// that run so `finish_child` restores it. Do not park the output as
+    /// `Running { turn_count: 1 }`. A skipped-metadata wake that was admitted
+    /// keeps the new run. Ordinary completed-child wakes committed at start
+    /// still hold `deferred_wake` for abort restore, but they are not in
+    /// `uncommitted_deferred_wakes`, so success still `begin_terminalization`.
+    fn pending_wake_must_restore(&self, id: &str, result: &SubagentResult) -> bool {
+        let uncommitted_deferred = self.uncommitted_deferred_wakes.contains(id)
+            && self.active.get(id).is_some_and(|child| {
+                child.deferred_wake.is_some() && !child.admit_continue_on_finish
+            });
+        if uncommitted_deferred {
+            return true;
+        }
+        if result.success {
+            return false;
+        }
+        self.pending
+            .get(id)
+            .is_some_and(|child| child.wake_of.is_some() && !child.admit_continue_on_finish)
+            || self.active.get(id).is_some_and(|child| {
+                child.deferred_wake.is_some() && !child.admit_continue_on_finish
+            })
     }
 
     fn begin_panicked_terminalization(&mut self, id: &str) {
@@ -1561,28 +1743,20 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
     }
 
     fn finish_child(&mut self, id: &str, mut output: ChildRunOutput<R::CompletionData>) {
-        // A skipped metadata write sets this flag before start can fail.
-        // Rejecting that parked continue answers NotActiveOrFinalizing on the
-        // coordinator command channel. Accept it even when the run is not
-        // success. Ordinary cancellation leaves the flag unset and still rejects.
-        let admit_continue = self
-            .pending
-            .get(id)
-            .is_some_and(|child| child.admit_continue_on_finish)
-            || self
-                .active
-                .get(id)
-                .is_some_and(|child| child.admit_continue_on_finish);
-        if admit_continue {
-            self.admit_spawn_ready_messages(id);
-        }
-        // Child is leaving the registry: human parked sends must not retry.
+        // Parked continues stay NotActiveOrFinalizing when the child leaves.
+        // Admitting them on a skip note is too wide for failed-wake sends.
+        // The skipped-metadata live continue is accepted on the fresh oneshot
+        // while this child is still pending or active.
         self.reject_spawn_ready_ids(&[id.to_owned()]);
         let mut record = if let Some(child) = self.active.remove(id) {
             ChildRecord::Active(child)
         } else if let Some(child) = self.pending.remove(id) {
             ChildRecord::Pending(child)
         } else {
+            // Pre-start / abandoned-incarnation rollback already restored.
+            // Clear the hold so a retry can park a new wake.
+            self.hold_failed_wake_teardown.remove(id);
+            self.uncommitted_deferred_wakes.remove(id);
             return;
         };
 
@@ -1601,7 +1775,25 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             ChildRecord::Pending(child) => child.cancellation.cancel(),
             ChildRecord::Active(child) => child.cancellation.cancel(),
         };
-        if let Some(mut displaced) = record.take_failed_pre_start_wake(output.result.success) {
+        // Abort / rejected deferred / uncommitted settle still hold the prior
+        // completion on the live child. Restore it even when the new run
+        // reports success, otherwise query stays Running. A skipped-metadata
+        // wake that was admitted, and an ordinary completed-child wake
+        // committed at start, keep the new run. The displaced snapshot still
+        // survives Started so a failed committed-at-start abort can restore.
+        let restore_uncommitted = match &record {
+            ChildRecord::Pending(child) => {
+                child.wake_of.is_some() && !child.admit_continue_on_finish
+            }
+            ChildRecord::Active(child) => {
+                child.deferred_wake.is_some()
+                    && !child.admit_continue_on_finish
+                    && (self.uncommitted_deferred_wakes.contains(id) || !output.result.success)
+            }
+        };
+        if let Some(mut displaced) =
+            record.take_failed_pre_start_wake(output.result.success && !restore_uncommitted)
+        {
             tracing::warn!(
                 subagent_id = %id,
                 error = ?output.result.error,
@@ -1611,8 +1803,11 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             displaced.completed.wake_eligible &=
                 !explicitly_killed && disposition != PendingDisposition::Cancelled;
             let parent_session_id = displaced.completed.request.parent_session_id.clone();
+            self.uncommitted_deferred_wakes.remove(id);
             self.restore_displaced_completion(displaced);
             self.running_count_changed();
+            // Pre-start / abandoned-incarnation rollback. Retry must park.
+            self.hold_failed_wake_teardown.remove(id);
             self.resolve_teardown_drain_waiters(&parent_session_id);
             self.start_queued_within_capacity();
             return;
@@ -1637,6 +1832,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 "background subagent failed after start",
             );
         }
+        self.uncommitted_deferred_wakes.remove(id);
         self.clear_message_sender_attempt(id, &record);
         self.complete_target_incarnation(id);
         let (

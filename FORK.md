@@ -2049,6 +2049,15 @@ estimate early, so the default is that L1 spawns an L2 and that L2
 spawns and manages L3s. Hierarchical subagents are the default way
 grok-oss does work. Do not keep implement work on L1.
 
+**Remaining failing tests run in parallel (operator 2026-11-28).** When
+a full check still has more than one failing named test, L1 starts one
+L2 per failing test in the same turn. If those tests share a file,
+extract the write set into new files so the L2s have disjoint paths.
+Stage each new untracked path with `git add -- <path>` only. Do not
+park two remaining fails behind one conservative land. Do not start
+`just check-remote` on an unfinished land. Dual-pin: project
+`AGENTS.md` and host `~/.grok/AGENTS.md` same heading.
+
 **L1 and the fast path.** L1 duties are status, spawning an L2, waiting,
 reading short reports, and a board upsert. Aside from one already named
 edit of a single line on the fast path, L1 does not edit product code

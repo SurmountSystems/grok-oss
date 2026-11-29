@@ -381,6 +381,15 @@ impl SpawnReadyMessages {
         matched
     }
 
+    /// Parked wake continue for this id still holds the oneshot.
+    pub(super) fn has_initial_continue(&self, subagent_id: &str) -> bool {
+        self.parked.iter().any(|parked| {
+            parked.subagent_id == subagent_id
+                && parked.initial_message_id.is_some()
+                && parked.respond_to.is_some()
+        })
+    }
+
     /// Move parked sends onto the active path using the permit they already hold.
     pub(super) fn admit(
         &mut self,
@@ -503,10 +512,11 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             let _ = ingress.request.respond_to.send(outcome);
             return;
         }
-        // This is the live `send_active_message` oneshot. It is not an older
-        // sender stored in `spawn_ready` or `pending_wakes`. Accept it here
-        // when the target is the skipped-metadata wake, including a child
-        // that is still completed. Do not park that request.
+        // Fresh continue: accept only while the skipped-metadata wake is still
+        // pending or active. A parked spawn_ready continue is admitted from
+        // the skip note via acknowledge_initial (`Option::take` of the
+        // oneshot). A completed failed wake must stay NotActiveOrFinalizing
+        // until the runner finishes teardown.
         if self.fresh_continue_targets_skipped_metadata_wake(&ingress.request) {
             let message_id = format!("parent-agent-message-{}", uuid::Uuid::now_v7());
             let _ = ingress
@@ -528,7 +538,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
 
     /// The child already noted a skipped start-metadata write. Only that
     /// wake accepts a later continue. Other finalizing children still reject.
-    fn fresh_continue_targets_skipped_metadata_wake(
+    pub(super) fn fresh_continue_targets_skipped_metadata_wake(
         &self,
         request: &SubagentActiveMessageRequest,
     ) -> bool {
@@ -540,7 +550,6 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                     .active
                     .get(id)
                     .is_some_and(|child| child.admit_continue_on_finish)
-                || (self.completed.contains_key(id) && self.skipped_metadata_wake_ids.contains(id))
         };
         match request.request.target() {
             ActiveMessageTarget::ChildId(id) => admits(id),
@@ -560,15 +569,10 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                         && (address_hit(&child.agent_address)
                             || child.request.id == presented
                             || child.child_session_id == presented)
-                }) || self.completed.iter().any(|(id, child)| {
-                    self.skipped_metadata_wake_ids.contains(id)
-                        && (address_hit(&child.agent_address)
-                            || child.request.id == presented
-                            || child.child_session_id == presented)
                 })
             }
             ActiveMessageTarget::Agent { agent_id } => {
-                admits(&agent_id.to_string()) || admits(agent_id.as_str())
+                admits(agent_id.as_ref()) || admits(agent_id.as_str())
             }
             ActiveMessageTarget::Parent => false,
         }
@@ -923,6 +927,11 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                     .unwrap_or_else(|| self.current_target_incarnation(id)),
             };
         }
+        // Only while `hold_failed_wake_teardown` is set. Ordinary
+        // completed-child wakes stay Wake, not Fail.
+        if self.failed_wake_runner_still_tearing_down(id) {
+            return ResolvedSend::Fail(ActiveAgentMessageOutcome::NotActiveOrFinalizing);
+        }
         // Caller already established ownership via the lineage graph.
         if self
             .completed
@@ -980,23 +989,24 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
 
     pub(super) fn reject_spawn_ready_ids(&mut self, ids: &[String]) {
         for id in ids {
-            // A skipped metadata write already asked for this continue.
-            // `reject_terminal` would answer NotActiveOrFinalizing on the
-            // oneshot `send_active_message` is awaiting.
-            let skipped_metadata = self
-                .pending
-                .get(id)
-                .is_some_and(|child| child.admit_continue_on_finish)
-                || self
-                    .active
-                    .get(id)
-                    .is_some_and(|child| child.admit_continue_on_finish);
-            if skipped_metadata {
+            // Failed settle and teardown reject parked continues for this
+            // id only. Drain ending is not a reject. A skip note already
+            // admitted this id: finish must not overwrite Accepted with
+            // NotActiveOrFinalizing. Do not take every spawn_ready row.
+            if self.child_noted_skipped_metadata(id) {
                 self.admit_spawn_ready_messages(id);
                 continue;
             }
-            // Cancelled pending children never become active. Human parked
-            // sends are terminal; agent sends stay retryable not_active.
+            // One-pass drain must not Fail, reject, or Drop the parked
+            // wake continue. Skip / abort / reject notes after
+            // `handle_send_active_message` returns use the actor poll
+            // path (`acknowledge_initial` `Option::take` Accepted, or
+            // `reject_terminal` from `SettleDeferredStart`).
+            if self.draining_wake_id.as_deref() == Some(id.as_str())
+                && self.spawn_ready.has_initial_continue(id)
+            {
+                continue;
+            }
             self.spawn_ready.reject_terminal(id);
         }
     }

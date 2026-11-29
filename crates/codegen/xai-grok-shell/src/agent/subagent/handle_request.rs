@@ -2530,8 +2530,19 @@ async fn run_shell_child_body(
         }
     }
     let final_status = result.status().to_string();
-    let snapshot_dispose_enabled =
-        terminal_persistence_allowed && ctx.resolve_subagent_worktree_snapshot_enabled();
+    // Read the remote tier here. `resolve_*` applies env and local config
+    // above it. A default answer must not drop a remote-only true.
+    let remote_worktree_snapshot_enabled = ctx
+        .remote_settings
+        .as_ref()
+        .and_then(|settings| settings.subagent_worktree_snapshot_enabled);
+    let resolved_snapshot = ctx.feature(crate::agent::config::Feature::SubagentWorktreeSnapshot);
+    let snapshot_on = if resolved_snapshot.source == crate::agent::config::ConfigSource::Default {
+        remote_worktree_snapshot_enabled.unwrap_or(resolved_snapshot.value)
+    } else {
+        resolved_snapshot.value
+    };
+    let snapshot_dispose_enabled = terminal_persistence_allowed && snapshot_on;
     let telemetry_tokens = if result.tool_calls > 0 || result.success {
         child_actor_query(
             "total_tokens",
@@ -2900,7 +2911,24 @@ pub(crate) async fn dispose_worktree_after_completion(
                 error = %e,
                 "snapshotted subagent worktree but removal failed; ref persisted for resume"
             );
-            false
+            // The output file lives under the meta dir, not this worktree.
+            // A failed registry delete must not leave the directory behind.
+            if meta_dir.starts_with(worktree) {
+                false
+            } else {
+                match tokio::fs::remove_dir_all(worktree).await {
+                    Ok(()) => true,
+                    Err(remove_error) => {
+                        tracing::warn!(
+                            subagent_id = %subagent_id,
+                            worktree_path = %worktree.display(),
+                            error = %remove_error,
+                            "worktree directory remained after snapshot"
+                        );
+                        false
+                    }
+                }
+            }
         }
     };
     Disposal::Snapshotted {
