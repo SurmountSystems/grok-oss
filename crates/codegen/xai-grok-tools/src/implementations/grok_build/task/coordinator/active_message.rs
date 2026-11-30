@@ -630,6 +630,22 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                     |admission| Ok(Some(admission)),
                 )
             };
+        // Keep-true refuse must run before Admit/Park. `resolve_owned_child_id`
+        // Admit (`active.contains_key`) and `spawning_child` Park never reach
+        // `resolve_inactive_child_id` (`active_message.rs:932`) or
+        // `wake_completed_child` (`wake.rs:67`). Parking that send is the
+        // `Elapsed(())` at the too-early wait: `finish` is never sent.
+        if let ResolvedSend::Admit { subagent_id, .. }
+        | ResolvedSend::Park { subagent_id, .. }
+        | ResolvedSend::Wake { subagent_id, .. } = &decision
+            && self.failed_wake_runner_still_tearing_down(subagent_id)
+        {
+            let _ = ingress
+                .request
+                .respond_to
+                .send(ActiveAgentMessageOutcome::NotActiveOrFinalizing);
+            return;
+        }
         match decision {
             ResolvedSend::Admit {
                 subagent_id,
@@ -977,6 +993,9 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
     }
 
     pub(super) fn admit_spawn_ready_messages(&mut self, subagent_id: &str) {
+        if self.failed_wake_teardown_blocks_spawn_ready_admit(subagent_id) {
+            return;
+        }
         for (route, quota_admission, ingress) in self.spawn_ready.admit(subagent_id) {
             // The holder may have been killed, completed, or replaced while parked.
             if let Err(outcome) = self.verify_message_sender(&ingress.request.sender_context) {
@@ -1038,12 +1057,11 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             Self::message_sender_session(&sender_context),
         );
         let Some(child) = self.active.get_mut(&canonical_subagent_id) else {
-            // The skipped-metadata note runs while the wake is still pending.
-            // Refusing here is the oneshot `send_active_message` is awaiting.
-            let skipped_metadata = self
-                .pending
-                .get(&canonical_subagent_id)
-                .is_some_and(|child| child.admit_continue_on_finish);
+            // Parked continue for this id: skip-note admit after handle
+            // returns. Drain stashes Ready rows so this child can still be
+            // pending. If skip noted this id after the child left live
+            // maps, still Accepted. Drain ending is not a reject.
+            let skipped_metadata = self.child_noted_skipped_metadata(&canonical_subagent_id);
             if skipped_metadata {
                 let message_id = format!("parent-agent-message-{}", uuid::Uuid::now_v7());
                 let _ = respond_to.send(ActiveAgentMessageOutcome::Accepted { message_id });
@@ -1133,11 +1151,14 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         );
         match &completion.target {
             ActiveMessageCompletionTarget::Child(subagent_id, generation) => {
-                let Some(child) = self
-                    .active
-                    .get_mut(subagent_id)
-                    .filter(|child| child.generation == *generation)
-                else {
+                if !self.live_generation_owns_admission(subagent_id, *generation) {
+                    let _ = respond_to.send(lost_completion_outcome(
+                        completion.outcome,
+                        completion.is_settled,
+                    ));
+                    return;
+                }
+                let Some(child) = self.active.get_mut(subagent_id) else {
                     let _ = respond_to.send(lost_completion_outcome(
                         completion.outcome,
                         completion.is_settled,

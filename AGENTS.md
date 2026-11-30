@@ -1,6 +1,17 @@
 # Agent rules for Surmount Grok OSS
 
-This file is standing law for this repository. Keep it short. Detail lives in [`FORK.md`](FORK.md). Open residual lives in [`RESIDUAL.md`](RESIDUAL.md). GitHub tracking lives in [`docs/github-tracking.md`](docs/github-tracking.md). Git-flow lives in [`docs/git-workflow.md`](docs/git-workflow.md). Host process law still lives in `~/.grok/AGENTS.md`. Do not copy that host file into this file.
+This file is standing law for this repository. Keep it short. Detail lives in [`FORK.md`](FORK.md). Open residual lives in [`RESIDUAL.md`](RESIDUAL.md). GitHub tracking lives in [`docs/github-tracking.md`](docs/github-tracking.md). Git-flow lives in [`docs/git-workflow.md`](docs/git-workflow.md). Host process law still lives in `~/.grok/AGENTS.md`. Do not copy that host file into this file. When a process miss happens, improve the standing rule so the next session cannot repeat it. Do not add a diary of the miss.
+
+## Contents
+
+- [Git](#git)
+- [Tests](#tests)
+- [Agent depth](#agent-depth)
+- [Builder](#builder)
+- [Product](#product)
+- [Reports and homes](#reports-and-homes)
+- [Estimate then reconcile](#estimate-then-reconcile)
+- [Priority](#priority)
 
 ## Git
 
@@ -8,17 +19,15 @@ Never run `git commit`. Commits are human-only on a real TTY and must be GPG-sig
 
 ## Tests
 
-Named tests are contracts. Do not fit tests to code. Observe red, then change the product so the same test passes. Do not rewrite a failing assert to match the code.
+Named tests are contracts. Do not fit tests to code. Observe red, then change the product so the same test passes. Do not rewrite a failing assert to match the code. Every Operator-facing status names the current named-fail count from the of-record `just check-remote`, and why each remaining named test failed (quoted assert or hang). Hung named tests (SLOW then TERM, unbounded waiter) take highest prejudice among remaining fails: they occupy the last nextest slot for hundreds of seconds. Dual-pin: [`FORK.md`](FORK.md) § *Named tests are contracts*.
 
 ## Agent depth
+
+Always parallelize with separate L2 coordinators. One L2 per remaining failing named test. Extract a shared file into new files so those L2s start together.
 
 L0 is the laptop coordinator. The crate name is `surmount-coordinator-gui`. L0 queues prompts and is not a nested agent. The call name `grok-oss gui` is informative. L1 is the main session, where the agent talks to the Operator. The word coordinator means L2 only. The Operator can still prompt an L2 they are watching. The word specialist means L3 only. An L3 does not spawn. There is no L4. An attached client is not a layer. Default: L1 spawns an L2, and that L2 spawns and manages L3s. Do not keep implement work on L1. Specification 0016, through clause 6.6, lives in [`FORK.md`](FORK.md) § *Hierarchical subagents (specification 0016)*. This file is the pointer. It does not copy that contract.
 
 The Hierarchical fast path on L1 is four acts: one already-named command, one already-named file read, the asked-for short report, and one already-named one-line edit. "Just a quick look" is not that path. The fast path does not appear in the task description given to an L2. Nested sampling figures in FORK are informative. They are not a cap. A finished nested agent is a same-turn next action. Silence after a finish looks like a stall. Detail: [`FORK.md`](FORK.md) § *Hierarchical subagents (specification 0016)*.
-
-### Remaining failing tests run in parallel (operator 2026-11-28)
-
-When a full check still has more than one failing named test, L1 starts one L2 per failing test in the same turn. If those tests share a file, extract the write set into new files so the L2s have disjoint paths. Stage each new untracked path with `git add -- <path>` only. Do not park two remaining fails behind one conservative land. Do not start `just check-remote` on an unfinished land. Dual-pin: host `~/.grok/AGENTS.md` same heading; [`FORK.md`](FORK.md) § *Hierarchical subagents (specification 0016)*.
 
 Speaker labels are Operator and Agent. Nested agents are L1, L2, and L3. Do not use kinship words for a layer. Do not compare layers to operating system process trees. Files that pass work between layers are reports under `~/.agents/reports/` on the host, not in this repository.
 
@@ -36,21 +45,21 @@ The product CLI is `grok-oss`. Start `grok-oss`, not bare `grok`.
 
 SuperGrok is a paid product. Never call SuperGrok free. Name which meter you mean: included SuperGrok period limits, SuperGrok dollar credits, or console team prepaid / console API credits.
 
-### Already-open L1 sibling IPC re-auth (pinned 2026-10-24)
+### Already-open L1 sibling IPC re-auth
 
-Operator live proof 2026-10-24: rebuilt grok-oss retry logic and IPC auth are working well. SuperGrok is a paid product. Never tell the Operator to /login. Login success in one grok-oss process live-publishes IPC `{authorized, permission_mode}` on `$GROK_HOME/authorize_ask.sock`. That document never carries tokens. Already-open L1 contexts reload credentials from the shared store, resend the waiting prompt, and must not paint `Run /login to re-authenticate, then resend your message.` Inherit-on-startup of a new session is not that path. One expiry must not paint Authentication required / Run /login twice. A waiting L1 HTTP 401 retries with the live login JWT. Named tests and detail: [`FORK.md`](FORK.md) same heading.
+Rebuilt grok-oss retry logic and IPC auth work. SuperGrok is a paid product. Never tell the Operator to /login. Login success in one grok-oss process live-publishes IPC `{authorized, permission_mode}` on `$GROK_HOME/authorize_ask.sock`. That document never carries tokens. Already-open L1 contexts reload credentials from the shared store, resend the waiting prompt, and must not paint `Run /login to re-authenticate, then resend your message.` Inherit-on-startup of a new session is not that path. One expiry must not paint Authentication required / Run /login twice. A waiting L1 HTTP 401 retries with the live login JWT. Named tests and detail: [`FORK.md`](FORK.md) same heading.
 
-### Revise was returned as Approve (pinned 2026-11-23)
+### Revise was returned as Approve
 
 The Operator clicked Revise. `exit_plan_mode` returned `The user approved the plan. Implement the plan in plan.md.` That sentence was not the click. Do not spawn implementers on that sentence when the Operator says the click was Revise. The product must return the CTA that was clicked. The planning prompt must use the same input as the L1 composer. The L1 composer works. A second planning text input is the bug. Issue 260. The 12:07 screenshots are old and are not the spec. Dual-pin: host `~/.grok/AGENTS.md` same heading.
 
-### Nested L2 inherit and Authentication required nag (pinned 2026-10-15)
+### Nested L2 inherit and Authentication required nag
 
-Nested 401 `reason=no auth context` while the L1 session still talks does not paint Authentication required / Run /login. SuperGrok is a paid product. Never tell the Operator to /login. Operator live proof 2026-10-24: rebuilt grok-oss retry logic and IPC auth are working well. Named tests and detail: [`FORK.md`](FORK.md) same heading.
+Nested 401 `reason=no auth context` while the L1 session still talks does not paint Authentication required / Run /login. SuperGrok is a paid product. Never tell the Operator to /login. Named tests and detail: [`FORK.md`](FORK.md) same heading.
 
 ## Reports and homes
 
-Reports live under `~/.agents/reports/` on this machine. They are not part of the git tree. Do not invent `docs/issues/` or `docs/dev/bugs/` as a reports home. Do not create project `.agents/reports/` or project-root `.grok/` for reports. Live plans live under `~/.agents/plans/`.
+Reports live under `~/.agents/reports/` on this machine. They are not part of the git tree. Do not invent `docs/issues/` or `docs/dev/bugs/` as a reports home. Do not create project `.agents/reports/` or project-root `.grok/` for reports. Live plans live under `~/.agents/plans/`. This file and [`FORK.md`](FORK.md) stay short standing law. Do not append session reports here.
 
 ## Estimate then reconcile
 

@@ -6,9 +6,7 @@ use super::agent_quotas::{ActiveMessageQuotaAdmission, TargetIncarnationKey};
 use super::queue::{QueuedCaller, QueuedSpawn, StartOrigin};
 use super::{SubagentCoordinator, SubagentLimitDecision};
 use crate::implementations::grok_build::task::active_message::ActiveMessageIngress;
-use crate::implementations::grok_build::task::coordinator_state::{
-    ChildRunner, DisplacedCompletedChild, MAX_COMPLETED_ENTRIES, WakeOrigin,
-};
+use crate::implementations::grok_build::task::coordinator_state::{ChildRunner, WakeOrigin};
 use crate::implementations::grok_build::task::types::{
     ActiveAgentMessageOutcome, ActiveAgentMessageSource, ActiveMessageRoute,
     ActiveMessageSenderContext, SubagentActiveMessageRequest,
@@ -108,7 +106,9 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             if child.request.owner.is_workflow() {
                 return false;
             }
-            if authorization == WakeAuthorization::ResolvedTarget {
+            if authorization == WakeAuthorization::ResolvedTarget
+                || self.peer_root_may_wake_completed(&subagent_id, &ingress.request.sender_context)
+            {
                 return true;
             }
             let sender_session = Self::message_sender_session(&ingress.request.sender_context);
@@ -150,6 +150,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 },
             permit,
         } = ingress;
+        let sender_session = Self::message_sender_session(&sender_context).to_owned();
         let wake_message_source = Self::message_source(&sender_context);
         wake_request.prompt = request.text().to_string();
         wake_request.fork_context = false;
@@ -186,13 +187,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         let running = self.session_running_count(&wake_request.parent_session_id);
         match self.admission.admit(&wake_request, running) {
             AdmissionDecision::Start => {
-                let completed =
-                    self.completed
-                        .remove(&subagent_id)
-                        .map(|completed| DisplacedCompletedChild {
-                            completed: Box::new(completed),
-                        });
-                self.completed_order.retain(|id| id != &subagent_id);
+                let completed = self.take_completed_snapshot_for_target_wake(&subagent_id);
                 self.start_child(
                     wake_request,
                     None,
@@ -214,7 +209,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 // there; drain does not restore them. Do not Fail, reject, or
                 // Drop the parked continue because drain ended.
                 self.spawn_ready.push(parked);
-                self.drain_internal_until_skipped_metadata_note(&subagent_id);
+                self.hold_peer_root_completed_continue(&subagent_id, &sender_session);
             }
             AdmissionDecision::Enqueue => {
                 self.notify_limit(
@@ -227,10 +222,11 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                     clippy::expect_used,
                     reason = "wake target was resolved from completed state and is removed exactly once"
                 )]
-                let completed = self.completed.remove(&subagent_id).expect(
-                    "wake target was resolved from completed state and is removed exactly once",
-                );
-                self.completed_order.retain(|id| id != &subagent_id);
+                let completed = self
+                    .take_completed_snapshot_for_target_wake(&subagent_id)
+                    .expect(
+                        "wake target was resolved from completed state and is removed exactly once",
+                    );
                 self.spawn_ready.push(parked);
                 self.queued.push_back(QueuedSpawn {
                     request: Box::new(wake_request),
@@ -239,9 +235,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                     agent_address,
                     spawner_session_id,
                     wake_origin: Some(wake_origin),
-                    wake: Some(DisplacedCompletedChild {
-                        completed: Box::new(completed),
-                    }),
+                    wake: Some(completed),
                 });
             }
             AdmissionDecision::Reject(error) => {
@@ -256,36 +250,5 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 parked.reply(ActiveAgentMessageOutcome::NotActiveOrFinalizing);
             }
         }
-    }
-    pub(super) fn restore_displaced_completion(&mut self, displaced: DisplacedCompletedChild) {
-        let id = displaced.completed.request.id.clone();
-        let age = displaced.completed.completion_age;
-        let retained_age_floor = self
-            .next_completion_age
-            .saturating_sub(MAX_COMPLETED_ENTRIES as u64);
-        if age < retained_age_floor {
-            self.graph.remove(&id);
-            self.clear_target_incarnation(&id);
-            for waiter in self.waiters.remove(&id).unwrap_or_default() {
-                let _ = waiter.respond_to.send(None);
-            }
-            return;
-        }
-        self.restore_completed_incarnation(&id);
-        let snapshot = self.completed_snapshot_for_query(&displaced.completed);
-        for waiter in self.waiters.remove(&id).unwrap_or_default() {
-            let _ = waiter.respond_to.send(Some(snapshot.clone()));
-        }
-        let index = self
-            .completed_order
-            .iter()
-            .position(|entry| {
-                self.completed
-                    .get(entry)
-                    .is_some_and(|completed| completed.completion_age > age)
-            })
-            .unwrap_or(self.completed_order.len());
-        self.completed.insert(id.clone(), *displaced.completed);
-        self.completed_order.insert(index, id);
     }
 }

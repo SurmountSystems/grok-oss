@@ -1441,6 +1441,7 @@ async fn run_shell_child_body(
                     )
                     .await;
             }
+            let _ = reporter.settle_deferred_start(false).await;
             return setup_failure_output(
                 "accepted wake trace turn did not persist before the deadline",
                 &request,

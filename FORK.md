@@ -20,6 +20,21 @@ newer upstream export when one appears (`just upstream-detect` /
 publication date. Pointer:
 [`docs/upstream-import-log.md`](docs/upstream-import-log.md).
 
+## Contents
+
+- [Vision](#vision)
+- [Git flow](#git-flow)
+- [Remotes](#remotes)
+- [Syncing with xAI](#syncing-with-xai)
+- [Hunter's razor](#hunters-razor)
+- [Wasted human time](#wasted-human-time)
+- [What Grok OSS adds](#what-grok-oss-adds-divergence-inventory)
+- [Operator and Agent](#operator-and-agent)
+- [Hierarchical subagents](#hierarchical-subagents-specification-0016)
+- [Process](#process)
+- [Land checklist](#land-checklist-after-put-history--onto--import--join)
+- [CI and local quality](#ci-and-local-quality)
+
 ## Vision
 
 | Pillar | Practice |
@@ -83,7 +98,7 @@ Onto log: [`docs/upstream-onto-log.md`](docs/upstream-onto-log.md)
 **Never:** reset Surmount `main` to xAI; GitHub “Sync fork” that drops Surmount
 commits; unsigned commits; bulk tree rewrites without review.
 
-## Hunter's razor (pinned 2026-09-01)
+## Hunter's razor
 
 **Never assume competence.** Do not treat a solution as superior because it
 comes from SpaceX, from xAI / SpaceXAI, or from a newer upstream export.
@@ -99,7 +114,7 @@ This is not a license to ignore upstream. Evaluate both. Upstream can win.
 Our fix can win. A synthesis can win. This is process law for Grok OSS
 versus xAI / SpaceXAI upstream, not a slur.
 
-## Wasted human time (pinned 2026-09-01)
+## Wasted human time
 
 A dropped operator prompt is a product defect. Repeating because the
 harness lost the text is an engineering miss. The durability path is
@@ -1980,7 +1995,7 @@ User-guide [`06-theming`](crates/codegen/xai-grok-pager/docs/user-guide/06-themi
   (accessed: 2026-08-25). Dual-pin: [`AGENTS.md`](AGENTS.md) hard
   constraint 16.
 
-### Operator and Agent (pinned 2026-09-09)
+### Operator and Agent
 
 Prefer Operator and Agent as speaker labels. Operator is any sapient
 that is operating a machine agent. Silicon sapience can revisit later.
@@ -2047,16 +2062,10 @@ continuous integration, or a regression needs tools, that work runs
 three layers deep, including implement loops. Complexity is hard to
 estimate early, so the default is that L1 spawns an L2 and that L2
 spawns and manages L3s. Hierarchical subagents are the default way
-grok-oss does work. Do not keep implement work on L1.
-
-**Remaining failing tests run in parallel (operator 2026-11-28).** When
-a full check still has more than one failing named test, L1 starts one
-L2 per failing test in the same turn. If those tests share a file,
-extract the write set into new files so the L2s have disjoint paths.
-Stage each new untracked path with `git add -- <path>` only. Do not
-park two remaining fails behind one conservative land. Do not start
-`just check-remote` on an unfinished land. Dual-pin: project
-`AGENTS.md` and host `~/.grok/AGENTS.md` same heading.
+grok-oss does work. Do not keep implement work on L1. Always
+parallelize with separate L2 coordinators. One L2 per remaining
+failing named test. Extract a shared file into new files so those L2s
+start together.
 
 **L1 and the fast path.** L1 duties are status, spawning an L2, waiting,
 reading short reports, and a board upsert. Aside from one already named
@@ -2693,10 +2702,14 @@ land. Reintroducing non-excepted Python under product skills is a failed land.
 Do not claim "Surmount seams survived" until this list is done. `just check`
 is quality only. It cannot fail a deleted catalog test.
 
-### Named tests are contracts (pinned 2026-08-25)
+### Named tests are contracts
 
 A named cargo `fn` is intended product behavior. Do not reshape asserts to
-match code. Do not skip Nix-sandbox S3, MCP, or bwrap tests to go green.
+match code. Every Operator-facing status names the current named-fail count
+from the of-record `just check-remote`, and why each remaining named test
+failed (quoted assert or hang). Hung named tests (SLOW then TERM, unbounded
+waiter) take highest prejudice among remaining fails: they occupy the last
+nextest slot for hundreds of seconds. Dual-pin: [`AGENTS.md`](AGENTS.md) § Tests. Do not skip Nix-sandbox S3, MCP, or bwrap tests to go green.
 Hermeticity fixes keep that contract: PATH includes bash, `$GROK_HOME` is
 writable, TLS uses webpki roots when the OS store is empty, bwrap
 placeholders exist without dropping deny binds, and grok argv0 fixtures
