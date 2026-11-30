@@ -14,15 +14,50 @@
 //! (`wake_tests.rs:514`). Ordinary in-flight with no displaced prior still
 //! returns before restore (20:35). Skip is true only for a reject-specific
 //! prior (`rejected_deferred_must_restore`: marked reject or
-//! `uncommitted_deferred_wakes`). Generic live `pending.wake_of` is the
-//! abort leftover and must not make skip true. Do not invent a prior.
-//! Do not publish.
+//! `uncommitted_deferred_wakes`, or leftover identity after runner-return).
+//! Generic live `pending.wake_of` / abort stash without that identity is
+//! the abort leftover and must not make skip true. compile-16 continue
+//! Accepted is skip Accept of leftover Active/Finalizing; skip-29 owns
+//! narrowing that Accept so continue is `NotActiveOrFinalizing` again.
+//! Named Query then sends restored Completed on `query.respond_to` from
+//! this module. Do not invent a prior. Do not publish.
+//!
+//! `persist_start` writes WakeStart (`next_trace_turn` prior+1, new
+//! `attempt_id`) before settle. Reject teardown then `WakeAbort` restores
+//! exact prior `summary.json` bytes, then the runner returns. Sending
+//! Query Completed at settle left the test reading that published WakeStart.
+//! Hold `query.respond_to` while the rejected runner is still in
+//! `live_run_ids`. Send after runner-return, when abort has already
+//! restored. Named skip still bumps (`wake.rs:1292`); this hold is reject
+//! leftover only. Abort leftover never gets `REJECTED_QUERY_LEFTOVER`.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 use tokio::sync::oneshot;
 
 use super::SubagentCoordinator;
 use crate::implementations::grok_build::task::coordinator_state::ChildRunner;
 use crate::implementations::grok_build::task::types::SubagentSnapshot;
+
+thread_local! {
+    /// Named Query oneshot held until the rejected runner returns.
+    /// `WakeAbort` restores prior `summary.json` after teardown and before
+    /// that return. Do not use `self.waiters`: drain reassert wires those
+    /// while the runner is still live and would send before abort.
+    static HELD_REJECTED_QUERY: RefCell<HashMap<String, oneshot::Sender<Option<SubagentSnapshot>>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn hold_rejected_query_oneshot(id: &str, respond_to: oneshot::Sender<Option<SubagentSnapshot>>) {
+    HELD_REJECTED_QUERY.with(|held| {
+        held.borrow_mut().insert(id.to_owned(), respond_to);
+    });
+}
+
+fn take_held_rejected_query_oneshot(id: &str) -> Option<oneshot::Sender<Option<SubagentSnapshot>>> {
+    HELD_REJECTED_QUERY.with(|held| held.borrow_mut().remove(id))
+}
 
 impl<R: ChildRunner> SubagentCoordinator<R> {
     fn runner_is_shell_completion() -> bool {
@@ -40,19 +75,28 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
     /// Abort skip stays true for the abort named test (park `else if` at
     /// `coordinator.rs` still names it). Marked abort (`is_aborted_wake`)
     /// still yields. `TestCompletionData` still parks (`wake_tests.rs:514`).
-    /// Ordinary Started wakes still hold `deferred_wake` for abort restore
-    /// and stay out of this skip (`active` and not
-    /// `rejected_deferred_must_restore`). Ordinary in-flight with no
-    /// displaced prior stays Running (20:35).
-    /// Abort leftover is the same send-returned window with live
-    /// `pending.wake_of`, `is_aborted_wake` false, and no reject defer.
+    /// Ordinary in-flight with no displaced prior stays Running (20:35):
+    /// `active` and not `rejected_deferred_must_restore` and not
+    /// `rejected_active_leftover_must_send`. Ordinary in-flight still has
+    /// `live_run_ids`; leftover_must_send is false there.
+    /// Abort leftover is the same send-returned window with leftover
+    /// Running in `active` after `drop_live_run_id`, abort stash,
+    /// `is_aborted_wake` false, and no reject leftover identity.
     /// Generic `rejected_query_must_see_restored_prior` (wake_of / stash)
     /// is true there and must not make this skip true. Require a
     /// reject-specific prior: marked reject or `uncommitted_deferred_wakes`
-    /// (`rejected_deferred_must_restore`). After `started_deferred` the
-    /// named reject leftover has that set. Do not restore the abort-skip
-    /// yield as the only discriminator: after continue is answered abort
-    /// skip is also true for the reject leftover.
+    /// (`rejected_deferred_must_restore`), or leftover identity after
+    /// runner-return (`rejected_active_leftover_must_send`). After
+    /// `started_deferred` the named reject leftover is that leftover.
+    /// Runner-return `drop_live_run_id` plus
+    /// `clear_rejected_deferred_after_runner_return` drop
+    /// `uncommitted_deferred_wakes` and the drain-drop mark before Query;
+    /// leftover identity stays. 20:35 must not treat that leftover as
+    /// ordinary in-flight (`live_run_ids` is already empty). Abort leftover
+    /// skip stays false: abort stash without reject leftover identity is
+    /// not leftover_must_send. Do not restore the abort-skip yield as the
+    /// only discriminator: after continue is answered abort skip is also
+    /// true for the reject leftover.
     pub(super) fn unacked_rejected_query_must_send_event_oneshot(&self, id: &str) -> bool {
         if !Self::runner_is_shell_completion() {
             return false;
@@ -60,10 +104,13 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         if super::wake_abort::is_aborted_wake(id) {
             return false;
         }
-        if self.active.contains_key(id) && !self.rejected_deferred_must_restore(id) {
+        if self.active.contains_key(id)
+            && !self.rejected_deferred_must_restore(id)
+            && !self.rejected_active_leftover_must_send(id)
+        {
             return false;
         }
-        self.rejected_deferred_must_restore(id)
+        self.rejected_deferred_must_restore(id) || self.rejected_active_leftover_must_send(id)
     }
 
     /// Query entry after `NotActiveOrFinalizing`. Take the displaced prior,
@@ -132,13 +179,23 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
 
     /// Send restored Completed on the named Query oneshot.
     ///
-    /// `process_deadlines` already took due waiters. Answering
-    /// `self.waiters` is not this send. After restore and leftover
-    /// Running drop, send `waiter.respond_to` / `query.respond_to`
-    /// Completed. Do not leave that oneshot for `queue_active_progress`
+    /// `coordinator.rs` `SubagentEvent::Query` passes `query.respond_to`
+    /// here after skip is true. `process_deadlines` already took due
+    /// waiters. Answering `self.waiters` is not this send. After restore
+    /// and leftover Running drop, send `query.respond_to` Completed. Do
+    /// not leave that oneshot for `queue_active_progress`
     /// `Running { turn_count: 1 }` or pending `ready_snapshot`. Ordinary
     /// in-flight with no displaced prior returns `Err` so deadline can
-    /// still `queue_active_progress` (20:35).
+    /// still `queue_active_progress` (20:35). Skip keys on leftover
+    /// identity, not leftover Running in `active`, so this send still
+    /// runs after restore emptied the live maps.
+    ///
+    /// While the rejected runner is still live, `persist_start` has already
+    /// published WakeStart onto `summary.json` and `WakeAbort` has not
+    /// restored prior bytes. Do not send yet. Return `Ok` so `handle_query`
+    /// cannot emit Completed from `completed` and the test cannot read the
+    /// published bump. Runner-return send is
+    /// `send_held_rejected_query_after_runner_return`.
     pub(super) fn respond_rejected_query_oneshot_with_restored_completed(
         &mut self,
         id: &str,
@@ -148,20 +205,57 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         if !self.completed.contains_key(id) && self.rejected_query_must_see_restored_prior(id) {
             let _ = self.restore_held_prior_into_query_store(id);
         }
+        if !self.completed.contains_key(id) && self.rejected_active_leftover_must_send(id) {
+            let _ = self.restore_held_prior_into_query_store(id);
+        }
         if !self.completed.contains_key(id) && super::wake_abort::stash_has_prior(id) {
             let _ = self.push_cloned_abort_prior(id);
         }
         self.force_drop_leftover_running_when_rejected_prior_exists(id);
-        // Named send is this oneshot. process_deadlines already took it
-        // out of self.waiters. Do not return Err while a restored
+        // Named send is this oneshot (`query.respond_to` from
+        // `SubagentEvent::Query`). process_deadlines already took parked
+        // waiters out of self.waiters. Do not return Err while a restored
         // Completed row exists: deadline would then queue_active_progress
-        // / pending ready_snapshot Running { turn_count: 1 }.
+        // / pending ready_snapshot Running { turn_count: 1 }. Skip-true
+        // without this send is helper-only and is a fail.
         if let Some(snapshot) = self.rejected_query_event_respond_snapshot(id) {
+            if self.rejected_query_must_wait_for_durable_restore(id) {
+                self.divert_rejected_running_progress(id);
+                hold_rejected_query_oneshot(id, respond_to);
+                return Ok(());
+            }
             let _ = respond_to.send(Some(snapshot));
             self.divert_rejected_running_progress(id);
+            self.clear_rejected_query_leftover_after_send(id);
             Ok(())
         } else {
             Err(respond_to)
+        }
+    }
+
+    /// `persist_start` already wrote WakeStart. `WakeAbort` runs after
+    /// teardown and before the runner future yields. Hold Query until
+    /// `live_run_ids` is empty. Abort leftover never has this reject mark.
+    fn rejected_query_must_wait_for_durable_restore(&self, id: &str) -> bool {
+        self.live_run_ids.contains(id) && self.rejected_deferred_must_restore(id)
+    }
+
+    /// Runner already returned: abort restored prior `summary.json`. Send
+    /// the held named Query oneshot Completed. No-op while the runner is
+    /// still live, and no-op when nothing is held. Do not put this oneshot
+    /// on `self.waiters` (drain reassert would send it before abort).
+    pub(super) fn send_held_rejected_query_after_runner_return(&self, id: &str) {
+        if self.live_run_ids.contains(id) {
+            return;
+        }
+        let Some(respond_to) = take_held_rejected_query_oneshot(id) else {
+            return;
+        };
+        if let Some(snapshot) = self.rejected_query_event_respond_snapshot(id) {
+            let _ = respond_to.send(Some(snapshot));
+            self.clear_rejected_query_leftover_after_send(id);
+        } else {
+            hold_rejected_query_oneshot(id, respond_to);
         }
     }
 

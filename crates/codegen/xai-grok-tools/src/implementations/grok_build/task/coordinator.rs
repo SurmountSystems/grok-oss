@@ -32,6 +32,7 @@ mod wake_failed_teardown;
 mod wake_granted_legacy;
 mod wake_granted_resolution;
 mod wake_named_skip_channel_backend_send;
+mod wake_named_skip_query;
 mod wake_outer_ancestor;
 mod wake_peer_root;
 mod wake_pre_start_finish_child;
@@ -640,7 +641,15 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                             );
                         }
                     }
-                } else if self.unacked_abort_query_must_send_event_oneshot(&query.subagent_id) {
+                } else if self.unacked_abort_query_must_send_event_oneshot(&query.subagent_id)
+                    && !self.child_noted_skipped_metadata(&query.subagent_id)
+                {
+                    // skip-10 named skip leftover is `"completed output"` on
+                    // pending.wake_of. Abort restore returns Ok(()) on that
+                    // and would send leftover Completed without waiting for
+                    // persist_start, then force_drop the live wake. Skip-10
+                    // falls through to else. Abort leftover never notes
+                    // skip-10. Do not rewrite the abort helper.
                     match self.respond_aborted_query_oneshot_with_restored_completed(
                         &query.subagent_id,
                         query.respond_to,
@@ -667,21 +676,12 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                         query.respond_to,
                     );
                 } else {
-                    match self.respond_aborted_query_oneshot_with_restored_completed(
-                        &query.subagent_id,
-                        query.respond_to,
-                    ) {
-                        Ok(()) => {}
-                        Err(respond_to) => {
-                            self.handle_query(
-                                query.subagent_id,
-                                query.parent_session_id,
-                                query.block,
-                                query.timeout_ms,
-                                respond_to,
-                            );
-                        }
-                    }
+                    // skip-10 Query leftover Completed: wait for persist_start
+                    // WakeStart before answering. Not abort-restore Err only
+                    // (Ok on `"completed output"` skipped the wait). Reject-
+                    // first stays first. Abort else-if is skip-10 gated so
+                    // named skip reaches this wait. Not on the send oneshot.
+                    self.answer_named_skip_query_after_wake_start_publication(query);
                 }
             }
             SubagentEvent::Cancel(request) => match request.target {

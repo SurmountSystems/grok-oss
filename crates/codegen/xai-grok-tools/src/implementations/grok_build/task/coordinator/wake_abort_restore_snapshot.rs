@@ -19,17 +19,40 @@ use crate::implementations::grok_build::task::coordinator_state::{ChildRunner, C
 impl<R: ChildRunner> SubagentCoordinator<R> {
     /// Abort restore overlay: `completed[id]` already holds nonempty
     /// `"completed output"` with the persist ref cleared, and an abort-specific
-    /// prior still exists (`is_aborted_wake` or `ABORT_PRIORS`). Generic
-    /// `pending.wake_of` is not this. Reject leftover that already Started
-    /// is excluded by `abort_query_has_abort_specific_prior`.
+    /// prior still exists (`is_aborted_wake` or abort-unacked leftover).
+    /// Pre-Started abort leftover also overlays when retain already wrote
+    /// that string onto `pending.wake_of`, including leftover
+    /// Active/Finalizing in `active` after ordinary spawn returned
+    /// (`start_child` does not remove `active`). Generic empty
+    /// `pending.wake_of` is not this. Leftover Running in `active` after
+    /// `drop_live_run_id` with only `deferred_wake` / `stash_has_prior` is
+    /// the reject leftover; overlay stays false there (abort-unacked
+    /// already cleared at Started, no `pending.wake_of`). Abort leftover
+    /// leftover Running in `active` after `drop_live_run_id` is still
+    /// abort-unacked (`pending.wake_of` never taken).
     pub(super) fn abort_restore_overlay_ready(&self, id: &str) -> bool {
         let overlaid = self.completed.get(id).is_some_and(|child| {
             child.result.success
                 && !child.result.output.is_empty()
                 && child.persisted_output_ref.is_none()
         });
-        overlaid
-            && (super::wake_abort::is_aborted_wake(id) || super::wake_abort::stash_has_prior(id))
+        if overlaid
+            && (super::wake_abort::is_aborted_wake(id)
+                || super::wake_abort::is_abort_unacked_leftover(id))
+        {
+            return true;
+        }
+        if self.abort_pending_before_started_has_displaced_completed(id)
+            && self.pending.get(id).is_some_and(|child| {
+                child.wake_of.as_ref().is_some_and(|displaced| {
+                    displaced.completed.result.success
+                        && !displaced.completed.result.output.is_empty()
+                })
+            })
+        {
+            return true;
+        }
+        false
     }
 
     /// Copy produced completed output onto the child Query restore reads.

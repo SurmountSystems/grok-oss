@@ -15,7 +15,11 @@
 //! after that insert: it can republish a start that takes the prior back out.
 //! Ordinary Ok completed runs still `begin_terminalization` (20:35). This
 //! module does not send those runs through restore (19:54 hang). Rejected
-//! start is not published.
+//! start is not published. `persist_start` still writes WakeStart onto
+//! `summary.json` before settle. Named Query holds `query.respond_to`
+//! until runner-return (`WakeAbort` has restored exact prior bytes).
+//! Named skip still bumps `next_trace_turn` (skip-32). Abort leftover
+//! never gets `REJECTED_QUERY_LEFTOVER`.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -33,10 +37,23 @@ thread_local! {
     /// settle must drop those rows instead of parking `Running { turn_count: 1 }`.
     /// Abort commit must not put that child back into `active`.
     static REJECTED_DEFERRED_STARTS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// Leftover Query identity. Set when this start is marked reject.
+    /// `clear_rejected_deferred_after_runner_return` drops the drain-drop mark
+    /// only. Do not drop this identity in `drop_live_rejected_child`: restore
+    /// can empty both live maps, then a republished start puts leftover
+    /// Running back with no identity, skip goes false, and Query parks
+    /// `Running { turn_count: 1 }`. Identity stays until Query send or
+    /// commit so skip stays true after runner-return. Abort leftover never
+    /// marks reject; abort stash without this identity keeps skip false.
+    /// Not `DEFERRED_REJECT_PRIORS`.
+    static REJECTED_QUERY_LEFTOVER: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
 
 fn mark_rejected_deferred_start(id: &str) {
     REJECTED_DEFERRED_STARTS.with(|ids| {
+        ids.borrow_mut().insert(id.to_owned());
+    });
+    REJECTED_QUERY_LEFTOVER.with(|ids| {
         ids.borrow_mut().insert(id.to_owned());
     });
 }
@@ -45,8 +62,18 @@ fn is_rejected_deferred_start(id: &str) -> bool {
     REJECTED_DEFERRED_STARTS.with(|ids| ids.borrow().contains(id))
 }
 
+fn is_rejected_query_leftover(id: &str) -> bool {
+    REJECTED_QUERY_LEFTOVER.with(|ids| ids.borrow().contains(id))
+}
+
 fn drop_rejected_deferred_start(id: &str) {
     REJECTED_DEFERRED_STARTS.with(|ids| {
+        ids.borrow_mut().remove(id);
+    });
+}
+
+fn drop_rejected_query_leftover(id: &str) {
+    REJECTED_QUERY_LEFTOVER.with(|ids| {
         ids.borrow_mut().remove(id);
     });
 }
@@ -59,8 +86,18 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
     /// Runner-return release of the leftover reject mark. After this, a later
     /// same-id wake is not re-dropped by `drop_rejected_stashed_drain_runs`.
     /// Not an after-teardown admit gate on `rejected_deferred_must_restore`.
+    /// `WakeAbort` already restored prior `summary.json`; send a Query
+    /// oneshot held until this return so the named test does not read the
+    /// WakeStart bump.
     pub(crate) fn clear_rejected_deferred_after_runner_return(&self, id: &str) {
         drop_rejected_deferred_start(id);
+        self.send_held_rejected_query_after_runner_return(id);
+    }
+
+    /// Query already sent restored Completed. Later same-id wakes are not
+    /// this leftover. Does not drop the drain-drop mark.
+    pub(super) fn clear_rejected_query_leftover_after_send(&self, id: &str) {
+        drop_rejected_query_leftover(id);
     }
 
     /// Actor entry for `InternalEvent::SettleDeferredStart`.
@@ -148,6 +185,9 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 self.insert_held_prior_completed(id, stashed);
             }
         }
+        // Do not drop leftover Query identity here. Restore can empty both
+        // live maps before the named Query. Identity stays until
+        // `clear_rejected_query_leftover_after_send` or commit.
         displaced
     }
 
@@ -463,13 +503,17 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
 
     /// After `drop_live_run_id`, do not drop a later wake. Push a still-held
     /// prior if `completed` is empty, divert Query progress queued by
-    /// `process_deadlines`, and answer leftover `self.waiters`.
+    /// `process_deadlines`, and answer leftover `self.waiters`. Send a
+    /// Query oneshot held until this return so `summary.json` is the
+    /// restored prior, not the WakeStart bump.
     fn answer_rejected_query_after_runner_return(&mut self, id: &str) {
         if !self.completed.contains_key(id) {
             let _ = self.restore_held_prior_into_query_store(id);
+            self.send_held_rejected_query_after_runner_return(id);
             return;
         }
         self.wire_rejected_query_event_to_restored_completed(id);
+        self.send_held_rejected_query_after_runner_return(id);
     }
 
     /// Keep `handle_query` on the restored Completed snapshot while the
@@ -488,13 +532,38 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
     /// parking `Running { turn_count: 1 }`. Ordinary completed-child wakes
     /// are not marked and are not uncommitted. Query skip
     /// (`unacked_rejected_query_must_send_event_oneshot`) requires this
-    /// reject-specific prior. Generic live `pending.wake_of` is the abort
-    /// leftover (send already returned, `is_aborted_wake` false, no reject
-    /// defer) and is not enough. Marked reject and
-    /// `uncommitted_deferred_wakes` (noted at `started_deferred`) are.
-    /// That is not `DEFERRED_REJECT_PRIORS`.
+    /// reject-specific prior or `rejected_active_leftover_must_send`.
+    /// Generic live `pending.wake_of` / abort stash is the abort leftover
+    /// (send already returned, `is_aborted_wake` false, no reject mark)
+    /// and is not enough. Marked reject and `uncommitted_deferred_wakes`
+    /// (noted at `started_deferred`) are. After runner-return
+    /// `clear_rejected_deferred_after_runner_return` the drain-drop mark
+    /// is gone; skip is then `rejected_active_leftover_must_send` only
+    /// when reject leftover identity remains. That is not
+    /// `DEFERRED_REJECT_PRIORS`.
     pub(super) fn rejected_deferred_must_restore(&self, id: &str) -> bool {
         is_rejected_deferred_start(id) || self.uncommitted_deferred_wakes.contains(id)
+    }
+
+    /// Named leftover Query after send returned `NotActiveOrFinalizing`:
+    /// the child already `started_deferred`. After runner-return
+    /// `drop_live_run_id` and `clear_rejected_deferred_after_runner_return`,
+    /// the drain-drop mark is gone. Skip is true only for reject leftover
+    /// identity set at mark. Leftover Running may still sit in `active`, or
+    /// restore may already have emptied both live maps. Do not require
+    /// `active.contains_key`: that left skip false after a take-and-push
+    /// emptied the maps, and Query never sent `query.respond_to` Completed.
+    /// Ordinary in-flight still has `live_run_ids` (20:35). Abort leftover
+    /// can also be leftover Running in `active` after `drop_live_run_id`
+    /// with abort stash (`active.get` is Some). Abort stash /
+    /// `deferred_wake` without that reject-specific identity keeps skip
+    /// false so Query abort else if still owns that leftover. That is not
+    /// `DEFERRED_REJECT_PRIORS`.
+    pub(super) fn rejected_active_leftover_must_send(&self, id: &str) -> bool {
+        if self.live_run_ids.contains(id) {
+            return false;
+        }
+        is_rejected_query_leftover(id)
     }
 
     /// Prior restore already ran, or the live child still holds the displaced
@@ -535,6 +604,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         if restored {
             self.note_failed_wake_teardown_hold(id);
         }
+        self.send_held_rejected_query_after_runner_return(id);
         restored
     }
 
@@ -585,6 +655,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             self.wire_rejected_query_event_to_restored_completed(id);
             self.running_count_changed();
             self.note_failed_wake_teardown_hold(id);
+            self.send_held_rejected_query_after_runner_return(id);
             return self.completed.contains_key(id);
         }
         self.restore_stashed_reject_prior(id)
@@ -641,6 +712,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         self.active.insert(id.to_owned(), child);
         self.admit_spawn_ready_messages(id);
         drop_rejected_deferred_start(id);
+        drop_rejected_query_leftover(id);
         // Commit keeps the new run. The prior record is not the live snapshot.
         drop(displaced);
         true

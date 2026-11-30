@@ -39,6 +39,11 @@ thread_local! {
     /// A later `is_committed: true` must not put that child back into
     /// `active` as `Running { turn_count: 1 }`.
     static ABORTED_WAKES: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// Persist-start fail leftover still pending (retain after `pending.insert`,
+    /// Started has not `take_pending_wake_of`). Reject skip reads
+    /// `stash_has_prior`; this mark is abort-only so leftover_must_send stays
+    /// false. Started (reject leftover) clears it.
+    static ABORT_UNACKED_LEFTOVERS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
 
 fn clone_completed(child: &CompletedChild) -> CompletedChild {
@@ -92,6 +97,13 @@ pub(super) fn clone_stashed_prior(id: &str) -> Option<DisplacedCompletedChild> {
 }
 
 pub(super) fn stash_has_prior(id: &str) -> bool {
+    // Reject `rejected_active_leftover_must_send` reads this. Abort leftover
+    // still pending (abort-unacked) must not look like leftover_must_send.
+    // Started `take_pending_wake_of` already cleared that mark; reject
+    // leftover still reports the stash.
+    if is_abort_unacked_leftover(id) {
+        return false;
+    }
     ABORT_PRIORS.with(|priors| priors.borrow().contains_key(id))
 }
 
@@ -113,6 +125,23 @@ fn drop_aborted_wake(id: &str) {
     ABORTED_WAKES.with(|ids| {
         ids.borrow_mut().remove(id);
     });
+    drop_abort_unacked_leftover(id);
+}
+
+fn mark_abort_unacked_leftover(id: &str) {
+    ABORT_UNACKED_LEFTOVERS.with(|ids| {
+        ids.borrow_mut().insert(id.to_owned());
+    });
+}
+
+pub(super) fn is_abort_unacked_leftover(id: &str) -> bool {
+    ABORT_UNACKED_LEFTOVERS.with(|ids| ids.borrow().contains(id))
+}
+
+fn drop_abort_unacked_leftover(id: &str) {
+    ABORT_UNACKED_LEFTOVERS.with(|ids| {
+        ids.borrow_mut().remove(id);
+    });
 }
 
 impl<R: ChildRunner> SubagentCoordinator<R> {
@@ -123,6 +152,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
     /// `deferred_wake` is that same prior.
     pub(super) fn aborted_wake_has_restorable_prior(&self, id: &str) -> bool {
         is_aborted_wake(id)
+            || is_abort_unacked_leftover(id)
             || stash_has_prior(id)
             || self
                 .pending
@@ -143,6 +173,9 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
     /// Ordinary in-flight wake with no live prior stays Running (20:35).
     pub(super) fn aborted_query_must_see_restored_prior(&self, id: &str) -> bool {
         if is_aborted_wake(id) {
+            return true;
+        }
+        if is_abort_unacked_leftover(id) {
             return true;
         }
         if self
@@ -179,14 +212,56 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         self.aborted_wake_has_restorable_prior(id)
     }
 
-    /// Abort skip for Query else if. TRUE only with an abort-specific prior:
-    /// marked abort fail-closed (`is_aborted_wake`), `ABORT_PRIORS` stash, or
-    /// abort restore overlay. Generic `pending.wake_of` is not enough: the
-    /// reject leftover also holds `wake_of`. Reject leftover that already
-    /// Started is `uncommitted_deferred_wakes` /
-    /// `rejected_deferred_must_restore` and stays false here. reject-25 owns
-    /// reject skip exclusivity. Ordinary in-flight with no abort-specific
-    /// prior stays Running (20:35).
+    /// Abort leftover Query after fail-closed send, before Started: the
+    /// displaced Completed row still lives on `pending.wake_of`. Leftover
+    /// Active/Finalizing in `active` after ordinary spawn returned does
+    /// not clear that field (`start_child` does not remove `active`).
+    /// Returning false on `active.contains_key` hid abort skip so Query
+    /// abort else if never sent Completed `"completed output"` on
+    /// `query.respond_to` while that leftover sat in `active`. Reject
+    /// leftover Query is after `started_deferred` (`active` plus
+    /// `uncommitted_deferred_wakes` / `rejected_deferred_must_restore`)
+    /// and has no `pending.wake_of`. Ordinary Started in-flight is
+    /// `active` without `pending.wake_of`. This is not generic leftover
+    /// Running in `active` after `drop_live_run_id` with only
+    /// `deferred_wake` / stash (abort-26 FAIL 4).
+    pub(super) fn abort_pending_before_started_has_displaced_completed(&self, id: &str) -> bool {
+        if self.uncommitted_deferred_wakes.contains(id) {
+            return false;
+        }
+        self.pending.get(id).is_some_and(|child| {
+            child
+                .wake_of
+                .as_ref()
+                .is_some_and(|displaced| displaced.completed.result.success)
+        })
+    }
+
+    /// Generic leftover Running in `active` after `drop_live_run_id` is the
+    /// reject leftover (`deferred_wake` / `stash_has_prior`). Abort skip
+    /// stays false here so reject if keeps that oneshot. Abort leftover
+    /// leftover Running / Active/Finalizing in `active` after
+    /// `drop_live_run_id` still has `pending.wake_of` (never taken); that
+    /// is `abort_pending_before_started_has_displaced_completed`, not this
+    /// helper. Do not treat `deferred_wake` or `ABORT_PRIORS` as abort skip:
+    /// that was abort-26 FAIL 4.
+    pub(super) fn abort_started_leftover_has_displaced_completed(&self, id: &str) -> bool {
+        let _ = id;
+        false
+    }
+
+    /// Abort skip for Query else if. TRUE only for abort leftover:
+    /// marked abort fail-closed (`is_aborted_wake`), abort-unacked leftover
+    /// (`pending.wake_of` still Some; leftover Running / Active/Finalizing
+    /// in `active` after ordinary spawn returned may coexist because
+    /// `start_child` does not remove `active`), abort restore overlay,
+    /// `ABORT_PRIORS` while the child is not in `active`, or the
+    /// pre-Started displaced Completed still on `pending` even while that
+    /// leftover sits in `active`. FALSE for the reject leftover: Started
+    /// `take_pending_wake_of` cleared abort-unacked, leftover Running in
+    /// `active` after `drop_live_run_id` with only `deferred_wake` / stash
+    /// is not abort skip (abort-26 FAIL 4). Ordinary in-flight after
+    /// Started still has `live_run_ids` and stays Running (20:35).
     pub(super) fn abort_query_has_abort_specific_prior(&self, id: &str) -> bool {
         if self.rejected_deferred_must_restore(id) {
             return false;
@@ -194,13 +269,29 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         if is_aborted_wake(id) {
             return true;
         }
+        if is_abort_unacked_leftover(id) {
+            return true;
+        }
         if self.abort_restore_overlay_ready(id) {
             return true;
         }
         if stash_has_prior(id) {
-            return !self.uncommitted_deferred_wakes.contains(id);
+            if self.uncommitted_deferred_wakes.contains(id) {
+                return false;
+            }
+            // Reject leftover after Started sits in `active` with no
+            // `pending.wake_of`. Abort leftover persist-start fail is still
+            // pending (`abort_pending_before_started` below stays true even
+            // while leftover Active/Finalizing is in `active`). Ordinary
+            // in-flight after Started still has live_run_ids in active
+            // (20:35). Stash-only while in `active` is not abort skip.
+            if self.active.contains_key(id) {
+                return false;
+            }
+            return true;
         }
-        false
+        self.abort_started_leftover_has_displaced_completed(id)
+            || self.abort_pending_before_started_has_displaced_completed(id)
     }
 
     fn completed_is_prior_success(&self, id: &str) -> bool {
@@ -471,6 +562,10 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
     pub(super) fn take_pending_wake_of(
         pending: &mut PendingChild,
     ) -> Option<DisplacedCompletedChild> {
+        // Started: this is no longer the persist-start-fail pending leftover.
+        // Reject leftover after `started_deferred` must report `stash_has_prior`
+        // so leftover_must_send stays true; abort-unacked would hide that.
+        drop_abort_unacked_leftover(&pending.request.id);
         let displaced = pending.wake_of.take();
         if let Some(ref snapshot) = displaced {
             // Clone-stash after `pending.insert` already hydrated the live
@@ -516,6 +611,20 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             return;
         };
         stash_displaced_prior(id, &hydrated);
+        // Abort leftover: `pending.wake_of` is still Some (Started has not
+        // taken it). `start_child` can insert pending without removing
+        // leftover Running in `active`; `drop_live_run_id` can then leave
+        // that row. Still mark abort-unacked so skip stays true for that
+        // abort leftover. Reject leftover after `started_deferred` has no
+        // `pending.wake_of` and must not re-take the mark.
+        if self
+            .pending
+            .get(id)
+            .is_some_and(|child| child.wake_of.is_some())
+            && !self.uncommitted_deferred_wakes.contains(id)
+        {
+            mark_abort_unacked_leftover(id);
+        }
         if hydrated.completed.result.output.is_empty() {
             return;
         }
