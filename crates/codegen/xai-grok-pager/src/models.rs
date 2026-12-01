@@ -28,14 +28,14 @@ pub async fn list_available_models(agent_config: &AgentConfig) -> Result<()> {
 
     let state = list_models(&spawned.channel.tx, PAGER_CLIENT_TYPE, PAGER_CLIENT_VERSION).await?;
 
-    println!("Default model: {}", state.current_model_id.0);
+    println!("Default model: {}", state.current_mode_id.0);
     println!();
     println!("Available models:");
-    for m in state.available_models {
-        if m.model_id == state.current_model_id {
-            println!("  * {} (default)", m.model_id.0);
+    for m in state.available_modes {
+        if m.id == state.current_mode_id {
+            println!("  * {} (default)", m.id.0);
         } else {
-            println!("  - {}", m.model_id.0);
+            println!("  - {}", m.id.0);
         }
     }
 

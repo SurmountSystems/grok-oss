@@ -13,7 +13,7 @@
         let mut app = make_app_with_agent("sess-1");
 
         let agent = app.agents.get_mut(&AgentId(0)).unwrap();
-        let id = acp::ModelId::new(std::sync::Arc::from("reason-model"));
+        let id = acp::SessionModeId::new(std::sync::Arc::from("reason-model"));
         let mut info = make_model_info("reason-model");
         info.meta = serde_json::json!({
             "supportsReasoningEffort": true,
@@ -47,7 +47,7 @@
         let mut app = make_app_with_agent("sess-1");
 
         let agent = app.agents.get_mut(&AgentId(0)).unwrap();
-        let id_3 = acp::ModelId::new(std::sync::Arc::from("grok-3"));
+        let id_3 = acp::SessionModeId::new(std::sync::Arc::from("grok-3"));
         agent
             .session
             .models
@@ -74,7 +74,7 @@
                 .session
                 .models
                 .available
-                .contains_key(&acp::ModelId::new(std::sync::Arc::from("grok-4.5"))),
+                .contains_key(&acp::SessionModeId::new(std::sync::Arc::from("grok-4.5"))),
             "the /model list should reflect the new catalog"
         );
     }
@@ -83,7 +83,7 @@
     fn models_update_keeps_app_current_when_still_in_catalog() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = AppView::new(tx, ModelState::default(), Vec::new(), crate::render::draw::EscapeWriter::disconnected());
-        let id = acp::ModelId::new(std::sync::Arc::from("grok-3"));
+        let id = acp::SessionModeId::new(std::sync::Arc::from("grok-3"));
         app.models.available.insert(id.clone(), make_model_info("grok-3"));
         app.models.current = Some(id);
 
@@ -101,7 +101,7 @@
     fn models_update_adopts_broadcast_when_app_current_missing_from_catalog() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = AppView::new(tx, ModelState::default(), Vec::new(), crate::render::draw::EscapeWriter::disconnected());
-        let old = acp::ModelId::new(std::sync::Arc::from("opus"));
+        let old = acp::SessionModeId::new(std::sync::Arc::from("opus"));
         app.models.available.insert(old.clone(), make_model_info("opus"));
         app.models.current = Some(old);
 
@@ -122,7 +122,7 @@
 
         {
             let agent_a = app.agents.get_mut(&AgentId(0)).unwrap();
-            let id_3 = acp::ModelId::new(std::sync::Arc::from("grok-3"));
+            let id_3 = acp::SessionModeId::new(std::sync::Arc::from("grok-3"));
             agent_a
                 .session
                 .models
@@ -133,7 +133,7 @@
 
         {
             let agent_b = app.agents.get_mut(&AgentId(1)).unwrap();
-            let id = acp::ModelId::new(std::sync::Arc::from("grok-4.5"));
+            let id = acp::SessionModeId::new(std::sync::Arc::from("grok-4.5"));
             agent_b
                 .session
                 .models
@@ -259,7 +259,7 @@
         let agent = app.agents.get_mut(&AgentId(0)).unwrap();
         seed_models(agent, "heavy", &["auto", "heavy"]);
         agent.session.user_model_preference =
-            Some(acp::ModelId::new(std::sync::Arc::from("heavy")));
+            Some(acp::SessionModeId::new(std::sync::Arc::from("heavy")));
         assert!(!agent.session.model_switch_pending);
 
         let notif = model_changed_ext("sess-1", "auto", None, None);
@@ -473,7 +473,7 @@
             "grok-4",
             serde_json::json!({ "totalContextTokens": 256_000, "contextWindows": [256_000, 500_000] }),
         );
-        let state = acp::SessionModelState::new(acp_fixtures::model_id("grok-4"), vec![listed]);
+        let state = acp::SessionModeState::new(acp_fixtures::model_id("grok-4"), vec![listed]);
 
         handle_ext_notification(&acp_fixtures::ext_notification("x.ai/models/update", &state), &mut app);
 
@@ -515,7 +515,7 @@
         use xai_grok_shell::sampling::types::ReasoningEffort;
         let mut app = make_app_with_agent("sess-1");
         let agent = app.agents.get_mut(&AgentId(0)).unwrap();
-        let id = acp::ModelId::new(std::sync::Arc::from("grok-4.6"));
+        let id = acp::SessionModeId::new(std::sync::Arc::from("grok-4.6"));
         let mut info = make_model_info("grok-4.6");
         info.meta = serde_json::json!({
             "supportsReasoningEffort": true,
@@ -553,7 +553,7 @@
         with_replay_disk_home(|_home| {
             let mut app = make_app_with_agent("sess-parent");
             let agent = app.agents.get_mut(&AgentId(0)).unwrap();
-            let id = acp::ModelId::new(std::sync::Arc::from("grok-4.6"));
+            let id = acp::SessionModeId::new(std::sync::Arc::from("grok-4.6"));
             let mut info = make_model_info("grok-4.6");
             info.meta = serde_json::json!({
                 "supportsReasoningEffort": true,

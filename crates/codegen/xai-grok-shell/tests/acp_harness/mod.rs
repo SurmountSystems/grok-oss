@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use xai_acp_lib::{
     AcpAgent, AcpAgentGatewayReceiver as GatewayReceiver, AcpAgentGatewaySender as GatewaySender,
-    AcpClient, acp_internal_error,
+    AcpClient, acp_internal_error, agent_inbound_table, agent_v1, run_agent_inbound,
 };
 use xai_grok_shell::agent::config::Config as AgentConfig;
 use xai_grok_shell::agent::mvp_agent::MvpAgent;
@@ -156,14 +156,19 @@ fn spawn_agent_local(remote: Option<xai_grok_shell::util::config::RemoteSettings
         .expect("valid config"),
     );
     let keepalive = Rc::clone(&agent);
+    let (inbound, inbound_rx) = agent_inbound_table();
 
     // ACP 5.6.1: AgentSideConnection is gone. ByteStreams plus Agent.v1() is the
-    // v1 transport. Incoming request handlers stay on MvpAgent (skipped acp_agent.rs).
+    // v1 transport. Incoming JSON-RPC `initialize` is registered on the agent method table.
     tokio::task::spawn_local(async move {
         let incoming = c2a_b.compat();
         let outgoing = a2c_a.compat_write();
-        let _keepalive = keepalive;
-        let io = Agent.v1().name("grok-oss").connect_with(
+        tokio::task::spawn_local(run_agent_inbound(
+            inbound_rx,
+            keepalive,
+            xai_grok_otel::span_from_meta_traceparent,
+        ));
+        let io = agent_v1("grok-oss", inbound).connect_with(
             ByteStreams::new(outgoing, incoming),
             async move |cx| {
                 GatewayReceiver::new(gw_rx, cx)

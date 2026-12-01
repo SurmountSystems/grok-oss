@@ -110,6 +110,7 @@ pub(super) async fn abort_unacknowledged_prompt(
     xai_acp_lib::acp_internal_error(format!(
         "{PROMPT_ACK_TIMEOUT_ERROR_PREFIX}: the agent did not acknowledge the prompt within {limit_secs}s"
     ))
+    .into()
 }
 
 #[cfg(test)]

@@ -4234,15 +4234,15 @@ fn slash_model_dropdown_click_selects_model_not_session_row() {
     };
 
     // Seed a model catalog and open `/model ` so arg suggestions exist.
-    let model_id = acp::ModelId::new("beta-model");
+    let model_id = acp::SessionModeId::new("beta-model");
     let mut available = IndexMap::new();
     available.insert(
         model_id.clone(),
-        acp::ModelInfo::new(model_id.clone(), "Beta Model"),
+        acp::SessionMode::new(model_id.clone(), "Beta Model"),
     );
     available.insert(
-        acp::ModelId::new("alpha-model"),
-        acp::ModelInfo::new(acp::ModelId::new("alpha-model"), "Alpha Model"),
+        acp::SessionModeId::new("alpha-model"),
+        acp::SessionMode::new(acp::SessionModeId::new("alpha-model"), "Alpha Model"),
     );
     state.models.update_catalog(available);
     state.models.set_current(model_id, None);
@@ -4307,11 +4307,11 @@ fn slash_dropdown_mouse_move_sets_hover() {
         row_items: vec![0, 1, 2, 3],
         has_scrollbar: false,
     };
-    let model_id = acp::ModelId::new("hover-model");
+    let model_id = acp::SessionModeId::new("hover-model");
     let mut available = IndexMap::new();
     available.insert(
         model_id.clone(),
-        acp::ModelInfo::new(model_id.clone(), "Hover Model"),
+        acp::SessionMode::new(model_id.clone(), "Hover Model"),
     );
     state.models.update_catalog(available);
     state.models.set_current(model_id, None);

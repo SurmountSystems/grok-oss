@@ -12,6 +12,7 @@ use tracing::Instrument;
 use crate::{
     AcpMethod, acp_send,
     common::AcpResult,
+    ext_rpc::{ExtMethodNotification, wire_extension_notification},
     message::{
         AcpAgent, AcpAgentMessage, AcpArgs, AcpClient, AcpClientMessage, AcpRequest, AcpSide,
         SetSessionModelRequest,
@@ -194,6 +195,12 @@ impl<C: AcpAgent + 'static> AcpGatewayReceiver<ClientRole, C> {
                 }
                 AcpAgentMessage::LoadSession(args) => {
                     handle!(args, self.tracing, conn, load_session, spawn, on_meta);
+                }
+                AcpAgentMessage::ResumeSession(args) => {
+                    handle!(args, self.tracing, conn, resume_session, spawn, on_meta);
+                }
+                AcpAgentMessage::CloseSession(args) => {
+                    handle!(args, self.tracing, conn, close_session, spawn, on_meta);
                 }
                 AcpAgentMessage::SetSessionMode(args) => {
                     handle!(args, self.tracing, conn, set_session_mode, spawn, on_meta);
@@ -508,6 +515,20 @@ impl AcpAgent for AcpGatewaySender<ClientRole> {
         self.forward(args).await
     }
 
+    async fn resume_session(
+        &self,
+        args: acp::ResumeSessionRequest,
+    ) -> AcpResult<acp::ResumeSessionResponse> {
+        self.forward(args).await
+    }
+
+    async fn close_session(
+        &self,
+        args: acp::CloseSessionRequest,
+    ) -> AcpResult<acp::CloseSessionResponse> {
+        self.forward(args).await
+    }
+
     async fn set_session_mode(
         &self,
         args: acp::SetSessionModeRequest,
@@ -611,7 +632,10 @@ impl AcpClient for ConnectionTo<ClientRole> {
     }
 
     async fn ext_notification(&self, args: acp::ExtNotification) -> AcpResult<()> {
-        self.send_notification(acp::AgentNotification::ExtNotification(args))?;
+        // `AgentNotification` only parses `_`-prefixed extension methods.
+        // Send `ExtMethodNotification` with that prefix so the existing client
+        // `ext_notification` handler records the turn's terminal retryState.
+        self.send_notification(ExtMethodNotification(wire_extension_notification(args)))?;
         Ok(())
     }
 }
@@ -640,6 +664,20 @@ impl AcpAgent for ConnectionTo<AgentRole> {
         &self,
         args: acp::LoadSessionRequest,
     ) -> AcpResult<acp::LoadSessionResponse> {
+        self.send_request(args).block_task().await
+    }
+
+    async fn resume_session(
+        &self,
+        args: acp::ResumeSessionRequest,
+    ) -> AcpResult<acp::ResumeSessionResponse> {
+        self.send_request(args).block_task().await
+    }
+
+    async fn close_session(
+        &self,
+        args: acp::CloseSessionRequest,
+    ) -> AcpResult<acp::CloseSessionResponse> {
         self.send_request(args).block_task().await
     }
 

@@ -2413,7 +2413,7 @@ pub(in crate::app::dispatch) fn preview_auto_light_theme(
     vec![]
 }
 
-// default_model resolves the display name to a `ModelId`
+// default_model resolves the display name to a `SessionModeId`
 // It then emits both `Effect::SwitchModel` (active session) and `Effect::PersistSetting` (next-session default)
 // No live preview: a model switch has ACP side effects
 
@@ -2421,7 +2421,7 @@ pub(in crate::app::dispatch) fn preview_auto_light_theme(
 /// Returns `true` if the catalog contains `id`; `false` otherwise.
 pub(in crate::app::dispatch) fn set_default_model_inner(
     app: &mut AppView,
-    id: &acp::ModelId,
+    id: &acp::SessionModeId,
 ) -> bool {
     let ActiveView::Agent(aid) = app.active_view else {
         return false;
@@ -2458,7 +2458,7 @@ fn save_default_model_toast(value: &str) -> String {
 /// Idempotent: when the same model is already active, this is a no-op.
 pub(in crate::app::dispatch) fn set_default_model(
     app: &mut AppView,
-    new_id: acp::ModelId,
+    new_id: acp::SessionModeId,
 ) -> Vec<Effect> {
     let ActiveView::Agent(aid) = app.active_view else {
         tracing::error!(
@@ -2632,7 +2632,7 @@ fn save_fork_secondary_model_toast(value: &str) -> String {
 /// Idempotent: the same id is a no-op.
 pub(in crate::app::dispatch) fn set_fork_secondary_model(
     app: &mut AppView,
-    new_id: acp::ModelId,
+    new_id: acp::SessionModeId,
 ) -> Vec<Effect> {
     let ActiveView::Agent(aid) = app.active_view else {
         tracing::error!(

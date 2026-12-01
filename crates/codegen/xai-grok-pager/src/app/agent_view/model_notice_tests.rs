@@ -14,13 +14,13 @@ fn model(
     id: &str,
     name: &str,
     notice: Option<serde_json::Value>,
-) -> (acp::ModelId, acp::ModelInfo) {
-    let model_id = acp::ModelId::new(id);
+) -> (acp::SessionModeId, acp::SessionMode) {
+    let model_id = acp::SessionModeId::new(id);
     let mut meta = serde_json::Map::new();
     if let Some(notice) = notice {
         meta.insert("notice".to_owned(), notice);
     }
-    let info = acp::ModelInfo::new(model_id.clone(), name.to_owned()).meta(meta);
+    let info = acp::SessionMode::new(model_id.clone(), name.to_owned()).meta(meta);
     (model_id, info)
 }
 /// An agent whose catalog has a model with a warning notice and one without.
@@ -39,7 +39,7 @@ fn agent_on(current: &str) -> AgentView {
     agent
         .session
         .models
-        .set_current(acp::ModelId::new(current), None);
+        .set_current(acp::SessionModeId::new(current), None);
     agent
 }
 fn draw(
@@ -119,13 +119,13 @@ fn notice_follows_the_current_model() {
     agent
         .session
         .models
-        .set_current(acp::ModelId::new(PLAIN_ID), None);
+        .set_current(acp::SessionModeId::new(PLAIN_ID), None);
     let rows = draw(&mut agent, 100, 40, None, false);
     assert_eq!(None, painted_notice(&rows), "{}", rows.join("\n"));
     agent
         .session
         .models
-        .set_current(acp::ModelId::new(RESTRICTED_ID), None);
+        .set_current(acp::SessionModeId::new(RESTRICTED_ID), None);
     assert!(painted_notice(&draw(&mut agent, 100, 40, None, false)).is_some());
 }
 #[test]

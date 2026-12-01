@@ -1487,11 +1487,13 @@ mod tests {
 
         let mut app = test_app_with_agent();
         let id = AgentId(0);
-        let wire_error =
-            agent_client_protocol::v1::schema::Error::internal_error().data(compact_error_data(
-                CompactErrorKind::Failed,
-                "API error (status 500 Internal Server Error): should never be seen",
-            ));
+        let wire_error: agent_client_protocol::Error =
+            agent_client_protocol::v1::schema::Error::internal_error()
+                .data(compact_error_data(
+                    CompactErrorKind::Failed,
+                    "API error (status 500 Internal Server Error): should never be seen",
+                ))
+                .into();
 
         // Two back-to-back invocations: each drain pushes exactly one marker, so each failure line is visibly owned by its own `/compact`
         for _ in 0..2 {

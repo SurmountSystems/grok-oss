@@ -308,7 +308,7 @@ fn spawn_fake_agent(
                         Ok(sid) => Ok(acp::NewSessionResponse::new(
                             forced.unwrap_or_else(|| sid.to_owned()),
                         )),
-                        Err(msg) => Err(acp::Error::internal_error().data(msg)),
+                        Err(msg) => Err(acp::Error::internal_error().data(msg).into()),
                     });
                 }
                 AcpAgentMessage::LoadSession(args) => {
@@ -319,7 +319,7 @@ fn spawn_fake_agent(
                     ));
                     let _ = args.response_tx.send(match session_open {
                         Ok(_) => Ok(acp::LoadSessionResponse::new()),
-                        Err(msg) => Err(acp::Error::internal_error().data(msg)),
+                        Err(msg) => Err(acp::Error::internal_error().data(msg).into()),
                     });
                 }
                 _ => {}

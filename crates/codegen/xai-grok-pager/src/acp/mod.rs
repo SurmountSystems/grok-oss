@@ -520,7 +520,7 @@ async fn initialize(tx: &AcpAgentTx, flags: &ConnectFlags) -> Result<Initialized
         .meta
         .as_ref()
         .and_then(|m| m.get("modelState"))
-        .and_then(|v| serde_json::from_value::<acp::SessionModelState>(v.clone()).ok())
+        .and_then(|v| serde_json::from_value::<acp::SessionModeState>(v.clone()).ok())
         .into();
     let available_commands = parse_available_commands(resp.meta.as_ref());
     let cancel_rewind_enabled = resp

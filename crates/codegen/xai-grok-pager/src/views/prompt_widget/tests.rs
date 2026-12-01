@@ -1713,10 +1713,10 @@
 
         let mut pw = PromptWidget::new();
         let mut models = crate::acp::model_state::ModelState::default();
-        let model_id = agent_client_protocol::v1::schema::ModelId::new(Arc::from("grok-4.5"));
+        let model_id = agent_client_protocol::v1::schema::SessionModeId::new(Arc::from("grok-4.5"));
         models.available.insert(
             model_id.clone(),
-            agent_client_protocol::v1::schema::ModelInfo::new(model_id, "Grok 4.5".to_string()),
+            agent_client_protocol::v1::schema::SessionMode::new(model_id, "Grok 4.5".to_string()),
         );
 
         // Type "/model gr" and position cursor at end (in args).

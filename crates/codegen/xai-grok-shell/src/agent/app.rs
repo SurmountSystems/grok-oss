@@ -5,7 +5,7 @@ use crate::agent::remote_config::{ModelFetchAuth, prefetch_models_blocking};
 use crate::leader::CursorWorkerStartArgs;
 use crate::leader::protocol::InternalMethod;
 use crate::util::grok_home;
-use agent_client_protocol::{Agent, ByteStreams};
+use agent_client_protocol::ByteStreams;
 use parking_lot::Mutex;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -18,7 +18,7 @@ use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt 
 use tracing::{debug, info, warn};
 use xai_acp_lib::{
     AcpAgentGatewayReceiver as GatewayReceiver, AcpAgentGatewaySender as GatewaySender,
-    LineBufferedRead,
+    LineBufferedRead, agent_inbound_table, agent_v1, run_agent_inbound,
 };
 #[cfg(test)]
 use xai_grok_login::AuthMode;
@@ -144,10 +144,16 @@ fn spawn_agent_local(
     let agent = Rc::new(agent);
     *keepalive.borrow_mut() = Some(Rc::clone(&agent));
     let incoming = LineBufferedRead::spawn_local(incoming);
-    // ACP 5.6.1: AgentSideConnection is gone. ByteStreams plus Agent.v1() is the
-    // v1 transport. Incoming request handlers stay on MvpAgent (skipped acp_agent.rs).
+    // ACP 5.6.1: AgentSideConnection is gone. ByteStreams plus agent_v1 registers
+    // JSON-RPC initialize on the agent method table.
+    let (inbound, inbound_rx) = agent_inbound_table();
+    tokio::task::spawn_local(run_agent_inbound(
+        inbound_rx,
+        Rc::clone(&agent),
+        xai_grok_otel::span_from_meta_traceparent,
+    ));
     let _keepalive = agent;
-    Agent.v1().name("grok-oss").connect_with(
+    agent_v1("grok-oss", inbound).connect_with(
         ByteStreams::new(outgoing, incoming),
         async move |cx| {
             GatewayReceiver::new(gw_rx, cx)
@@ -480,10 +486,16 @@ pub async fn run_headless(
                 let agent = Rc::new(agent);
                 *keepalive_for_spawn.borrow_mut() = Some(Rc::clone(&agent));
                 let incoming = LineBufferedRead::spawn_local(incoming);
-                // ACP 5.6.1: AgentSideConnection is gone. ByteStreams plus Agent.v1() is the
-                // v1 transport. Incoming request handlers stay on MvpAgent (skipped acp_agent.rs).
+                // ACP 5.6.1: AgentSideConnection is gone. ByteStreams plus agent_v1 registers
+                // JSON-RPC initialize on the agent method table.
+                let (inbound, inbound_rx) = agent_inbound_table();
+                tokio::task::spawn_local(run_agent_inbound(
+                    inbound_rx,
+                    Rc::clone(&agent),
+                    xai_grok_otel::span_from_meta_traceparent,
+                ));
                 let _keepalive = agent;
-                let handle_io = Agent.v1().name("grok-oss").connect_with(
+                let handle_io = agent_v1("grok-oss", inbound).connect_with(
                     ByteStreams::new(outgoing, incoming),
                     async move |cx| {
                         GatewayReceiver::new(gw_rx, cx)
@@ -973,10 +985,16 @@ pub async fn run_leader(
                 let agent = Rc::new(agent);
                 *keepalive_for_spawn.borrow_mut() = Some(Rc::clone(&agent));
                 let incoming = LineBufferedRead::spawn_local(incoming);
-                // ACP 5.6.1: AgentSideConnection is gone. ByteStreams plus Agent.v1() is the
-                // v1 transport. Incoming request handlers stay on MvpAgent (skipped acp_agent.rs).
+                // ACP 5.6.1: AgentSideConnection is gone. ByteStreams plus agent_v1 registers
+                // JSON-RPC initialize on the agent method table.
+                let (inbound, inbound_rx) = agent_inbound_table();
+                tokio::task::spawn_local(run_agent_inbound(
+                    inbound_rx,
+                    Rc::clone(&agent),
+                    xai_grok_otel::span_from_meta_traceparent,
+                ));
                 let _keepalive = agent;
-                let handle_io = Agent.v1().name("grok-oss").connect_with(
+                let handle_io = agent_v1("grok-oss", inbound).connect_with(
                     ByteStreams::new(outgoing, incoming),
                     async move |cx| {
                         GatewayReceiver::new(gw_rx, cx)

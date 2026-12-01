@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use xai_acp_lib::{
     AcpAgent, AcpAgentGatewayReceiver as GatewayReceiver, AcpAgentGatewaySender as GatewaySender,
-    AcpClient, acp_internal_error,
+    AcpClient, acp_internal_error, agent_inbound_table, agent_v1, run_agent_inbound,
 };
 
 use crate::agent::config::Config as AgentConfig;
@@ -53,13 +53,19 @@ pub async fn load_session_via_agent<C: AcpClient + Clone + 'static>(
     let (c2a_a, c2a_b) = tokio::io::duplex(DUPLEX_BUFFER_BYTES);
     let (a2c_a, a2c_b) = tokio::io::duplex(DUPLEX_BUFFER_BYTES);
 
-    // ACP 5.6.1: AgentSideConnection is gone. ByteStreams plus Agent.v1() is the
-    // v1 transport. Incoming request handlers stay on MvpAgent (skipped acp_agent.rs).
+    // ACP 5.6.1: AgentSideConnection is gone. ByteStreams plus agent_v1 registers
+    // JSON-RPC initialize on the agent method table.
     tokio::task::spawn_local(async move {
         let incoming = c2a_b.compat();
         let outgoing = a2c_a.compat_write();
+        let (inbound, inbound_rx) = agent_inbound_table();
+        tokio::task::spawn_local(run_agent_inbound(
+            inbound_rx,
+            Rc::clone(&keepalive),
+            xai_grok_otel::span_from_meta_traceparent,
+        ));
         let _keepalive = keepalive;
-        let io = Agent.v1().name("grok-oss").connect_with(
+        let io = agent_v1("grok-oss", inbound).connect_with(
             ByteStreams::new(outgoing, incoming),
             async move |cx| {
                 GatewayReceiver::new(gw_rx, cx)

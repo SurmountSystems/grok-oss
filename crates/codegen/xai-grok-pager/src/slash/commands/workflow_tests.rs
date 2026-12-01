@@ -17,7 +17,8 @@ static DEFAULT_BUNDLE_STATE: BundleState = BundleState {
 
 fn model_with_reasoning() -> ModelState {
     let mut state = ModelState::default();
-    let id = agent_client_protocol::v1::schema::ModelId::new(std::sync::Arc::from("reasoning-x"));
+    let id =
+        agent_client_protocol::v1::schema::SessionModeId::new(std::sync::Arc::from("reasoning-x"));
     let meta = serde_json::json!({
         "supportsReasoningEffort": true,
         "reasoningEfforts": [
@@ -29,7 +30,7 @@ fn model_with_reasoning() -> ModelState {
     .as_object()
     .cloned();
     let info =
-        agent_client_protocol::v1::schema::ModelInfo::new(id.clone(), "Reasoning X".to_string())
+        agent_client_protocol::v1::schema::SessionMode::new(id.clone(), "Reasoning X".to_string())
             .meta(meta);
     state.available.insert(id.clone(), info);
     state.current = Some(id);

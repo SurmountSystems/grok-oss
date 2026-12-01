@@ -891,7 +891,7 @@ pub struct AppView {
     pub(crate) caret_blink_filled: Option<bool>,
     /// CLI model override (`-m` / `--model`).
     /// Seeded into every new `AgentSession.deferred_model_switch` so the model is applied once the session is created.
-    pub cli_model_override: Option<acp::ModelId>,
+    pub cli_model_override: Option<acp::SessionModeId>,
     /// CLI effort token (`--reasoning-effort` / `--effort`). Applied on session create.
     pub cli_effort_token: Option<String>,
     /// Default YOLO for new sessions, seeded at startup from `effective_yolo_for_launch`.
@@ -1200,7 +1200,7 @@ fn privacy_banner_reshow_elapsed(acked_at: &str, reshow_days: Option<u64>) -> bo
     let Ok(acked) = acked_at.parse::<jiff::Timestamp>() else {
         return true;
     };
-    let Some(next) = acked.checked_add(jiff::SignedDuration::from_secs(
+    let Ok(next) = acked.checked_add(jiff::SignedDuration::from_secs(
         (days as i64).saturating_mul(86_400),
     )) else {
         return false;

@@ -1477,7 +1477,13 @@ impl AgentView {
                     viewer.kind
                         == crate::views::file_search::line_viewer::LineViewerKind::PlanPreview
                 });
-                if plan_pane_open && caption == "Grok Build" {
+                let file_backed_approval = self
+                    .plan_approval_view
+                    .as_ref()
+                    .is_some_and(|pav| pav.source == PlanReviewSource::FileBacked);
+                // File-backed approval must not paint a second titled
+                // Grok OSS composer under the pane.
+                if plan_pane_open && caption == "Grok Build" && !file_backed_approval {
                     "Grok OSS".to_string()
                 } else {
                     caption
@@ -3893,10 +3899,11 @@ impl AgentView {
             } else {
                 None
             };
-            // File-backed Isolated Preview with the pane open skips the
-            // main composer (idle screenshot, including Tab:prompt). Inline
-            // CreatePlan present and plan write still paint it.
-            let hide_main_composer = self
+            // File-backed Isolated Preview skips the main composer on
+            // idle Preview and on Comment (in-panel note box). After
+            // Revise the L1 composer paints the white stroke, including
+            // the top-left `┌`. Inline CreatePlan still paints it.
+            let file_backed_preview = self
                 .plan_approval_view
                 .as_ref()
                 .is_some_and(|pav| pav.source == PlanReviewSource::FileBacked)
@@ -3904,6 +3911,12 @@ impl AgentView {
                     viewer.kind
                         == crate::views::file_search::line_viewer::LineViewerKind::PlanPreview
                 });
+            let l1_revision_composer = self.plan_approval_view.as_ref().is_some_and(|pav| {
+                pav.focus == PlanApprovalFocus::Prompt
+                    && pav.prompt_intent
+                        != crate::views::plan_approval_view::PlanPromptIntent::Comment
+            });
+            let hide_main_composer = file_backed_preview && !l1_revision_composer;
             if hide_main_composer {
                 self.set_composer_copy_button(None);
                 if let Some((s, ovr)) = saved_scroll {
@@ -4561,11 +4574,11 @@ impl AgentView {
             } else {
                 None
             };
-            // Idle FileBacked Isolated Preview does not re-paint a Human-box
+            // Idle FileBacked Isolated Preview does not re-paint a composer
             // caret under the panel. After Revise that path types in the
-            // in-panel box. The focused Inline plan editor still re-paints
-            // after the pane so a right dock cannot hide the Operator-green
-            // plate on a letter.
+            // L1 composer, already painted before this overlay. The focused
+            // Inline plan editor still re-paints after the pane so a right
+            // dock cannot hide the Operator-green plate on a letter.
             let focused_inline_plan_editor = self.plan_approval_view.as_ref().is_some_and(|p| {
                 p.source == PlanReviewSource::Inline && p.focus == PlanApprovalFocus::Prompt
             });

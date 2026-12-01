@@ -2746,15 +2746,15 @@ mod plan_approval_model_handoff_tests {
     use crate::views::modal::ActiveModal;
     use agent_client_protocol::v1::schema as acp;
     use crossterm::event::Event;
-    use std::sync::Arc;
     #[test]
     fn model_picker_during_plan_approval() {
         let mut agent = make_agent();
-        let id = acp::ModelId::new(Arc::from("test-model"));
-        agent.session.models.available.insert(
-            id.clone(),
-            acp::ModelInfo::new(id, "Test Model".to_string()),
-        );
+        let id = acp::SessionModeId::new("test-model");
+        agent
+            .session
+            .models
+            .available
+            .insert(id.clone(), acp::SessionMode::new(id, "Test Model"));
         agent.plan_approval_view = Some(make_plan_approval_view_state());
         agent.reopen_plan_approval();
         let reg = ActionRegistry::defaults();

@@ -509,7 +509,7 @@ fn handle_inner(msg: AcpClientMessage, app: &mut AppView) -> bool {
         AcpClientMessage::ExtMethod(ext) => handle_ext_method(ext, app),
         AcpClientMessage::WaitForTerminalExit(args) => {
             args.response_tx
-                .send(Err(crate::acp::wait_for_exit_not_supported("pager")))
+                .send(Err(crate::acp::wait_for_exit_not_supported("pager").into()))
                 .ok();
             false
         }
@@ -804,7 +804,7 @@ fn handle_ext_method(ext: xai_acp_lib::AcpArgs<acp::ExtRequest>, app: &mut AppVi
         unknown => {
             tracing::warn!("Unknown ext_method: {unknown}");
             ext.response_tx
-                .send(Err(acp::Error::new(
+                .send(Err(agent_client_protocol::Error::new(
                     -32601,
                     format!("Method not found: {unknown}"),
                 )))

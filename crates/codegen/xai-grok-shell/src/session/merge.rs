@@ -12,6 +12,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::agent::session_registry_client::{SessionRecord, SessionRegistryClient};
+use crate::extensions::background_task::timestamp_rfc3339;
 use crate::session::persistence::{Summary, list_summaries};
 use xai_grok_workspace::session::git::normalize_repo_url;
 
@@ -293,14 +294,14 @@ pub fn merge(
                 session_id: id,
                 summary: display_summary,
                 first_prompt: None,
-                updated_at: s.updated_at.to_string(),
-                created_at: s.created_at.to_string(),
+                updated_at: timestamp_rfc3339(s.updated_at),
+                created_at: timestamp_rfc3339(s.created_at),
                 cwd: s.info.cwd,
                 hostname: None,
                 source: "local".to_string(),
                 model_id: Some(s.current_model_id.to_string()),
                 num_messages: s.num_messages,
-                last_active_at: s.last_active_at.map(|t| t.to_string()),
+                last_active_at: s.last_active_at.map(timestamp_rfc3339),
                 branch: s.head_branch,
                 repo_name,
                 worktree_label: s.worktree_label,

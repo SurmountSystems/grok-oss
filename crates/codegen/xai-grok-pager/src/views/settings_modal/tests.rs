@@ -403,7 +403,7 @@ fn every_dynamic_enum_setting_has_action_for_string_arm() {
     let snapshot = PagerLocalSnapshot {
         available_models: vec![(
             "Test Model".to_string(),
-            acp::ModelId::new(Arc::from("test-model")),
+            acp::SessionModeId::new(Arc::from("test-model")),
         )],
         ..PagerLocalSnapshot::default()
     };
@@ -1616,7 +1616,7 @@ fn editor_render_fixture(buffer: &str, cursor_byte: usize) -> SettingsModalState
     let snapshot = PagerLocalSnapshot {
         available_models: vec![(
             "Grok Test".to_string(),
-            acp::ModelId::new(Arc::from("grok-test")),
+            acp::SessionModeId::new(Arc::from("grok-test")),
         )],
         ..PagerLocalSnapshot::default()
     };
@@ -3043,10 +3043,13 @@ fn fork_secondary_model_picker_opens_on_persisted_model() {
     assert_ne!(slug, xai_grok_shell::models::default_model());
     let snapshot = PagerLocalSnapshot {
         available_models: vec![
-            ("Grok 3".to_string(), acp::ModelId::new(Arc::from("grok-3"))),
+            (
+                "Grok 3".to_string(),
+                acp::SessionModeId::new(Arc::from("grok-3")),
+            ),
             (
                 "Grok 4.5 Fast".to_string(),
-                acp::ModelId::new(Arc::from(slug)),
+                acp::SessionModeId::new(Arc::from(slug)),
             ),
         ],
         ..PagerLocalSnapshot::default()

@@ -5819,8 +5819,9 @@ impl ModelSwitchIncompatibleAgentError {
         acp::Error::new(acp::ErrorCode::InvalidRequest.into(), message)
             .data(serde_json::to_value(&self).ok())
     }
-    /// Try to parse from an `acp::Error.data` field.
-    pub fn from_acp_error(err: &acp::Error) -> Option<Self> {
+    /// Try to parse from crate-root `agent_client_protocol::Error.data`.
+    /// Send and pager hold that type, not `v1::schema::Error`.
+    pub fn from_acp_error(err: &agent_client_protocol::Error) -> Option<Self> {
         let data = err.data.as_ref()?;
         let code = data.get("code")?.as_str()?;
         if code != MODEL_SWITCH_INCOMPATIBLE_AGENT {

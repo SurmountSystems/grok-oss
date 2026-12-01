@@ -2092,6 +2092,18 @@ impl AcpAgent for MvpAgent {
         }
         Ok(())
     }
+    async fn resume_session(
+        &self,
+        args: acp::ResumeSessionRequest,
+    ) -> AcpResult<acp::ResumeSessionResponse> {
+        self.resume_session_inner(args).await.map_err(Into::into)
+    }
+    async fn close_session(
+        &self,
+        args: acp::CloseSessionRequest,
+    ) -> AcpResult<acp::CloseSessionResponse> {
+        self.close_session_inner(args).await.map_err(Into::into)
+    }
     async fn set_session_mode(
         &self,
         args: acp::SetSessionModeRequest,

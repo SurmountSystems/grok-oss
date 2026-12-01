@@ -80,7 +80,9 @@ fn spawn_mcp_list_agent(replies: Vec<McpListReply>) -> (xai_acp_lib::AcpAgentTx,
                         .send(Ok(acp::ExtResponse::new(Arc::from(raw))));
                 }
                 Some(McpListReply::Fail) => {
-                    let _ = args.response_tx.send(Err(acp::Error::internal_error()));
+                    let _ = args
+                        .response_tx
+                        .send(Err(acp::Error::internal_error().into()));
                 }
                 Some(McpListReply::Hang) | None => held.push(args.response_tx),
             }

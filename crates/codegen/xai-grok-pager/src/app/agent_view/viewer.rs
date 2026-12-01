@@ -1150,7 +1150,17 @@ impl AgentView {
 
         let close_area = viewer.close_button_area;
         let fs_area = viewer.fullscreen_button_area;
-        let title_bar_frame = viewer.frame_contains_point(mouse.column, mouse.row);
+        // Painted right border is inner.x + inner.width. Grab zone is the
+        // track plus that one border column. A press past either is outside.
+        let beyond_modal_right = modal_area.is_some_and(|inner| {
+            mouse.column >= inner.x.saturating_add(inner.width).saturating_add(1)
+        });
+        let beyond_scrollbar_grab = viewer.list_state.scrollbar_area().is_some_and(|track| {
+            mouse.column >= track.x.saturating_add(track.width).saturating_add(1)
+        });
+        let title_bar_frame = viewer.frame_contains_point(mouse.column, mouse.row)
+            && !beyond_modal_right
+            && !beyond_scrollbar_grab;
         let send_area = viewer.plan_ref().and_then(|p| p.send_button_area);
         let abandon_area = viewer.plan_ref().and_then(|p| p.abandon_button_area);
         let approve_area = viewer.plan_ref().and_then(|p| p.approve_button_area);

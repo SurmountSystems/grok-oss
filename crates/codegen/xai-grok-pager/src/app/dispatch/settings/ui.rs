@@ -671,7 +671,7 @@ fn agent_current_model_name(app: &AppView) -> Option<String> {
 /// Clone the `(display_name, ModelId)` pairs from the active agent's catalog.
 /// Returns an empty `Vec` when no agent is active or the catalog is empty.
 /// The `KnownModel` validator and the "resolve user input to ModelId" path use it.
-fn agent_available_models(app: &AppView) -> Vec<(String, acp::ModelId)> {
+fn agent_available_models(app: &AppView) -> Vec<(String, acp::SessionModeId)> {
     if let ActiveView::Agent(id) = app.active_view
         && let Some(agent) = app.agents.get(&id)
     {

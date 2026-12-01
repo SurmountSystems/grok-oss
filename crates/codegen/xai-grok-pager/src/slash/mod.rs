@@ -2096,10 +2096,10 @@ mod tests {
         let mut ctrl = SlashController::with_builtins(std::path::PathBuf::from("."));
         let state = SlashState::default();
         let mut models = ModelState::default();
-        let model_id = acp::ModelId::new(Arc::from("example"));
+        let model_id = acp::SessionModeId::new(Arc::from("example"));
         models.available.insert(
             model_id.clone(),
-            acp::ModelInfo::new(model_id, "Example".to_string()),
+            acp::SessionMode::new(model_id, "Example".to_string()),
         );
 
         let text = "/model e";
@@ -3615,10 +3615,10 @@ mod tests {
         let mut ctrl = SlashController::with_builtins(std::path::PathBuf::from("."));
         let state = SlashState::default();
         let mut models = ModelState::default();
-        let id = acp::ModelId::new(Arc::from("reasoning-x"));
+        let id = acp::SessionModeId::new(Arc::from("reasoning-x"));
         models.available.insert(
             id.clone(),
-            acp::ModelInfo::new(id, "Reasoning X").meta(
+            acp::SessionMode::new(id, "Reasoning X").meta(
                 serde_json::json!({ "supportsReasoningEffort": true, "reasoningEffort": "high" })
                     .as_object()
                     .cloned(),
@@ -3649,10 +3649,10 @@ mod tests {
         let mut ctrl = SlashController::with_builtins(std::path::PathBuf::from("."));
         let state = SlashState::default();
         let mut models = ModelState::default();
-        let id = acp::ModelId::new(Arc::from("grok-4.7"));
+        let id = acp::SessionModeId::new(Arc::from("grok-4.7"));
         models.available.insert(
             id.clone(),
-            acp::ModelInfo::new(id, "Grok 4.7").meta(
+            acp::SessionMode::new(id, "Grok 4.7").meta(
                 serde_json::json!({ "supportsReasoningEffort": true, "reasoningEffort": "high" })
                     .as_object()
                     .cloned(),
@@ -3689,10 +3689,10 @@ mod tests {
         let mut ctrl = SlashController::with_builtins(std::path::PathBuf::from("."));
         let state = SlashState::default();
         let mut models = ModelState::default();
-        let id = acp::ModelId::new(Arc::from("reasoning-x"));
+        let id = acp::SessionModeId::new(Arc::from("reasoning-x"));
         models.available.insert(
             id.clone(),
-            acp::ModelInfo::new(id.clone(), "Reasoning X").meta(
+            acp::SessionMode::new(id.clone(), "Reasoning X").meta(
                 serde_json::json!({ "supportsReasoningEffort": true, "reasoningEffort": "high" })
                     .as_object()
                     .cloned(),

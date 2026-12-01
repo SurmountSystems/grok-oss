@@ -494,15 +494,15 @@ pub(crate) mod tests {
     /// Build a ModelState with two models for testing.
     fn sample_models() -> ModelState {
         let mut models = ModelState::default();
-        let id_fast = acp::ModelId::new(Arc::from("grok-4.5"));
+        let id_fast = acp::SessionModeId::new(Arc::from("grok-4.5"));
         models.available.insert(
             id_fast.clone(),
-            acp::ModelInfo::new(id_fast.clone(), "Grok 4.5".to_string()),
+            acp::SessionMode::new(id_fast.clone(), "Grok 4.5".to_string()),
         );
-        let id_pro = acp::ModelId::new(Arc::from("grok-4.3"));
+        let id_pro = acp::SessionModeId::new(Arc::from("grok-4.3"));
         models.available.insert(
             id_pro.clone(),
-            acp::ModelInfo::new(id_pro.clone(), "Grok 4.3".to_string()),
+            acp::SessionMode::new(id_pro.clone(), "Grok 4.3".to_string()),
         );
         models.current = Some(id_fast);
         models

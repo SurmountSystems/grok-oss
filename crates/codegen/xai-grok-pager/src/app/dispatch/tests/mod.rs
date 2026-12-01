@@ -984,7 +984,7 @@ fn read_toast(app: &AppView) -> String {
 /// Returns the response receiver for the injected permission.
 fn enqueue_permission_with_enable_always_approve(
     app: &mut AppView,
-) -> tokio::sync::oneshot::Receiver<acp::Result<acp::RequestPermissionResponse>> {
+) -> tokio::sync::oneshot::Receiver<xai_acp_lib::AcpResult<acp::RequestPermissionResponse>> {
     use crate::views::permission_view::{PermissionFocus, PermissionViewState};
     use std::sync::Arc;
     let agent = app.agents.get_mut(&AgentId(0)).unwrap();
@@ -1089,10 +1089,10 @@ fn push_synthetic_permission(
     agent: &mut crate::app::agent_view::AgentView,
     id: usize,
     options: Vec<(&str, &str)>,
-) -> tokio::sync::oneshot::Receiver<Result<acp::RequestPermissionResponse, acp::Error>> {
+) -> tokio::sync::oneshot::Receiver<xai_acp_lib::AcpResult<acp::RequestPermissionResponse>> {
     use crate::views::permission_view::{PermissionFocus, PermissionViewState};
     let (tx, rx) =
-        tokio::sync::oneshot::channel::<Result<acp::RequestPermissionResponse, acp::Error>>();
+        tokio::sync::oneshot::channel::<xai_acp_lib::AcpResult<acp::RequestPermissionResponse>>();
     let request = xai_acp_lib::AcpArgs {
         request: acp::RequestPermissionRequest::new(
             acp::SessionId::new(std::sync::Arc::from("sess-1")),

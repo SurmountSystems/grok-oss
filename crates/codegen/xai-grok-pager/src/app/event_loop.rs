@@ -1209,10 +1209,7 @@ pub(crate) async fn run(
         resume = ?args.resume_session,
         "RESTORE_CODE_DEBUG: CLI args mapped"
     );
-    app.cli_model_override = args
-        .model
-        .as_deref()
-        .map(agent_client_protocol::v1::schema::ModelId::new);
+    app.cli_model_override = args.model.as_deref().map(acp::SessionModeId::new);
     app.cli_effort_token = args.reasoning_effort.clone();
     app.auth_use_oauth = args.oauth;
     app.show_resolved_model = remote_settings

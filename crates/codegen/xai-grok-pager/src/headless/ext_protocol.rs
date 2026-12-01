@@ -3,7 +3,8 @@
 //! This module owns the wire envelope shapes and the method-to-event mapping, kept out of `headless.rs`.
 
 use agent_client_protocol::v1::schema as acp;
-use xai_acp_lib::{AcpArgsBox, AcpResult};
+use agent_client_protocol::{Error, ErrorCode};
+use xai_acp_lib::{AcpArgsBox, AcpResult, acp_internal_error};
 
 use crate::headless::reducer::{Lifecycle, StreamEvent};
 
@@ -11,7 +12,7 @@ use crate::headless::reducer::{Lifecycle, StreamEvent};
 fn ext_response_from<T: serde::Serialize>(value: &T) -> AcpResult<acp::ExtResponse> {
     serde_json::value::to_raw_value(value)
         .map(|raw| acp::ExtResponse::new(raw.into()))
-        .map_err(|e| acp::Error::new(-32603, format!("serialize ext response: {e}")))
+        .map_err(|e| acp_internal_error(format!("serialize ext response: {e}")))
 }
 
 /// Answer a reverse `ext_method` request without a UI.
@@ -34,8 +35,8 @@ pub(crate) fn reply_headless_ext_method(args: AcpArgsBox<acp::ExtRequest>) {
             outcome: "approved".to_string(),
             feedback: None,
         }),
-        other => Err(acp::Error::new(
-            -32601,
+        other => Err(Error::new(
+            ErrorCode::METHOD_NOT_FOUND,
             format!("Method not found: {other}"),
         )),
     };

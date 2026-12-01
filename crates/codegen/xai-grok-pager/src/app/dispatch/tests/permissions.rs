@@ -560,7 +560,9 @@ fn permission_select_reject_does_not_steer_sticky_cursor() {
 fn push_bash_allow_always(
     agent: &mut crate::app::agent_view::AgentView,
     focus: crate::views::permission_view::PermissionFocus,
-) -> tokio::sync::oneshot::Receiver<Result<acp::RequestPermissionResponse, acp::Error>> {
+) -> tokio::sync::oneshot::Receiver<
+    Result<acp::RequestPermissionResponse, agent_client_protocol::Error>,
+> {
     use crate::views::permission_view::PermissionViewState;
     use std::sync::Arc;
     use xai_grok_workspace::permission::bash_command_splitting::BashCommandHighlights;

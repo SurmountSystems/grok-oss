@@ -839,7 +839,10 @@ fn agent_message_uses_server_timestamp() {
     };
     tracker.handle_update(agent_chunk("Hello"), &replay_meta, &mut sb);
     let entry = sb.get(0).unwrap();
-    let created = entry.created_at.expect("entry should have created_at");
+    let created = entry
+        .created_at
+        .clone()
+        .expect("entry should have created_at");
     let expected = utc_ms_to_local(ts_ms);
     assert_eq!(
         created.timestamp(),
@@ -859,7 +862,10 @@ fn user_message_uses_server_timestamp() {
     };
     tracker.handle_update(user_message("Hello user"), &replay_meta, &mut sb);
     let entry = sb.get(0).unwrap();
-    let created = entry.created_at.expect("entry should have created_at");
+    let created = entry
+        .created_at
+        .clone()
+        .expect("entry should have created_at");
     let expected = utc_ms_to_local(ts_ms);
     assert_eq!(
         created.timestamp(),
@@ -875,7 +881,10 @@ fn entry_falls_back_to_now_without_server_timestamp() {
     tracker.handle_update(agent_chunk("live message"), &meta(), &mut sb);
     let after = jiff::ZonedDateTime::now();
     let entry = sb.get(0).unwrap();
-    let created = entry.created_at.expect("entry should have created_at");
+    let created = entry
+        .created_at
+        .clone()
+        .expect("entry should have created_at");
     assert!(
         created >= before && created <= after,
         "Without server timestamp, should fall back to Local::now()"

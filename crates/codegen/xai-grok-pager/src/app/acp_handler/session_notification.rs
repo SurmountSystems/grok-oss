@@ -1539,12 +1539,12 @@ pub(super) fn handle_session_notification_with_origin(
                 return selection_changed;
             }
             use xai_grok_shell::sampling::types::ReasoningEffort;
-            let new_model_id = acp::ModelId::new(model_id.clone());
+            let new_model_id = acp::SessionModeId::new(model_id.clone());
             if !agent.session.models.available.contains_key(&new_model_id) {
                 if xai_grok_shell::agent::chat_modes::process_chat_mode_enabled() {
                     agent.session.models.available.insert(
                         new_model_id.clone(),
-                        acp::ModelInfo::new(new_model_id.clone(), model_id.clone()),
+                        acp::SessionMode::new(new_model_id.clone(), model_id.clone()),
                     );
                 } else {
                     tracing::warn!(

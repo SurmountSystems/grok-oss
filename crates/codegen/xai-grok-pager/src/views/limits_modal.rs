@@ -7143,13 +7143,13 @@ mod tests {
         assert_ne!(same.home.path(), clicker.as_path());
         assert_ne!(other_host.path(), clicker.as_path());
         let same_session = xai_grok_active_sessions::ActiveSession::new(
-            agent_client_protocol::SessionId::new("peer-same-accounts"),
+            agent_client_protocol::v1::schema::SessionId::new("peer-same-accounts"),
             same.child.id(),
             same.home.path().display().to_string(),
             Timestamp::now(),
         );
         let other_account_session = xai_grok_active_sessions::ActiveSession::new(
-            agent_client_protocol::SessionId::new("peer-other-account"),
+            agent_client_protocol::v1::schema::SessionId::new("peer-other-account"),
             other_account.child.id(),
             other_account.home.path().display().to_string(),
             Timestamp::now(),

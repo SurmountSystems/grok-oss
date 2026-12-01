@@ -308,7 +308,7 @@ pub(crate) fn l0_roster_from_active_sessions(
                 activity: l0_roster_activity(session.activity),
                 last_turn_summary: None,
                 resident: true,
-                last_change_unix_ms: session.opened_at.timestamp_millis(),
+                last_change_unix_ms: session.opened_at.as_millisecond(),
                 origin: RosterOrigin {
                     kind: kind.to_string(),
                     host: host.clone(),
@@ -1645,7 +1645,7 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut models = ModelState::default();
         if let Some(m) = model {
-            models.set_current(acp::ModelId::new(std::sync::Arc::from(m)), None);
+            models.set_current(acp::SessionModeId::new(std::sync::Arc::from(m)), None);
         }
         let session = AgentSession {
             id: AgentId(0),

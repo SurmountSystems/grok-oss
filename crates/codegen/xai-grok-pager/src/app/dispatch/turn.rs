@@ -548,7 +548,7 @@ pub(super) fn rewind_in_flight_prompt(
 /// Build `Effect::CancelTurn`, consuming the gesture hint and arming the resend reconcile (skipped for a rewind, which leaves no cancelling state).
 pub(super) fn emit_cancel_turn(
     agent: &mut crate::app::agent_view::AgentView,
-    session_id: agent_client_protocol::SessionId,
+    session_id: agent_client_protocol::v1::schema::SessionId,
     cancel_subagents: bool,
     rewind_prompt_id: Option<String>,
 ) -> Effect {

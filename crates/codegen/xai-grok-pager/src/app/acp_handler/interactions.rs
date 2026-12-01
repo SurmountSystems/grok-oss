@@ -22,7 +22,10 @@ pub(crate) fn handle_mcp_elicit(
         Err(e) => {
             tracing::error!(error = %e, "Failed to parse McpElicitExtRequest");
             ext.response_tx
-                .send(Err(acp::Error::new(-32602, format!("Invalid params: {e}"))))
+                .send(Err(agent_client_protocol::Error::new(
+                    agent_client_protocol::ErrorCode::INVALID_PARAMS,
+                    format!("Invalid params: {e}"),
+                )))
                 .ok();
             return false;
         }
@@ -105,7 +108,10 @@ pub(crate) fn handle_ask_user_question(
         Err(e) => {
             tracing::error!(error = %e, "Failed to parse AskUserQuestionExtRequest");
             ext.response_tx
-                .send(Err(acp::Error::new(-32602, format!("Invalid params: {e}"))))
+                .send(Err(agent_client_protocol::Error::new(
+                    agent_client_protocol::ErrorCode::INVALID_PARAMS,
+                    format!("Invalid params: {e}"),
+                )))
                 .ok();
             return false;
         }
@@ -232,8 +238,8 @@ pub(super) fn handle_exit_plan_mode(
         Err(e) => {
             tracing::error!("Failed to parse ExitPlanModeExtRequest: {e}");
             ext.response_tx
-                .send(Err(acp::Error::new(
-                    -32602,
+                .send(Err(agent_client_protocol::Error::new(
+                    agent_client_protocol::ErrorCode::INVALID_PARAMS,
                     format!("Invalid exit_plan_mode params: {e}"),
                 )))
                 .ok();

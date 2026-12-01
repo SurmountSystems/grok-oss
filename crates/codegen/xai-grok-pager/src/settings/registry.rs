@@ -339,9 +339,9 @@ pub struct PagerLocalSnapshot {
     pub context_only_mode: bool,
     /// Currently-selected model's display name, or `None` if no catalog has loaded yet.
     pub current_model_name: Option<String>,
-    /// `(display_name, ModelId)` pairs from the active session's catalog.
+    /// `(display_name, SessionModeId)` pairs from the active session's catalog.
     /// Cloned into the snapshot so the modal's validator and resolver are self-contained (the modal outlives the borrow on `app.agents`).
-    pub available_models: Vec<(String, acp::ModelId)>,
+    pub available_models: Vec<(String, acp::SessionModeId)>,
     /// Whether the user has opted OUT of coding data sharing. Lives in auth metadata (no `UiConfig` field). The mapping
     /// is inverted: `opt_out == false` renders as the canonical "opt-in". The snapshot default is `true` (opted out) to
     /// match the safer consumer default.
@@ -595,10 +595,10 @@ impl PagerLocalSnapshot {
         self.available_models.iter().map(|(name, _)| name.as_str())
     }
 
-    /// Resolve a user-supplied name to a `ModelId` via the snapshot.
+    /// Resolve a user-supplied name to a `SessionModeId` via the snapshot.
     /// Case-insensitive ASCII match against display names only.
     /// Ids aren't carried in the snapshot's primary key; callers needing id-based resolution should use `ModelState::resolve_by_name_or_id`.
-    pub fn resolve_model_name(&self, query: &str) -> Option<acp::ModelId> {
+    pub fn resolve_model_name(&self, query: &str) -> Option<acp::SessionModeId> {
         self.available_models.iter().find_map(|(name, id)| {
             if name.eq_ignore_ascii_case(query) {
                 Some(id.clone())
@@ -2147,7 +2147,7 @@ mod tests {
         let pager = PagerLocalSnapshot {
             available_models: vec![(
                 "Grok 4.5 Fast".to_string(),
-                acp::ModelId::new(std::sync::Arc::from(slug)),
+                acp::SessionModeId::new(std::sync::Arc::from(slug)),
             )],
             ..Default::default()
         };

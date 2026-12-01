@@ -7,15 +7,15 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
+use agent_client_protocol::ByteStreams;
 use agent_client_protocol::v1::schema as acp;
-use agent_client_protocol::{Agent, ByteStreams};
 
 use crate::acp_harness;
 use serde_json::Value;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use xai_acp_lib::{
     AcpAgentGatewayReceiver as GatewayReceiver, AcpAgentGatewaySender as GatewaySender, AcpClient,
-    AcpResult,
+    AcpResult, agent_inbound_table, agent_v1, run_agent_inbound,
 };
 use xai_grok_shell::agent::config::Config as AgentConfig;
 use xai_grok_shell::agent::mvp_agent::MvpAgent;
@@ -240,13 +240,19 @@ pub fn spawn_agent_thread(name: &str) -> (acp_harness::AgentPipes, AgentThread) 
                 );
                 let keepalive = Rc::clone(&agent);
 
-                // ACP 5.6.1: AgentSideConnection is gone. ByteStreams plus Agent.v1() is the
-                // v1 transport. Incoming request handlers stay on MvpAgent (skipped acp_agent.rs).
+                // ACP 5.6.1: AgentSideConnection is gone. ByteStreams plus agent_v1 registers
+                // JSON-RPC initialize on the agent method table.
                 tokio::task::spawn_local(async move {
                     let incoming = c2a_agent.compat();
                     let outgoing = a2c_agent.compat_write();
+                    let (inbound, inbound_rx) = agent_inbound_table();
+                    tokio::task::spawn_local(run_agent_inbound(
+                        inbound_rx,
+                        Rc::clone(&keepalive),
+                        xai_grok_otel::span_from_meta_traceparent,
+                    ));
                     let _keepalive = keepalive;
-                    let io = Agent.v1().name("grok-oss").connect_with(
+                    let io = agent_v1("grok-oss", inbound).connect_with(
                         ByteStreams::new(outgoing, incoming),
                         async move |cx| {
                             GatewayReceiver::new(gw_rx, cx)

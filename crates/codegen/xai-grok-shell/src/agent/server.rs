@@ -31,11 +31,11 @@ use tokio::time::Duration;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::{info, warn};
 
+use agent_client_protocol::ByteStreams;
 use agent_client_protocol::v1::schema as acp;
-use agent_client_protocol::{Agent, ByteStreams};
 use xai_acp_lib::{
     AcpAgentGatewayReceiver as GatewayReceiver, AcpAgentGatewaySender as GatewaySender,
-    AcpClientMessage,
+    AcpClientMessage, agent_inbound_table, agent_v1, run_agent_inbound,
 };
 
 use crate::agent::config::{Config as AgentConfig, ModelEntry};
@@ -545,11 +545,17 @@ fn setup_acp_connection(
 
     *relay_dest.borrow_mut() = Some(conn_gw_tx);
 
-    // ACP 5.6.1: AgentSideConnection is gone. ByteStreams plus Agent.v1() is the
-    // v1 transport. Incoming request handlers stay on MvpAgent (skipped acp_agent.rs).
+    // ACP 5.6.1: AgentSideConnection is gone. ByteStreams plus agent_v1 registers
+    // JSON-RPC initialize on the agent method table.
     tokio::task::spawn_local(async move {
+        let (inbound, inbound_rx) = agent_inbound_table();
+        tokio::task::spawn_local(run_agent_inbound(
+            inbound_rx,
+            Rc::clone(&agent),
+            xai_grok_otel::span_from_meta_traceparent,
+        ));
         let _keepalive = agent;
-        let io = Agent.v1().name("grok-oss").connect_with(
+        let io = agent_v1("grok-oss", inbound).connect_with(
             ByteStreams::new(outgoing, incoming),
             async move |cx| {
                 GatewayReceiver::new(conn_gw_rx, cx)
@@ -582,7 +588,7 @@ fn setup_acp_connection(
                 break;
             }
         }
-        // WS disconnected: the simplex writer is dropped, causing Agent.v1() ByteStreams
+        // WS disconnected: the simplex writer is dropped, causing agent_v1 ByteStreams
         // to complete. The GatewayReceiver for this connection will also stop.
         // The MvpAgent and session actors stay alive, ready for the next connection.
     });

@@ -367,7 +367,7 @@ pub(crate) fn execute(
                                 result: Box::new(TaskResult::SessionCreated {
                                     agent_id,
                                     session_id: resp.session_id,
-                                    models: resp.models,
+                                    models: resp.modes.clone(),
                                     modes: resp.modes,
                                 }),
                             }
@@ -536,7 +536,7 @@ pub(crate) fn execute(
                                     session_id: resp.session_id,
                                     worktree_path: worktree_root,
                                     session_cwd,
-                                    models: resp.models,
+                                    models: resp.modes.clone(),
                                     modes: resp.modes,
                                     strategy_summary,
                                 }),
@@ -617,7 +617,7 @@ pub(crate) fn execute(
                                 result: Box::new(TaskResult::SessionLoaded {
                                     agent_id,
                                     session_id: acp_session_id,
-                                    models: resp.models,
+                                    models: resp.modes.clone(),
                                     modes: resp.modes,
                                     code_restored,
                                     restore_summary,
@@ -1411,7 +1411,7 @@ pub(crate) fn execute(
                     let http_status = result
                         .as_ref()
                         .err()
-                        .and_then(http_status_from_error);
+                        .and_then(|e| http_status_from_error(&schema_error(e.clone())));
                     TaskResult::PromptResponse {
                         agent_id,
                         result: result
@@ -1463,7 +1463,7 @@ pub(crate) fn execute(
                     let http_status = result
                         .as_ref()
                         .err()
-                        .and_then(http_status_from_error);
+                        .and_then(|e| http_status_from_error(&schema_error(e.clone())));
                     TaskResult::PromptResponse {
                         agent_id,
                         result: result
@@ -1538,7 +1538,7 @@ pub(crate) fn execute(
                     let http_status = result
                         .as_ref()
                         .err()
-                        .and_then(http_status_from_error);
+                        .and_then(|e| http_status_from_error(&schema_error(e.clone())));
                     TaskResult::PromptResponse {
                         agent_id,
                         result: result
@@ -1603,7 +1603,7 @@ pub(crate) fn execute(
                     let http_status = result
                         .as_ref()
                         .err()
-                        .and_then(http_status_from_error);
+                        .and_then(|e| http_status_from_error(&schema_error(e.clone())));
                     TaskResult::PromptResponse {
                         agent_id,
                         result: result
@@ -1665,7 +1665,7 @@ pub(crate) fn execute(
                     let http_status = result
                         .as_ref()
                         .err()
-                        .and_then(http_status_from_error);
+                        .and_then(|e| http_status_from_error(&schema_error(e.clone())));
                     TaskResult::PromptResponse {
                         agent_id,
                         result: result
@@ -1921,7 +1921,7 @@ pub(crate) fn execute(
                     let http_status = result
                         .as_ref()
                         .err()
-                        .and_then(http_status_from_error);
+                        .and_then(|e| http_status_from_error(&schema_error(e.clone())));
                     TaskResult::PromptResponse {
                         agent_id,
                         result: result
@@ -5521,9 +5521,13 @@ async fn fetch_session_usage(
         })?;
     Ok(parsed.usage)
 }
+/// Convert crate-root ACP Error (`acp_send`) to schema Error (`http_status_from_error`).
+fn schema_error(err: agent_client_protocol::Error) -> acp::Error {
+    err.into()
+}
 /// An agent that predates an extension answers `method_not_found`
-fn unsupported_or_sanitized(e: acp::Error) -> String {
-    if i32::from(e.code) == i32::from(acp::Error::method_not_found().code) {
+fn unsupported_or_sanitized(e: agent_client_protocol::Error) -> String {
+    if e.code == agent_client_protocol::Error::method_not_found().code {
         "not supported by this agent version".to_string()
     } else {
         sanitize_user_error(&e.to_string())

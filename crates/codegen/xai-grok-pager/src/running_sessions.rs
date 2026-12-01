@@ -5,16 +5,11 @@
 
 use std::io::{self, Write};
 use std::path::Path;
-use std::time::SystemTime;
 
 use anyhow::Result;
 use jiff::Timestamp;
 use serde::Serialize;
 use xai_grok_active_sessions::{ActiveSession, SessionActivity};
-
-fn timestamp_from_system(st: impl Into<SystemTime>) -> Timestamp {
-    Timestamp::try_from(st.into()).unwrap_or(Timestamp::UNIX_EPOCH)
-}
 
 /// Safe report row for slash and CLI. Optional heartbeat fields are filled
 /// from the same registry row on both paths.
@@ -36,8 +31,8 @@ impl From<&ActiveSession> for RunningSessionRow {
             pid: session.pid,
             session_id: session.session_id.0.to_string(),
             cwd: session.cwd.clone(),
-            opened_at: timestamp_from_system(session.opened_at),
-            updated_at: session.updated_at.map(timestamp_from_system),
+            opened_at: session.opened_at,
+            updated_at: session.updated_at,
             activity: session.activity,
             title: session.title.clone(),
             activity_line: session.activity_line.clone(),

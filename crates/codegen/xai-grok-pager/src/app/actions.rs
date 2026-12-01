@@ -23,7 +23,7 @@ pub enum SwitchModelError {
         error: xai_grok_shell::agent::config::ModelSwitchIncompatibleAgentError,
         /// The model that was active before the optimistic UI update (if any).
         /// Used to roll back `models.current` when the user declines to start a new session.
-        prev_model_id: Option<acp::ModelId>,
+        prev_model_id: Option<acp::SessionModeId>,
     },
     /// Any other failure (network, auth, server error, etc.).
     Other(String),
@@ -31,14 +31,14 @@ pub enum SwitchModelError {
 /// The model, effort, and context window a session switch requests.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelChoice {
-    pub model_id: acp::ModelId,
+    pub model_id: acp::SessionModeId,
     pub effort: Option<ReasoningEffort>,
     /// `None` keeps the session's context window selection.
     pub context_window_selection: Option<NonZeroU64>,
 }
 impl ModelChoice {
     /// Chooses `model_id` with no effort override and the session's context window.
-    pub fn new(model_id: acp::ModelId) -> Self {
+    pub fn new(model_id: acp::SessionModeId) -> Self {
         ModelChoice {
             model_id,
             effort: None,
@@ -600,7 +600,7 @@ pub enum Action {
     /// Commit the user's default model. Payload is a resolved `ModelId` (NOT a free-form string).
     /// The dispatcher switches the active session and persists via `Effect::PersistSetting`.
     /// Does not carry effort; use `Action::SwitchModel` for that.
-    SetDefaultModel(acp::ModelId),
+    SetDefaultModel(acp::SessionModeId),
     /// Clear the persisted default model (`cfg.models.default = None`).
     /// Active session's model is unchanged; next session resolves via the shell's default-resolution chain.
     ClearDefaultModel,
@@ -609,7 +609,7 @@ pub enum Action {
     SetMaxThoughtsWidth(i64),
     /// Commit the fork-secondary model. Typed `ModelId` payload, persisted to `[ui].fork_secondary_model`.
     /// Rebroadcast via `ConfigUpdate::Ui` so running agents pick up the change.
-    SetForkSecondaryModel(acp::ModelId),
+    SetForkSecondaryModel(acp::SessionModeId),
     /// Clear the persisted fork-secondary model, restoring the built-in default.
     /// Active agent keeps its value; next fork uses the default.
     ClearForkSecondaryModel,
@@ -910,7 +910,7 @@ pub enum Action {
     AgentTypeMismatchAnswered {
         /// `true` starts a new session with the target model; `false` cancels and returns to the current session.
         start_new: bool,
-        model_id: acp::ModelId,
+        model_id: acp::SessionModeId,
         effort: Option<ReasoningEffort>,
     },
     DoctorFixConfirmed {
@@ -1573,7 +1573,7 @@ pub enum Effect {
         /// When set, injected as `_meta.modelId` into the `NewSessionRequest`.
         /// The shell then spawns the session with the correct model and agent type from the start.
         /// Avoids a follow-up `SetSessionModel` roundtrip.
-        model_id: Option<acp::ModelId>,
+        model_id: Option<acp::SessionModeId>,
         /// Per-create permission mode.
         /// Dashboard dispatches set this so their staged mode overrides process-global defaults without persisting.
         permission_mode_override: Option<PermissionModeKind>,
@@ -1595,7 +1595,7 @@ pub enum Effect {
         git_ref: Option<String>,
         /// Staged dashboard `/model` selection, injected as `_meta.modelId` so the worktree's `NewSessionRequest` spawns with the right model.
         /// Mirrors [`Effect::CreateSession::model_id`]. `None` for the welcome / CLI / fork paths.
-        model_id: Option<acp::ModelId>,
+        model_id: Option<acp::SessionModeId>,
         /// Per-create permission mode for a fresh worktree session. Ignored when resuming an existing session.
         permission_mode_override: Option<PermissionModeKind>,
         /// Explicit `--session-id`: names the worktree checkout and is the `meta.sessionId` on create.
@@ -1802,7 +1802,7 @@ pub enum Effect {
         /// The model that was active before the optimistic UI update in `set_default_model`.
         /// `None` for `Action::SwitchModel` (no optimistic update).
         /// Threaded through to `SwitchModelComplete` so `IncompatibleAgent` can roll back.
-        prev_model_id: Option<acp::ModelId>,
+        prev_model_id: Option<acp::SessionModeId>,
     },
     /// Fetch changelog from CDN (both markdown and structured JSON).
     /// Runs off the render path via `spawn_blocking`.
@@ -1840,7 +1840,7 @@ pub enum Effect {
     },
     /// Persist preferred model (and effort if Some) to config.toml.
     PersistPreferredModel {
-        model_id: acp::ModelId,
+        model_id: acp::SessionModeId,
         reasoning_effort: Option<ReasoningEffort>,
     },
     /// Persist the permission mode to config.toml and notify the agent via ACP.
@@ -2609,7 +2609,7 @@ pub enum TaskResult {
     SessionCreated {
         agent_id: AgentId,
         session_id: acp::SessionId,
-        models: Option<acp::SessionModelState>,
+        models: Option<acp::SessionModeState>,
         modes: Option<acp::SessionModeState>,
     },
     /// Session creation failed.
@@ -2627,7 +2627,7 @@ pub enum TaskResult {
         worktree_path: std::path::PathBuf,
         /// Effective cwd inside the worktree (preserves subdirectory offset).
         session_cwd: std::path::PathBuf,
-        models: Option<acp::SessionModelState>,
+        models: Option<acp::SessionModeState>,
         modes: Option<acp::SessionModeState>,
         strategy_summary: Option<String>,
     },
@@ -2659,7 +2659,7 @@ pub enum TaskResult {
     SessionLoaded {
         agent_id: AgentId,
         session_id: acp::SessionId,
-        models: Option<acp::SessionModelState>,
+        models: Option<acp::SessionModeState>,
         modes: Option<acp::SessionModeState>,
         code_restored: bool,
         restore_summary: Option<String>,
@@ -2895,7 +2895,7 @@ pub enum TaskResult {
         choice: ModelChoice,
         result: Result<(), SwitchModelError>,
         /// Forwarded from `Effect::SwitchModel.prev_model_id` for rollback on `IncompatibleAgent`.
-        prev_model_id: Option<acp::ModelId>,
+        prev_model_id: Option<acp::SessionModeId>,
     },
     /// Changelog fetched from CDN (both formats).
     ChangelogFetched {

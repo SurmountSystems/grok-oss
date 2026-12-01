@@ -166,10 +166,10 @@ fn show_session_metadata_includes_fingerprint_fields_from_stored_samples() {
     let mut app = test_app_with_agent();
     {
         let agent = app.agents.get_mut(&AgentId(0)).unwrap();
-        let mid = acp::ModelId::new(Arc::from("grok-4.6"));
+        let mid = acp::SessionModeId::new(Arc::from("grok-4.6"));
         agent.session.models.available.insert(
             mid.clone(),
-            acp::ModelInfo::new(mid.clone(), "Grok 4.6".to_string()),
+            acp::SessionMode::new(mid.clone(), "Grok 4.6".to_string()),
         );
         agent.session.models.current = Some(mid);
     }

@@ -1317,7 +1317,7 @@ pub(in crate::app::dispatch) fn handle_session_loaded(
     app: &mut AppView,
     agent_id: AgentId,
     session_id: acp::SessionId,
-    new_models: Option<acp::SessionModelState>,
+    new_models: Option<acp::SessionModeState>,
     modes: Option<acp::SessionModeState>,
     code_restored: bool,
     restore_summary: Option<String>,

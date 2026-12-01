@@ -1357,7 +1357,7 @@ pub(super) fn dispatch_dashboard_dispatch_slash(app: &mut AppView, text: String)
 /// Clears the dispatch input and any error toast.
 fn stage_dashboard_model(
     app: &mut AppView,
-    model_id: acp::ModelId,
+    model_id: acp::SessionModeId,
     effort: Option<xai_grok_shell::sampling::types::ReasoningEffort>,
 ) {
     let display = app

@@ -119,7 +119,7 @@ impl ModelCommand {
     }
 }
 
-fn supports_reasoning_effort(info: &acp::ModelInfo) -> bool {
+fn supports_reasoning_effort(info: &acp::SessionMode) -> bool {
     supports_reasoning_effort_meta(info.meta.as_ref())
 }
 
@@ -135,11 +135,11 @@ pub(crate) fn picker_title(models: &ModelState, args_query: &str) -> &'static st
 /// Which chained sub-menu the typed args have reached.
 enum ChainedPhase {
     Window {
-        model_id: acp::ModelId,
+        model_id: acp::SessionModeId,
         prefix: String,
     },
     Effort {
-        model_id: acp::ModelId,
+        model_id: acp::SessionModeId,
         prefix: String,
     },
     Done,
@@ -235,7 +235,7 @@ fn split_on_model_key<'a>(args: &'a str, key: &str) -> Option<&'a str> {
 }
 
 /// Whether picking this model chains into a sub-menu (windows or effort).
-fn has_chained_args(models: &ModelState, id: &acp::ModelId, info: &acp::ModelInfo) -> bool {
+fn has_chained_args(models: &ModelState, id: &acp::SessionModeId, info: &acp::SessionMode) -> bool {
     supports_reasoning_effort(info) || models.context_window_options_for(id).len() > 1
 }
 
@@ -243,8 +243,8 @@ fn has_chained_args(models: &ModelState, id: &acp::ModelId, info: &acp::ModelInf
 fn longest_chained_prefix<'a>(
     models: &'a ModelState,
     args: &'a str,
-) -> Option<(&'a acp::ModelId, &'a str, &'a str)> {
-    let mut best: Option<(&acp::ModelId, &str, &str)> = None;
+) -> Option<(&'a acp::SessionModeId, &'a str, &'a str)> {
+    let mut best: Option<(&acp::SessionModeId, &str, &str)> = None;
     for (id, info) in models
         .available
         .iter()
@@ -264,7 +264,10 @@ fn longest_chained_prefix<'a>(
     best
 }
 
-fn split_model_rest<'a>(models: &'a ModelState, args: &'a str) -> Option<(acp::ModelId, &'a str)> {
+fn split_model_rest<'a>(
+    models: &'a ModelState,
+    args: &'a str,
+) -> Option<(acp::SessionModeId, &'a str)> {
     let (id, _, rest) = longest_chained_prefix(models, args)?;
     let rest = rest.trim();
     if rest.is_empty() {
@@ -324,7 +327,11 @@ fn build_model_items(models: &ModelState) -> Vec<ArgItem> {
 }
 
 /// One row per selectable window for the `/model` chained window phase.
-fn build_window_items(models: &ModelState, model_id: &acp::ModelId, prefix: &str) -> Vec<ArgItem> {
+fn build_window_items(
+    models: &ModelState,
+    model_id: &acp::SessionModeId,
+    prefix: &str,
+) -> Vec<ArgItem> {
     let windows = models.context_window_options_for(model_id);
     // Only the current model has an active window
     let active = (models.current.as_ref() == Some(model_id))
@@ -338,7 +345,7 @@ fn build_window_items(models: &ModelState, model_id: &acp::ModelId, prefix: &str
 
 fn window_insert_text(
     models: &ModelState,
-    model_id: &acp::ModelId,
+    model_id: &acp::SessionModeId,
     prefix: &str,
     window: u64,
 ) -> String {
@@ -356,7 +363,11 @@ fn window_insert_text(
 
 /// One row per effort level for the `/model` chained effort phase.
 /// `prefix` is the name or catalog id the user typed. `insert_text` is `"{prefix} {effort}"`.
-fn build_effort_items(models: &ModelState, model_id: &acp::ModelId, prefix: &str) -> Vec<ArgItem> {
+fn build_effort_items(
+    models: &ModelState,
+    model_id: &acp::SessionModeId,
+    prefix: &str,
+) -> Vec<ArgItem> {
     if !models.available.contains_key(model_id) {
         return Vec::new();
     }
@@ -382,21 +393,21 @@ mod tests {
     use xai_grok_shell::sampling::types::ReasoningEffort;
     use xai_grok_test_support::acp_fixtures;
 
-    fn model_with_reasoning(id: &str, name: &str) -> (acp::ModelId, acp::ModelInfo) {
-        let id = acp::ModelId::new(Arc::from(id));
+    fn model_with_reasoning(id: &str, name: &str) -> (acp::SessionModeId, acp::SessionMode) {
+        let id = acp::SessionModeId::new(Arc::from(id));
         let mut meta = serde_json::Map::new();
         meta.insert(
             "supportsReasoningEffort".into(),
             serde_json::Value::Bool(true),
         );
-        let info = acp::ModelInfo::new(id.clone(), name.to_string())
+        let info = acp::SessionMode::new(id.clone(), name.to_string())
             .meta(serde_json::Value::Object(meta).as_object().cloned());
         (id, info)
     }
 
-    fn plain_model(id: &str, name: &str) -> (acp::ModelId, acp::ModelInfo) {
-        let id = acp::ModelId::new(Arc::from(id));
-        let info = acp::ModelInfo::new(id.clone(), name.to_string());
+    fn plain_model(id: &str, name: &str) -> (acp::SessionModeId, acp::SessionMode) {
+        let id = acp::SessionModeId::new(Arc::from(id));
+        let info = acp::SessionMode::new(id.clone(), name.to_string());
         (id, info)
     }
 
@@ -427,7 +438,10 @@ mod tests {
         }
     }
 
-    fn model_with_windows_and_reasoning(id: &str, name: &str) -> (acp::ModelId, acp::ModelInfo) {
+    fn model_with_windows_and_reasoning(
+        id: &str,
+        name: &str,
+    ) -> (acp::SessionModeId, acp::SessionMode) {
         let info = acp_fixtures::model_info_with_meta(
             id,
             name,
@@ -747,8 +761,8 @@ mod tests {
     #[test]
     fn preselected_arg_targets_default_row_only_for_fresh_effort_menu() {
         let mut state = ModelState::default();
-        let id = acp::ModelId::new(Arc::from("reasoning-x"));
-        let info = acp::ModelInfo::new(id.clone(), "Reasoning X").meta(
+        let id = acp::SessionModeId::new(Arc::from("reasoning-x"));
+        let info = acp::SessionMode::new(id.clone(), "Reasoning X").meta(
             serde_json::json!({ "supportsReasoningEffort": true, "reasoningEffort": "high" })
                 .as_object()
                 .cloned(),
@@ -912,7 +926,7 @@ mod tests {
 
     /// The bare `/model <name>` form dispatches `Action::SetDefaultModel(<ModelId>)` instead of the legacy `Action::SwitchModel { effort: None }`.
     /// The dispatcher routes it through both `Effect::SwitchModel` (session mutation) and `Effect::PersistSetting` (next-session default).
-    /// The payload is the typed `acp::ModelId` (resolved at the slash boundary), not a String.
+    /// The payload is the typed `acp::SessionModeId` (resolved at the slash boundary), not a String.
     #[test]
     fn run_bare_model_name_dispatches_set_default_model() {
         let mut state = ModelState::default();

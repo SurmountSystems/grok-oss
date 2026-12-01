@@ -1841,7 +1841,7 @@ pub(super) fn make_permission_message(
     session_id: &str,
 ) -> (
     AcpClientMessage,
-    tokio::sync::oneshot::Receiver<Result<acp::RequestPermissionResponse, acp::Error>>,
+    tokio::sync::oneshot::Receiver<Result<acp::RequestPermissionResponse, agent_client_protocol::Error>>,
 ) {
     use std::sync::Arc;
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1941,22 +1941,22 @@ pub(super) fn make_replayed_task_backgrounded_notif(
 pub(super) fn setup_pending_execute_tool(app: &mut AppView, tc_id: &str) {
     let agent = app.agents.get_mut(&AgentId(0)).unwrap();
     let meta = crate::acp::meta::NotificationMeta::default();
-    let tc = agent_client_protocol::SessionUpdate::ToolCall(
-        agent_client_protocol::ToolCall::new(
+    let tc = acp::SessionUpdate::ToolCall(
+        acp::ToolCall::new(
                 acp_fixtures::tool_call_id(tc_id),
                 "Execute `sleep 9999`".to_string(),
             )
-            .kind(agent_client_protocol::ToolKind::Execute)
-            .status(agent_client_protocol::ToolCallStatus::Pending)
+            .kind(acp::ToolKind::Execute)
+            .status(acp::ToolCallStatus::Pending)
             .content(vec![])
             .locations(vec![]),
     );
     agent.session.tracker.handle_update(tc, &meta, &mut agent.scrollback);
-    let update = agent_client_protocol::SessionUpdate::ToolCallUpdate(
+    let update = acp::SessionUpdate::ToolCallUpdate(
         acp_fixtures::tool_call_update(
             tc_id,
-            agent_client_protocol::ToolCallUpdateFields::new()
-                .status(Some(agent_client_protocol::ToolCallStatus::InProgress)),
+            acp::ToolCallUpdateFields::new()
+                .status(Some(acp::ToolCallStatus::InProgress)),
         ),
     );
     agent.session.tracker.handle_update(update, &meta, &mut agent.scrollback);
@@ -1982,11 +1982,11 @@ pub(super) fn send_late_bg_detection(app: &mut AppView, tc_id: &str) {
         output_delta: None,
         was_bare_echo: false,
     };
-    let update = agent_client_protocol::SessionUpdate::ToolCallUpdate(
+    let update = acp::SessionUpdate::ToolCallUpdate(
         acp_fixtures::tool_call_update(
             tc_id,
-            agent_client_protocol::ToolCallUpdateFields::new()
-                .status(Some(agent_client_protocol::ToolCallStatus::InProgress))
+            acp::ToolCallUpdateFields::new()
+                .status(Some(acp::ToolCallStatus::InProgress))
                 .raw_output(serde_json::to_value(ToolOutput::Bash(bash)).ok())
                 .raw_input(
                     Some(
@@ -2085,18 +2085,18 @@ pub(super) fn make_monitor_event_notif(
     };
     acp_fixtures::ext_notification("x.ai/monitor_event", &notif)
 }
-pub(super) fn make_model_info(id: &str) -> acp::ModelInfo {
+pub(super) fn make_model_info(id: &str) -> acp::SessionMode {
     acp_fixtures::model_info(id, id)
 }
 pub(super) fn make_models_update_notif(
     current_model_id: &str,
     model_ids: &[&str],
 ) -> acp::ExtNotification {
-    let models: Vec<acp::ModelInfo> = model_ids
+    let models: Vec<acp::SessionMode> = model_ids
         .iter()
         .map(|id| make_model_info(id))
         .collect();
-    let state = acp::SessionModelState::new(
+    let state = acp::SessionModeState::new(
         acp_fixtures::model_id(current_model_id),
         models,
     );
@@ -2116,7 +2116,7 @@ pub(super) fn make_reasoning_models_update_notif(
                 "reasoningEffort": default_effort,
             }),
     );
-    let state = acp::SessionModelState::new(
+    let state = acp::SessionModeState::new(
         acp_fixtures::model_id(current_model_id),
         vec![info],
     );

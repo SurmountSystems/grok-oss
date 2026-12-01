@@ -194,7 +194,10 @@ impl AgentView {
     /// Bind this view to a root session id; when the id actually changes, reset the reconnect cursor and both dedup highwaters (ACP and xAI).
     /// All three are meaningless against another session's event-id history.
     /// A stale cursor relies on exact-match failure for safety; a stale highwater could dedup-drop the new session's events outright.
-    pub(crate) fn bind_session_id(&mut self, session_id: agent_client_protocol::SessionId) {
+    pub(crate) fn bind_session_id(
+        &mut self,
+        session_id: agent_client_protocol::v1::schema::SessionId,
+    ) {
         if self.session.session_id.as_ref() != Some(&session_id) {
             self.session_binding_epoch = self.session_binding_epoch.wrapping_add(1);
             self.last_seen_event_id = None;
@@ -3925,7 +3928,7 @@ mod status_window_tests {
             crate::app::agent_view::KeptPlan::kept(Some("# Build it\n".to_owned()), None);
         agent.open_post_turn_plan_review();
         assert!(agent.plan_approval_view.is_some());
-        agent.bind_session_id(agent_client_protocol::SessionId::new("s2"));
+        agent.bind_session_id(agent_client_protocol::v1::schema::SessionId::new("s2"));
         assert!(
             !agent.kept_plan.is_kept(),
             "a new session must not inherit the previous keep"
@@ -3937,7 +3940,7 @@ mod status_window_tests {
         );
         agent.kept_plan =
             crate::app::agent_view::KeptPlan::kept(Some("# Build it\n".to_owned()), None);
-        agent.bind_session_id(agent_client_protocol::SessionId::new("s2"));
+        agent.bind_session_id(agent_client_protocol::v1::schema::SessionId::new("s2"));
         assert!(
             agent.kept_plan.is_kept(),
             "rebinding the same id is reconnect, not a new session"
@@ -3947,7 +3950,7 @@ mod status_window_tests {
     fn session_rebind_and_replay_invalidate_minimal_btw() {
         let mut agent = test_agent_view(Some("s1"), std::path::PathBuf::from("/tmp"));
         let old_request = crate::minimal_api::start_minimal_btw(&mut agent, "old question".into());
-        agent.bind_session_id(agent_client_protocol::SessionId::new("s2"));
+        agent.bind_session_id(agent_client_protocol::v1::schema::SessionId::new("s2"));
         assert!(agent.btw_state.is_none());
         assert!(agent.minimal_btw_lifecycle.is_none());
         assert!(!crate::minimal_api::finish_minimal_btw(

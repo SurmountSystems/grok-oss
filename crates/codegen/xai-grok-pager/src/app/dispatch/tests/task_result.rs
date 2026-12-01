@@ -1147,11 +1147,11 @@ fn cancel_complete_does_nothing() {
 fn switch_model_complete_resizes_the_context_bar_to_the_new_window() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = acp::ModelId::new(std::sync::Arc::from("wide-model"));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("wide-model"));
     let agent = app.agents.get_mut(&id).unwrap();
     agent.session.models.available.insert(
         model_id.clone(),
-        acp::ModelInfo::new(model_id.clone(), "Wide".to_string()).meta(
+        acp::SessionMode::new(model_id.clone(), "Wide".to_string()).meta(
             serde_json::json!({ "totalContextTokens": 1_000_000 })
                 .as_object()
                 .cloned(),
@@ -1184,13 +1184,13 @@ fn switch_model_complete_resizes_the_context_bar_to_the_new_window() {
 fn context_window_selection_survives_a_switch_through_a_model_that_does_not_support_it() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let menu_model = acp::ModelId::new(std::sync::Arc::from("menu-model"));
-    let plain_model = acp::ModelId::new(std::sync::Arc::from("plain-model"));
+    let menu_model = acp::SessionModeId::new(std::sync::Arc::from("menu-model"));
+    let plain_model = acp::SessionModeId::new(std::sync::Arc::from("plain-model"));
     {
         let agent = test_agent_mut(&mut app, id);
         agent.session.models.available.insert(
             menu_model.clone(),
-            acp::ModelInfo::new(menu_model.clone(), "Menu".to_string()).meta(
+            acp::SessionMode::new(menu_model.clone(), "Menu".to_string()).meta(
                 serde_json::json!({
                     "totalContextTokens": 256_000,
                     "contextWindows": [256_000, 500_000],
@@ -1201,7 +1201,7 @@ fn context_window_selection_survives_a_switch_through_a_model_that_does_not_supp
         );
         agent.session.models.available.insert(
             plain_model.clone(),
-            acp::ModelInfo::new(plain_model.clone(), "Plain".to_string()).meta(
+            acp::SessionMode::new(plain_model.clone(), "Plain".to_string()).meta(
                 serde_json::json!({ "totalContextTokens": 128_000 })
                     .as_object()
                     .cloned(),
@@ -1257,7 +1257,7 @@ fn context_window_selection_survives_a_switch_through_a_model_that_does_not_supp
 fn switch_model_complete_success_updates_model_and_pushes_message() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = acp::ModelId::new(std::sync::Arc::from("grok-4.5"));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("grok-4.5"));
 
     // Set up available models so the display name can be resolved.
     app.agents
@@ -1268,7 +1268,7 @@ fn switch_model_complete_success_updates_model_and_pushes_message() {
         .available
         .insert(
             model_id.clone(),
-            acp::ModelInfo::new(model_id.clone(), "Grok 4.5".to_string()),
+            acp::SessionMode::new(model_id.clone(), "Grok 4.5".to_string()),
         );
     app.agents
         .get_mut(&id)
@@ -1310,12 +1310,12 @@ fn switch_model_complete_success_updates_model_and_pushes_message() {
 fn switch_model_complete_skips_message_and_persist_when_unchanged() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = acp::ModelId::new(std::sync::Arc::from("grok-4.5"));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("grok-4.5"));
 
     let agent = app.agents.get_mut(&id).unwrap();
     agent.session.models.available.insert(
         model_id.clone(),
-        acp::ModelInfo::new(model_id.clone(), "Grok 4.5".to_string()),
+        acp::SessionMode::new(model_id.clone(), "Grok 4.5".to_string()),
     );
     agent.session.models.current = Some(model_id.clone());
     agent.session.models.reasoning_effort = None;
@@ -1351,7 +1351,7 @@ fn switch_model_complete_persists_resolved_effort_from_catalog_meta() {
     use xai_grok_shell::sampling::types::ReasoningEffort;
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = acp::ModelId::new(std::sync::Arc::from("byok-model-47"));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("byok-model-47"));
 
     let mut meta = serde_json::Map::new();
     meta.insert(
@@ -1370,7 +1370,7 @@ fn switch_model_complete_persists_resolved_effort_from_catalog_meta() {
         .available
         .insert(
             model_id.clone(),
-            acp::ModelInfo::new(model_id.clone(), "BYOK Model 4.7".to_string())
+            acp::SessionMode::new(model_id.clone(), "BYOK Model 4.7".to_string())
                 .meta(serde_json::Value::Object(meta).as_object().cloned()),
         );
     app.agents
@@ -1419,8 +1419,8 @@ fn switch_model_complete_same_model_effort_none_keeps_medium() {
     use xai_grok_shell::sampling::types::ReasoningEffort;
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = acp::ModelId::new(std::sync::Arc::from("grok-4.6"));
-    let info = acp::ModelInfo::new(model_id.clone(), "Grok 4.6".to_string()).meta(
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("grok-4.6"));
+    let info = acp::SessionMode::new(model_id.clone(), "Grok 4.6".to_string()).meta(
         serde_json::json!({
             "supportsReasoningEffort": true,
             "reasoningEffort": "high",
@@ -1473,7 +1473,7 @@ fn switch_to_non_reasoning_model_clears_persisted_effort() {
     use xai_grok_shell::sampling::types::ReasoningEffort;
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = acp::ModelId::new(std::sync::Arc::from("grok-4.5"));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("grok-4.5"));
 
     // Simulate prior reasoning effort from a previous model.
     app.agents
@@ -1492,7 +1492,7 @@ fn switch_to_non_reasoning_model_clears_persisted_effort() {
         .available
         .insert(
             model_id.clone(),
-            acp::ModelInfo::new(model_id.clone(), "Grok Build".to_string()),
+            acp::SessionMode::new(model_id.clone(), "Grok Build".to_string()),
         );
     app.agents
         .get_mut(&id)
@@ -1534,7 +1534,7 @@ fn switch_to_non_reasoning_model_clears_persisted_effort() {
 fn switch_model_complete_failure_pushes_error_and_clears_pending() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = acp::ModelId::new(std::sync::Arc::from("bad-model"));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("bad-model"));
 
     app.agents
         .get_mut(&id)
@@ -1568,7 +1568,7 @@ fn switch_model_complete_failure_pushes_error_and_clears_pending() {
 fn switch_model_incompatible_agent_shows_question_modal() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = acp::ModelId::new(std::sync::Arc::from("cursor-model"));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("cursor-model"));
 
     app.agents
         .get_mut(&id)
@@ -1629,7 +1629,9 @@ fn incompatible_agent_switch_with_a_window_says_the_window_waits() {
             agent_id: id,
             choice: ModelChoice {
                 context_window_selection: NonZeroU64::new(500_000),
-                ..ModelChoice::new(acp::ModelId::new(std::sync::Arc::from("cursor-model")))
+                ..ModelChoice::new(acp::SessionModeId::new(std::sync::Arc::from(
+                    "cursor-model",
+                )))
             },
             result: Err(SwitchModelError::IncompatibleAgent {
                 error,
@@ -1652,18 +1654,18 @@ fn incompatible_agent_rollback_restores_previous_model() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
 
-    let prev_model = acp::ModelId::new(std::sync::Arc::from("original-model"));
-    let new_model = acp::ModelId::new(std::sync::Arc::from("cursor-model"));
+    let prev_model = acp::SessionModeId::new(std::sync::Arc::from("original-model"));
+    let new_model = acp::SessionModeId::new(std::sync::Arc::from("cursor-model"));
 
     // Set up catalog with both models.
     let agent = app.agents.get_mut(&id).unwrap();
     agent.session.models.available.insert(
         prev_model.clone(),
-        acp::ModelInfo::new(prev_model.clone(), "Original".to_string()),
+        acp::SessionMode::new(prev_model.clone(), "Original".to_string()),
     );
     agent.session.models.available.insert(
         new_model.clone(),
-        acp::ModelInfo::new(new_model.clone(), "Cursor".to_string()),
+        acp::SessionMode::new(new_model.clone(), "Cursor".to_string()),
     );
     // Simulate the optimistic update that set_default_model_inner does.
     agent.session.models.set_current(new_model.clone(), None);
@@ -1704,7 +1706,7 @@ fn incompatible_agent_closes_active_modal() {
 
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = acp::ModelId::new(std::sync::Arc::from("cursor-model"));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("cursor-model"));
 
     // Open any modal to verify it gets closed.
     let agent = app.agents.get_mut(&id).unwrap();
@@ -1750,19 +1752,19 @@ fn same_agent_type_switch_no_modal() {
     // Switching between two models with the same (or no) agent type succeeds normally: no modal, no IncompatibleAgent error
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_a = acp::ModelId::new(std::sync::Arc::from("grok-build-a"));
-    let model_b = acp::ModelId::new(std::sync::Arc::from("grok-build-b"));
+    let model_a = acp::SessionModeId::new(std::sync::Arc::from("grok-build-a"));
+    let model_b = acp::SessionModeId::new(std::sync::Arc::from("grok-build-b"));
 
     // Add both models to the catalog (no agentType, so both use grok-build)
     let agent = app.agents.get_mut(&id).unwrap();
     agent.session.models.available.insert(
         model_a.clone(),
-        acp::ModelInfo::new(model_a.clone(), "Grok Build A".to_string()),
+        acp::SessionMode::new(model_a.clone(), "Grok Build A".to_string()),
     );
     agent.session.models.set_current(model_a, None);
     agent.session.models.available.insert(
         model_b.clone(),
-        acp::ModelInfo::new(model_b.clone(), "Grok Build B".to_string()),
+        acp::SessionMode::new(model_b.clone(), "Grok Build B".to_string()),
     );
     agent.session.model_switch_pending = true;
 
@@ -1792,7 +1794,7 @@ fn switch_model_pending_lifecycle() {
     // Full lifecycle: pending starts false, SwitchModel sets it true, SwitchModelComplete clears it
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = acp::ModelId::new(std::sync::Arc::from("grok-4.5"));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("grok-4.5"));
 
     // Initially false.
     assert!(!expect_agent(&app, id).session.model_switch_pending);
@@ -3492,7 +3494,7 @@ fn session_list_nonempty_partial_modal_toasts_in_chat_mode_only() {
 }
 
 /// Drive `CompactComplete` with a wire error mapped exactly as the `Effect::Compact` arm maps it, and return the resulting session events.
-fn compact_complete_events_for(wire_error: acp::Error) -> Vec<SessionEvent> {
+fn compact_complete_events_for(wire_error: agent_client_protocol::Error) -> Vec<SessionEvent> {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
     app.agents
@@ -3536,11 +3538,14 @@ fn routed_to_cancelled(events: &[SessionEvent]) -> bool {
 fn compact_complete_error_surfaces_real_error_in_scrollback() {
     use xai_grok_shell::session::helpers::session_compact::{CompactErrorKind, compact_error_data};
     // Real wire shape: typed data carrying the shell-normalized detail.
-    let events =
-        compact_complete_events_for(acp::Error::internal_error().data(compact_error_data(
-            CompactErrorKind::Failed,
-            "API error (status 400 Bad Request): invalid_image: too big",
-        )));
+    let events = compact_complete_events_for(
+        acp::Error::internal_error()
+            .data(compact_error_data(
+                CompactErrorKind::Failed,
+                "API error (status 400 Bad Request): invalid_image: too big",
+            ))
+            .into(),
+    );
     let error = compaction_failed_message(&events);
     assert_eq!(
         error.as_deref(),
@@ -3567,7 +3572,9 @@ fn compact_complete_typed_detail_between_the_two_caps_is_not_retruncated() {
     );
     assert_eq!(detail.chars().count(), 250);
     let events = compact_complete_events_for(
-        acp::Error::internal_error().data(compact_error_data(CompactErrorKind::Failed, &detail)),
+        acp::Error::internal_error()
+            .data(compact_error_data(CompactErrorKind::Failed, &detail))
+            .into(),
     );
     assert_eq!(
         compaction_failed_message(&events).as_deref(),
@@ -3579,9 +3586,14 @@ fn compact_complete_typed_detail_between_the_two_caps_is_not_retruncated() {
 #[test]
 fn compact_complete_typed_cancellation_routes_to_cancelled() {
     use xai_grok_shell::session::helpers::session_compact::{CompactErrorKind, compact_error_data};
-    let events = compact_complete_events_for(acp::Error::internal_error().data(
-        compact_error_data(CompactErrorKind::Cancelled, COMPACT_CANCELLED_MSG),
-    ));
+    let events = compact_complete_events_for(
+        acp::Error::internal_error()
+            .data(compact_error_data(
+                CompactErrorKind::Cancelled,
+                COMPACT_CANCELLED_MSG,
+            ))
+            .into(),
+    );
     assert!(
         routed_to_cancelled(&events),
         "typed cancel kind must route to CompactionCancelled, got {events:?}"
@@ -3591,8 +3603,11 @@ fn compact_complete_typed_cancellation_routes_to_cancelled() {
 #[test]
 fn compact_complete_old_shell_string_cancel_still_routes_to_cancelled() {
     // Old shells send bare strings with no kind; the text fallback still routes.
-    let events =
-        compact_complete_events_for(acp::Error::internal_error().data(COMPACT_CANCELLED_MSG));
+    let events = compact_complete_events_for(
+        acp::Error::internal_error()
+            .data(COMPACT_CANCELLED_MSG)
+            .into(),
+    );
     assert!(
         routed_to_cancelled(&events),
         "old-shell string cancel must route to CompactionCancelled, got {events:?}"
@@ -3605,7 +3620,9 @@ fn compact_complete_typed_failure_echoing_cancel_phrase_stays_a_failure() {
     // An upstream echo of the cancel phrase must not reroute a typed failure.
     let echoing = format!("upstream rejected input containing '{COMPACT_CANCELLED_MSG}' marker");
     let events = compact_complete_events_for(
-        acp::Error::internal_error().data(compact_error_data(CompactErrorKind::Failed, &echoing)),
+        acp::Error::internal_error()
+            .data(compact_error_data(CompactErrorKind::Failed, &echoing))
+            .into(),
     );
     assert_eq!(
         compaction_failed_message(&events).as_deref(),
@@ -3632,10 +3649,12 @@ fn compact_complete_renders_one_failure_line_per_completion() {
         .unwrap()
         .session
         .start_command(crate::app::agent::AgentCommand::Compact);
-    let wire_error = acp::Error::internal_error().data(compact_error_data(
-        CompactErrorKind::Failed,
-        "API error (status 500 Internal Server Error): should never be seen",
-    ));
+    let wire_error: agent_client_protocol::Error = acp::Error::internal_error()
+        .data(compact_error_data(
+            CompactErrorKind::Failed,
+            "API error (status 500 Internal Server Error): should never be seen",
+        ))
+        .into();
     for _ in 0..2 {
         dispatch_task_result(
             TaskResult::CompactComplete {

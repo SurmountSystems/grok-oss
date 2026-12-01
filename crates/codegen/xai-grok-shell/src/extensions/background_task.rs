@@ -13,6 +13,10 @@ use crate::tools::task_completed_frame::{
     FIELD_MAX_BYTES, FRAME_MAX_BYTES, jsonrpc_line_len, prefix_within_encoded_len,
 };
 
+#[path = "rfc3339_z.rs"]
+mod rfc3339_z;
+pub(crate) use rfc3339_z::timestamp_rfc3339;
+
 /// Client-facing status for one background task in a list snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -277,9 +281,7 @@ fn background_task_status(snapshot: &TaskSnapshot) -> BackgroundTaskStatus {
 }
 
 fn rfc3339(time: std::time::SystemTime) -> String {
-    Timestamp::try_from(time)
-        .expect("system time in jiff timestamp range")
-        .to_string()
+    timestamp_rfc3339(Timestamp::try_from(time).expect("system time in jiff timestamp range"))
 }
 
 #[cfg(test)]

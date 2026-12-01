@@ -81,7 +81,7 @@ mod tests {
     use xai_grok_shell::sampling::types::ReasoningEffort;
     use xai_grok_test_support::acp_fixtures;
 
-    fn model_with_reasoning(id: &str, name: &str) -> (acp::ModelId, acp::ModelInfo) {
+    fn model_with_reasoning(id: &str, name: &str) -> (acp::SessionModeId, acp::SessionMode) {
         let info = acp_fixtures::model_info_with_meta(
             id,
             name,
@@ -90,7 +90,7 @@ mod tests {
         (acp_fixtures::model_id(id), info)
     }
 
-    fn plain_model(id: &str, name: &str) -> (acp::ModelId, acp::ModelInfo) {
+    fn plain_model(id: &str, name: &str) -> (acp::SessionModeId, acp::SessionMode) {
         (
             acp_fixtures::model_id(id),
             acp_fixtures::model_info(id, name),

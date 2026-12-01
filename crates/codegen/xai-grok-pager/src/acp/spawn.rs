@@ -3,19 +3,22 @@
 //! Simplified to only support GrokShell (in-process) mode.
 //! Subprocess and remote modes can be added later if needed.
 
+use std::future::Future;
 use std::io::{IsTerminal, Write};
+use std::pin::Pin;
 use std::rc::Rc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use agent_client_protocol::v1::schema as acp;
 use anyhow::{Context, Result};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use xai_grok_telemetry::startup::{self, StartupPhase};
 
 use xai_acp_lib::{
-    AcpAgentChannel, AcpClientChannel, AcpClientTx, AcpGatewayReceiver, AcpGatewaySender,
-    acp_channels,
+    AcpAgent, AcpAgentChannel, AcpClientChannel, AcpClientTx, AcpGatewayReceiver, AcpGatewaySender,
+    AcpResult, acp_channels,
 };
 use xai_grok_login::AuthManager;
 use xai_grok_shell::{
@@ -359,6 +362,45 @@ pub async fn spawn_grok_shell(
     })
 }
 
+/// `AcpGatewayReceiver::run` requires `C: AcpAgent`. `Rc<MvpAgent>` cannot impl
+/// that foreign trait. Forwards crate-root `AcpResult` (`agent_client_protocol::Error`).
+struct GatewayMvpAgent(Rc<MvpAgent>);
+
+macro_rules! forward_mvp_agent {
+    ($($name:ident($ty:ty) -> $out:ty);* $(;)?) => {
+        impl AcpAgent for GatewayMvpAgent {
+            $(
+                fn $name<'life0, 'async_trait>(
+                    &'life0 self,
+                    args: $ty,
+                ) -> Pin<Box<dyn Future<Output = AcpResult<$out>> + 'async_trait>>
+                where
+                    'life0: 'async_trait,
+                    Self: 'async_trait,
+                {
+                    let agent = Rc::clone(&self.0);
+                    Box::pin(async move { AcpAgent::$name(&*agent, args).await })
+                }
+            )*
+        }
+    };
+}
+
+forward_mvp_agent! {
+    initialize(acp::InitializeRequest) -> acp::InitializeResponse;
+    authenticate(acp::AuthenticateRequest) -> acp::AuthenticateResponse;
+    new_session(acp::NewSessionRequest) -> acp::NewSessionResponse;
+    load_session(acp::LoadSessionRequest) -> acp::LoadSessionResponse;
+    resume_session(acp::ResumeSessionRequest) -> acp::ResumeSessionResponse;
+    close_session(acp::CloseSessionRequest) -> acp::CloseSessionResponse;
+    set_session_mode(acp::SetSessionModeRequest) -> acp::SetSessionModeResponse;
+    set_session_model(acp::SetSessionModeRequest) -> acp::SetSessionModeResponse;
+    prompt(acp::PromptRequest) -> acp::PromptResponse;
+    cancel(acp::CancelNotification) -> ();
+    ext_notification(acp::ExtNotification) -> ();
+    ext_method(acp::ExtRequest) -> acp::ExtResponse;
+}
+
 /// Spawn an agent in a dedicated thread with direct RPC dispatch.
 /// The agent runs on a single-threaded tokio LocalSet runtime.
 /// RPC requests go directly to the agent via Rc, bypassing simplex pipes.
@@ -377,7 +419,8 @@ async fn spawn_agent_thread_direct(
             let agent_rc = spawn_agent(client_tx)?;
             keepalive = Some(agent_rc.clone());
 
-            let gw_rx = AcpGatewayReceiver::new(channel.rx, agent_rc.clone()).with_tracing(true);
+            let gw_rx = AcpGatewayReceiver::new(channel.rx, GatewayMvpAgent(agent_rc.clone()))
+                .with_tracing(true);
             tokio::task::spawn_local(gw_rx.run());
             let _skills_watcher = AbortOnDropHandle::new(spawn_skills_file_watcher(
                 agent_rc.clone(),

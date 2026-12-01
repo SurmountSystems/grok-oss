@@ -2691,16 +2691,16 @@ fn ctrl_c() -> Event {
 
 fn seed_grok_models(agent: &mut AgentView) {
     use agent_client_protocol::v1::schema as acp;
-    use std::sync::Arc;
     let insert = |agent: &mut AgentView, id: &str, name: &str| {
-        let mid = acp::ModelId::new(Arc::from(id));
+        let mid = acp::SessionModeId::new(id);
+        let serde_json::Value::Object(meta_object) =
+            serde_json::json!({ "supportsReasoningEffort": true })
+        else {
+            panic!("model meta fixture must be a JSON object");
+        };
         agent.session.models.available.insert(
             mid.clone(),
-            acp::ModelInfo::new(mid, name.to_string()).meta(
-                serde_json::json!({ "supportsReasoningEffort": true })
-                    .as_object()
-                    .cloned(),
-            ),
+            acp::SessionMode::new(mid, name.to_owned()).meta(meta_object),
         );
     };
     insert(agent, "grok-4.6", "Grok 4.6");
@@ -2870,8 +2870,7 @@ fn isolated_preview_unique_model_tab_switches_now_does_not_rowwalk() {
     match outcome {
         InputOutcome::Action(Action::SwitchModel(choice)) => {
             use agent_client_protocol::v1::schema as acp;
-            use std::sync::Arc;
-            assert_eq!(choice.model_id, acp::ModelId::new(Arc::from("grok-4.6")));
+            assert_eq!(choice.model_id, acp::SessionModeId::new("grok-4.6"));
             assert_eq!(choice.effort, None);
         }
         other => panic!(

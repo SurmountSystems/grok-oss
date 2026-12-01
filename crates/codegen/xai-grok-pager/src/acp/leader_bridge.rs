@@ -18,11 +18,52 @@ use agent_client_protocol::v1::schema as acp;
 use agent_client_protocol::{ByteStreams, Client};
 use xai_acp_lib::{
     AcpClient, AcpClientChannel, AcpGatewayReceiver, AcpGatewaySender, acp_channels,
+    acp_internal_error,
 };
 pub use xai_grok_shell::leader::ConnectionStatus;
 use xai_grok_shell::leader::{LeaderConnection, LeaderReconnector, ReconnectPolicy};
 
 const MAX_BUF: usize = 8 * 1024 * 1024;
+
+/// ACP 5.6.1 / schema 1.22.0: `ProtocolVersion` is a `u16`. `ProtocolVersion::V1` is integer `1`.
+/// A string `"1"` is not valid (`serde` rejects strings). Older leader IPC still emits that string
+/// on initialize; `Client.v1()` then returns `-32602` (`initialize.protocolVersion must be a valid
+/// ACP protocol version`). Coerce a numeric string to the integer before ByteStreams.
+fn map_acp_protocol_version_line(json_line: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(json_line) else {
+        return json_line.to_owned();
+    };
+    let Some(root) = value.as_object_mut() else {
+        return json_line.to_owned();
+    };
+    let mut changed = false;
+    for key in ["params", "result"] {
+        if coerce_numeric_protocol_version(root.get_mut(key)) {
+            changed = true;
+        }
+    }
+    if !changed {
+        return json_line.to_owned();
+    }
+    serde_json::to_string(&value).unwrap_or_else(|_| json_line.to_owned())
+}
+
+fn coerce_numeric_protocol_version(container: Option<&mut serde_json::Value>) -> bool {
+    let Some(obj) = container.and_then(serde_json::Value::as_object_mut) else {
+        return false;
+    };
+    let Some(serde_json::Value::String(raw)) = obj.get("protocolVersion") else {
+        return false;
+    };
+    let Ok(n) = raw.parse::<u16>() else {
+        return false;
+    };
+    obj.insert(
+        "protocolVersion".into(),
+        serde_json::Value::Number(serde_json::Number::from(u64::from(n))),
+    );
+    true
+}
 
 pub struct LeaderBridge {
     pub channel: AcpClientChannel,
@@ -124,6 +165,7 @@ pub(crate) fn bridge_channels(
                             msg = leader_rx.recv() => {
                                 match msg {
                                     Some(json_line) => {
+                                        let json_line = map_acp_protocol_version_line(&json_line);
                                         if incoming_write.write_all(json_line.as_bytes()).await.is_err()
                                             || incoming_write.write_all(b"\n").await.is_err()
                                         {
@@ -229,31 +271,82 @@ pub(crate) fn bridge_channels(
                 let ext_m = gw_tx.clone();
                 let ext_n = gw_tx.clone();
                 tokio::task::spawn_local(async move {
+                    // ACP 5.6.1: ExtRequest / ExtResponse / ExtNotification are payloads,
+                    // not JsonRpcRequest / JsonRpcResponse / JsonRpcNotification. Receive
+                    // wraps them as AgentRequest::ExtMethodRequest / AgentNotification::ExtNotification.
+                    // Handlers are `Pin<Box<dyn Future + Send>>`; AcpClient is `async_trait(?Send)`,
+                    // so await the boxed future on a local task (test-support AgentConnection).
                     let io = Client
                         .v1()
                         .name("pager-leader-bridge")
                         .on_receive_request(
                             async move |request: acp::RequestPermissionRequest, responder, _cx| {
-                                responder.respond(perm.request_permission(request).await?)
+                                let handler = perm.clone();
+                                tokio::task::spawn_local(async move {
+                                    match handler.request_permission(request).await {
+                                        Ok(response) => {
+                                            let _ = responder.respond(response);
+                                        }
+                                        Err(error) => {
+                                            let _ = responder.respond_with_error(error);
+                                        }
+                                    }
+                                });
+                                Ok(())
                             },
                             agent_client_protocol::on_receive_request!(),
                         )
                         .on_receive_notification(
                             async move |notification: acp::SessionNotification, _cx| {
-                                session_n.session_notification(notification).await?;
+                                let handler = session_n.clone();
+                                tokio::task::spawn_local(async move {
+                                    let _ = handler.session_notification(notification).await;
+                                });
                                 Ok(())
                             },
                             agent_client_protocol::on_receive_notification!(),
                         )
                         .on_receive_request(
-                            async move |request: acp::ExtRequest, responder, _cx| {
-                                responder.respond(ext_m.ext_method(request).await?)
+                            async move |request: acp::AgentRequest, responder, _cx| {
+                                let acp::AgentRequest::ExtMethodRequest(request) = request else {
+                                    let _ = responder
+                                        .respond_with_error(acp::Error::method_not_found().into());
+                                    return Ok(());
+                                };
+                                let handler = ext_m.clone();
+                                tokio::task::spawn_local(async move {
+                                    match handler.ext_method(request).await {
+                                        Ok(response) => match serde_json::from_str(response.0.get())
+                                        {
+                                            Ok(value) => {
+                                                let _ = responder.respond(value);
+                                            }
+                                            Err(error) => {
+                                                let _ = responder.respond_with_error(
+                                                    acp_internal_error(error.to_string()),
+                                                );
+                                            }
+                                        },
+                                        Err(error) => {
+                                            let _ = responder.respond_with_error(error);
+                                        }
+                                    }
+                                });
+                                Ok(())
                             },
                             agent_client_protocol::on_receive_request!(),
                         )
                         .on_receive_notification(
-                            async move |notification: acp::ExtNotification, _cx| {
-                                ext_n.ext_notification(notification).await?;
+                            async move |notification: acp::AgentNotification, _cx| {
+                                let acp::AgentNotification::ExtNotification(notification) =
+                                    notification
+                                else {
+                                    return Ok(());
+                                };
+                                let handler = ext_n.clone();
+                                tokio::task::spawn_local(async move {
+                                    let _ = handler.ext_notification(notification).await;
+                                });
                                 Ok(())
                             },
                             agent_client_protocol::on_receive_notification!(),

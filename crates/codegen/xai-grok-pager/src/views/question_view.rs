@@ -111,7 +111,7 @@ pub enum LocalQuestionKind {
     /// Modal shown when the shell rejects a model switch due to agent type incompatibility.
     /// Carries the target model and effort so the answer handler can create a new session with it.
     AgentTypeMismatch {
-        model_id: agent_client_protocol::ModelId,
+        model_id: agent_client_protocol::v1::schema::SessionModeId,
         effort: Option<xai_grok_shell::sampling::types::ReasoningEffort>,
     },
     DoctorFix {
@@ -163,8 +163,9 @@ pub struct QuestionViewState {
 
     // ACP response channel. Stashed ACP response sender. When the user submits/cancels, the pager
     // serializes the response and sends it here. `take()` ensures we never send twice.
-    pub response_tx:
-        Option<tokio::sync::oneshot::Sender<AcpResult<agent_client_protocol::ExtResponse>>>,
+    pub response_tx: Option<
+        tokio::sync::oneshot::Sender<AcpResult<agent_client_protocol::v1::schema::ExtResponse>>,
+    >,
     /// Mode context from the ext-method request.
     /// Controls whether the bottom panel (Chat about this / Skip interview) is shown.
     pub mode: AskUserQuestionMode,
@@ -211,7 +212,7 @@ impl QuestionViewState {
         questions: Vec<Question>,
         stashed_prompt: StashedPrompt,
         response_tx: Option<
-            tokio::sync::oneshot::Sender<AcpResult<agent_client_protocol::ExtResponse>>,
+            tokio::sync::oneshot::Sender<AcpResult<agent_client_protocol::v1::schema::ExtResponse>>,
         >,
         mode: AskUserQuestionMode,
     ) -> Self {
@@ -888,8 +889,10 @@ impl QuestionViewState {
         };
         let raw = serde_json::value::to_raw_value(&response)
             .expect("AskUserQuestionExtResponse serialization should not fail");
-        tx.send(Ok(agent_client_protocol::ExtResponse::new(raw.into())))
-            .ok();
+        tx.send(Ok(agent_client_protocol::v1::schema::ExtResponse::new(
+            raw.into(),
+        )))
+        .ok();
         true
     }
 }

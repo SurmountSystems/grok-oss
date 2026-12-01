@@ -581,8 +581,8 @@ pub(super) fn dispatch_open_config_agents_modal(
     vec![]
 }
 
-/// `agentType` / `agent_type` from a catalog `ModelInfo` meta blob.
-fn model_agent_type_from_info(info: &acp::ModelInfo) -> Option<String> {
+/// `agentType` / `agent_type` from a catalog `SessionMode` meta blob.
+fn model_agent_type_from_info(info: &acp::SessionMode) -> Option<String> {
     let meta = info.meta.as_ref()?;
     ["agentType", "agent_type"]
         .into_iter()
@@ -660,7 +660,7 @@ pub(super) fn dispatch_dump_input_log(app: &mut AppView) -> Vec<Effect> {
     let grok_home = xai_grok_tools::util::grok_home::grok_home();
     let logs_dir = grok_home.join("logs");
     let _ = std::fs::create_dir_all(&logs_dir);
-    let ts = now.format("%Y%m%d-%H%M%S");
+    let ts = now.to_string();
     let path = logs_dir.join(format!("input-debug-{ts}.json"));
 
     match std::fs::write(&path, json) {
