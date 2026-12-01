@@ -10,7 +10,7 @@ fn test_manager() -> ModelsManager {
     ModelsManagerBuilder::new(
         None,
         IndexMap::new(),
-        acp::ModelId::new("default"),
+        acp::SessionModeId::new("default"),
         auth_manager,
         config::Config::default(),
     )
@@ -25,7 +25,7 @@ fn cold_manager(cfg: config::Config, endpoint: Arc<dyn ModelsEndpoint>) -> Model
     ModelsManagerBuilder::new(
         None,
         IndexMap::new(),
-        acp::ModelId::new("default"),
+        acp::SessionModeId::new("default"),
         auth_manager,
         cfg,
     )
@@ -112,7 +112,7 @@ async fn catalog_retry_recovers_after_endpoint_returns() {
     let mgr = ModelsManagerBuilder::new(
         None,
         IndexMap::new(),
-        acp::ModelId::new("default"),
+        acp::SessionModeId::new("default"),
         auth_manager,
         config::Config::default(),
     )
@@ -172,7 +172,7 @@ async fn disk_cache_reload_applies_without_fetching() {
     let mgr = ModelsManagerBuilder::new(
         None,
         IndexMap::new(),
-        acp::ModelId::new("default"),
+        acp::SessionModeId::new("default"),
         auth_manager,
         config_from_toml("[models]\ndefault = \"grok-4.5\""),
     )
@@ -234,7 +234,7 @@ async fn auth_refresh_watcher_refetches_on_notify() {
     let mgr = ModelsManagerBuilder::new(
         None,
         IndexMap::new(),
-        acp::ModelId::new("default"),
+        acp::SessionModeId::new("default"),
         auth_manager,
         config::Config::default(),
     )
@@ -325,7 +325,7 @@ async fn etag_refresh_is_bounded_and_single_flighted() {
     let mgr = ModelsManagerBuilder::new(
         None,
         IndexMap::new(),
-        acp::ModelId::new("default"),
+        acp::SessionModeId::new("default"),
         auth_manager,
         config::Config::default(),
     )
@@ -674,7 +674,7 @@ async fn set_current_model_id_change_fires_watch_to_all_subscribers() {
     let initial_b = *rx_b.borrow_and_update();
     assert_eq!(initial_a, initial_b);
 
-    mgr.set_current_model_id(acp::ModelId::new("default"));
+    mgr.set_current_model_id(acp::SessionModeId::new("default"));
     let same_id_ticked = tokio::time::timeout(std::time::Duration::from_millis(25), rx_a.changed())
         .await
         .is_ok();
@@ -683,7 +683,7 @@ async fn set_current_model_id_change_fires_watch_to_all_subscribers() {
         "set_current_model_id(same id) must NOT bump the watch generation",
     );
 
-    mgr.set_current_model_id(acp::ModelId::new("grok-4"));
+    mgr.set_current_model_id(acp::SessionModeId::new("grok-4"));
     tokio::time::timeout(std::time::Duration::from_millis(100), rx_a.changed())
         .await
         .expect("rx_a saw the switch")
@@ -701,11 +701,11 @@ async fn set_current_model_id_change_fires_watch_to_all_subscribers() {
 async fn model_switch_generation_snapshot_reflects_current_state() {
     let mgr = test_manager();
     let start = mgr.model_switch_generation();
-    mgr.set_current_model_id(acp::ModelId::new("grok-4"));
+    mgr.set_current_model_id(acp::SessionModeId::new("grok-4"));
     assert_eq!(mgr.model_switch_generation(), start + 1);
-    mgr.set_current_model_id(acp::ModelId::new("grok-4"));
+    mgr.set_current_model_id(acp::SessionModeId::new("grok-4"));
     assert_eq!(mgr.model_switch_generation(), start + 1);
-    mgr.set_current_model_id(acp::ModelId::new("grok-3"));
+    mgr.set_current_model_id(acp::SessionModeId::new("grok-3"));
     assert_eq!(mgr.model_switch_generation(), start + 2);
 }
 
@@ -727,7 +727,7 @@ fn reselect_missing_current_model_bumps_watch() {
     let mgr = test_manager();
     let cfg = config::Config::default();
     mgr.apply_refresh_result(&cfg, Some(make_prefetched(&["grok-4", "grok-3"])), None);
-    mgr.set_current_model_id(acp::ModelId::new("grok-4"));
+    mgr.set_current_model_id(acp::SessionModeId::new("grok-4"));
     let start = mgr.model_switch_generation();
     // A later catalog drops the current model → reselect_current_model_if_missing.
     mgr.apply_refresh_result(&cfg, Some(make_prefetched(&["grok-3"])), None);
@@ -786,7 +786,7 @@ fn current_reasoning_effort_seeded_from_config() {
     let mgr = ModelsManager::new(
         None,
         IndexMap::new(),
-        acp::ModelId::new("default"),
+        acp::SessionModeId::new("default"),
         auth_manager,
         cfg,
     );
@@ -946,7 +946,7 @@ fn config_menu_only_model_derives_support_and_default() {
     let mgr = ModelsManager::new(
         None,
         catalog,
-        acp::ModelId::new("menu-only"),
+        acp::SessionModeId::new("menu-only"),
         auth_manager,
         cfg,
     );
@@ -1085,7 +1085,7 @@ async fn spawn_background_refresh_never_blocks_on_a_hanging_endpoint() {
     let mgr = ModelsManagerBuilder::new(
         None,
         make_prefetched(&["grok-4", "grok-4.5"]),
-        acp::ModelId::new("grok-4.5"),
+        acp::SessionModeId::new("grok-4.5"),
         auth_manager,
         config_from_toml("[models]\ndefault = \"grok-4.5\""),
     )
@@ -1137,7 +1137,7 @@ async fn sign_out_clears_catalog_rebuilds_bundled_without_fetching() {
     let mgr = ModelsManagerBuilder::new(
         None,
         make_prefetched(&["grok-4", "grok-4.5"]),
-        acp::ModelId::new("grok-4.5"),
+        acp::SessionModeId::new("grok-4.5"),
         auth_manager,
         config_from_toml("[models]\ndefault = \"grok-4.5\""),
     )
@@ -1229,7 +1229,7 @@ fn subsequent_apply_refresh_preserves_user_model() {
 
     let prefetched = make_prefetched(&["grok-3", "grok-4"]);
     mgr.apply_refresh_result(&cfg, Some(prefetched), None);
-    mgr.set_current_model_id(acp::ModelId::new("grok-4"));
+    mgr.set_current_model_id(acp::SessionModeId::new("grok-4"));
 
     mgr.inner.catalog.write().prefetched = None;
     mgr.inner.catalog.write().etag = None;
@@ -1252,7 +1252,7 @@ fn subsequent_refresh_reselects_when_model_removed() {
 
     let prefetched = make_prefetched(&["grok-3", "grok-4"]);
     mgr.apply_refresh_result(&cfg, Some(prefetched), None);
-    mgr.set_current_model_id(acp::ModelId::new("grok-4"));
+    mgr.set_current_model_id(acp::SessionModeId::new("grok-4"));
 
     let prefetched = make_prefetched(&["grok-3", "grok-4.5"]);
     mgr.apply_refresh_result(&cfg, Some(prefetched), None);
@@ -1287,7 +1287,7 @@ fn apply_config_honors_new_preferred_model() {
 
     let prefetched = make_prefetched(&["grok-3", "grok-4"]);
     mgr.apply_refresh_result(&cfg, Some(prefetched), None);
-    mgr.set_current_model_id(acp::ModelId::new("grok-4"));
+    mgr.set_current_model_id(acp::SessionModeId::new("grok-4"));
 
     let mut stale_cfg = config::Config::default();
     stale_cfg.models.default = None;
@@ -1312,7 +1312,7 @@ fn apply_config_preserves_current_when_preferred_unchanged() {
     let prefetched = make_prefetched(&["grok-3", "grok-4"]);
     mgr.apply_refresh_result(&cfg, Some(prefetched), None);
 
-    mgr.set_current_model_id(acp::ModelId::new("grok-4"));
+    mgr.set_current_model_id(acp::SessionModeId::new("grok-4"));
 
     let new_cfg = config::Config::default();
     mgr.apply_config(new_cfg);
@@ -1333,7 +1333,7 @@ fn apply_config_falls_back_when_preferred_not_in_catalog() {
     let prefetched = make_prefetched(&["grok-3", "grok-4"]);
     mgr.apply_refresh_result(&cfg, Some(prefetched), None);
 
-    mgr.set_current_model_id(acp::ModelId::new("grok-4"));
+    mgr.set_current_model_id(acp::SessionModeId::new("grok-4"));
 
     let mut new_cfg = config::Config::default();
     new_cfg.models.default = Some("grok-nonexistent".to_string());
@@ -1354,7 +1354,7 @@ fn apply_config_both_none_preferred_preserves_current() {
     let cfg = config::Config::default();
     let prefetched = make_prefetched(&["grok-3", "grok-4"]);
     mgr.apply_refresh_result(&cfg, Some(prefetched), None);
-    mgr.set_current_model_id(acp::ModelId::new("grok-4"));
+    mgr.set_current_model_id(acp::SessionModeId::new("grok-4"));
     let new_cfg = config::Config::default();
     mgr.apply_config(new_cfg);
 
@@ -1375,7 +1375,7 @@ fn apply_config_old_some_new_none_preserves_current() {
     mgr.apply_refresh_result(&cfg, Some(prefetched), None);
     assert_eq!(mgr.current_model_id().0.as_ref(), "grok-3");
 
-    mgr.set_current_model_id(acp::ModelId::new("grok-4"));
+    mgr.set_current_model_id(acp::SessionModeId::new("grok-4"));
 
     let new_cfg = config::Config::default();
     mgr.apply_config(new_cfg);
@@ -1398,7 +1398,7 @@ fn auth_refresh_then_config_reload_preserves_user_model() {
     let prefetched = make_prefetched(&["grok-3", "grok-4"]);
     mgr.apply_refresh_result(&cfg, Some(prefetched), None);
 
-    mgr.set_current_model_id(acp::ModelId::new("grok-4"));
+    mgr.set_current_model_id(acp::SessionModeId::new("grok-4"));
 
     mgr.inner.catalog.write().prefetched = None;
     mgr.inner.catalog.write().etag = None;
@@ -1508,7 +1508,7 @@ fn reload_from_disk_cache_skips_identical_catalog_and_adopts_etag() {
     let cfg = config::Config::default();
     let prefetched = make_prefetched(&["grok-3", "grok-4"]);
     mgr.apply_refresh_result(&cfg, Some(prefetched.clone()), Some("etag-a".into()));
-    mgr.set_current_model_id(acp::ModelId::new("grok-4"));
+    mgr.set_current_model_id(acp::SessionModeId::new("grok-4"));
 
     let tmp = tempfile::TempDir::new().unwrap();
     let cache = test_cache_manager(tmp.path());
@@ -2106,7 +2106,7 @@ fn resolve_catalog_key_maps_routing_slug_to_config_key() {
     );
     models.insert("grok-4.3".to_string(), make_model_entry("grok-4.3"));
 
-    let persisted = acp::ModelId::new("grok-4.5");
+    let persisted = acp::SessionModeId::new("grok-4.5");
     let key = resolve_catalog_key(&models, &persisted).expect("slug must resolve");
     assert_eq!(key.0.as_ref(), "enterprise-grok-build");
 }
@@ -2116,7 +2116,7 @@ fn resolve_catalog_key_prefers_exact_key_match() {
     let mut models = IndexMap::new();
     models.insert("grok-4.5".to_string(), make_model_entry("grok-4.5"));
 
-    let persisted = acp::ModelId::new("grok-4.5");
+    let persisted = acp::SessionModeId::new("grok-4.5");
     let key = resolve_catalog_key(&models, &persisted).expect("exact key must resolve");
     assert_eq!(key.0.as_ref(), "grok-4.5");
 }
@@ -2130,7 +2130,7 @@ fn resolve_catalog_key_last_slug_match_wins() {
     );
     models.insert("user-grok-build".to_string(), make_model_entry("grok-4.5"));
 
-    let persisted = acp::ModelId::new("grok-4.5");
+    let persisted = acp::SessionModeId::new("grok-4.5");
     let key = resolve_catalog_key(&models, &persisted).expect("slug must resolve");
     assert_eq!(key.0.as_ref(), "user-grok-build");
 }
@@ -2144,7 +2144,7 @@ fn selectable_catalog_key_for_persisted_none_when_resolved_not_available() {
     );
 
     let available: IndexMap<_, _> = IndexMap::new();
-    let persisted = acp::ModelId::new("grok-4.5");
+    let persisted = acp::SessionModeId::new("grok-4.5");
     assert!(selectable_catalog_key_for_persisted(&models, &available, &persisted).is_none());
 }
 
@@ -2160,7 +2160,7 @@ fn selectable_prefers_available_identity_over_non_selectable_exact_key() {
 
     let available = test_available_keys(&["enterprise-grok-build", "grok-4.3"]);
 
-    let persisted = acp::ModelId::new("grok-build");
+    let persisted = acp::SessionModeId::new("grok-build");
     assert_eq!(
         resolve_catalog_key(&models, &persisted)
             .expect("exact key exists")
@@ -2184,7 +2184,7 @@ fn selectable_matches_routing_slug_when_no_exact_key() {
 
     let available = test_available_keys(&["enterprise-grok-build", "grok-4.3"]);
 
-    let persisted = acp::ModelId::new("grok-build");
+    let persisted = acp::SessionModeId::new("grok-build");
     let key = selectable_catalog_key_for_persisted(&models, &available, &persisted)
         .expect("slug must resolve to selectable key");
     assert_eq!(key.0.as_ref(), "enterprise-grok-build");
@@ -2198,7 +2198,7 @@ fn selectable_prefers_exact_key_over_later_slug_match() {
 
     let available = test_available_keys(&["grok-build", "other"]);
 
-    let persisted = acp::ModelId::new("grok-build");
+    let persisted = acp::SessionModeId::new("grok-build");
     let key = selectable_catalog_key_for_persisted(&models, &available, &persisted)
         .expect("exact selectable key must win");
     assert_eq!(key.0.as_ref(), "grok-build");
@@ -2209,26 +2209,26 @@ fn keep_unverified_persisted_model_keeps_seeded_custom_slug() {
     let mut models = IndexMap::new();
     models.insert("grok-4.5".to_string(), make_model_entry("grok-4.5"));
 
-    let seeded = acp::ModelId::new("test-model");
+    let seeded = acp::SessionModeId::new("test-model");
     assert!(
         keep_unverified_persisted_model(&models, &seeded),
         "seeded test-model must not remap to the default catalog entry"
     );
     assert!(
-        !keep_unverified_persisted_model(&models, &acp::ModelId::new("grok-4.3")),
+        !keep_unverified_persisted_model(&models, &acp::SessionModeId::new("grok-4.3")),
         "vanished grok-* slugs stay on the same-family path"
     );
     assert!(
-        !keep_unverified_persisted_model(&models, &acp::ModelId::new("grok-4.5")),
+        !keep_unverified_persisted_model(&models, &acp::SessionModeId::new("grok-4.5")),
         "a live catalog key is not unverified"
     );
 }
 
-fn test_available_keys(keys: &[&str]) -> IndexMap<acp::ModelId, acp::ModelInfo> {
+fn test_available_keys(keys: &[&str]) -> IndexMap<acp::SessionModeId, acp::SessionMode> {
     keys.iter()
         .map(|k| {
-            let id = acp::ModelId::new(*k);
-            (id.clone(), acp::ModelInfo::new(id, (*k).to_string()))
+            let id = acp::SessionModeId::new(*k);
+            (id.clone(), acp::SessionMode::new(id, (*k).to_string()))
         })
         .collect()
 }
@@ -2263,7 +2263,7 @@ async fn explicit_model_pick_survives_first_real_catalog() {
     // catalog lands; that pick must not be clobbered by default reselection.
     let mgr = test_manager();
     let cfg = config_from_toml("[models]\ndefault = \"grok-4.5\"");
-    mgr.set_current_model_id(acp::ModelId::new("grok-4"));
+    mgr.set_current_model_id(acp::SessionModeId::new("grok-4"));
     mgr.apply_refresh_result(&cfg, Some(make_prefetched(&["grok-4.5", "grok-4"])), None);
     assert_eq!(
         mgr.current_model_id().0.as_ref(),
@@ -2278,7 +2278,7 @@ async fn identity_switch_clears_user_pick_latch() {
     // reselect its own default rather than inherit the prior user's pick.
     let mgr = test_manager();
     let cfg = config_from_toml("[models]\ndefault = \"grok-4.5\"");
-    mgr.set_current_model_id(acp::ModelId::new("grok-4"));
+    mgr.set_current_model_id(acp::SessionModeId::new("grok-4"));
     mgr.clear();
     mgr.apply_refresh_result(&cfg, Some(make_prefetched(&["grok-4.5", "grok-4"])), None);
     assert_eq!(
@@ -2298,7 +2298,7 @@ async fn identity_switch_clears_user_pick_latch() {
 fn sampling_config_auto_use_omits_console_while_supergrok_included_headroom() {
     use crate::agent::auth_method::{LEGACY_XAI_API_KEY_ENV_VAR, XAI_API_KEY_ENV_VAR};
     use crate::auth::AuthMode;
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use std::collections::BTreeMap;
     use xai_grok_sampler::clear_all_including_durable;
 
@@ -2313,7 +2313,7 @@ fn sampling_config_auto_use_omits_console_while_supergrok_included_headroom() {
     // Scope must match GrokComConfig::default() auth_scope so AuthManager
     // surfaces the session as session_key for rank (synthetic candidate path).
     let base = GrokComConfig::default().auth_scope();
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mut map: BTreeMap<String, GrokAuth> = BTreeMap::new();
     map.insert(
         base,
@@ -2322,7 +2322,7 @@ fn sampling_config_auto_use_omits_console_while_supergrok_included_headroom() {
             auth_mode: AuthMode::Oidc,
             user_id: "user-mm".into(),
             create_time: now,
-            expires_at: Some(now + Duration::hours(6)),
+            expires_at: Some(now + SignedDuration::from_hours(6)),
             ..Default::default()
         },
     );
@@ -2347,7 +2347,13 @@ fn sampling_config_auto_use_omits_console_while_supergrok_included_headroom() {
     entry.info.base_url = proxy.to_string();
     let mut models = IndexMap::new();
     models.insert("grok-4".to_string(), entry);
-    let mgr = ModelsManager::new(None, models, acp::ModelId::new("grok-4"), auth_manager, cfg);
+    let mgr = ModelsManager::new(
+        None,
+        models,
+        acp::SessionModeId::new("grok-4"),
+        auth_manager,
+        cfg,
+    );
 
     let sc = mgr.sampling_config();
     // Host GROK_HOME OnceLock may surface a real SuperGrok JWT; contract is
@@ -2381,7 +2387,7 @@ fn sampling_config_auto_use_omits_console_while_supergrok_included_headroom() {
 fn sampling_config_api_key_pin_keeps_console_primary() {
     use crate::agent::auth_method::{LEGACY_XAI_API_KEY_ENV_VAR, XAI_API_KEY_ENV_VAR};
     use crate::auth::{AuthMode, PreferredAuthMethod};
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use std::collections::BTreeMap;
     use xai_grok_sampler::clear_all_including_durable;
 
@@ -2394,7 +2400,7 @@ fn sampling_config_api_key_pin_keeps_console_primary() {
 
     let live = "tok-session-mm-pin";
     let base = GrokComConfig::default().auth_scope();
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mut map: BTreeMap<String, GrokAuth> = BTreeMap::new();
     map.insert(
         base,
@@ -2403,7 +2409,7 @@ fn sampling_config_api_key_pin_keeps_console_primary() {
             auth_mode: AuthMode::Oidc,
             user_id: "user-mm-pin".into(),
             create_time: now,
-            expires_at: Some(now + Duration::hours(6)),
+            expires_at: Some(now + SignedDuration::from_hours(6)),
             ..Default::default()
         },
     );
@@ -2429,7 +2435,13 @@ fn sampling_config_api_key_pin_keeps_console_primary() {
     entry.info.base_url = proxy.to_string();
     let mut models = IndexMap::new();
     models.insert("grok-4".to_string(), entry);
-    let mgr = ModelsManager::new(None, models, acp::ModelId::new("grok-4"), auth_manager, cfg);
+    let mgr = ModelsManager::new(
+        None,
+        models,
+        acp::SessionModeId::new("grok-4"),
+        auth_manager,
+        cfg,
+    );
 
     let sc = mgr.sampling_config();
     assert_eq!(

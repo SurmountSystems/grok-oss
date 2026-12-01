@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use prod_mc_cli_chat_proxy_types::feedback_types::{
     FeedbackImage, FeedbackSubmission, validate_feedback_images,
 };
@@ -468,7 +468,7 @@ fn persist_dismissal(agent: &MvpAgent, input: &FeedbackRequestDismiss) {
     let session_id = acp::SessionId::new(input.session_id.clone());
     if let Some(session_handle) = agent.resident_handle(&session_id) {
         session_handle.persist_feedback(LocalFeedbackEntry::UserFeedback(UserFeedbackEntry {
-            submitted_at: chrono::Utc::now(),
+            submitted_at: jiff::Timestamp::now(),
             session_id: input.session_id.clone(),
             turn_number: None,
             solicited: true,

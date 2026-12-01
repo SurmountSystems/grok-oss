@@ -3,6 +3,7 @@
 //!   cargo test -p xai-grok-shell --features dhat-heap \
 //!     leader_session_lifecycle_heap_steady_state -- --ignored --nocapture
 use super::*;
+use agent_client_protocol::v1::schema as acp;
 use xai_grok_workspace::permission::PermissionEvent;
 
 // Chosen between a healthy build (about zero retained allocations per session) and the smallest deliberately introduced leak (one per session)
@@ -36,9 +37,10 @@ fn populate_and_evict(agent: &MvpAgent, i: usize) {
     let (_ptx, prx) = tokio::sync::mpsc::unbounded_channel::<PermissionEvent>();
     agent.session_registry.set_permission_receiver(&sid, prx);
     agent.set_turn_number(&sid, i as u64);
-    agent
-        .session_registry
-        .set_unavailable_model(&sid, acp::ModelId::new(std::sync::Arc::from("gone-model")));
+    agent.session_registry.set_unavailable_model(
+        &sid,
+        acp::SessionModeId::new(std::sync::Arc::from("gone-model")),
+    );
     agent.remove_session(&sid);
 }
 

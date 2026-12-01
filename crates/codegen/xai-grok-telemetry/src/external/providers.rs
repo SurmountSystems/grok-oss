@@ -514,7 +514,9 @@ fn build_log_otlp_provider(
         }
         OtlpTransport::Grpc => {
             let Some(runtime) = DedicatedRuntime::new() else {
-                return Err(opentelemetry_otlp::ExporterBuildError::ThreadSpawnFailed);
+                return Err(opentelemetry_otlp::ExporterBuildError::InternalFailure(
+                    "spawning dedicated OTLP gRPC runtime thread failed".to_string(),
+                ));
             };
             let exporter = exporter_builder.export(OtlpExportTransport::Grpc(&runtime))?;
             builder.with_log_processor(
@@ -552,7 +554,9 @@ fn build_metric_otlp_provider(
         }
         OtlpTransport::Grpc => {
             let Some(runtime) = DedicatedRuntime::new() else {
-                return Err(opentelemetry_otlp::ExporterBuildError::ThreadSpawnFailed);
+                return Err(opentelemetry_otlp::ExporterBuildError::InternalFailure(
+                    "spawning dedicated OTLP gRPC runtime thread failed".to_string(),
+                ));
             };
             let exporter = exporter_builder.export(OtlpExportTransport::Grpc(&runtime))?;
             builder.with_reader(
@@ -912,17 +916,18 @@ mod tests {
 
     #[test]
     fn grpc_tls_candidates_fail_closed_on_empty_client_key() {
-        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 
         let ca_key = KeyPair::generate().expect("ca key");
         let mut ca_params = CertificateParams::new(Vec::new()).expect("ca params");
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca_cert = ca_params.self_signed(&ca_key).expect("ca");
+        let _ca_cert = ca_params.self_signed(&ca_key).expect("ca");
+        let ca_issuer = Issuer::new(ca_params, ca_key);
         let client_key = KeyPair::generate().expect("client key");
         let client_params =
             CertificateParams::new(vec!["client".to_string()]).expect("client params");
         let client_cert = client_params
-            .signed_by(&client_key, &ca_cert, &ca_key)
+            .signed_by(&client_key, &ca_issuer)
             .expect("sign client");
 
         let cert_file = tempfile::NamedTempFile::new().expect("cert file");
@@ -989,18 +994,19 @@ mod tests {
 
     #[test]
     fn grpc_tls_candidates_accepts_client_identity_files() {
-        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 
         let ca_key = KeyPair::generate().expect("ca key");
         let mut ca_params = CertificateParams::new(Vec::new()).expect("ca params");
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca_cert = ca_params.self_signed(&ca_key).expect("ca");
+        let _ca_cert = ca_params.self_signed(&ca_key).expect("ca");
+        let ca_issuer = Issuer::new(ca_params, ca_key);
 
         let client_key = KeyPair::generate().expect("client key");
         let client_params =
             CertificateParams::new(vec!["client".to_string()]).expect("client params");
         let client_cert = client_params
-            .signed_by(&client_key, &ca_cert, &ca_key)
+            .signed_by(&client_key, &ca_issuer)
             .expect("sign client");
 
         let cert_file = tempfile::NamedTempFile::new().expect("cert file");

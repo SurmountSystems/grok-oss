@@ -8,10 +8,12 @@ description = "Cross-platform system sleep/wake (suspend) notifications — used
 [dependencies]
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Direct pin: linux.rs uses futures_core::stream::Stream (not in workspace.dependencies).
+futures-core = "0.3.34"
 zbus = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_Power",
     # Provides REGISTER_NOTIFICATION_FLAGS / DEVICE_NOTIFY_CALLBACK and gates

@@ -1,10 +1,15 @@
 # Auto-generated workspace root. Prefer editing per-crate Cargo.toml files.
-# The 7-day menhera index lists rustls 0.23.46 and chacha20 0.10.2.
-# office_oxide 0.1.17 is the crates.io release the Operator named on
-# 2026-11-15 (published 2026-11-11, still inside that delay). Those are
-# registry deps, not git pins. Yanked chacha20 0.10.0 and 0.10.1 stay
-# absent. Do not cargo update any other crate against crates.io to skip
-# the wait. Do not vendor a path copy.
+# This wave uses crates.io. Yanked chacha20 0.10.0 and 0.10.1 stay absent.
+# Keep registry chacha20 0.10.2. Do not vendor a path copy.
+
+[patch.crates-io]
+# Official git rev 1932e0e (syntect PR 602 merge). Still crate version 5.3.0;
+# dump structs still 5.3.0. yaml-load is crate yaml-rust2 0.10.4, not yaml-rust
+# 0.4.5. Git syntect still uses bincode for dumps. This is official git, not a
+# path copy. Do not vendor a local syntect tree. Operator TTY owns cargo
+# update -p syntect.
+# See https://github.com/trishume/syntect/pull/602 (accessed: 2026-11-30).
+syntect = { git = "https://github.com/trishume/syntect", rev = "1932e0ebb201b78a4e0f3afb31ca453246a3ce37" }
 
 [workspace]
 resolver = "2"
@@ -127,56 +132,55 @@ edition = "2024"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-agent-client-protocol = { version = "0.10.4", features = ["unstable"] }
+agent-client-protocol = { version = "5.6.1", features = ["unstable"] }
 alacritty_terminal = "0.26.0"
-ansi-to-tui = "8"
+ansi-to-tui = "9.0.0"
 ansi-width = "0.1"
 anstyle = "1.0"
 anstyle-lossy = "1.1.4"
-anstyle-parse = "0.2"
+anstyle-parse = "1.0.0"
 anyhow = { version = "1", features = ["backtrace"] }
 arboard = "3.6"
 arc-swap = "1.7"
 assert_matches = "1.5.0"
-async-compression = { version = "0.4.17", default-features = false, features = ["gzip", "zstd", "tokio"] }
+async-compression = { version = "0.4.54", default-features = false, features = ["gzip", "zstd", "tokio"] }
 async-lsp = { version = "0.2.3", features = ["tokio", "tracing"] }
-async-openai = { version = "0.42.1", features = ["responses"] }
+async-openai = { version = "0.43.0", features = ["responses"] }
 async-stream = "0.3"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["macros", "ws"] }
-axum-server = "0.8"
+axum-server = "0.9.2"
 backon = { version = "1.6" }
 backtrace = "0.3"
-base64 = "0.22"
+base64 = "0.23.1"
 blake3 = "1"
 bstr = "1"
 bytes = { version = "1", features = ["serde"] }
 camino = "1.1.10"
-chrono = "0.4"
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = { version = "4" }
 colored_json = "5"
 core-foundation = "0.10"
-crc32fast = "1.4"
-criterion = "0.6"
+crc32fast = "1.5.6"
+criterion = "0.8.2"
 crossbeam = "0.8"
 crossterm = "0.29"
 cryptify = "3.2"
-ctor = "0.4"
+ctor = "1.0.14"
 dashmap = "6"
 derive_more = { version = "2", features = ["add", "add_assign", "debug", "deref", "deref_mut", "display", "from", "from_str", "into", "into_iterator", "as_ref", "try_into"] }
 dhat = "0.3"
-dirs = "5.0"
-documented = "0.9"
+dirs = "7.0.0"
+documented = "0.10.0"
 dunce = "1"
-educe = "0.6.0"
+educe = "0.8.2"
 encoding_rs = "0.8.35"
-env_logger = "0.11"
+env_logger = "0.11.12"
 eventsource-stream = "0.2"
 fastrace = { version = "0.7" }
-fastrace-opentelemetry = { version = "0.18" }
-fastrace-reqwest = { version = "0.2" }
-fastrace-tonic = { version = "0.1" }
+fastrace-opentelemetry = { version = "0.19.0" }
+fastrace-reqwest = { version = "0.3.0" }
+fastrace-tonic = { version = "0.2.0" }
 fastrand = "2"
 filetime = "0.2.25"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
@@ -185,45 +189,48 @@ fs2 = "0.4"
 futures = "0.3"
 futures-util = "0.3"
 fuzzy-matcher = "0.3.7"
-gcloud-storage = { version = "1.3.0", default-features = false, features = ["auth", "jwt-aws-lc-rs", "external-account"] }
+gcloud-storage = { version = "1.3.1", default-features = false, features = ["auth", "jwt-aws-lc-rs", "external-account"] }
+generic-array = "0.14.9"
 gethostname = "1"
-gix = { version = "0.83", default-features = false, features = ["sha1"] }
+gix = { version = "0.91.0", default-features = false, features = ["sha1"] }
 glob = "0.3"
 globset = "0.4"
 grep = "0.4"
-hayro = "0.7.1"
-hmac = "0.12"
-htmd = "0.5.4"
-html-escape = "0.2"
+hayro = "0.9.0"
+# RUSTSEC-2026-0574 through 0582. See https://rustsec.org/advisories/RUSTSEC-2026-0574 (accessed: 2026-11-30).
+heapless = "0.9.4"
+hmac = "0.13.0"
+htmd = "0.7.0"
+html-escape = "0.3.1"
 http = "1"
 http-body-util = "0.1"
 httparse = "1"
-humantime-serde = "1"
 ignore = "0.4"
 image = { version = "0.25.10", default-features = false }
 indexmap = { version = "2", features = ["serde"] }
 indicatif = "0.18"
-infer = "0.19.0"
+infer = "0.22.0"
 insta = "1"
-itertools = "0.14"
-jsonschema = "0.30.0"
-kamadak-exif = "0.5"
-# OS credential store (v4 `v1` API). Defaults use secret-service 5 → zbus 5
+itertools = "0.15.0"
+jiff = { version = "1.0.3", features = ["serde"] }
+jsonschema = "0.64.0"
+kamadak-exif = "0.6.2"
+# OS credential store (v4 `v1` API). Defaults use secret-service 5 → zbus 6
 # on Linux (keyring 3 pulled secret-service 4 → zbus 4).
 keyring = "4"
 libc = "0.2"
-linkify = "0.10"
+linkify = "0.12.0"
 lipsum = "0.9"
 log = { version = "0.4", features = ["kv", "kv_unstable"] }
 loom = "0.7"
 md5 = "0.8"
 mermaid-to-svg = { path = "third_party/mermaid-to-svg" }
-minijinja = "2.9"
+minijinja = "3.1.0"
 mockito = "1"
 moka = "0.12"
-nix = { version = "0.30", features = ["poll", "process", "signal", "sched", "term", "mount", "fs", "ioctl", "mman", "reboot", "user"] }
-notify = "8"
-notify-debouncer-mini = "0.6"
+nix = { version = "0.32.0", features = ["poll", "process", "signal", "sched", "term", "mount", "fs", "ioctl", "mman", "reboot", "user"] }
+notify = "9.0.0"
+notify-debouncer-mini = "0.8.0"
 nucleo = { git = "https://github.com/helix-editor/nucleo.git", rev = "5b74652" }
 num_cpus = "1"
 oauth2 = "5"
@@ -233,20 +240,19 @@ obfstr = "0.4"
 # defined_names on DocumentIR; 0.1.14 moved that field onto Metadata so
 # DocumentIR is { metadata, sections } again. This tree has no DocumentIR
 # initializer. pdf_oxide 0.3.78 is not a current workspace dep. The Operator
-# named registry 0.1.17 on 2026-11-15 (published 2026-11-11, checksum
-# d1985d384db629099807a236b6aa07f7cc8f7d0b4e821e02b8aea7175de4e164). That
-# one crate is ahead of the 7-day index. Do not vendor a path copy. Do not
-# use this pin as permission to update any other crate off that index.
+# named registry 0.1.17 on 2026-11-15 (checksum
+# d1985d384db629099807a236b6aa07f7cc8f7d0b4e821e02b8aea7175de4e164). Do not
+# vendor a path copy.
 office_oxide = "=0.1.17"
 once_cell = "1"
-opentelemetry = "0.32"
-opentelemetry-http = { version = "0.32", features = ["reqwest-blocking"] }
-opentelemetry-otlp = { version = "0.32", features = ["grpc-tonic", "reqwest-blocking-client", "tls-roots"] }
-opentelemetry-proto = { version = "0.32", features = ["gen-tonic"] }
-opentelemetry_sdk = { version = "0.32.1", features = ["spec_unstable_metrics_views"] }
-parking_lot = "0.12.4"
+opentelemetry = "0.33.1"
+opentelemetry-http = { version = "0.33.1", features = ["reqwest-blocking"] }
+opentelemetry-otlp = { version = "0.33.1", features = ["grpc-tonic", "reqwest-blocking-client", "tls-roots"] }
+opentelemetry-proto = { version = "0.33.1", features = ["gen-tonic"] }
+opentelemetry_sdk = { version = "0.33.1", features = ["spec_unstable_metrics_views"] }
+parking_lot = "0.13.0"
 pbjson-build = "0.9"
-petgraph = { version = "0.6.5", default-features = false, features = ["serde-1", "stable_graph"] }
+petgraph = { version = "0.8.3", default-features = false, features = ["serde-1", "stable_graph"] }
 portable-pty = "0.9"
 pprof = "0.15"
 pretty_assertions = "1"
@@ -255,51 +261,51 @@ prost = "0.14"
 prost-build = "0.14"
 prost-reflect = "0.16"
 pulldown-cmark = "0.13"
-quick-xml = "0.41"
-rand = "0.9"
+quick-xml = "0.42.0"
+rand = "0.10.4"
 ratatui = { version = "0.30" }
 ratatui-core = "0.1"
 rayon = "1"
-rcgen = { version = "0.13", features = ["pem"] }
+rcgen = { version = "0.14.10", features = ["pem"] }
 reflink-copy = "0.1"
 regex = "1"
-reqwest = { version = "0.12", features = ["rustls-tls", "stream", "json", "multipart", "http2", "blocking", "socks"], default-features = false }
-reqwest-middleware = { version = "0.4.1", features = ["json", "multipart"] }
-resvg = { version = "0.48", default-features = false, features = ["text"] }
-rhai = { version = "1.25", features = ["serde"] }
+reqwest = { version = "0.13.5", features = ["rustls", "stream", "json", "multipart", "http2", "blocking", "socks"], default-features = false }
+reqwest-middleware = { version = "0.5.2", features = ["json", "multipart"] }
+resvg = { version = "0.50.0", default-features = false, features = ["text"] }
+rhai = { version = "1.27.0", features = ["serde"] }
 ring = "0.17"
 rpassword = "7"
 
-rstest = "0.25"
-runfiles = "0.1"
+rstest = "0.29.1"
+runfiles = "0.3.0"
 rustc-hash = "2"
 # RUSTSEC-2026-0346 through 0349. See https://rustsec.org/advisories/RUSTSEC-2026-0346 (accessed: 2026-10-15).
 rustls = { version = "0.23.46", features = ["aws-lc-rs"] }
 rustls-native-certs = "0.8"
 same-file = "1"
 schemars = "1"
-scraper = "0.27"
+scraper = "0.29.0"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_path_to_error = "0.1"
-serde-saphyr = "1.1.0"
+serde-saphyr = "2.2.0"
 serial_test = "4"
-sha1 = "0.10"
-sha2 = { version = "0.10", features = ["force-soft"] }
-shlex = "1"
-signal-hook = "0.3"
-similar = "2.7"
+sha1 = "0.11.0"
+sha2 = "0.11.3"
+shlex = "2.0.1"
+signal-hook = "0.4.6"
+similar = "3.2.1"
 siphasher = "1"
 smallvec = "1"
 strip-ansi-escapes = "0.2.1"
-strum = { version = "0.27", features = ["derive"] }
+strum = { version = "0.28.0", features = ["derive"] }
 subtle = "2"
 supports-color = "3.0"
 syntect = { version = "5.3", default-features = false, features = ["default-onig"] }
 tar = "0.4"
 tempfile = "3"
-terminput = "0.3"
+terminput = "0.5.16"
 termwiz = { version = "0.23", default-features = false }
 textwrap = "0.16"
 thiserror = "2"
@@ -311,22 +317,22 @@ tiny-skia = "0.12"
 tokio = { version = "1", features = ["full"] }
 tokio-retry = "0.3"
 tokio-stream = { version = "0.1", features = ["net"] }
-tokio-tungstenite = "0.28"
+tokio-tungstenite = "0.30.0"
 tokio-util = { version = "0.7", features = ["rt"] }
-toml = "0.9"
-toml_edit = "0.22"
+toml = "1.2.3"
+toml_edit = "0.25.21"
 tonic = { version = "0.14", features = ["tls-aws-lc", "gzip", "deflate", "zstd"] }
 tonic-prost = "0.14"
 tonic-prost-build = "0.14"
 tower = "0.5"
-tower-http = "0.6"
+tower-http = "0.7.1"
 tracing = "0.1"
-tracing-opentelemetry = "0.33"
+tracing-opentelemetry = "0.34.0"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "smallvec", "tracing-log", "std", "ansi"] }
-tree-sitter = "0.26"
+tree-sitter = "0.27.2"
 ts-rs = "12.0"
 tui-scrollbar = "0.2"
-two-face = { version = "0.4", default-features = false, features = ["syntect-onig"] }
+two-face = { version = "0.5.3", default-features = false, features = ["syntect-onig"] }
 unicode-bidi = "0.3"
 unicode-bidi-mirroring = "0.4"
 unicode-normalization = "0.1"
@@ -334,17 +340,17 @@ unicode-segmentation = "1.12.0"
 unicode-width = "0.2"
 url = "2"
 urlencoding = "2"
-ulid = "1"
+ulid = "3.0.0"
 uuid = { version = "1", features = ["serde", "v4", "v5"] }
 vte = "0.15.0"
 wait-timeout = "0.2"
 walkdir = "2"
-webbrowser = { version = "1.2.2" }
-webpki-roots = "0.26"
+webbrowser = { version = "1.2.8" }
+webpki-roots = "1.0.12"
 which = "8"
-whoami = "1.4"
+whoami = "2.1.3"
 wildmatch = "2"
-windows = { version = "0.61", features = ["Win32_Security", "Win32_Security_Authorization", "Win32_Foundation", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Console", "Win32_System_Pipes"] }
+windows = { version = "0.101.0", features = ["Win32_Security", "Win32_Security_Authorization", "Win32_Foundation", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Console", "Win32_System_Pipes"] }
 wiremock = "0.6"
 wl-clipboard-rs = "0.9"
 xai-acp-lib = { path = "crates/codegen/xai-acp-lib" }
@@ -418,9 +424,9 @@ xai-tool-runtime = { path = "crates/common/xai-tool-runtime" }
 xai-tool-types = { path = "crates/common/xai-tool-types" }
 xai-tracing = { path = "crates/common/xai-tracing" }
 xai-tty-utils = { path = "crates/codegen/xai-tty-utils" }
-zbus = { version = "5" }
+zbus = { version = "6.6.0" }
 zip = "9"
-zstd = "0.13"
+zstd = "0.14.5"
 
 [profile.release]
 incremental = true

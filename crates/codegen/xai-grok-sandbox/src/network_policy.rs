@@ -263,10 +263,11 @@ impl NetworkPolicySnapshot {
 
     /// Returns SHA-256 hex over [`Self::canonical_json`].
     pub fn sha256(&self) -> Result<String, NetworkPolicySnapshotError> {
-        Ok(format!(
-            "{:x}",
-            Sha256::digest(self.canonical_json()?.as_bytes())
-        ))
+        // sha2 0.11 digest is hybrid_array::Array and does not implement LowerHex.
+        Ok(Sha256::digest(self.canonical_json()?.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect())
     }
 
     pub fn validate_sha256(&self, expected: &str) -> Result<bool, NetworkPolicySnapshotError> {

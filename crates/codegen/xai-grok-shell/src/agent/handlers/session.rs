@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use agent_client_protocol::{self as acp};
+use agent_client_protocol::v1::schema as acp;
 use serde::Deserialize;
 
 use super::super::mvp_agent::MvpAgent;
@@ -293,7 +293,6 @@ pub(crate) async fn handle_list_sessions(
         return Err(acp::Error::method_not_found());
     }
 
-    let additional_directories = args.additional_directories.len();
     let cwd = args.cwd.map(|p| p.to_string_lossy().into_owned());
     let mut req = unified_list::ListReq {
         cwd: cwd.clone(),
@@ -326,7 +325,6 @@ pub(crate) async fn handle_list_sessions(
         cwd = cwd.as_deref().unwrap_or("<all>"),
         paged = result.next_cursor.is_some(),
         returned = sessions.len(),
-        additional_directories,
         "session/list"
     );
 

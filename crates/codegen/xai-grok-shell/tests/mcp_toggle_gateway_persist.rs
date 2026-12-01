@@ -6,8 +6,9 @@ mod acp_harness;
 use std::sync::Arc;
 
 use acp_harness::{AutoApproveClient, RPC_TIMEOUT, connect_and_auth, new_session};
-use agent_client_protocol::{self as acp, Agent as _};
+use agent_client_protocol::v1::schema as acp;
 use serde_json::json;
+use xai_acp_lib::AcpAgent;
 
 #[test]
 fn gateway_toggle_propagates_failed_enable_persist() {

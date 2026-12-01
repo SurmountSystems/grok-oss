@@ -20,8 +20,8 @@ use crate::scrollback::blocks::tool::{
 use crate::scrollback::entry::{EntryId, ScrollbackEntry};
 use crate::scrollback::state::ScrollbackState;
 use crate::scrollback::state::verb_group::verb_group_kind_changed;
-use agent_client_protocol as acp;
-use chrono::{DateTime, Local, TimeZone};
+use agent_client_protocol::v1::schema as acp;
+use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -34,12 +34,10 @@ use xai_grok_tools::types::output::{ReadFileOutput, SearchToolOutput, WebFetchOu
 use xai_grok_tools::util::strip_redundant_session_cd;
 use xai_tool_types::{ReadLineCounts, parse_lenient_u64_value};
 /// Convert a UTC millisecond timestamp to local time.
-fn utc_ms_to_local(ms: i64) -> DateTime<Local> {
-    chrono::Utc
-        .timestamp_millis_opt(ms)
-        .single()
-        .map(|utc| utc.with_timezone(&Local))
-        .unwrap_or_else(Local::now)
+fn utc_ms_to_local(ms: i64) -> ZonedDateTime {
+    Timestamp::from_millisecond(ms)
+        .map(|ts| ts.to_zoned_datetime(TimeZone::system()))
+        .unwrap_or_else(|_| ZonedDateTime::now())
 }
 /// What the agent is currently doing within a turn. Note: `Idle` here means "the tracker has no in-flight work".
 /// The turn-status line uses this to name what the agent is blocked on instead of one generic "Waiting…". The view

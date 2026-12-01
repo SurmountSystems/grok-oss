@@ -7,7 +7,7 @@
 
 use super::support::*;
 use super::*;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_grok_tools::implementations::grok_build::image_gen::ImageGenTool;
 use xai_grok_tools::media_gen_limits::DEFAULT_MAX_PARALLEL_IMAGE_GEN;
 use xai_grok_tools::registry::types::ToolConfig;

@@ -1150,6 +1150,7 @@ impl AgentView {
 
         let close_area = viewer.close_button_area;
         let fs_area = viewer.fullscreen_button_area;
+        let title_bar_frame = viewer.frame_contains_point(mouse.column, mouse.row);
         let send_area = viewer.plan_ref().and_then(|p| p.send_button_area);
         let abandon_area = viewer.plan_ref().and_then(|p| p.abandon_button_area);
         let approve_area = viewer.plan_ref().and_then(|p| p.approve_button_area);
@@ -1298,7 +1299,10 @@ impl AgentView {
                         .handle_inline_media_click(mouse.column, mouse.row)
                         .unwrap_or(InputOutcome::Changed);
                 }
-                if modal_area.is_none_or(|a| !a.contains((mouse.column, mouse.row).into())) {
+                // Title-bar copy/fullscreen/close sit on the top border, one
+                // row above `last_modal_area` (inner). Those clicks belong
+                // to the pane.
+                if !title_bar_frame {
                     if self.plan_approval_view.is_some()
                         && self
                             .pane_areas

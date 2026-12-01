@@ -27,7 +27,7 @@ use xai_grok_test_support::spawn_counting_server;
 /// this file owns the pin. Must run before any `grok_home()` OnceLock init:
 /// GHA has no operator `~/.grok`, and a first read without `$GROK_HOME`
 /// caches the default home for the rest of the process.
-#[ctor::ctor]
+#[ctor::ctor(unsafe)]
 fn install_hermetic_home_and_dark() {
     let path = tempfile::TempDir::new().expect("hermetic GROK_HOME").keep();
     // SAFETY: process-global, pre-main, before any grok_home() read.

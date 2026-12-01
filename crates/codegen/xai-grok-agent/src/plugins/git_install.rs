@@ -628,7 +628,7 @@ fn try_load_plugin(dir: &Path, subdir: Option<&str>) -> Option<DiscoveredPlugin>
 
 /// Build an `InstalledRepo` from the normalized install result.
 pub fn build_installed_repo(result: &InstallResult, _: &InstallSource) -> InstalledRepo {
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = jiff::Timestamp::now().to_string();
     InstalledRepo {
         kind: result.kind.clone(),
         installed_at: now.clone(),

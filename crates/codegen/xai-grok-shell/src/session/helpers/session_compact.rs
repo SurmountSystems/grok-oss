@@ -5,7 +5,7 @@ use crate::sampling::{
     ConversationRequest, ConversationToolChoice, HostedTool, SamplingError, ToolChoice,
     ToolDefinition, ToolSpec, conversation_to_chat_messages,
 };
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use async_openai::types::responses::ResponseStreamEvent;
 use futures_util::StreamExt;
 use reqwest::StatusCode;

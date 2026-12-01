@@ -2,7 +2,7 @@
 //!
 //! Stores prompts in a separate JSONL file per CWD for instant loading, independent of session storage.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -12,7 +12,7 @@ const PROMPT_HISTORY_FILE: &str = "prompt_history.jsonl";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PromptEntry {
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub session_id: String,
     pub prompt: String,
     /// Whether this prompt was a direct bash command (vs. an AI prompt).
@@ -200,13 +200,13 @@ mod tests {
         let (_home, _env, cwd) = test_cwd();
 
         let entry1 = PromptEntry {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             session_id: "s1".into(),
             prompt: "first prompt".into(),
             is_bash: false,
         };
         let entry2 = PromptEntry {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             session_id: "s1".into(),
             prompt: "second prompt".into(),
             is_bash: false,
@@ -229,7 +229,7 @@ mod tests {
         // Add consecutive identical prompts
         for _ in 0..3 {
             let entry = PromptEntry {
-                timestamp: Utc::now(),
+                timestamp: Timestamp::now(),
                 session_id: "s1".into(),
                 prompt: "same prompt".into(),
                 is_bash: false,
@@ -266,19 +266,19 @@ mod tests {
         let (_home, _env, cwd) = test_cwd();
 
         let bash_entry = PromptEntry {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             session_id: "s1".into(),
             prompt: "git status".into(),
             is_bash: true,
         };
         let ai_entry = PromptEntry {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             session_id: "s1".into(),
             prompt: "explain this code".into(),
             is_bash: false,
         };
         let bash_entry2 = PromptEntry {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             session_id: "s1".into(),
             prompt: "ls -la".into(),
             is_bash: true,
@@ -326,7 +326,7 @@ mod tests {
 
         for _ in 0..3 {
             let entry = PromptEntry {
-                timestamp: Utc::now(),
+                timestamp: Timestamp::now(),
                 session_id: "s1".into(),
                 prompt: "git status".into(),
                 is_bash: true,
@@ -353,7 +353,7 @@ mod tests {
         let (_home, _env, cwd) = test_cwd();
 
         let mk = |session_id: &str, prompt: &str| PromptEntry {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             session_id: session_id.into(),
             prompt: prompt.into(),
             is_bash: false,
@@ -383,7 +383,7 @@ mod tests {
         let (_home, _env, cwd) = test_cwd();
 
         let entry = PromptEntry {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             session_id: "s1".into(),
             prompt: "durable prompt".into(),
             is_bash: false,

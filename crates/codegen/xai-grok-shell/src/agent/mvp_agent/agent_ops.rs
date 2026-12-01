@@ -3,14 +3,16 @@
 //! Inherent [`MvpAgent`] helpers (MCP/clients/gateway, settings/models, session ops, spawn).
 //! Co-located child of `mvp_agent` (`use super::*`).
 use super::*;
+use agent_client_protocol::v1::schema as acp;
 use crate::agent::config::TraceUploadEndpoints;
 use crate::sampling::EffortTarget;
 use crate::auth::PreferredAuthMethod;
 use crate::upload::trace::PromptMetadataParams;
+use xai_acp_lib::AcpAgent;
 use xai_grok_tools::implementations::grok_build::task::backend::SubagentBackend;
 use xai_tty_utils::ProcessScope;
 struct SessionConfigInputs {
-    model_id: acp::ModelId,
+    model_id: acp::SessionModeId,
     effort_options: Vec<ReasoningEffortOption>,
     current_effort: Option<xai_grok_sampling_types::ReasoningEffort>,
 }
@@ -58,7 +60,7 @@ impl MvpAgent {
     /// call site.
     pub(crate) fn notify_session_info_update(
         &self,
-        session_id: &agent_client_protocol::SessionId,
+        session_id: &acp::SessionId,
         title: &str,
     ) {
         if self.is_resident(session_id) {
@@ -1513,11 +1515,12 @@ impl MvpAgent {
             None,
             Some(serde_json::json!({ "fallback": method_id.0.as_ref() })),
         );
-        acp::Agent::authenticate(
+        AcpAgent::authenticate(
                 self,
                 acp::AuthenticateRequest::new(method_id).meta(meta),
             )
             .await
+            .map_err(Into::into)
     }
     pub(crate) fn deployment_key(&self) -> Option<String> {
         self.cfg.borrow().endpoints.deployment_key.clone()
@@ -1953,7 +1956,7 @@ impl MvpAgent {
             announcements_push_payload(
                 cfg.remote_settings.as_ref().and_then(|s| s.announcements.as_deref()),
                 &last,
-                chrono::Utc::now(),
+                jiff::Timestamp::now(),
                 mode,
             )
         };
@@ -2025,8 +2028,8 @@ impl MvpAgent {
     pub(super) async fn send_model_auto_switched(
         &self,
         session_id: &acp::SessionId,
-        previous: &acp::ModelId,
-        new: &acp::ModelId,
+        previous: &acp::SessionModeId,
+        new: &acp::SessionModeId,
         reason: &str,
     ) {
         let notification = crate::extensions::notification::SessionNotification {
@@ -2050,7 +2053,7 @@ impl MvpAgent {
     /// Pure id-to-entry resolver (the `allowed_models` gate lives in `set_session_model`).
     pub(crate) fn resolve_model_id(
         &self,
-        requested: &acp::ModelId,
+        requested: &acp::SessionModeId,
     ) -> Result<ModelEntry, acp::Error> {
         let requested_str = requested.0.as_ref();
         let models = self.models_manager.models();
@@ -2202,7 +2205,7 @@ impl MvpAgent {
     /// API-key auth then routes to the public API (via resolve_credentials) instead of the global config's cli-chat-proxy base_url.
     pub(super) fn resolve_sampling_config_for_model(
         &self,
-        model_id: &acp::ModelId,
+        model_id: &acp::SessionModeId,
         origin_client: Option<crate::http::OriginClientInfo>,
     ) -> SamplingConfig {
         if let Ok(model) = self.resolve_model_id(model_id) {
@@ -2218,11 +2221,11 @@ impl MvpAgent {
     /// `None` (no override, or model not in catalog) keeps the session defaults.
     fn apply_agent_model_override(
         &self,
-        pinned_model: Option<&(acp::ModelId, ModelEntry)>,
-        default_model_id: acp::ModelId,
+        pinned_model: Option<&(acp::SessionModeId, ModelEntry)>,
+        default_model_id: acp::SessionModeId,
         default_sampling: SamplingConfig,
         origin_client: Option<crate::http::OriginClientInfo>,
-    ) -> (acp::ModelId, SamplingConfig) {
+    ) -> (acp::SessionModeId, SamplingConfig) {
         let Some((id, model)) = pinned_model else {
             return (default_model_id, default_sampling);
         };
@@ -3327,27 +3330,27 @@ impl MvpAgent {
     pub fn model_state(
         &self,
         session_id: Option<&acp::SessionId>,
-    ) -> acp::SessionModelState {
+    ) -> acp::SessionModeState {
         let model_id = lookup_session_model(
             session_id
                 .and_then(|sid| self.resident_handle(sid).map(|h| h.model_id.clone())),
             &self.models_manager.current_model_id(),
         );
-        let mut available_models: Vec<acp::ModelInfo> = self
+        let mut available_models: Vec<acp::SessionMode> = self
             .models_manager
             .available()
             .values()
             .cloned()
             .collect();
         self.overlay_session_model_meta(session_id, &model_id, &mut available_models);
-        acp::SessionModelState::new(model_id, available_models)
+        acp::SessionModeState::new(model_id, available_models)
     }
     /// Writes the session's effort and context window selection into the current model's meta.
     fn overlay_session_model_meta(
         &self,
         session_id: Option<&acp::SessionId>,
-        model_id: &acp::ModelId,
-        available_models: &mut [acp::ModelInfo],
+        model_id: &acp::SessionModeId,
+        available_models: &mut [acp::SessionMode],
     ) {
         let handle = session_id.and_then(|sid| self.resident_handle(sid));
         let effort = handle
@@ -3361,7 +3364,7 @@ impl MvpAgent {
             ));
         let Some(info) = available_models
             .iter_mut()
-            .find(|info| info.model_id == *model_id) else {
+            .find(|info| info.id == *model_id) else {
             return;
         };
         let effort = effort
@@ -3386,7 +3389,7 @@ impl MvpAgent {
     pub(crate) async fn session_model_state(
         &self,
         session_id: &acp::SessionId,
-    ) -> acp::SessionModelState {
+    ) -> acp::SessionModeState {
         self.model_state(Some(session_id))
     }
     pub(crate) async fn acp_config_options_for_session(
@@ -3399,11 +3402,11 @@ impl MvpAgent {
     pub(super) fn session_config_options(
         &self,
         session_id: Option<&acp::SessionId>,
-        state: &acp::SessionModelState,
+        state: &acp::SessionModeState,
     ) -> Vec<session_config::SessionConfigOption> {
         let inputs = self.session_config_inputs(session_id, state);
         session_config::build_session_config_options(
-            &state.available_models,
+            &state.available_modes,
             &inputs.model_id,
             &inputs.effort_options,
             inputs.current_effort,
@@ -3412,11 +3415,11 @@ impl MvpAgent {
     pub(crate) fn acp_config_options(
         &self,
         session_id: Option<&acp::SessionId>,
-        state: &acp::SessionModelState,
+        state: &acp::SessionModeState,
     ) -> Vec<acp::SessionConfigOption> {
         let inputs = self.session_config_inputs(session_id, state);
         session_config::build_acp_config_options(
-            &state.available_models,
+            &state.available_modes,
             &inputs.model_id,
             &inputs.effort_options,
             inputs.current_effort,
@@ -3428,10 +3431,10 @@ impl MvpAgent {
     pub(crate) fn resolve_reasoning_effort_value(
         &self,
         session_id: &acp::SessionId,
-        model_id: &acp::ModelId,
+        model_id: &acp::SessionModeId,
         value_id: &str,
     ) -> Option<xai_grok_sampling_types::ReasoningEffort> {
-        let state = acp::SessionModelState::new(model_id.clone(), Vec::new());
+        let state = acp::SessionModeState::new(model_id.clone(), Vec::new());
         self.session_config_inputs(Some(session_id), &state)
             .effort_options
             .iter()
@@ -3441,21 +3444,21 @@ impl MvpAgent {
     fn session_config_inputs(
         &self,
         session_id: Option<&acp::SessionId>,
-        state: &acp::SessionModelState,
+        state: &acp::SessionModeState,
     ) -> SessionConfigInputs {
         let gateway_session = false;
         if gateway_session {
             return SessionConfigInputs {
-                model_id: state.current_model_id.clone(),
+                model_id: state.current_mode_id.clone(),
                 effort_options: Vec::new(),
                 current_effort: None,
             };
         }
         let model_id = resolve_catalog_key(
                 &self.models_manager.models(),
-                &state.current_model_id,
+                &state.current_mode_id,
             )
-            .unwrap_or_else(|| state.current_model_id.clone());
+            .unwrap_or_else(|| state.current_mode_id.clone());
         let supports_effort = self
             .models_manager
             .model_supports_reasoning_effort(model_id.0.as_ref());
@@ -3500,13 +3503,13 @@ impl MvpAgent {
         session_id: &acp::SessionId,
         cwd: String,
         title: Option<String>,
-        model_state: &acp::SessionModelState,
+        model_state: &acp::SessionModeState,
     ) {
         let config_options = self.session_config_options(Some(session_id), model_state);
         let detail = session_config::GrokSessionDetail::build(
             session_id.0.to_string(),
             cwd,
-            model_state.current_model_id.0.to_string(),
+            model_state.current_mode_id.0.to_string(),
             title,
         );
         meta.insert(
@@ -3812,7 +3815,7 @@ impl MvpAgent {
                 session_id: session_id.0.to_string(),
                 turn_number,
                 request_id: format!("harness-trace-{turn_number}"),
-                turn_started_at: chrono::Utc::now().to_rfc3339(),
+                turn_started_at: jiff::Timestamp::now().to_string(),
                 model: model.to_string(),
                 reasoning_effort: ctx
                     .session_handle
@@ -4534,11 +4537,11 @@ impl MvpAgent {
                 );
             }
         }
-        let pinned_model: Option<(acp::ModelId, ModelEntry)> = match &agent_definition
+        let pinned_model: Option<(acp::SessionModeId, ModelEntry)> = match &agent_definition
             .model
         {
             xai_grok_agent::config::ModelOverride::Override(id) => {
-                let mid = acp::ModelId::new(Arc::from(id.as_str()));
+                let mid = acp::SessionModeId::new(Arc::from(id.as_str()));
                 match self.resolve_model_id(&mid) {
                     Ok(entry) => Some((mid, entry)),
                     Err(_) => {

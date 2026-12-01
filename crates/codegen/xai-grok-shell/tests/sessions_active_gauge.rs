@@ -4,8 +4,10 @@
 #[allow(dead_code)]
 mod acp_harness;
 
-use acp_harness::{AutoApproveClient, RPC_TIMEOUT, connect_and_auth, new_session, run_agent_test};
-use agent_client_protocol::{self as acp, Agent as _};
+use acp_harness::{
+    AutoApproveClient, HarnessConn, RPC_TIMEOUT, connect_and_auth, new_session, run_agent_test,
+};
+use agent_client_protocol::v1::schema as acp;
 
 fn sessions_active() -> u32 {
     xai_grok_telemetry::activity::gauge_value(xai_grok_telemetry::activity::SESSIONS_ACTIVE_KEY)
@@ -26,10 +28,11 @@ fn sessions_active_follows_hosting_exactly() {
     });
 }
 
-async fn close_and_await(conn: &acp::ClientSideConnection, id: acp::SessionId, expect: u32) {
+async fn close_and_await(conn: &HarnessConn, id: acp::SessionId, expect: u32) {
     tokio::time::timeout(
         RPC_TIMEOUT,
-        conn.close_session(acp::CloseSessionRequest::new(id)),
+        conn.send_request(acp::CloseSessionRequest::new(id))
+            .block_task(),
     )
     .await
     .expect("session/close timed out")

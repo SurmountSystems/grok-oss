@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use indexmap::IndexMap;
 use parking_lot::RwLock;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 use super::{
     CatalogSource, HttpModelsEndpoint, ModelFetchAuth, ModelsCacheManager, ModelsCacheScope,
@@ -52,7 +52,7 @@ struct CatalogState {
 
 struct Inner {
     catalog: RwLock<CatalogState>,
-    current_model_id: RwLock<acp::ModelId>,
+    current_model_id: RwLock<acp::SessionModeId>,
     current_reasoning_effort: RwLock<Option<ReasoningEffort>>,
     auth_manager: Arc<AuthManager>,
     cfg: RwLock<config::Config>,
@@ -145,7 +145,7 @@ impl Default for ModelsManager {
         Self::new(
             None,
             IndexMap::new(),
-            acp::ModelId::new("default"),
+            acp::SessionModeId::new("default"),
             auth_manager,
             config::Config::default(),
         )
@@ -156,7 +156,7 @@ impl Default for ModelsManager {
 pub(crate) struct ModelsManagerBuilder {
     prefetched: Option<IndexMap<String, ModelEntry>>,
     models: IndexMap<String, ModelEntry>,
-    current_model_id: acp::ModelId,
+    current_model_id: acp::SessionModeId,
     auth_manager: Arc<AuthManager>,
     cfg: config::Config,
     endpoint: Arc<dyn ModelsEndpoint>,
@@ -167,7 +167,7 @@ impl ModelsManagerBuilder {
     pub(crate) fn new(
         prefetched: Option<IndexMap<String, ModelEntry>>,
         models: IndexMap<String, ModelEntry>,
-        current_model_id: acp::ModelId,
+        current_model_id: acp::SessionModeId,
         auth_manager: Arc<AuthManager>,
         cfg: config::Config,
     ) -> Self {
@@ -229,7 +229,7 @@ impl ModelsManager {
     pub(crate) fn new(
         prefetched: Option<IndexMap<String, ModelEntry>>,
         models: IndexMap<String, ModelEntry>,
-        current_model_id: acp::ModelId,
+        current_model_id: acp::SessionModeId,
         auth_manager: Arc<AuthManager>,
         cfg: config::Config,
     ) -> Self {
@@ -286,7 +286,7 @@ impl ModelsManager {
             "default model resolved"
         );
 
-        let current_model_id = acp::ModelId::new(Arc::from(current_model_key));
+        let current_model_id = acp::SessionModeId::new(Arc::from(current_model_key));
 
         let mgr = Self::new(
             prefetched_models,
@@ -415,8 +415,8 @@ impl ModelsManager {
             .is_some_and(|a| a.is_session_auth())
     }
 
-    /// The picker projection of the catalog (`ModelInfo::is_picker_eligible`) in ACP wire form.
-    pub fn available(&self) -> IndexMap<acp::ModelId, acp::ModelInfo> {
+    /// The picker projection of the catalog (`config::ModelInfo::is_picker_eligible`) in ACP wire form.
+    pub fn available(&self) -> IndexMap<acp::SessionModeId, acp::SessionMode> {
         let is_session_auth = self.is_session_auth();
         available_models(&self.inner.catalog.read().models, is_session_auth)
     }
@@ -453,18 +453,18 @@ impl ModelsManager {
         }
     }
 
-    pub fn current_model_id(&self) -> acp::ModelId {
+    pub fn current_model_id(&self) -> acp::SessionModeId {
         self.inner.current_model_id.read().clone()
     }
 
-    pub(crate) fn set_current_model_id(&self, id: acp::ModelId) {
+    pub(crate) fn set_current_model_id(&self, id: acp::SessionModeId) {
         self.inner
             .user_selected_model
             .store(true, Ordering::Relaxed);
         self.set_current_model_id_internal(id);
     }
 
-    fn set_current_model_id_internal(&self, id: acp::ModelId) {
+    fn set_current_model_id_internal(&self, id: acp::SessionModeId) {
         let changed = {
             let mut cur = self.inner.current_model_id.write();
             let changed = *cur != id;
@@ -518,7 +518,7 @@ impl ModelsManager {
     fn with_catalog_entry<T>(&self, model_id: &str, f: impl FnOnce(&ModelEntry) -> T) -> Option<T> {
         let cat = self.inner.catalog.read();
         let models = &cat.models;
-        let key = resolve_catalog_key(models, &acp::ModelId::new(model_id))?;
+        let key = resolve_catalog_key(models, &acp::SessionModeId::new(model_id))?;
         models.get(key.0.as_ref()).map(f)
     }
 
@@ -640,10 +640,10 @@ impl ModelsManager {
     }
 
     /// The catalog key `model_id` resolves to, as a config key or a routing slug.
-    pub(crate) fn catalog_key(&self, model_id: &str) -> Option<acp::ModelId> {
+    pub(crate) fn catalog_key(&self, model_id: &str) -> Option<acp::SessionModeId> {
         resolve_catalog_key(
             &self.inner.catalog.read().models,
-            &acp::ModelId::new(model_id),
+            &acp::SessionModeId::new(model_id),
         )
     }
 
@@ -792,7 +792,7 @@ impl ModelsManager {
         );
         if let Some(ref gw) = *self.inner.gateway.read() {
             let model_state =
-                acp::SessionModelState::new(current, available.values().cloned().collect());
+                acp::SessionModeState::new(current, available.values().cloned().collect());
             if let Ok(params) = serde_json::value::to_raw_value(&model_state) {
                 gw.forward_fire_and_forget(acp::ExtNotification::new(
                     "x.ai/models/update",
@@ -1347,7 +1347,7 @@ impl ModelsManager {
             let models = &cat.models;
             resolve_default_model(config, models, self.is_session_auth())
         };
-        let new_id = acp::ModelId::new(Arc::from(key));
+        let new_id = acp::SessionModeId::new(Arc::from(key));
         tracing::info!(
             old = %current.0, new = %new_id.0, source = %source,
             "current model not in new catalog, reselecting default"
@@ -1361,7 +1361,7 @@ impl ModelsManager {
             let models = &cat.models;
             resolve_default_model(config, models, self.is_session_auth())
         };
-        let new_id = acp::ModelId::new(Arc::from(key));
+        let new_id = acp::SessionModeId::new(Arc::from(key));
         let current = self.inner.current_model_id.read().clone();
         if current.0.as_ref() != new_id.0.as_ref() {
             tracing::info!(

@@ -405,7 +405,7 @@ pub(crate) async fn upload_subagent_metadata(
 /// Path format: {session_id}/turn_{N}/images/image_{i}.{ext}
 pub(crate) async fn upload_images(
     ctx: &PromptTraceContext,
-    images: &[agent_client_protocol::ImageContent],
+    images: &[agent_client_protocol::v1::schema::ImageContent],
 ) {
     if images.is_empty() {
         return;
@@ -769,13 +769,15 @@ pub(crate) async fn upload_session_metadata(
     metadata_type: SessionMetadataType,
 ) {
     let session_id = ctx.session_info.id.0.to_string();
-    let timestamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let timestamp = jiff::Timestamp::now()
+        .strftime("%Y%m%dT%H%M%SZ")
+        .to_string();
     let (metadata_json, gcs_path, artifact) = match metadata_type {
         SessionMetadataType::Share => {
             let share_metadata = ShareMetadata {
                 session_id: session_id.clone(),
                 turn_number: ctx.turn_number,
-                shared_at: chrono::Utc::now().to_rfc3339(),
+                shared_at: jiff::Timestamp::now().to_string(),
             };
             let json = match serde_json::to_vec(&share_metadata) {
                 Ok(json) => json,
@@ -1706,7 +1708,7 @@ pub(crate) mod tests {
     #[test]
     fn dynamic_resolver_refreshes_proxy_token() {
         use crate::session::repo_changes::UploadMethod;
-        use chrono::{Duration, Utc};
+        use jiff::{SignedDuration, Timestamp};
         use std::collections::BTreeMap;
         use xai_grok_login::{GrokAuth, GrokComConfig};
         let dir = tempfile::tempdir().unwrap();
@@ -1752,7 +1754,7 @@ pub(crate) mod tests {
         );
         let refreshed_auth = GrokAuth {
             key: "refreshed-token".into(),
-            expires_at: Some(Utc::now() + Duration::hours(1)),
+            expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         };
         store.insert(scope, refreshed_auth);
@@ -1775,7 +1777,7 @@ pub(crate) mod tests {
     #[test]
     fn dynamic_resolver_rereads_disk_on_expired_token() {
         use crate::session::repo_changes::UploadMethod;
-        use chrono::{Duration, Utc};
+        use jiff::{SignedDuration, Timestamp};
         use std::collections::BTreeMap;
         use xai_grok_login::{GrokAuth, GrokComConfig};
         let dir = tempfile::tempdir().unwrap();
@@ -1783,7 +1785,7 @@ pub(crate) mod tests {
         let scope = grok_com_config.auth_scope();
         let expired_auth = GrokAuth {
             key: "expired-token".into(),
-            expires_at: Some(Utc::now() - Duration::hours(1)),
+            expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         };
         let mut store = BTreeMap::new();
@@ -1814,7 +1816,7 @@ pub(crate) mod tests {
         };
         let fresh_auth = GrokAuth {
             key: "fresh-from-chat-flow".into(),
-            expires_at: Some(Utc::now() + Duration::hours(1)),
+            expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         };
         store.insert(scope, fresh_auth);
@@ -1836,7 +1838,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn resolve_async_falls_back_when_no_refresher() {
         use crate::session::repo_changes::UploadMethod;
-        use chrono::{Duration, Utc};
+        use jiff::{SignedDuration, Timestamp};
         use std::collections::BTreeMap;
         use xai_grok_login::{GrokAuth, GrokComConfig};
         let dir = tempfile::tempdir().unwrap();
@@ -1844,7 +1846,7 @@ pub(crate) mod tests {
         let scope = grok_com_config.auth_scope();
         let expired_auth = GrokAuth {
             key: "expired-on-disk".into(),
-            expires_at: Some(Utc::now() - Duration::hours(1)),
+            expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         };
         let mut store = BTreeMap::new();
@@ -1884,7 +1886,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn resolve_async_picks_up_disk_refreshed_token() {
         use crate::session::repo_changes::UploadMethod;
-        use chrono::{Duration, Utc};
+        use jiff::{SignedDuration, Timestamp};
         use std::collections::BTreeMap;
         use xai_grok_login::{GrokAuth, GrokComConfig};
         let dir = tempfile::tempdir().unwrap();
@@ -1892,7 +1894,7 @@ pub(crate) mod tests {
         let scope = grok_com_config.auth_scope();
         let valid_auth = GrokAuth {
             key: "fresh-disk-token".into(),
-            expires_at: Some(Utc::now() + Duration::hours(1)),
+            expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         };
         let mut store = BTreeMap::new();
@@ -1936,7 +1938,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn resolve_async_drives_refresh_chain_when_token_expired() {
         use crate::session::repo_changes::UploadMethod;
-        use chrono::{Duration, Utc};
+        use jiff::{SignedDuration, Timestamp};
         use std::collections::BTreeMap;
         use xai_grok_login::{GrokAuth, GrokComConfig};
         let dir = tempfile::tempdir().unwrap();
@@ -1945,7 +1947,7 @@ pub(crate) mod tests {
         let expired_auth = GrokAuth {
             key: "expired-oidc".into(),
             refresh_token: Some("rt-old".into()),
-            expires_at: Some(Utc::now() - Duration::hours(1)),
+            expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         };
         let mut store = BTreeMap::new();
@@ -1966,7 +1968,9 @@ pub(crate) mod tests {
                 xai_grok_login::refresh::RefreshOutcome::Success(Box::new(
                     xai_grok_login::GrokAuth {
                         key: "refresher-fresh-token".into(),
-                        expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                        expires_at: Some(
+                            jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+                        ),
                         refresh_token: Some("rt-new".into()),
                         ..xai_grok_login::GrokAuth::test_default()
                     },
@@ -2007,7 +2011,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn proactive_refresh_makes_trace_resolve_a_cache_hit() {
         use crate::session::repo_changes::UploadMethod;
-        use chrono::{Duration, Utc};
+        use jiff::{SignedDuration, Timestamp};
         use xai_grok_login::{GrokAuth, GrokComConfig};
         let dir = tempfile::tempdir().unwrap();
         let grok_com_config = GrokComConfig::default();
@@ -2018,7 +2022,7 @@ pub(crate) mod tests {
         auth_manager.hot_swap(GrokAuth {
             key: "expired-oidc".into(),
             refresh_token: Some("rt".into()),
-            expires_at: Some(Utc::now() - Duration::hours(1)),
+            expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         });
         let call_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -2033,7 +2037,7 @@ pub(crate) mod tests {
                 self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 xai_grok_login::refresh::RefreshOutcome::Success(Box::new(GrokAuth {
                     key: "proactive-fresh".into(),
-                    expires_at: Some(chrono::Utc::now() + Duration::hours(1)),
+                    expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
                     refresh_token: Some("rt-new".into()),
                     ..GrokAuth::test_default()
                 }))
@@ -2217,7 +2221,7 @@ pub(crate) mod tests {
         ));
         auth_manager.hot_swap(xai_grok_login::GrokAuth {
             key: "fresh-token".into(),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
             ..xai_grok_login::GrokAuth::test_default()
         });
         let resolver = DynamicResolver {
@@ -2259,7 +2263,7 @@ pub(crate) mod tests {
         ));
         auth_manager.hot_swap(xai_grok_login::GrokAuth {
             key: "session-token".into(),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
             ..xai_grok_login::GrokAuth::test_default()
         });
         let resolver = DynamicResolver {

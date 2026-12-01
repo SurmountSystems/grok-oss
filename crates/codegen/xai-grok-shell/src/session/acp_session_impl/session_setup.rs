@@ -363,7 +363,7 @@ impl SessionActor {
     /// A session idle longer than this fetches fresh model config from cli-chat-proxy before the next API request to catch context_window changes.
     pub(super) const IDLE_REFRESH_THRESHOLD_SECS: i64 = 600;
     pub(super) fn record_api_request_time(&self) {
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = jiff::Timestamp::now().as_millisecond();
         self.last_api_request_at
             .store(now_ms, std::sync::atomic::Ordering::Relaxed);
     }
@@ -381,7 +381,7 @@ impl SessionActor {
         if last_request_ms == 0 {
             return;
         }
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = jiff::Timestamp::now().as_millisecond();
         let idle_secs = (now_ms - last_request_ms) / 1000;
         if idle_secs < Self::IDLE_REFRESH_THRESHOLD_SECS {
             return;

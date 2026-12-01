@@ -414,13 +414,10 @@ fn humanize_event_timestamp(ts: &str) -> String {
     if ts.is_empty() {
         return String::new();
     }
-    let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts) else {
+    let Ok(dt) = ts.parse::<jiff::Timestamp>() else {
         return strip_control_chars(ts, false);
     };
-    let secs = chrono::Utc::now()
-        .signed_duration_since(dt.with_timezone(&chrono::Utc))
-        .num_seconds()
-        .max(0) as u64;
+    let secs = (jiff::Timestamp::now() - dt).as_secs().max(0) as u64;
     let ago = crate::util::format_time_ago(std::time::Duration::from_secs(secs));
     if ago == "just now" {
         ago
@@ -2325,7 +2322,7 @@ mod tests {
         goal.live_tokens_by_model = Vec::new();
         goal.last_event = Some("goal_created".into());
         goal.last_event_detail = None;
-        goal.last_event_timestamp = Some(chrono::Utc::now().to_rfc3339());
+        goal.last_event_timestamp = Some(jiff::Timestamp::now().to_string());
         goal.token_baseline = 0;
         goal.finished_subagent_tokens = 0;
         goal.planning = true;
@@ -2397,7 +2394,7 @@ mod tests {
         goal.live_tool_call_count = None;
         goal.last_event = Some("goal_created".into());
         goal.last_event_detail = None;
-        goal.last_event_timestamp = Some(chrono::Utc::now().to_rfc3339());
+        goal.last_event_timestamp = Some(jiff::Timestamp::now().to_string());
         goal.token_baseline = 0;
         goal.finished_subagent_tokens = 0;
         goal.planning = true;
@@ -2699,9 +2696,9 @@ mod tests {
         // A non-RFC3339 value (legacy or fixture) is returned verbatim
         assert_eq!(humanize_event_timestamp("1m ago"), "1m ago");
         // A fresh RFC3339 stamp reads "just now"; one from ~2h ago reads "2h ago"
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = jiff::Timestamp::now().to_string();
         assert_eq!(humanize_event_timestamp(&now), "just now");
-        let past = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+        let past = (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(2)).to_string();
         assert_eq!(humanize_event_timestamp(&past), "2h ago");
     }
 
@@ -2712,7 +2709,7 @@ mod tests {
         goal.last_event = Some("goal_paused".into());
         goal.last_event_detail = Some("back_off".into());
         goal.last_event_timestamp =
-            Some((chrono::Utc::now() - chrono::Duration::minutes(2)).to_rfc3339());
+            Some((jiff::Timestamp::now() - jiff::SignedDuration::from_mins(2)).to_string());
         let text = render_to_text(&goal);
         assert!(
             text.contains("Paused: back off"),

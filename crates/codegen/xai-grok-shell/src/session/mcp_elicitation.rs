@@ -2,9 +2,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use agent_client_protocol as acp;
-use agent_client_protocol::Client as _;
+use agent_client_protocol::v1::schema as acp;
 use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;
+use xai_acp_lib::AcpClient as _;
 use xai_grok_mcp::elicitation::{
     ElicitationInbox, ElicitationJob, cancel_result, elicit_result_from_wire,
 };

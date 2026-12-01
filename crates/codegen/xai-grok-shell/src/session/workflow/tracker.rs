@@ -190,7 +190,7 @@ impl WorkflowRunState {
 }
 
 fn now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339()
+    jiff::Timestamp::now().to_string()
 }
 
 #[derive(Debug, Default)]

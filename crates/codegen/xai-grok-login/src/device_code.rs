@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -415,7 +415,7 @@ async fn build_auth(
             _ => (user_id, email, token_team_id, None),
         };
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mut auth = GrokAuth {
         key: tokens.access_token.clone(),
         auth_mode: AuthMode::Oidc,
@@ -439,7 +439,9 @@ async fn build_auth(
         can_administer_team: None,
         has_grok_code_access: None,
         refresh_token: tokens.refresh_token.clone(),
-        expires_at: tokens.expires_in.map(|s| now + Duration::seconds(s)),
+        expires_at: tokens
+            .expires_in
+            .map(|s| now + SignedDuration::from_secs(s)),
         oidc_issuer: Some(issuer.to_owned()),
         oidc_client_id: Some(client_id.to_owned()),
     };
@@ -492,6 +494,7 @@ pub mod tests {
 
     use super::{AuthManager, build_auth, validate_verification_uri};
     use crate::{AuthMode, GrokComConfig};
+    use jiff::{SignedDuration, Timestamp};
 
     #[test]
     fn validate_verification_uri_rejects_unsupported_scheme() {
@@ -568,7 +571,7 @@ pub mod tests {
                 user_id: "first-personal".into(),
                 email: Some(personal_email.into()),
                 principal_type: Some("User".into()),
-                expires_at: Some(chrono::Utc::now() + chrono::Duration::days(1)),
+                expires_at: Some(Timestamp::now() + SignedDuration::from_hours(24)),
                 ..crate::GrokAuth::default()
             },
         );
@@ -666,7 +669,7 @@ pub mod tests {
             access_token: jsonwebtoken::encode(
                 &header,
                 &claims,
-                &jsonwebtoken::EncodingKey::from_secret(b"test-secret"),
+                &jsonwebtoken::EncodingKey::from_secret(b"test-secret").expect("HS256 test secret"),
             )
             .unwrap(),
             refresh_token: Some("refresh-token".to_owned()),
@@ -706,7 +709,7 @@ pub mod tests {
             access_token: jsonwebtoken::encode(
                 &header,
                 &claims,
-                &jsonwebtoken::EncodingKey::from_secret(b"test-secret"),
+                &jsonwebtoken::EncodingKey::from_secret(b"test-secret").expect("HS256 test secret"),
             )
             .unwrap(),
             refresh_token: Some("refresh-token".to_owned()),

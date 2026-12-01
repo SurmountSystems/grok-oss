@@ -9,7 +9,7 @@ use crate::app::actions::Effect;
 use crate::app::agent_view::AgentView;
 use crate::app::app_view::{ActiveView, AppView};
 use crate::scrollback::block::RenderBlock;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_grok_shell::session::prompt_wal::{self, PromptWalImage, PromptWalKind};
 
 /// Last L1 operator text plus WAL image file ids (never data URLs).

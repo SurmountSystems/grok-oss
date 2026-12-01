@@ -56,7 +56,7 @@ pub(crate) enum ProbeScope {
 /// Feeds `suspended_ms` telemetry and stops in-call retries once a straddle exceeds the rotation grace. Re-sending the RT then trips the IdP's reuse detection and revokes a successor a sibling may hold.
 pub(crate) struct SuspendProbe {
     mono: std::time::Instant,
-    wall: chrono::DateTime<chrono::Utc>,
+    wall: jiff::Timestamp,
     scope: ProbeScope,
 }
 
@@ -64,7 +64,7 @@ impl SuspendProbe {
     pub(crate) fn start(scope: ProbeScope) -> Self {
         Self {
             mono: std::time::Instant::now(),
-            wall: chrono::Utc::now(),
+            wall: jiff::Timestamp::now(),
             scope,
         }
     }
@@ -72,7 +72,7 @@ impl SuspendProbe {
     /// `(monotonic_ms, wall_ms)` elapsed since [`Self::start`].
     fn elapsed_ms(&self) -> (u64, u64) {
         let mono_ms = self.mono.elapsed().as_millis() as u64;
-        let wall_ms = (chrono::Utc::now() - self.wall).num_milliseconds().max(0) as u64;
+        let wall_ms = (jiff::Timestamp::now() - self.wall).as_millis().max(0) as u64;
         (mono_ms, wall_ms)
     }
 
@@ -305,7 +305,7 @@ pub async fn oidc_token_exchange(auth: &GrokAuth) -> OidcRefreshResult {
         "oidc try_refresh_pure succeeded",
         None,
         Some(serde_json::json!({
-            "expires_at": new_auth.expires_at.map(|e| e.to_rfc3339()),
+            "expires_at": new_auth.expires_at.map(|e| e.to_string()),
             "mono_ms": mono_ms,
             "wall_ms": wall_ms,
             "suspended_ms": suspended_ms,

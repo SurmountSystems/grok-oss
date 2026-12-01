@@ -7,7 +7,7 @@ use crate::session::export::ExportedMetadata;
 use crate::session::info::Info;
 use crate::session::storage::{CopySessionOptions, JsonlStorageAdapter};
 use crate::util::grok_home::grok_home;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use std::io;
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -178,8 +178,8 @@ async fn sync_forked_session_to_backend(
         title: None, // The title is generated later when the session runs
         cwd: cwd.to_string(),
         model_id,
-        created_at: Some(chrono::Utc::now().to_rfc3339()),
-        updated_at: Some(chrono::Utc::now().to_rfc3339()),
+        created_at: Some(jiff::Timestamp::now().to_string()),
+        updated_at: Some(jiff::Timestamp::now().to_string()),
         total_messages: Some(0),
         parent_session_id: Some(parent_session_id),
         agent_id: session_agent_id.map(str::to_owned),

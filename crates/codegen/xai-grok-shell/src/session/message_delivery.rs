@@ -29,7 +29,7 @@ pub(crate) fn human_delivery_identity(prompt_id: String) -> HumanDeliveryIdentit
 }
 
 pub(crate) struct HumanPromptContent {
-    pub(crate) prompt_blocks: Vec<agent_client_protocol::ContentBlock>,
+    pub(crate) prompt_blocks: Vec<agent_client_protocol::v1::schema::ContentBlock>,
     pub(crate) prompt_mode: crate::session::plan_mode::PromptMode,
     pub(crate) artifact_upload_ctx: Option<crate::upload::manifest::ArtifactUploadContext>,
     pub(crate) client_identifier: Option<String>,

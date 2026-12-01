@@ -3,7 +3,8 @@
 //! Incrementals (`task_backgrounded` / `task_completed`) stay on their own
 //! methods; this list is the full-state twin of `SessionUpdate::Plan`.
 
-use chrono::{DateTime, Utc};
+use agent_client_protocol::v1::schema as acp;
+use jiff::Timestamp;
 use xai_grok_tools::computer::types::TaskKind;
 use xai_grok_tools::types::TaskSnapshot;
 
@@ -104,7 +105,7 @@ pub(crate) fn snapshot_list_outcome(
 /// `task_completed_frame::encode`) and returns the wire update directly.
 pub(crate) fn background_tasks_update(
     snapshots: impl IntoIterator<Item = TaskSnapshot>,
-    session_id: &agent_client_protocol::SessionId,
+    session_id: &acp::SessionId,
     meta: Option<serde_json::Value>,
 ) -> Option<SessionUpdate> {
     let mut tasks: Vec<BackgroundTaskRow> = snapshots
@@ -154,7 +155,7 @@ fn frame_budget() -> usize {
 /// Serialize each row once; track remaining budget while dropping from the end.
 fn fit_background_tasks_update(
     tasks: Vec<BackgroundTaskRow>,
-    session_id: &agent_client_protocol::SessionId,
+    session_id: &acp::SessionId,
     meta: Option<serde_json::Value>,
 ) -> Option<SessionUpdate> {
     let budget = frame_budget();
@@ -234,7 +235,7 @@ fn fit_background_tasks_update(
 }
 
 fn notification_fits(
-    session_id: &agent_client_protocol::SessionId,
+    session_id: &acp::SessionId,
     meta: Option<&serde_json::Value>,
     tasks: &[BackgroundTaskRow],
     truncated: bool,
@@ -247,7 +248,7 @@ fn notification_fits(
 }
 
 fn notification_params(
-    session_id: &agent_client_protocol::SessionId,
+    session_id: &acp::SessionId,
     meta: Option<&serde_json::Value>,
     tasks: &[BackgroundTaskRow],
     truncated: bool,
@@ -276,7 +277,9 @@ fn background_task_status(snapshot: &TaskSnapshot) -> BackgroundTaskStatus {
 }
 
 fn rfc3339(time: std::time::SystemTime) -> String {
-    DateTime::<Utc>::from(time).to_rfc3339()
+    Timestamp::try_from(time)
+        .expect("system time in jiff timestamp range")
+        .to_string()
 }
 
 #[cfg(test)]

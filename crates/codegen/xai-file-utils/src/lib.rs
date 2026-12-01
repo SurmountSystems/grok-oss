@@ -24,12 +24,20 @@ pub mod storage_client;
 pub mod upload_config;
 pub mod workspace_classifier;
 pub use upload_config::*;
+/// SHA-256 digest bytes as lowercase hex. sha2 0.11 `Array<u8, _>` does not implement `LowerHex`.
+fn digest_to_hex(digest: impl AsRef<[u8]>) -> String {
+    digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
 /// Compute SHA256 hash of content as a hex string.
 pub fn sha256_hex(content: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(content);
-    format!("{:x}", hasher.finalize())
+    digest_to_hex(hasher.finalize())
 }
 /// Compute SHA256 hash of a file by streaming, without loading entire file into memory.
 /// If `max_bytes` is set (> 0), only hash up to that many bytes.
@@ -56,5 +64,5 @@ pub fn sha256_hex_from_file(
             hasher.update(chunk);
         }
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(digest_to_hex(hasher.finalize()))
 }

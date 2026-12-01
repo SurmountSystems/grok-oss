@@ -51,7 +51,7 @@ impl SessionActor {
                 let file_meta = file_meta_map.get(&idx);
                 let num_file_snapshots = file_meta.map_or(0, |m| m.num_file_snapshots);
                 let created_at = file_meta
-                    .map(|m| m.created_at.to_rfc3339())
+                    .map(|m| m.created_at.to_string())
                     .unwrap_or_default();
 
                 RewindPointInfo {
@@ -403,7 +403,7 @@ impl SessionActor {
             // Append a RewindMarker to updates.jsonl so replay can handle a branched timeline (updates.jsonl is append-only)
             self.persist_xai_update_only(XaiSessionUpdate::RewindMarker {
                 target_prompt_index: target_index,
-                created_at: chrono::Utc::now().to_rfc3339(),
+                created_at: jiff::Timestamp::now().to_string(),
             });
 
             // The turn summary and recap describe turns the rewind just removed

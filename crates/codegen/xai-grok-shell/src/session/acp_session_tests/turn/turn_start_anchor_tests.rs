@@ -16,10 +16,10 @@ fn host_turn_stamps_fresh_turn_start() {
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
 
             // Stale anchor left by an inference turn 11 hours ago.
-            let stale_ms = chrono::Utc::now().timestamp_millis() - 11 * 60 * 60 * 1000;
+            let stale_ms = jiff::Timestamp::now().as_millisecond() - 11 * 60 * 60 * 1000;
             actor.chat_state_handle.record_turn_start(stale_ms);
 
-            let before_ms = chrono::Utc::now().timestamp_millis();
+            let before_ms = jiff::Timestamp::now().as_millisecond();
             Box::pin(actor.handle_prompt(
                 "p-session-info",
                 vec![acp::ContentBlock::Text(acp::TextContent::new(

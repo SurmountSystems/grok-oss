@@ -59,7 +59,7 @@ async fn make_laziness_actor(
         .insert_test_entry("test-laziness-model", entry);
     actor
         .models_manager
-        .set_current_model_id(acp::ModelId::new("test-laziness-model"));
+        .set_current_model_id(acp::SessionModeId::new("test-laziness-model"));
     (Arc::new(actor), tmp)
 }
 
@@ -146,7 +146,7 @@ async fn model_switch_during_idle_wait_aborts_with_model_switch() {
                 // A real id change bumps the model_switch generation
                 switch_actor
                     .models_manager
-                    .set_current_model_id(acp::ModelId::new("some-other-model"));
+                    .set_current_model_id(acp::SessionModeId::new("some-other-model"));
             });
             SessionActor::maybe_fire_laziness_check(actor.clone()).await;
             switch_task.await.unwrap();
@@ -182,14 +182,14 @@ async fn turn_start_ms_chain_feeds_turn_elapsed_seconds_helper() {
             assert_eq!(
                 super::turn_elapsed_seconds_from_start_ms(
                     pre_start,
-                    chrono::Utc::now().timestamp_millis()
+                    jiff::Timestamp::now().as_millisecond()
                 ),
                 None,
                 "no turn_start_ms recorded ⇒ field is dropped",
             );
 
             // Record a turn-start 5 seconds in the past, mirroring the `record_turn_start` call at the top of `process_conversation_turn`
-            let started_ms = chrono::Utc::now().timestamp_millis() - 5_000;
+            let started_ms = jiff::Timestamp::now().as_millisecond() - 5_000;
             actor.chat_state_handle.record_turn_start(started_ms);
             // Drain the chat-state command queue so the actor has processed the `RecordTurnStart` mutation before we read back
             let meta_after = actor
@@ -204,7 +204,7 @@ async fn turn_start_ms_chain_feeds_turn_elapsed_seconds_helper() {
             );
             let elapsed = super::turn_elapsed_seconds_from_start_ms(
                 meta_after.turn_start_ms,
-                chrono::Utc::now().timestamp_millis(),
+                jiff::Timestamp::now().as_millisecond(),
             )
             .expect("elapsed present");
             assert!(
@@ -353,7 +353,7 @@ async fn laziness_abort_check_detects_bumps_between_snapshot_and_recheck() {
             let snap2 = actor.laziness_abort_snapshot();
             actor
                 .models_manager
-                .set_current_model_id(acp::ModelId::new("yet-another-model"));
+                .set_current_model_id(acp::SessionModeId::new("yet-another-model"));
             // Invoke the helper UNDER the state lock, mirroring the production call site in `maybe_fire_laziness_check`'s final injection block
             // This pins that the helper has no hidden state-lock dependency (otherwise this deadlocks)
             let _state_guard = actor.state.lock().await;
@@ -488,7 +488,7 @@ async fn make_debug_actor(
         .insert_test_entry("test-laziness-model", entry);
     actor
         .models_manager
-        .set_current_model_id(acp::ModelId::new("test-laziness-model"));
+        .set_current_model_id(acp::SessionModeId::new("test-laziness-model"));
     let log_path = tmp.path().join("debug.jsonl");
     arm_debug_log(&mut actor, log_path.clone());
     (Arc::new(actor), tmp, log_path)

@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 use super::relocation::RelocationView;
 use super::{

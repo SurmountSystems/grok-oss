@@ -96,7 +96,8 @@ pub(super) async fn start_mock_idp() -> (String, tokio::task::JoinHandle<()>) {
                 iss: issuer.clone(),
                 aud: TEST_CLIENT_ID,
                 nonce: test_nonce(),
-                exp: (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp() as usize,
+                exp: (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)).as_second()
+                    as usize,
             },
             &jsonwebtoken::EncodingKey::from_rsa_pem(rsa_pem.as_bytes()).unwrap(),
         )

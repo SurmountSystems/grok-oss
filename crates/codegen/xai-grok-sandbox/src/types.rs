@@ -1,11 +1,11 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A recorded sandbox event for telemetry and debugging.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SandboxEvent {
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub event_type: SandboxEventType,
     pub profile: String,
 
@@ -41,7 +41,7 @@ pub struct SandboxEvent {
 impl SandboxEvent {
     fn base(event_type: SandboxEventType, profile: &str) -> Self {
         Self {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             event_type,
             profile: profile.to_string(),
             workspace: None,

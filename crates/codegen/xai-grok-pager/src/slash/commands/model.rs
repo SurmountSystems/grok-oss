@@ -1,7 +1,7 @@
 //! `/model` (alias `/m`) switches the model and optionally its context window and reasoning effort.
 //! A trailing space after the picked model re-opens the dropdown into a window sub-menu when the model offers several, then the effort sub-menu.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_grok_shell::sampling::types::{ReasoningEffortOption, supports_reasoning_effort_meta};
 
 use crate::acp::model_state::ModelState;

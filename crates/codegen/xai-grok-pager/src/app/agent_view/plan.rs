@@ -2201,7 +2201,7 @@ impl AgentView {
         InputOutcome::Changed
     }
 
-    /// File-backed Revise prompt with the in-panel box open. Idle Preview
+    /// File-backed Revise prompt with the L1 composer focused. Idle Preview
     /// is not this. A typed `a` in the planning composer is the letter a.
     fn file_backed_revision_box_is_focused(&self) -> bool {
         self.line_viewer.is_some()
@@ -2212,30 +2212,16 @@ impl AgentView {
             })
     }
 
-    /// The focused file-backed Revise box paints `revision_prompt_text`.
-    /// That string is not an editor. Copy it from `self.prompt` after the
-    /// L1 widget inserts, so the box shows the same text.
+    /// Revise uses `AgentView.prompt`. Do not mirror into an in-panel box.
     pub(crate) fn sync_focused_plan_revision_box_from_l1_prompt(&mut self) {
-        if !self.file_backed_revision_box_is_focused() {
-            return;
-        }
-        let text = self.prompt.text().to_string();
-        let Some(viewer) = self.line_viewer.as_mut() else {
-            return;
-        };
-        viewer.plan_mut().revision_prompt_text = text;
+        let _ = self.file_backed_revision_box_is_focused();
     }
 
-    /// Text the focused planning box paints. Empty when that box is shut.
+    /// Text a second planning box would paint. Always empty: that box is
+    /// the bug. Comment notes live in `revision_prompt_text` on the viewer.
     pub fn planning_box_shown_text(&self) -> String {
-        if !self.file_backed_revision_box_is_focused() {
-            return String::new();
-        }
-        self.line_viewer
-            .as_ref()
-            .and_then(|viewer| viewer.plan_ref())
-            .map(|plan| plan.revision_prompt_text.clone())
-            .unwrap_or_default()
+        let _ = self.file_backed_revision_box_is_focused();
+        String::new()
     }
 
     /// Snapshot text copied out of the L1 composer. Not a second editor.
@@ -3114,7 +3100,9 @@ mod plan_approval_enter_tests {
     /// Like [`agent_with_revise_prompt`] but keeps the shell-side receiver so a test can prove nothing was sent.
     fn agent_with_revise_prompt_and_response() -> (
         AgentView,
-        tokio::sync::oneshot::Receiver<xai_acp_lib::AcpResult<agent_client_protocol::ExtResponse>>,
+        tokio::sync::oneshot::Receiver<
+            xai_acp_lib::AcpResult<agent_client_protocol::v1::schema::ExtResponse>,
+        >,
     ) {
         let mut agent = make_agent();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -3897,7 +3885,7 @@ mod plan_approval_optimistic_mode_tests {
         );
         buf
     }
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     fn make_agent() -> AgentView {
         let mut agent = super::test_fixtures::make_agent();
         agent.post_turn_plan_review = true;
@@ -5554,7 +5542,7 @@ mod plan_rebuild_resume_and_esc_dismiss_tests {
     use super::*;
     use crate::views::plan_approval_view::{PLAN_IDLE_REVIEW_STATUS, PLAN_READY_STATUS};
     use crate::views::prompt_widget::StashedPrompt;
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use crossterm::event::{
         Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };

@@ -3,7 +3,7 @@
 use crate::session::normalize_cache::{
     HarnessVariant, NormalizeCache, NormalizeError, NormalizedEntry, run_blocking,
 };
-use agent_client_protocol::ImageContent;
+use agent_client_protocol::v1::schema::ImageContent;
 use base64::Engine as _;
 use bytes::Bytes;
 use std::borrow::Cow;

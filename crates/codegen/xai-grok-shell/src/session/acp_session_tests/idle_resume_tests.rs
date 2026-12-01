@@ -24,7 +24,7 @@ async fn test_last_api_request_at_idle_detection() {
                 recorded > 0,
                 "last_api_request_at should be set after recording"
             );
-            let now_ms = chrono::Utc::now().timestamp_millis();
+            let now_ms = jiff::Timestamp::now().as_millisecond();
             let diff = (now_ms - recorded).abs();
             assert!(
                 diff < 1000,
@@ -146,7 +146,9 @@ async fn test_e2e_idle_resume_refreshes_model_metadata() {
                     mgr.hot_swap(xai_grok_login::GrokAuth {
                         auth_mode: xai_grok_login::AuthMode::Oidc,
                         refresh_token: Some("rt".into()),
-                        expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                        expires_at: Some(
+                            jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+                        ),
                         ..xai_grok_login::GrokAuth::test_default()
                     });
                     std::mem::forget(dir);
@@ -339,7 +341,7 @@ async fn test_e2e_idle_resume_refreshes_model_metadata() {
                 weak_self: std::sync::Weak::new(),
                 startup_tasks: Default::default(),
                 extension_registry: xai_agent_lifecycle::LocalExtensionRegistry::default(),
-                last_announced_local_date: std::cell::Cell::new(chrono::Local::now().date_naive()),
+                last_announced_local_date: std::cell::Cell::new(jiff::ZonedDateTime::now().date()),
                 prefix_carries_fallback_date: std::cell::Cell::new(false),
                 last_search_prompt_index: std::sync::atomic::AtomicI64::new(-1),
                 last_api_request_at: std::sync::atomic::AtomicI64::new(0),
@@ -385,7 +387,7 @@ async fn test_e2e_idle_resume_refreshes_model_metadata() {
                 workspace_ops: xai_grok_workspace::WorkspaceOps::for_test(),
                 trace_config_template: std::cell::RefCell::new(None),
             };
-            let eleven_minutes_ago_ms = chrono::Utc::now().timestamp_millis() - (11 * 60 * 1000);
+            let eleven_minutes_ago_ms = jiff::Timestamp::now().as_millisecond() - (11 * 60 * 1000);
             actor
                 .last_api_request_at
                 .store(eleven_minutes_ago_ms, std::sync::atomic::Ordering::Relaxed);
@@ -420,7 +422,7 @@ async fn test_idle_resume_noop_when_not_idle_enough() {
             let (gateway_tx, _) = mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
             let (persistence_tx, _) = mpsc::unbounded_channel::<PersistenceMsg>();
             let actor = create_test_actor(50_000, 200_000, 85, gateway_tx, persistence_tx).await;
-            let five_minutes_ago_ms = chrono::Utc::now().timestamp_millis() - (5 * 60 * 1000);
+            let five_minutes_ago_ms = jiff::Timestamp::now().as_millisecond() - (5 * 60 * 1000);
             actor
                 .last_api_request_at
                 .store(five_minutes_ago_ms, std::sync::atomic::Ordering::Relaxed);

@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use tokio::sync::mpsc;
 use tokio::time::sleep_until;
 use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;

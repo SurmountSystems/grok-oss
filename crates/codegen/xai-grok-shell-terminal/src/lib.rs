@@ -188,13 +188,13 @@ pub fn no_color_env() -> std::collections::HashMap<String, String> {
 /// `stream: false` uses LocalTerminalRunner (silent, fire and forget).
 pub struct TerminalRunner {
     notifier: Arc<dyn SessionNotificationSender>,
-    session_id: agent_client_protocol::SessionId,
+    session_id: agent_client_protocol::v1::schema::SessionId,
 }
 
 impl TerminalRunner {
     pub fn new(
         notifier: Arc<dyn SessionNotificationSender>,
-        session_id: agent_client_protocol::SessionId,
+        session_id: agent_client_protocol::v1::schema::SessionId,
     ) -> Self {
         Self {
             notifier,

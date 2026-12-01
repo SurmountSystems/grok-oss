@@ -5,13 +5,13 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::app::agent::ScheduledTaskInfo;
 use crate::util::{format_duration, parse_schedule_interval_secs};
 
 /// ` (next in 2m5s)`, ` (due now)`, or empty when no fire time can be derived.
-pub(crate) fn next_suffix(info: &ScheduledTaskInfo, now: DateTime<Utc>) -> String {
+pub(crate) fn next_suffix(info: &ScheduledTaskInfo, now: Timestamp) -> String {
     suffix(
         &info.human_schedule,
         info.created_at.elapsed(),
@@ -24,12 +24,12 @@ fn suffix(
     human_schedule: &str,
     elapsed: Duration,
     next_fire_at: Option<&str>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> String {
     let remaining = if let Some(stamp) = next_fire_at
-        && let Ok(dt) = DateTime::parse_from_rfc3339(stamp)
+        && let Ok(dt) = stamp.parse::<Timestamp>()
     {
-        Some((dt.with_timezone(&Utc) - now).to_std().unwrap_or_default())
+        Some(Duration::try_from(dt - now).unwrap_or_default())
     } else {
         parse_schedule_interval_secs(human_schedule).map(|secs| {
             Duration::from_secs(secs)

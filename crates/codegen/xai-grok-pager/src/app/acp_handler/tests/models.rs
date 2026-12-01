@@ -299,7 +299,7 @@
         let mut app = make_app_with_agent("sess-1");
         let agent = app.agents.get_mut(&AgentId(0)).unwrap();
         seed_models(agent, "grok-3", &["grok-3", "grok-4"]);
-        // Invoker: a local switch is in flight (set by Action::SwitchModel or set_default_model before the SetSessionModelRequest is sent)
+        // Invoker: a local switch is in flight (set by Action::SwitchModel or set_default_model before session/set_model is sent)
         agent.session.model_switch_pending = true;
         let scrollback_before = agent.scrollback.len();
 

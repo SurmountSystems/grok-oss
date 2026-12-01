@@ -6,7 +6,7 @@ use crate::acp::model_state::ModelState;
 use crate::app::actions::Action;
 use crate::app::bundle::BundleState;
 use crate::slash::mode_support::ModeSupport;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 /// Provisional scheduled task info for immediate display in the tasks pane.
 ///
@@ -50,7 +50,7 @@ pub enum CommandResult {
     /// `prompt_blocks` is the actual content sent to the model.
     InjectSkill {
         display_text: String,
-        prompt_blocks: Vec<agent_client_protocol::ContentBlock>,
+        prompt_blocks: Vec<agent_client_protocol::v1::schema::ContentBlock>,
         /// Whether to display as a skill invocation (teal accent) in scrollback.
         /// `true` for real skills (e.g. /commit), `false` for built-in commands like /loop that inject structured prompts but aren't skills.
         display_as_skill: bool,
@@ -65,7 +65,7 @@ pub enum CommandResult {
     QueueLater {
         text: String,
         as_command: bool,
-        wire_blocks: Option<Vec<agent_client_protocol::ContentBlock>>,
+        wire_blocks: Option<Vec<agent_client_protocol::v1::schema::ContentBlock>>,
         display_as_skill: bool,
     },
 }

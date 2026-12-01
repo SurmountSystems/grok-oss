@@ -9,14 +9,14 @@ use crate::session::persistence::PersistenceMsg;
 // ---------------------------------------------------------------------------
 
 pub(crate) struct GoalNotifySender {
-    session_id: agent_client_protocol::SessionId,
+    session_id: agent_client_protocol::v1::schema::SessionId,
     gateway: xai_acp_lib::AcpAgentGatewaySender,
     persistence_tx: tokio::sync::mpsc::UnboundedSender<PersistenceMsg>,
 }
 
 impl GoalNotifySender {
     pub(crate) fn new(
-        session_id: agent_client_protocol::SessionId,
+        session_id: agent_client_protocol::v1::schema::SessionId,
         gateway: xai_acp_lib::AcpAgentGatewaySender,
         persistence_tx: tokio::sync::mpsc::UnboundedSender<PersistenceMsg>,
     ) -> Self {
@@ -94,7 +94,7 @@ impl GoalNotifySender {
             ));
         }
         if let Some(raw) = raw {
-            let ext = agent_client_protocol::ExtNotification::new(
+            let ext = agent_client_protocol::v1::schema::ExtNotification::new(
                 "x.ai/session_notification",
                 raw.into(),
             );

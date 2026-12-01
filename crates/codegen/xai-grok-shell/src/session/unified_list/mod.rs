@@ -6,7 +6,7 @@ use crate::agent::session_registry_client::SessionRegistryClient;
 use crate::remote::{ConvError, ConvQuery, ConversationsClient};
 pub use crate::session::merge::CwdScope;
 pub use crate::session::visibility::HeadlessPolicy;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use cursor::{CompositeCursor, ConvLane, Paginated, merge_and_paginate};
 pub use envelope::{FacetMap, FacetValue, SessionKind, SessionMetaEnvelope};
 pub use facets::{
@@ -879,7 +879,7 @@ mod tests {
         am.hot_swap(xai_grok_login::GrokAuth {
             auth_mode: xai_grok_login::AuthMode::Oidc,
             oidc_issuer: Some(xai_grok_login::xai_oauth2_issuer().to_owned()),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
             ..xai_grok_login::GrokAuth::test_default()
         });
         am
@@ -1144,10 +1144,10 @@ mod tests {
         let summary = |id: &str, remote: Option<&str>, num_messages: usize| {
             let mut s = Summary::new(
                 &crate::session::info::Info {
-                    id: agent_client_protocol::SessionId::new(id),
+                    id: acp::SessionId::new(id),
                     cwd: format!("/elsewhere/{id}"),
                 },
-                agent_client_protocol::ModelId::new("m"),
+                acp::SessionModeId::new("m"),
             )
             .expect("summary");
             s.num_messages = num_messages;
@@ -1191,10 +1191,10 @@ mod tests {
         let headless_local = || {
             let mut s = Summary::new(
                 &crate::session::info::Info {
-                    id: agent_client_protocol::SessionId::new("h1"),
+                    id: acp::SessionId::new("h1"),
                     cwd: "/elsewhere/h1".into(),
                 },
-                agent_client_protocol::ModelId::new("m"),
+                acp::SessionModeId::new("m"),
             )
             .expect("summary");
             s.num_messages = 6;
@@ -1275,10 +1275,10 @@ mod tests {
                 vec![{
                     let mut summary = crate::session::persistence::Summary::new(
                         &crate::session::info::Info {
-                            id: agent_client_protocol::SessionId::new("husk"),
+                            id: acp::SessionId::new("husk"),
                             cwd: "/repo".into(),
                         },
-                        agent_client_protocol::ModelId::new("m"),
+                        acp::SessionModeId::new("m"),
                     )
                     .expect("summary");
                     summary.num_messages = 0;

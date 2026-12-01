@@ -3,7 +3,7 @@
 //! TODO(workspace): align with the canonical tool types in
 //! `xai-grok-tools` (`ToolDef`, `ToolCallResult`, `ToolProgress`).
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::identity::ToolCallId;
@@ -20,10 +20,10 @@ pub struct ToolOutputChunk {
     #[serde(default, with = "bytes_as_base64")]
     pub bytes: Vec<u8>,
     /// Wall-clock timestamp the chunk was emitted (UTC).
-    /// A missing field defaults to the Unix epoch (`DateTime::default()`), not `Utc::now()`.
+    /// A missing field defaults to the Unix epoch (`Timestamp::UNIX_EPOCH`), not `Timestamp::now()`.
     /// The receiver's wall clock must never pose as the originator's.
     #[serde(default)]
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
 }
 
 /// Lifecycle / progress event emitted by a tool. No `Eq`: `Percent` carries an `f32`.
@@ -113,7 +113,7 @@ mod tests {
                 call_id: ToolCallId::new("call-1"),
                 stream: "stdout".into(),
                 bytes: payload.clone(),
-                at: chrono::Utc::now(),
+                at: Timestamp::now(),
             };
             let json = serde_json::to_string(&chunk).unwrap();
             let back: ToolOutputChunk = serde_json::from_str(&json).unwrap();
@@ -127,7 +127,7 @@ mod tests {
             call_id: ToolCallId::new("c1"),
             stream: "stdout".into(),
             bytes: b"hi".to_vec(),
-            at: DateTime::<Utc>::default(),
+            at: Timestamp::UNIX_EPOCH,
         };
         let json = serde_json::to_string(&chunk).unwrap();
         assert!(json.contains("\"call_id\""), "got {json}");
@@ -136,9 +136,9 @@ mod tests {
 
     #[test]
     fn tool_output_chunk_at_defaults_to_epoch() {
-        // An omitted `at` must fall back to the epoch, not the receiver's `Utc::now()`
+        // An omitted `at` must fall back to the epoch, not the receiver's `Timestamp::now()`
         let json = r#"{"call_id":"c1","stream":"stdout","bytes":""}"#;
         let chunk: ToolOutputChunk = serde_json::from_str(json).unwrap();
-        assert_eq!(chunk.at, DateTime::<Utc>::default());
+        assert_eq!(chunk.at, Timestamp::UNIX_EPOCH);
     }
 }

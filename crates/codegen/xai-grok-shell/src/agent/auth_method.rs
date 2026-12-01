@@ -1,4 +1,4 @@
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 use crate::agent::config::ModelEntry;
 use xai_grok_login::{AuthMode, PreferredAuthMethod};
@@ -477,7 +477,7 @@ pub(crate) fn oidc_auth_method(issuer: &str, label: Option<&str>) -> acp::AuthMe
 mod tests {
     use super::*;
     use crate::agent::config::{Config, resolve_model_list};
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use serial_test::serial;
 
     /// When API-key credentials are advertiseable, fall through from a dead `cached_token` to non-interactive `xai.api_key` (not browser OAuth).
@@ -1184,7 +1184,7 @@ mod tests {
         let legacy_token = GrokAuth {
             key: "legacy-relay-token".into(),
             auth_mode: AuthMode::WebLogin,
-            create_time: chrono::Utc::now(),
+            create_time: jiff::Timestamp::now(),
             user_id: "legacy-user".into(),
             email: Some("legacy@example.com".into()),
             oidc_issuer: None,

@@ -1,6 +1,6 @@
 //! Handler for x.ai/git/worktree/* extension methods.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;
 
 use crate::extensions::agent_runtime::AgentRuntime;

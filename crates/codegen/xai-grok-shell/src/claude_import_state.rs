@@ -114,7 +114,16 @@ fn compute_settings_hash(paths: &[PathBuf]) -> String {
         hasher.update(b"\x00");
     }
 
-    format!("sha256:{:x}", hasher.finalize())
+    format!("sha256:{}", digest_to_hex(hasher.finalize()))
+}
+
+/// SHA-256 digest bytes as lowercase hex. sha2 0.11 `Array<u8, _>` does not implement `LowerHex`.
+fn digest_to_hex(digest: impl AsRef<[u8]>) -> String {
+    digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// Compute hash for global Claude settings (`~/.claude/settings*.json`, `~/.claude.json`).
@@ -175,7 +184,7 @@ fn compute_project_hash(cwd: &Path) -> (String, Vec<PathBuf>) {
 // State Updates
 
 fn now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339()
+    jiff::Timestamp::now().to_string()
 }
 
 /// Record the current hash for both global and project scopes.

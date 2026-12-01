@@ -1,10 +1,11 @@
-//! grok.com chat-product model catalog: caches `/rest/modes` and maps modes to the `SessionModelState` returned by `load_chat_session`
+//! grok.com chat-product model catalog: caches `/rest/modes` and maps modes to the `SessionModeState` returned by `load_chat_session`
 //! (the chat analogue of [`crate::agent::remote_config::ModelsManager`]).
+//! Schema 1.22.0 dropped `SessionModelState` / `ModelId` / `ModelInfo`; the catalog uses `SessionModeState` / `SessionModeId` / `SessionMode`.
 //! These "modes" populate the desktop MODEL picker, not the ACP session plan-modes in `LoadSessionResponse.modes`.
 use crate::remote::chat_models_client::{
     ChatModelsClient, ChatModelsError, ListModesResponse, Mode,
 };
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use parking_lot::RwLock;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -70,7 +71,7 @@ impl ChatModesManager {
     }
     /// Chat model state for a `session/load` response.
     /// On missing auth or fetch failure, serves last-good cache else empty, never the build catalog.
-    pub(crate) async fn model_state(&self) -> acp::SessionModelState {
+    pub(crate) async fn model_state(&self) -> acp::SessionModeState {
         let Some(user_id) = self.current_user_id() else {
             return empty_state();
         };
@@ -107,7 +108,7 @@ impl ChatModesManager {
                     return empty_state();
                 }
                 let mapped = modes_to_model_state(&resp);
-                if mapped.available_models.is_empty() {
+                if mapped.available_modes.is_empty() {
                     tracing::warn!(
                         raw_modes = resp.modes.len(),
                         "chat modes: fetch returned modes but none selectable after availability filter"
@@ -168,28 +169,28 @@ impl ChatModesManager {
         self.spawn_refresh(user_id, DEFAULT_LOCALE);
     }
 }
-fn empty_state() -> acp::SessionModelState {
-    acp::SessionModelState::new(acp::ModelId::from(String::new()), Vec::new())
+fn empty_state() -> acp::SessionModeState {
+    acp::SessionModeState::new(acp::SessionModeId::new(String::new()), Vec::new())
 }
-/// Maps grok.com modes to `SessionModelState`: keeps only `available` modes and stashes `badgeText`/`iconHint`/`tags` in `_meta`.
-/// Reconciles `current_model_id` (default, else first available, else empty, never out-of-set).
-pub(crate) fn modes_to_model_state(resp: &ListModesResponse) -> acp::SessionModelState {
-    let available_models: Vec<acp::ModelInfo> = resp
+/// Maps grok.com modes to `SessionModeState`: keeps only `available` modes and stashes `badgeText`/`iconHint`/`tags` in `_meta`.
+/// Reconciles `current_mode_id` (default, else first available, else empty, never out-of-set).
+pub(crate) fn modes_to_model_state(resp: &ListModesResponse) -> acp::SessionModeState {
+    let available_modes: Vec<acp::SessionMode> = resp
         .modes
         .iter()
         .filter(|m| m.is_available())
         .map(mode_to_model_info)
         .collect();
-    let current_model_id = reconcile_current(&resp.default_mode_id, &available_models);
-    acp::SessionModelState::new(current_model_id, available_models)
+    let current_mode_id = reconcile_current(&resp.default_mode_id, &available_modes);
+    acp::SessionModeState::new(current_mode_id, available_modes)
 }
-fn mode_to_model_info(m: &Mode) -> acp::ModelInfo {
+fn mode_to_model_info(m: &Mode) -> acp::SessionMode {
     let name = if m.title.trim().is_empty() {
         m.id.clone()
     } else {
         m.title.clone()
     };
-    acp::ModelInfo::new(acp::ModelId::from(m.id.clone()), name)
+    acp::SessionMode::new(acp::SessionModeId::new(m.id.clone()), name)
         .description(if m.description.is_empty() {
             None
         } else {
@@ -210,14 +211,14 @@ fn build_meta(m: &Mode) -> Option<acp::Meta> {
     }
     if map.is_empty() { None } else { Some(map) }
 }
-fn reconcile_current(default_mode_id: &str, available: &[acp::ModelInfo]) -> acp::ModelId {
-    let in_set = |id: &str| available.iter().any(|m| m.model_id.0.as_ref() == id);
+fn reconcile_current(default_mode_id: &str, available: &[acp::SessionMode]) -> acp::SessionModeId {
+    let in_set = |id: &str| available.iter().any(|m| m.id.0.as_ref() == id);
     if !default_mode_id.is_empty() && in_set(default_mode_id) {
-        acp::ModelId::from(default_mode_id.to_owned())
+        acp::SessionModeId::new(default_mode_id.to_owned())
     } else if let Some(first) = available.first() {
-        first.model_id.clone()
+        first.id.clone()
     } else {
-        acp::ModelId::from(String::new())
+        acp::SessionModeId::new(String::new())
     }
 }
 #[cfg(test)]
@@ -257,12 +258,12 @@ mod tests {
         };
         let state = modes_to_model_state(&resp);
         let ids: Vec<String> = state
-            .available_models
+            .available_modes
             .iter()
-            .map(|m| m.model_id.0.to_string())
+            .map(|m| m.id.0.to_string())
             .collect();
         assert_eq!(ids, vec!["auto".to_string(), "fast".to_string()]);
-        assert_eq!(state.current_model_id.0.as_ref(), "auto");
+        assert_eq!(state.current_mode_id.0.as_ref(), "auto");
     }
     #[test]
     fn default_outside_filtered_set_falls_back_to_first_available() {
@@ -271,12 +272,12 @@ mod tests {
             default_mode_id: "heavy".to_owned(),
         };
         let state = modes_to_model_state(&resp);
-        assert_eq!(state.current_model_id.0.as_ref(), "fast");
+        assert_eq!(state.current_mode_id.0.as_ref(), "fast");
         assert!(
             state
-                .available_models
+                .available_modes
                 .iter()
-                .any(|m| m.model_id == state.current_model_id)
+                .any(|m| m.id == state.current_mode_id)
         );
     }
     #[test]
@@ -286,7 +287,7 @@ mod tests {
             default_mode_id: String::new(),
         };
         let state = modes_to_model_state(&resp);
-        assert_eq!(state.current_model_id.0.as_ref(), "a");
+        assert_eq!(state.current_mode_id.0.as_ref(), "a");
     }
     #[test]
     fn no_available_modes_yields_empty_current() {
@@ -295,8 +296,8 @@ mod tests {
             default_mode_id: "heavy".to_owned(),
         };
         let state = modes_to_model_state(&resp);
-        assert!(state.available_models.is_empty());
-        assert_eq!(state.current_model_id.0.as_ref(), "");
+        assert!(state.available_modes.is_empty());
+        assert_eq!(state.current_mode_id.0.as_ref(), "");
     }
     #[test]
     fn maps_fields_and_meta() {
@@ -310,8 +311,8 @@ mod tests {
             default_mode_id: "auto".to_owned(),
         };
         let state = modes_to_model_state(&resp);
-        let Some(info) = state.available_models.first() else {
-            panic!("expected a model: {:?}", state.available_models);
+        let Some(info) = state.available_modes.first() else {
+            panic!("expected a model: {:?}", state.available_modes);
         };
         assert_eq!(info.name, "Auto");
         assert_eq!(info.description.as_deref(), Some("Picks the best model"));
@@ -330,7 +331,7 @@ mod tests {
         };
         let state = modes_to_model_state(&resp);
         assert_eq!(
-            state.available_models.first().map(|m| m.name.as_str()),
+            state.available_modes.first().map(|m| m.name.as_str()),
             Some("grok-4.5")
         );
     }

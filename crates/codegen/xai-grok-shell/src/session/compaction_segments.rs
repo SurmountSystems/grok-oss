@@ -23,7 +23,9 @@ impl SessionActor {
             return false;
         };
         let cleaned_summary = format_compact_summary(summary);
-        let timestamp = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let timestamp = jiff::Timestamp::now()
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
         self.notifications
             .persistence_tx
             .send(PersistenceMsg::CompactionSegment(CompactionSegmentFile {

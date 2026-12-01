@@ -4,7 +4,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use chrono::Utc;
 use serde::Serialize;
 
 use crate::types::Event;
@@ -61,7 +60,7 @@ impl EventWriter {
 
     pub fn emit(&self, event: Event) {
         let entry = EventEntry {
-            ts: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            ts: format!("{:.3}", jiff::Timestamp::now()),
             event,
         };
         let Ok(mut line) = serde_json::to_vec(&entry) else {

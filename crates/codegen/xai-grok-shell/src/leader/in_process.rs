@@ -3,7 +3,8 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
+use agent_client_protocol::{Agent, ByteStreams};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, simplex};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
@@ -11,7 +12,6 @@ use tokio::task::JoinHandle;
 use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
 use xai_acp_lib::{
     AcpAgentGatewayReceiver as GatewayReceiver, AcpAgentGatewaySender as GatewaySender,
-    LineBufferedRead,
 };
 
 use crate::agent::config::Config as AgentConfig;
@@ -75,17 +75,21 @@ pub async fn spawn_agent(
         if keepalive_tx.send(Rc::clone(&agent)).is_err() {
             return;
         }
-        let incoming = LineBufferedRead::spawn_local(agent_in_read.compat());
-        let (conn, handle_io) =
-            acp::AgentSideConnection::new(agent, agent_out_write.compat_write(), incoming, |fut| {
-                tokio::task::spawn_local(fut);
-            });
-        tokio::task::spawn_local(
-            GatewayReceiver::new(gateway_rx, conn)
-                .with_on_meta(xai_grok_otel::span_from_meta_traceparent)
-                .run(),
+        // ACP 5.6.1: AgentSideConnection is gone. ByteStreams plus Agent.v1() is the
+        // v1 transport. Incoming request handlers stay on MvpAgent (skipped acp_agent.rs).
+        let incoming = agent_in_read.compat();
+        let outgoing = agent_out_write.compat_write();
+        let io = Agent.v1().name("grok-oss").connect_with(
+            ByteStreams::new(outgoing, incoming),
+            async move |cx| {
+                GatewayReceiver::new(gateway_rx, cx)
+                    .with_on_meta(xai_grok_otel::span_from_meta_traceparent)
+                    .run()
+                    .await;
+                Ok(())
+            },
         );
-        let _ = handle_io.await;
+        let _ = io.await;
     });
 
     let requests = tokio::task::spawn_local(async move {

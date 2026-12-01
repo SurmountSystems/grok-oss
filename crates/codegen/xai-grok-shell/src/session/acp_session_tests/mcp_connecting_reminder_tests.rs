@@ -6,7 +6,7 @@
 //! Defaults therefore stay unchanged for every client that does not declare delivery tools.
 //! SDK/stdio consumers read plain-text responses; subagents report to their parent.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_grok_mcp::servers::McpInitStrategy;
 
 use super::mcp::format_mcp_connecting_reminder;

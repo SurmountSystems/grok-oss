@@ -18,7 +18,7 @@ use crate::render::draw::CursorState;
 use crate::scrollback::render::ScratchBuffer;
 use crate::views::prompt_widget::PromptWidget;
 use crate::views::welcome::WelcomePromptFocus;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use crossterm::event::{Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
 use indexmap::IndexMap;
 use std::path::PathBuf;
@@ -267,15 +267,15 @@ fn reconnect_success_hides_mismatch(current: Option<&str>, incoming: &str) -> bo
 pub struct SessionPickerEntry {
     pub id: String,
     pub summary: String,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: jiff::Timestamp,
+    pub created_at: jiff::Timestamp,
     pub cwd: String,
     pub hostname: Option<String>,
     pub source: String,
     pub model_id: Option<String>,
     pub num_messages: usize,
     /// When the session last had content added (most recent of local and remote).
-    pub last_active_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_active_at: Option<jiff::Timestamp>,
     /// Git branch associated with the session (if available from the server response).
     pub branch: Option<String>,
     /// Repo display name derived from the CWD path (last 2 path components joined by `-`).
@@ -993,7 +993,7 @@ pub struct AppView {
     /// Autocomplete thus has shell builtins and skills before any runtime `AvailableCommandsUpdate` arrives.
     /// Initially populated from `InitializeResponse.meta.availableCommands` (AlwaysOn builtins only).
     /// Subsequent sessions thus start with the full command catalog immediately.
-    pub bootstrap_acp_commands: Vec<agent_client_protocol::AvailableCommand>,
+    pub bootstrap_acp_commands: Vec<acp::AvailableCommand>,
     /// Auth methods from the ACP connection (preserved for re-login after logout).
     pub auth_methods: Vec<acp::AuthMethod>,
     /// Authentication state for the welcome screen login flow.
@@ -1197,14 +1197,15 @@ fn privacy_banner_reshow_elapsed(acked_at: &str, reshow_days: Option<u64>) -> bo
     let Some(days) = reshow_days.filter(|d| *d > 0) else {
         return false;
     };
-    let Ok(acked) = chrono::DateTime::parse_from_rfc3339(acked_at) else {
+    let Ok(acked) = acked_at.parse::<jiff::Timestamp>() else {
         return true;
     };
-    let acked_utc = acked.with_timezone(&chrono::Utc);
-    let Some(next) = acked_utc.checked_add_signed(chrono::Duration::days(days as i64)) else {
+    let Some(next) = acked.checked_add(jiff::SignedDuration::from_secs(
+        (days as i64).saturating_mul(86_400),
+    )) else {
         return false;
     };
-    chrono::Utc::now() >= next
+    jiff::Timestamp::now() >= next
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UnconsumedInputScope {
@@ -1433,7 +1434,7 @@ impl AppView {
     pub fn new(
         acp_tx: AcpAgentTx,
         models: ModelState,
-        bootstrap_acp_commands: Vec<agent_client_protocol::AvailableCommand>,
+        bootstrap_acp_commands: Vec<acp::AvailableCommand>,
         escape_writer: crate::render::draw::EscapeWriter,
     ) -> Self {
         let slash_mru =
@@ -5473,8 +5474,7 @@ impl AppView {
         if let Some(rx) = &mut self.tracing_rx {
             while rx.try_recv().is_ok() {}
         }
-        let mut bootstrap_commands_update: Option<Vec<agent_client_protocol::AvailableCommand>> =
-            None;
+        let mut bootstrap_commands_update: Option<Vec<acp::AvailableCommand>> = None;
         for agent in self.agents.values_mut() {
             needs_redraw |= agent.edit_hl_tick();
             for child in agent.subagent_views.values_mut() {

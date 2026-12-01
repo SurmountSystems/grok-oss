@@ -1501,7 +1501,7 @@
         );
 
         // Sync ACP commands with "flush".
-        let acp_cmds = vec![agent_client_protocol::AvailableCommand::new(
+        let acp_cmds = vec![agent_client_protocol::v1::schema::AvailableCommand::new(
             "flush".to_string(),
             "Flush memory".to_string(),
         )];
@@ -1713,10 +1713,10 @@
 
         let mut pw = PromptWidget::new();
         let mut models = crate::acp::model_state::ModelState::default();
-        let model_id = agent_client_protocol::ModelId::new(Arc::from("grok-4.5"));
+        let model_id = agent_client_protocol::v1::schema::ModelId::new(Arc::from("grok-4.5"));
         models.available.insert(
             model_id.clone(),
-            agent_client_protocol::ModelInfo::new(model_id, "Grok 4.5".to_string()),
+            agent_client_protocol::v1::schema::ModelInfo::new(model_id, "Grok 4.5".to_string()),
         );
 
         // Type "/model gr" and position cursor at end (in args).
@@ -1785,7 +1785,7 @@
         pw.textarea.insert_str("/ses");
 
         // Sync adds "session-info"; sync_acp_commands internally calls refresh_slash, so the snapshot should already show it
-        let acp_cmds = vec![agent_client_protocol::AvailableCommand::new(
+        let acp_cmds = vec![agent_client_protocol::v1::schema::AvailableCommand::new(
             "session-info".to_string(),
             "Show session info".to_string(),
         )];
@@ -1804,7 +1804,7 @@
         let mut pw = PromptWidget::new();
         let models = crate::acp::model_state::ModelState::default();
 
-        let acp_cmds = vec![agent_client_protocol::AvailableCommand::new(
+        let acp_cmds = vec![agent_client_protocol::v1::schema::AvailableCommand::new(
             "goal".to_string(),
             "Run a goal".to_string(),
         )];

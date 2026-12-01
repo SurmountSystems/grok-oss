@@ -1,6 +1,6 @@
 //! Session status, sharing, privacy, usage, and info dispatchers.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 use super::ctx::get_active_agent;
 use super::queue::push_and_page_flip;
@@ -722,7 +722,9 @@ pub(in crate::app::dispatch) fn ack_privacy_banner(app: &mut AppView) -> Vec<Eff
     if !app.privacy_notice_rollout {
         return vec![];
     }
-    let acked_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let acked_at = jiff::Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
     app.privacy_banner_acked = Some(acked_at.clone());
     vec![Effect::PersistPrivacyBannerAcked { acked_at }]
 }

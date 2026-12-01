@@ -1,9 +1,9 @@
-use agent_client_protocol as acp;
+use agent_client_protocol::{Error, ErrorCode};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::message::{AcpAgentMessage, AcpClientMessage};
 
-pub type AcpResult<T> = Result<T, acp::Error>;
+pub type AcpResult<T> = Result<T, Error>;
 
 pub type AcpRxo<T> = oneshot::Receiver<AcpResult<T>>;
 pub type AcpTxo<T> = oneshot::Sender<AcpResult<T>>;
@@ -14,8 +14,8 @@ pub type AcpClientTx = mpsc::UnboundedSender<AcpClientMessage>;
 pub type AcpAgentRx = mpsc::UnboundedReceiver<AcpAgentMessage>;
 pub type AcpAgentTx = mpsc::UnboundedSender<AcpAgentMessage>;
 
-pub fn acp_internal_error(message: impl Into<String>) -> acp::Error {
-    acp::Error::new(acp::ErrorCode::InternalError.into(), message)
+pub fn acp_internal_error(message: impl Into<String>) -> Error {
+    Error::new(ErrorCode::INTERNAL_ERROR, message)
 }
 
 /// The two ways an [`acp_send`](crate::acp_send) round-trip fails when the channel is closed.
@@ -59,14 +59,14 @@ impl AcpChannelFailure {
 pub(crate) fn acp_channel_failure_error(
     message: impl Into<String>,
     kind: AcpChannelFailure,
-) -> acp::Error {
+) -> Error {
     acp_internal_error(message).data(serde_json::json!({ AcpChannelFailure::DATA_KEY: kind.tag() }))
 }
 
 /// Recover the [`AcpChannelFailure`] kind from an error, or `None` if the error
 /// did not originate from [`acp_send`](crate::acp_send)'s channel-closed paths
 /// (or predates the tag). Consumers use this instead of inspecting `message`.
-pub fn acp_channel_failure(err: &acp::Error) -> Option<AcpChannelFailure> {
+pub fn acp_channel_failure(err: &Error) -> Option<AcpChannelFailure> {
     err.data
         .as_ref()
         .and_then(|data| data.get(AcpChannelFailure::DATA_KEY))
@@ -84,8 +84,10 @@ pub fn compact_json<T: serde::Serialize>(value: &T) -> String {
 #[cfg(test)]
 mod channel_failure_tests {
     use super::{
-        AcpChannelFailure, acp, acp_channel_failure, acp_channel_failure_error, acp_internal_error,
+        AcpChannelFailure, Error, acp_channel_failure, acp_channel_failure_error,
+        acp_internal_error,
     };
+    use agent_client_protocol::v1::schema as acp;
 
     #[test]
     fn classifier_round_trips_both_kinds() {
@@ -102,7 +104,7 @@ mod channel_failure_tests {
         assert_eq!(acp_channel_failure(&acp_internal_error("plain")), None);
         // A different `with_data` payload must not be misread as a channel kind.
         assert_eq!(
-            acp_channel_failure(&acp::Error::invalid_params().data("unknown session id")),
+            acp_channel_failure(&Error::invalid_params().data("unknown session id")),
             None
         );
     }

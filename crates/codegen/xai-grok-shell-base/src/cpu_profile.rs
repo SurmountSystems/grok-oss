@@ -4,7 +4,6 @@ use std::fs;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::watch;
@@ -507,7 +506,9 @@ fn candidate_filename(base_name: &str, started_at: &str, attempt: u32) -> String
 }
 
 fn now_timestamp() -> String {
-    Utc::now().format("%Y%m%dT%H%M%S%.6fZ").to_string()
+    jiff::Timestamp::now()
+        .strftime("%Y%m%dT%H%M%S%.6fZ")
+        .to_string()
 }
 
 // Module-level (not inside `mod tests`) so downstream crates' test targets can reach it in test-only builds

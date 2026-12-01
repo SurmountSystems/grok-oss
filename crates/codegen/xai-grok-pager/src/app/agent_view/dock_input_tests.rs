@@ -536,7 +536,7 @@ fn clicking_hover_stop_cancels_scheduled_loop() {
 #[test]
 fn dock_loop_meta_includes_cadence_and_next_trigger() {
     let mut agent = make_agent();
-    let next = (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339();
+    let next = (jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10)).to_string();
     agent.session.scheduled_tasks.insert(
         "loop-1".into(),
         crate::app::agent::ScheduledTaskInfo {
@@ -2334,7 +2334,7 @@ fn insert_named_nested(
     transcript: Option<&str>,
     l2_coordinator: bool,
 ) {
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use std::sync::Arc;
     let mut info = super::test_fixtures::running_subagent_info(child);
     info.description = Arc::from(description);
@@ -2360,7 +2360,7 @@ fn insert_named_nested(
 }
 
 fn l1_two_l2_two_l3_fixture(l3_a_depth: Option<u32>) -> AgentView {
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     let mut l1 = make_agent();
     l1.session.session_id = Some(acp::SessionId::new("l1-session"));
     insert_named_nested(

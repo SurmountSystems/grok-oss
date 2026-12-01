@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::Deserialize;
 use xai_grok_agent::config::{AgentDefinition, McpServerRef};
 use xai_grok_tools::types::compat::CompatConfig;

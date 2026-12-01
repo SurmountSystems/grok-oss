@@ -40,7 +40,7 @@ xai-ratatui-inline = { workspace = true }
 xai-grok-pager-diff = { path = "../xai-grok-pager-diff" }
 
 # Misc used by the commit/live/full-view paths.
-chrono = { workspace = true }
+jiff = { workspace = true }
 similar = { workspace = true }
 unicode-width = { workspace = true }
 xai-grok-shell = { path = "../xai-grok-shell", default-features = false }

@@ -101,7 +101,7 @@ fn parent_interject_wait_result_is_cancelled_with_the_agent_head() {
     }
 }
 
-fn user_message() -> PendingInterjection<agent_client_protocol::ImageContent> {
+fn user_message() -> PendingInterjection<agent_client_protocol::v1::schema::ImageContent> {
     PendingInterjection {
         text: "user message".to_owned(),
         attachments: Vec::new(),
@@ -110,7 +110,7 @@ fn user_message() -> PendingInterjection<agent_client_protocol::ImageContent> {
 
 /// The `biased` select prefers an already-finished wait result over either interrupt.
 async fn race_wait(
-    human: &InterjectionBuffer<agent_client_protocol::ImageContent>,
+    human: &InterjectionBuffer<agent_client_protocol::v1::schema::ImageContent>,
     parent: &ParentInterjectSignal,
     wait: impl Future<Output = &'static str>,
 ) -> Result<&'static str, WaitInterruptCause> {

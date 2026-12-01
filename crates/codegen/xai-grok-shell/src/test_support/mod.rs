@@ -19,7 +19,7 @@ pub(crate) fn set_unix_mode(path: &std::path::Path, mode: u32) {
 /// Keep this crate's unit-test binary from writing synthetic events into the real unified log.
 /// Runs pre-main so the redirect beats the lazily-opened writer.
 /// Integration binaries under `tests/` isolate via `TestSandbox` homes instead.
-#[ctor::ctor]
+#[ctor::ctor(unsafe)]
 fn redirect_unified_log_for_tests() {
     if std::env::var_os("GROK_HOME").is_none() {
         let home = std::env::temp_dir().join(format!("grok-home-{}", std::process::id()));

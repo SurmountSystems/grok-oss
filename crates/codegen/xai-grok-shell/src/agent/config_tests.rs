@@ -2523,7 +2523,7 @@ fn config_model_notice_reaches_acp_meta() {
     let models = resolve_model_list(&cfg, None);
     let acp_models = to_acp_model_info(&models);
     let meta = acp_models
-        .get(&acp::ModelId::new("old-model"))
+        .get(&acp::SessionModeId::new("old-model"))
         .and_then(|model| model.meta.as_ref())
         .expect("configured model has meta");
     assert_eq!(
@@ -3717,11 +3717,11 @@ fn e2e_acp_model_info_no_dedup_on_model_field() {
         "both entries should survive in ACP model list"
     );
     assert!(
-        acp_models.contains_key(&acp::ModelId::new("default-grok")),
+        acp_models.contains_key(&acp::SessionModeId::new("default-grok")),
         "default entry should be addressable by map key"
     );
     assert!(
-        acp_models.contains_key(&acp::ModelId::new("acme-grok")),
+        acp_models.contains_key(&acp::SessionModeId::new("acme-grok")),
         "user entry should be addressable by map key"
     );
 }

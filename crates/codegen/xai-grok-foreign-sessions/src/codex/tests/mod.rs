@@ -67,9 +67,10 @@ fn touch(path: &Path, time: SystemTime) {
 }
 
 fn session_day(root: &Path, now: SystemTime) -> PathBuf {
-    use chrono::{DateTime, Datelike, Utc};
-
-    let date = DateTime::<Utc>::from(now).date_naive();
+    let date = jiff::Timestamp::try_from(now)
+        .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .date();
     root.join("sessions")
         .join(format!("{:04}", date.year()))
         .join(format!("{:02}", date.month()))

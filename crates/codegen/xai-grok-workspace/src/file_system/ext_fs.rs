@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use base64::Engine;
-use chrono::Utc;
 
 use crate::error::{WorkspaceError, WorkspaceResult};
 use crate::handle::WorkspaceHandle;
@@ -182,10 +181,9 @@ fn list(
         .map(|e| FsListNode {
             node_type: if e.is_dir { "directory" } else { "file" }.to_string(),
             size: e.size,
-            modified_at: e.modified.map(|st| {
-                let dt: chrono::DateTime<Utc> = st.into();
-                dt.to_rfc3339()
-            }),
+            modified_at: e
+                .modified
+                .and_then(|st| jiff::Timestamp::try_from(st).ok().map(|ts| ts.to_string())),
             is_symlink: e.is_symlink.then_some(true),
             path: e.abs_path.to_string_lossy().into_owned(),
             name: e.name,

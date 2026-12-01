@@ -566,16 +566,17 @@ fn credit_balance_falls_back_to_limit_used_when_percent_absent() {
 }
 /// Match production: RFC 3339 renders as the user's local wall-clock (no zone label).
 fn expected_period_end_display(rfc3339: &str) -> String {
-    chrono::DateTime::parse_from_rfc3339(rfc3339)
+    rfc3339
+        .parse::<jiff::Timestamp>()
         .expect("test fixture is valid RFC 3339")
-        .with_timezone(&chrono::Local)
-        .format("%B %-d, %H:%M")
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
+        .strftime("%B %-d, %H:%M")
         .to_string()
 }
-fn expected_period_end_at(rfc3339: &str) -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::parse_from_rfc3339(rfc3339)
+fn expected_period_end_at(rfc3339: &str) -> jiff::Timestamp {
+    rfc3339
+        .parse::<jiff::Timestamp>()
         .expect("test fixture is valid RFC 3339")
-        .with_timezone(&chrono::Utc)
 }
 #[test]
 fn credit_balance_prefers_current_period_end_over_billing_period_end() {
@@ -1366,7 +1367,7 @@ fn register_session_in(root: &std::path::Path, id: &str) -> acp::SessionId {
                 session_id.clone(),
                 std::process::id(),
                 "/tmp/test",
-                chrono::Utc::now(),
+                jiff::Timestamp::now(),
             ),
         )
         .expect("register");
@@ -1434,7 +1435,7 @@ fn unregister_best_effort_swallows_io_error() {
 /// BestEffort path fires exactly one ACP notification regardless of disk outcome.
 #[tokio::test]
 async fn persist_permission_mode_acp_notification_fires_once_on_best_effort() {
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     let _guard = setup_grok_home_in_tempdir();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let counter = spawn_fake_acp_agent(rx);
@@ -1467,7 +1468,7 @@ async fn persist_permission_mode_acp_notification_fires_once_on_best_effort() {
 /// WithRollback: notification count matches disk outcome (1 on Ok, 0 on Err).
 #[tokio::test]
 async fn persist_permission_mode_acp_notification_gated_on_disk_for_with_rollback() {
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     let _guard = setup_grok_home_in_tempdir();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let counter = spawn_fake_acp_agent(rx);

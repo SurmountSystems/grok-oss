@@ -43,19 +43,16 @@ pub fn init(config: Config) -> ClientInitGuard {
 
     let scrubber = Scrubber::from_env();
 
-    let guard = sentry::init((
-        dsn.as_str(),
-        ClientOptions {
-            release: Some(config.release.into()),
-            send_default_pii: false,
-            server_name: Some("".into()),
-            attach_stacktrace: true,
-            traces_sample_rate: TRACES_SAMPLE_RATE,
-            environment: Some(environment().into()),
-            before_send: Some(Arc::new(move |event| before_send(event, &scrubber))),
-            ..Default::default()
-        },
-    ));
+    #[allow(clippy::field_reassign_with_default)] // ClientOptions is non-exhaustive on sentry 0.49
+    let mut options = ClientOptions::new();
+    options.release = Some(config.release.into());
+    options.send_default_pii = false;
+    options.server_name = Some("".into());
+    options.attach_stacktrace = true;
+    options = options.traces_sample_rate(TRACES_SAMPLE_RATE);
+    options.environment = Some(environment().into());
+    options.before_send = Some(Arc::new(move |event| before_send(event, &scrubber)));
+    let guard = sentry::init((dsn.as_str(), options));
 
     sentry::configure_scope(|scope| {
         scope.set_tag("client", config.client);

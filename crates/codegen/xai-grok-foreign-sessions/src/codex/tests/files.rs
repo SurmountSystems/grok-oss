@@ -427,9 +427,10 @@ fn fallback_rejects_sessions_parent_symlink_escape() {
 fn date_dirs_include_utc_and_offset_boundary_days() {
     let root = Path::new("/sessions");
     let now = system_time_from_millis(
-        chrono::DateTime::parse_from_rfc3339("2026-01-01T00:30:00Z")
+        "2026-01-01T00:30:00Z"
+            .parse::<jiff::Timestamp>()
             .unwrap()
-            .timestamp_millis(),
+            .as_millisecond(),
     )
     .unwrap();
     let negative = super::super::files::recent_date_dirs(root, now, -2 * 60 * 60);
@@ -437,9 +438,10 @@ fn date_dirs_include_utc_and_offset_boundary_days() {
     assert!(negative.contains(&root.join("2026/01/01")));
     assert!(negative.contains(&root.join("2025/12/31")));
     let late = system_time_from_millis(
-        chrono::DateTime::parse_from_rfc3339("2026-01-01T23:30:00Z")
+        "2026-01-01T23:30:00Z"
+            .parse::<jiff::Timestamp>()
             .unwrap()
-            .timestamp_millis(),
+            .as_millisecond(),
     )
     .unwrap();
     let positive = super::super::files::recent_date_dirs(root, late, 2 * 60 * 60);

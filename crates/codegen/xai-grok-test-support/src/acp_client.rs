@@ -8,7 +8,7 @@ use std::pin::pin;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 use crate::acp_agent_connection::{AgentConnection, SessionParams, timed, timed_ok, timed_result};
 use crate::acp_agent_process::{AgentProcessOptions, SpawnedAgent};
@@ -468,7 +468,7 @@ impl GrokStdioClient {
         &self,
         session_id: &acp::SessionId,
         model_id: &str,
-    ) -> acp::Result<acp::SetSessionModelResponse> {
+    ) -> acp::Result<acp::SetSessionModeResponse> {
         self.set_model_with_effort(session_id, model_id, None).await
     }
 
@@ -478,7 +478,7 @@ impl GrokStdioClient {
         session_id: &acp::SessionId,
         model_id: &str,
         effort: Option<&str>,
-    ) -> acp::Result<acp::SetSessionModelResponse> {
+    ) -> acp::Result<acp::SetSessionModeResponse> {
         timed(
             &self.process,
             &format!("session/set_model({model_id})"),

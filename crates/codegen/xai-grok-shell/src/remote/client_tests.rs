@@ -133,7 +133,7 @@ fn test_auth() -> GrokAuth {
         user_id: "user-1".to_string(),
         email: Some("test@example.com".to_string()),
         coding_data_retention_opt_out: false,
-        expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
         ..GrokAuth::default()
     }
 }

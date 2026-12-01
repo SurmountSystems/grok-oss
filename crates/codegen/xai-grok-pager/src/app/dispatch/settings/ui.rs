@@ -31,7 +31,7 @@ use crate::app::dispatch::modes::{set_yolo_mode_inner, sync_active_auto_flag};
 use crate::app::dispatch::router::dispatch;
 use crate::app::dispatch::turn::apply_cancel_subagents_preference_global;
 use crate::scrollback::block::RenderBlock;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 /// Format a "✓ Label: value" success toast.
 pub(in crate::app::dispatch) fn save_success_toast(label: &str, on: bool) -> String {

@@ -20,7 +20,7 @@
 //! recovery. Leave SuperGrok as primary only after HTTP 402 rotate, or later
 //! `use-console` / `preferred_method = "api_key"`.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// SuperGrok account role (not a `preferred_method` value).
@@ -55,7 +55,7 @@ pub struct SupergrokIdentityHeadroom {
     pub included_remaining: u64,
     /// When this identity's included allowance resets. Earlier wins when both
     /// still have headroom. `None` sorts after any known reset (unknown last).
-    pub reset_at: Option<DateTime<Utc>>,
+    pub reset_at: Option<Timestamp>,
 }
 
 impl SupergrokIdentityHeadroom {
@@ -75,7 +75,7 @@ pub struct IncludedBillingFields {
     /// Included usage percent (0.0–100.0+). `None` = billing did not provide it.
     pub usage_pct: Option<f64>,
     /// When this principal's included pool resets (UTC). `None` = unknown.
-    pub reset_at: Option<DateTime<Utc>>,
+    pub reset_at: Option<Timestamp>,
     /// Billing period type proto name when known (e.g. `USAGE_PERIOD_TYPE_WEEKLY`).
     /// Used by `/limits` sibling rows so copy can say "weekly" / "monthly"
     /// instead of a bare "Included allowance". Ranking ignores this field.
@@ -101,7 +101,7 @@ pub struct IncludedBillingFields {
 pub struct IncludedPoolReading {
     pub identity_id: String,
     pub usage_pct: Option<f64>,
-    pub reset_at: Option<DateTime<Utc>>,
+    pub reset_at: Option<Timestamp>,
     /// Wire `is_unified_billing_user` when known. `Some(true)` means this
     /// row shares one included pool with the other SuperGrok principals.
     pub is_unified_billing_user: Option<bool>,
@@ -220,14 +220,12 @@ pub fn included_remaining_from_usage_pct(usage_pct: f64) -> u64 {
 ///
 /// Accepts RFC 3339 (preferred). Returns `None` on empty or unparseable input
 /// (honest absence — do not invent a reset).
-pub fn reset_at_from_period_end(period_end: &str) -> Option<DateTime<Utc>> {
+pub fn reset_at_from_period_end(period_end: &str) -> Option<Timestamp> {
     let s = period_end.trim();
     if s.is_empty() {
         return None;
     }
-    DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc))
+    s.parse().ok()
 }
 
 /// Apply included-billing fields onto one headroom row.
@@ -515,10 +513,7 @@ fn live_supergrok_recovery_tokens(
     out
 }
 
-fn cmp_reset_at_sooner_first(
-    a: Option<DateTime<Utc>>,
-    b: Option<DateTime<Utc>>,
-) -> std::cmp::Ordering {
+fn cmp_reset_at_sooner_first(a: Option<Timestamp>, b: Option<Timestamp>) -> std::cmp::Ordering {
     match (a, b) {
         (Some(ra), Some(rb)) => ra.cmp(&rb),
         (Some(_), None) => std::cmp::Ordering::Less,
@@ -1060,7 +1055,6 @@ impl AuthManagerRankAlign for std::sync::Arc<xai_grok_login::AuthManager> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
     fn order_credentials_for_preferred_auto(
         sessions: &[SupergrokSessionCandidate],
@@ -1069,8 +1063,8 @@ mod tests {
         order_credentials_for_preferred_auto_with_pin(sessions, console_keys, None)
     }
 
-    fn ts(secs: i64) -> DateTime<Utc> {
-        Utc.timestamp_opt(secs, 0).single().expect("valid ts")
+    fn ts(secs: i64) -> Timestamp {
+        Timestamp::from_second(secs).expect("valid ts")
     }
 
     fn id(
@@ -2664,9 +2658,7 @@ mod tests {
     fn reset_at_from_period_end_parses_rfc3339() {
         let raw = "2026-07-30T12:00:00Z";
         let dt = reset_at_from_period_end(raw).expect("parse");
-        let expected = DateTime::parse_from_rfc3339(raw)
-            .unwrap()
-            .with_timezone(&Utc);
+        let expected: Timestamp = raw.parse().expect("rfc3339");
         assert_eq!(dt, expected);
         assert!(reset_at_from_period_end("").is_none());
         assert!(reset_at_from_period_end("not-a-date").is_none());

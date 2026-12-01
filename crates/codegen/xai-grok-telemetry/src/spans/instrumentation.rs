@@ -5,7 +5,6 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use anyhow::{Result, anyhow};
-use chrono::{DateTime, FixedOffset};
 use serde_json::Value;
 use tracing::Subscriber;
 use tracing_chrome::{ChromeLayerBuilder, FlushGuard, TraceStyle};
@@ -523,8 +522,10 @@ pub fn finalizer() -> InstrumentationFinalizer {
 }
 
 fn parse_timestamp_us(timestamp: &str) -> Option<i64> {
-    let parsed: DateTime<FixedOffset> = DateTime::parse_from_rfc3339(timestamp).ok()?;
-    Some(parsed.timestamp_micros())
+    timestamp
+        .parse::<jiff::Timestamp>()
+        .ok()
+        .map(|ts| ts.as_microsecond())
 }
 
 fn parse_thread_id(value: &Value) -> Option<i64> {

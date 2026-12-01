@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use jiff::Timestamp;
 use rusqlite::OptionalExtension;
 
 use super::GrokOssStore;
@@ -292,7 +292,7 @@ impl GrokOssStore {
         record: &PromptExecRecord,
     ) -> Result<PromptExecMetrics> {
         let id = xai_grok_tools::util::ulid::mint();
-        let now = Utc::now().to_rfc3339();
+        let now = Timestamp::now().to_string();
         let cost_missing = record.cost_usd_ticks.is_none();
         let mut estimated_tokens_in = record.estimated_tokens_in;
         let mut estimated_tokens_out = record.estimated_tokens_out;

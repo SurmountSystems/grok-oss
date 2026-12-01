@@ -207,7 +207,7 @@ impl DeferredSubagentFinishes {
 
 #[cfg(test)]
 mod tests {
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
 
     use super::*;
     use crate::app::subagent::{SubagentLifecycleReduction, SubagentLifecycleTransition};

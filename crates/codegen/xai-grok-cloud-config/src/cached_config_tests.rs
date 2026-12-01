@@ -1,6 +1,4 @@
-use chrono::DateTime;
-use chrono::Duration;
-use chrono::Utc;
+use jiff::{SignedDuration, Timestamp};
 use xai_grok_config::CampaignOverride;
 use xai_grok_login::GrokAuth;
 use xai_grok_login::model::AuthStore;
@@ -15,7 +13,7 @@ const CAMPAIGN_PROXY: &str = "https://campaign.example/v1";
 struct Case<'a> {
     label: &'static str,
     writer_config: toml::Value,
-    token_expires_at: DateTime<Utc>,
+    token_expires_at: Timestamp,
     reader_layers: &'a ConfigLayers,
     cache_mode: SettingsCacheMode,
     leader_mode: Option<Option<bool>>,
@@ -32,7 +30,7 @@ fn layers(user: &str) -> ConfigLayers {
 fn sign_in(
     grok_home: &Path,
     writer_config: &toml::Value,
-    token_expires_at: DateTime<Utc>,
+    token_expires_at: Timestamp,
 ) -> SettingsCacheScope {
     let auth = GrokAuth {
         user_id: "user-1".to_owned(),
@@ -81,7 +79,7 @@ fn reader_uses_only_the_entry_fetched_from_the_endpoint_its_campaigns_name() {
         },
     )
     .effective;
-    let live = Utc::now() + Duration::hours(1);
+    let live = Timestamp::now() + SignedDuration::from_hours(1);
     let cases = [
         Case {
             label: "fetched after the campaign moved the proxy",
@@ -95,7 +93,7 @@ fn reader_uses_only_the_entry_fetched_from_the_endpoint_its_campaigns_name() {
         Case {
             label: "an expired token still names its account",
             writer_config: after_campaign.clone(),
-            token_expires_at: Utc::now() - Duration::hours(1),
+            token_expires_at: Timestamp::now() - SignedDuration::from_hours(1),
             reader_layers: &fetch_on,
             cache_mode: SettingsCacheMode::Enabled,
             leader_mode: Some(Some(true)),
@@ -133,7 +131,7 @@ fn reader_uses_only_the_entry_fetched_from_the_endpoint_its_campaigns_name() {
         let grok_home = tempfile::tempdir().unwrap();
         let scope = sign_in(grok_home.path(), &case.writer_config, case.token_expires_at);
         SettingsCacheManager::new(grok_home.path(), SettingsCacheMode::Enabled)
-            .write_through(&scope, &settings, Utc::now())
+            .write_through(&scope, &settings, Timestamp::now())
             .unwrap();
 
         let config = load_config_with_cached_remote(CachedConfigInputs {
@@ -173,10 +171,10 @@ fn stale_entry_can_only_turn_vendor_hooks_off() {
         "[endpoints]\ncli_chat_proxy_base_url = \"{LOCAL_PROXY}\"\n"
     ));
     let writer_config = CampaignOverlay::new(&reader_layers, &CampaignSources::default()).effective;
-    let token_expires_at = Utc::now() + Duration::hours(1);
-    let stale = Utc::now() - Duration::hours(2);
+    let token_expires_at = Timestamp::now() + SignedDuration::from_hours(1);
+    let stale = Timestamp::now() - SignedDuration::from_hours(2);
     let cases = [
-        ("fresh enable", Utc::now(), true, Some(true)),
+        ("fresh enable", Timestamp::now(), true, Some(true)),
         ("stale enable", stale, true, None),
         ("stale disable", stale, false, Some(false)),
     ];
@@ -211,7 +209,7 @@ fn signed_in_account_without_an_entry_is_unavailable() {
             sign_in(
                 grok_home.path(),
                 &writer_config,
-                Utc::now() + Duration::hours(1),
+                Timestamp::now() + SignedDuration::from_hours(1),
             );
         }
 

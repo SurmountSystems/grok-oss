@@ -1,11 +1,11 @@
 use crate::agent::subagent::SubagentSpawnContext;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;
-pub(crate) type GatewayOut = <acp::AgentSide as xai_acp_lib::AcpSide>::OutMessage;
+pub(crate) type GatewayOut = xai_acp_lib::AcpClientMessage;
 pub(crate) fn test_gateway() -> GatewaySender {
     let (tx, _rx) = mpsc::unbounded_channel();
     GatewaySender::new(tx)
@@ -31,7 +31,7 @@ pub(crate) fn ctx_with_toggle(toggle: HashMap<String, bool>) -> SubagentSpawnCon
         fail_start_metadata_write: false,
         alpha_test_key: None,
         auth_method_id: acp::AuthMethodId::new("test"),
-        model_id: acp::ModelId::new("test"),
+        model_id: acp::SessionModeId::new("test"),
         auth: None,
         parent_cwd: PathBuf::from("/tmp"),
         parent_session_id: "test-parent".into(),

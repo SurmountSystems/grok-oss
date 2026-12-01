@@ -14,7 +14,7 @@ pub use xai_grok_tools::implementations::grok_build::todo::{
 };
 pub use xai_grok_tools::implementations::grok_build::todo::{ClearedReason, ClearedTodo};
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 /// ACP has no `Cancelled` status, so cancelled items are stored as `Completed` with `{"cancelled": true}` in meta.
 pub fn todo_item_from_plan_entry(entry: acp::PlanEntry) -> TodoItem {

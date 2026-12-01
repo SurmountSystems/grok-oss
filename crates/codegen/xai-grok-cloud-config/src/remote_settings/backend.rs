@@ -1,5 +1,5 @@
-use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
+use jiff::Timestamp;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -29,7 +29,7 @@ pub struct ModelsCacheWrite<E> {
     models: IndexMap<String, E>,
     etag: Option<String>,
     scope: ModelsCacheScope,
-    fetched_at: DateTime<Utc>,
+    fetched_at: Timestamp,
     cache: ModelsCacheManager<E>,
 }
 
@@ -73,7 +73,7 @@ where
         return ModelsPrefetch::Unavailable;
     }
 
-    let fetched_at = Utc::now();
+    let fetched_at = Timestamp::now();
     match fetch() {
         Some((models, etag)) => ModelsPrefetch::Fetched(ModelsCacheWrite {
             models,

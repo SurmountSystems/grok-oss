@@ -22,9 +22,9 @@ axum = { workspace = true }
 backon = { workspace = true }
 base64 = { workspace = true }
 blake3 = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true, features = ["serde"] }
 fs2 = { workspace = true }
-jsonwebtoken = { version = "10", default-features = false, features = ["aws_lc_rs", "use_pem"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 keyring = { workspace = true }
 obfstr = { workspace = true }
 parking_lot = { workspace = true }
@@ -83,6 +83,10 @@ libc = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring-core = "1"
 linux-keyutils-keyring-store = "1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# Win32_Security_Credentials: Zed Credential Manager interop (`CredReadW`).
+windows = { workspace = true, features = ["Win32_Security_Credentials"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

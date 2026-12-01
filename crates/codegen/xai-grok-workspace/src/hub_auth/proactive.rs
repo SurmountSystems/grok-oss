@@ -11,11 +11,11 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 use prometheus::{
     Histogram, IntCounterVec, exponential_buckets, register_histogram, register_int_counter_vec,
 };
-use rand::Rng;
+use rand::RngExt;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
@@ -110,7 +110,7 @@ pub(crate) fn init_metrics() {
 
 struct TokenSnapshot {
     access_token: Arc<str>,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<Timestamp>,
     /// `None` at cold start (auth.json has no TTL); set from `expires_in` after the first successful refresh.
     observed_ttl: Option<Duration>,
 }
@@ -121,7 +121,7 @@ pub struct ProactiveOidcParams {
     pub issuer: String,
     pub client_id: String,
     pub identity: AuthIdentity,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<Timestamp>,
     pub refresh: ProactiveRefreshConfig,
     pub on_refresh: Option<OnRefreshCallback>,
 }
@@ -283,7 +283,7 @@ impl ProactiveOidcAuthProvider {
         &self,
         access_token: &str,
         new_refresh_token: Option<String>,
-        expires_at: Option<DateTime<Utc>>,
+        expires_at: Option<Timestamp>,
         delay: Duration,
     ) {
         persist_refresh_event_after(
@@ -386,7 +386,7 @@ async fn refresh_loop(inner: Arc<Inner>, mut refresh_token: String, cancel: Canc
                 if let Some(after) = error.retry_after {
                     pending = Some((bound_retry_after(after, &inner), None));
                 }
-                let now = Utc::now();
+                let now = Timestamp::now();
                 let past_expiry = inner
                     .snapshot
                     .load()
@@ -419,12 +419,12 @@ async fn refresh_loop(inner: Arc<Inner>, mut refresh_token: String, cancel: Canc
 
 fn next_sleep(inner: &Inner, fail_attempt: u32) -> (Duration, Option<f64>) {
     let snap = inner.snapshot.load();
-    let now = Utc::now();
+    let now = Timestamp::now();
     if fail_attempt == 0 {
         let unit = rand::rng().random_range(-1.0..=1.0);
         let (at, jitter) =
             compute_success_refresh_at(now, snap.expires_at, snap.observed_ttl, &inner.cfg, unit);
-        let sleep = (at - now).to_std().unwrap_or(Duration::ZERO);
+        let sleep = Duration::try_from(at - now).unwrap_or(Duration::ZERO);
         (sleep, Some(jitter))
     } else {
         (
@@ -438,12 +438,12 @@ fn next_sleep(inner: &Inner, fail_attempt: u32) -> (Duration, Option<f64>) {
 /// `jitter_unit` is clamped to `[-1, 1]` and scales the `±jitter_fraction · scale` window.
 /// Floors run after jitter, and the returned jitter is the final displacement from nominal.
 pub(crate) fn compute_success_refresh_at(
-    now: DateTime<Utc>,
-    expires_at: Option<DateTime<Utc>>,
+    now: Timestamp,
+    expires_at: Option<Timestamp>,
     observed_ttl: Option<Duration>,
     cfg: &ProactiveRefreshConfig,
     jitter_unit: f64,
-) -> (DateTime<Utc>, f64) {
+) -> (Timestamp, f64) {
     let jitter_unit = jitter_unit.clamp(-1.0, 1.0);
     let fallback = datetime_plus(now, cfg.min_refresh_interval).unwrap_or(now);
     let (nominal, raw_jitter) = match (expires_at, observed_ttl) {
@@ -488,7 +488,7 @@ pub(crate) fn compute_success_refresh_at(
         refresh_at = now;
     }
 
-    let effective_jitter = (refresh_at - nominal).num_milliseconds() as f64 / 1000.0;
+    let effective_jitter = (refresh_at - nominal).as_millis() as f64 / 1000.0;
     (refresh_at, effective_jitter)
 }
 
@@ -496,8 +496,8 @@ pub(crate) fn compute_success_refresh_at(
 /// Before expiry the delay is capped to remaining lifetime; at or after expiry [`RETRY_CAP`] avoids a spin.
 pub(crate) fn compute_retry_delay(
     attempt: u32,
-    now: DateTime<Utc>,
-    expires_at: Option<DateTime<Utc>>,
+    now: Timestamp,
+    expires_at: Option<Timestamp>,
 ) -> Duration {
     let factor = 2u32.saturating_pow(attempt);
     let backoff = RETRY_BASE.saturating_mul(factor).min(RETRY_CAP);
@@ -568,7 +568,7 @@ async fn do_refresh(inner: &Inner, refresh_token: &str) -> Result<RefreshOutcome
     .await
     .map_err(refresh_err)?;
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     let (observed_ttl, expires_at) = match tokens.expires_in {
         Some(secs) => {
             let ttl = Duration::from_secs(secs);
@@ -588,7 +588,7 @@ async fn do_refresh(inner: &Inner, refresh_token: &str) -> Result<RefreshOutcome
         }
         None => (None, None),
     };
-    let lead_secs = previous_expires_at.map(|exp| (exp - now).num_milliseconds() as f64 / 1000.0);
+    let lead_secs = previous_expires_at.map(|exp| (exp - now).as_millis() as f64 / 1000.0);
 
     persist_refresh_event(
         inner,
@@ -612,7 +612,7 @@ fn persist_refresh_event(
     inner: &Inner,
     access_token: &str,
     new_refresh_token: Option<String>,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<Timestamp>,
 ) {
     persist_refresh_event_after(
         inner,
@@ -627,7 +627,7 @@ fn persist_refresh_event_after(
     inner: &Inner,
     access_token: &str,
     new_refresh_token: Option<String>,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<Timestamp>,
     delay: Duration,
 ) {
     let Some(cb) = inner.on_refresh.clone() else {
@@ -677,8 +677,10 @@ fn parse_retry_after_value(raw: &str) -> Option<Duration> {
     let after = if let Ok(secs) = raw.parse::<u64>() {
         Duration::from_secs(secs)
     } else {
-        let dt = DateTime::parse_from_rfc2822(raw).ok()?;
-        remaining_std(dt.with_timezone(&Utc), Utc::now())
+        let dt = jiff::fmt::rfc2822::DateTimeParser::new()
+            .parse_timestamp(raw)
+            .ok()?;
+        remaining_std(dt, Timestamp::now())
     };
     (!after.is_zero()).then_some(after)
 }
@@ -687,7 +689,7 @@ fn bound_retry_after(after: Duration, inner: &Inner) -> Duration {
     let after = after.max(RETRY_BASE).min(RETRY_AFTER_CAP);
     let snap = inner.snapshot.load();
     let bounded = match snap.expires_at {
-        Some(exp) if Utc::now() < exp => after.min(remaining_std(exp, Utc::now())),
+        Some(exp) if Timestamp::now() < exp => after.min(remaining_std(exp, Timestamp::now())),
         Some(_) => after.min(RETRY_CAP),
         None => after,
     };
@@ -749,23 +751,23 @@ fn body_excerpt(body: &str) -> String {
         .collect()
 }
 
-fn remaining_std(exp: DateTime<Utc>, now: DateTime<Utc>) -> Duration {
-    (exp - now).to_std().unwrap_or(Duration::ZERO)
+fn remaining_std(exp: Timestamp, now: Timestamp) -> Duration {
+    Duration::try_from(exp - now).unwrap_or(Duration::ZERO)
 }
 
-fn datetime_plus(dt: DateTime<Utc>, d: Duration) -> Option<DateTime<Utc>> {
-    chrono::TimeDelta::from_std(d)
+fn datetime_plus(dt: Timestamp, d: Duration) -> Option<Timestamp> {
+    SignedDuration::try_from(d)
         .ok()
-        .and_then(|td| dt.checked_add_signed(td))
+        .and_then(|sd| dt.checked_add(sd).ok())
 }
 
-fn datetime_minus(dt: DateTime<Utc>, d: Duration) -> Option<DateTime<Utc>> {
-    chrono::TimeDelta::from_std(d)
+fn datetime_minus(dt: Timestamp, d: Duration) -> Option<Timestamp> {
+    SignedDuration::try_from(d)
         .ok()
-        .and_then(|td| dt.checked_sub_signed(td))
+        .and_then(|sd| dt.checked_sub(sd).ok())
 }
 
-fn datetime_offset(dt: DateTime<Utc>, secs: f64) -> Option<DateTime<Utc>> {
+fn datetime_offset(dt: Timestamp, secs: f64) -> Option<Timestamp> {
     if !secs.is_finite() {
         return None;
     }
@@ -773,7 +775,8 @@ fn datetime_offset(dt: DateTime<Utc>, secs: f64) -> Option<DateTime<Utc>> {
     if !(i64::MIN as f64..=i64::MAX as f64).contains(&millis) {
         return None;
     }
-    dt.checked_add_signed(chrono::TimeDelta::milliseconds(millis.round() as i64))
+    dt.checked_add(SignedDuration::from_millis(millis.round() as i64))
+        .ok()
 }
 
 #[cfg(test)]

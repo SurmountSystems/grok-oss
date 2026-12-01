@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use indexmap::IndexMap;
 
 use crate::compat::CompatConfig;

@@ -2,7 +2,7 @@
 //! This module is the coordinator: it owns [`MessagesReducer`] and its [`Reducer`] impl.
 //! The rest lives in the `wire`/`state`/`partial`/`usage`/`web_search` submodules.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde_json::{Value, json};
 
 use super::{

@@ -316,7 +316,9 @@ fn stitch_hunk_pair(a: &DiffHunk, b: &DiffHunk) -> Option<DiffHunk> {
 
 /// Extract diff hunks from an ACP ToolCall's raw_output or content. Fall back to `ToolCallContent::Diff`
 /// old_text/new_text for a full-text diff. Line numbers come from `meta` when available (pre-execution previews).
-pub fn extract_edit_hunks(tc: &agent_client_protocol::ToolCall) -> (Vec<DiffHunk>, usize) {
+pub fn extract_edit_hunks(
+    tc: &agent_client_protocol::v1::schema::ToolCall,
+) -> (Vec<DiffHunk>, usize) {
     use xai_grok_tools::types::output::{
         SearchReplaceEditContextInformation, SearchReplaceOutput, ToolOutput,
     };
@@ -345,7 +347,7 @@ pub fn extract_edit_hunks(tc: &agent_client_protocol::ToolCall) -> (Vec<DiffHunk
 
     // Strategies 2 and 3: ACP Diff content
     for content in &tc.content {
-        if let agent_client_protocol::ToolCallContent::Diff(diff) = content {
+        if let agent_client_protocol::v1::schema::ToolCallContent::Diff(diff) = content {
             // Strategy 2: structured edit details from Diff.meta
             // acp_conversion embeds SearchReplaceEditContextInformation here.
             if let Some(meta) = &diff.meta
@@ -1078,7 +1080,7 @@ mod tests {
 
     #[test]
     fn extract_edit_hunks_from_raw_output() {
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
         use std::sync::Arc;
         use xai_grok_tools::types::output::{
             SearchReplaceEditContextInformation, SearchReplaceEditsApplied, SearchReplaceOutput,
@@ -1141,7 +1143,7 @@ mod tests {
 
     #[test]
     fn extract_edit_hunks_fallback_to_content_diff() {
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
         use std::sync::Arc;
 
         let tc = acp::ToolCall::new(
@@ -1163,7 +1165,7 @@ mod tests {
 
     #[test]
     fn extract_edit_hunks_empty_when_no_data() {
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
         use std::sync::Arc;
 
         let tc = acp::ToolCall::new(
@@ -1183,7 +1185,7 @@ mod tests {
     #[test]
     fn extract_edit_hunks_from_diff_meta_structured() {
         // Strategy 2: structured edit details from Diff.meta (acp_conversion embeds SearchReplaceEditContextInformation)
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
         use std::sync::Arc;
         use xai_grok_tools::types::output::SearchReplaceEditContextInformation;
 
@@ -1236,7 +1238,7 @@ mod tests {
     #[test]
     fn extract_edit_hunks_from_diff_meta_start_line() {
         // Strategy 3: pre-execution preview with simple {old_line, new_line} meta.
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
         use std::sync::Arc;
 
         let tc = acp::ToolCall::new(

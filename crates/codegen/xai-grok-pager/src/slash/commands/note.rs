@@ -71,7 +71,10 @@ mod tests {
         role_details: Vec::new(),
     };
 
-    fn run(sid: Option<&agent_client_protocol::SessionId>, args: &str) -> CommandResult {
+    fn run(
+        sid: Option<&agent_client_protocol::v1::schema::SessionId>,
+        args: &str,
+    ) -> CommandResult {
         let models = ModelState::default();
         let mut ctx = CommandExecCtx {
             models: &models,
@@ -95,7 +98,7 @@ mod tests {
 
     #[test]
     fn bare_note_lists() {
-        let sid = agent_client_protocol::SessionId::from("s1".to_string());
+        let sid = agent_client_protocol::v1::schema::SessionId::from("s1".to_string());
         assert!(matches!(
             run(Some(&sid), ""),
             CommandResult::Action(Action::ShowNotes)
@@ -108,7 +111,7 @@ mod tests {
 
     #[test]
     fn note_with_text_adds_without_queue() {
-        let sid = agent_client_protocol::SessionId::from("s1".to_string());
+        let sid = agent_client_protocol::v1::schema::SessionId::from("s1".to_string());
         match run(Some(&sid), "check hold #queue") {
             CommandResult::Action(Action::AddSessionNote { text, tags }) => {
                 assert_eq!(text, "check hold");

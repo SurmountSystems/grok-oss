@@ -166,7 +166,7 @@ mod merge_roster_tests {
     use super::*;
     use crate::session::info::Info;
     use crate::session::persistence::default_model_id;
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
 
     fn summary(id: &str, title: Option<&str>, last_active_ms: i64) -> Summary {
         let mut s = Summary::new(
@@ -178,7 +178,7 @@ mod merge_roster_tests {
         )
         .expect("summary");
         s.generated_title = title.map(String::from);
-        s.last_active_at = chrono::DateTime::from_timestamp_millis(last_active_ms);
+        s.last_active_at = jiff::Timestamp::from_millisecond(last_active_ms).ok();
         s
     }
 

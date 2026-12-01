@@ -1,6 +1,6 @@
 //! Upload manifest: authoritative "turn upload is done" signal.
 use super::turn::PromptTraceContext;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::collections::HashMap;
 use std::sync::Arc;
 pub(crate) const MANIFEST_SCHEMA_VERSION: u32 = 3;
@@ -30,7 +30,7 @@ pub(crate) struct FailureDetail {
 pub(crate) struct UploadManifest {
     pub schema_version: u32,
     pub fully_uploaded: bool,
-    pub completed_at: DateTime<Utc>,
+    pub completed_at: Timestamp,
     pub upload_method: ManifestUploadMethod,
     pub artifacts: HashMap<String, ArtifactStatus>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
@@ -46,7 +46,7 @@ impl UploadManifest {
         Self {
             schema_version: MANIFEST_SCHEMA_VERSION,
             fully_uploaded: false,
-            completed_at: Utc::now(),
+            completed_at: Timestamp::now(),
             upload_method,
             artifacts: HashMap::new(),
             failure_details: HashMap::new(),
@@ -145,7 +145,7 @@ pub(crate) fn build_manifest(
     UploadManifest {
         schema_version: MANIFEST_SCHEMA_VERSION,
         fully_uploaded,
-        completed_at: Utc::now(),
+        completed_at: Timestamp::now(),
         upload_method,
         artifacts,
         failure_details,

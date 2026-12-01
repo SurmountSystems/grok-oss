@@ -4,7 +4,7 @@
 use crate::session::announcement_state::{AnnouncedFailure, FailedServer};
 use crate::session::managed_mcp::mcp_server_name;
 use crate::util::text_sanitize::{flatten_spoofable, flatten_to_spaces};
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use std::hash::{Hash, Hasher};
 
 /// Hash of the config parts a user edits to fix a broken server (transport, url/command/args, header and env names, never header or env values).

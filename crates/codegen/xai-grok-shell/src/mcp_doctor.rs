@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use agent_client_protocol::v1::schema as acp;
 use serde::Serialize;
 use xai_grok_config::mcp_servers::{McpServerOrigin, SessionMcpTier};
 use xai_grok_tools::types::config_source::ConfigSource;
@@ -87,7 +88,7 @@ pub struct DoctorReport {
 // ── Server discovery ────────────────────────────────────────────
 
 struct DiscoveredServer {
-    server: agent_client_protocol::McpServer,
+    server: acp::McpServer,
     origin: McpServerOrigin,
 }
 
@@ -296,7 +297,7 @@ fn check_command_exists(command: &str) -> Check {
 }
 
 async fn check_server_start(
-    acp_server: agent_client_protocol::McpServer,
+    acp_server: acp::McpServer,
     cwd: &Path,
 ) -> Result<(mcp_servers::McpClient, Check), Check> {
     let start = std::time::Instant::now();
@@ -448,28 +449,20 @@ fn skip_verdict_checks(
     checks
 }
 
-fn describe_server(server: &agent_client_protocol::McpServer) -> (String, String) {
+fn describe_server(server: &acp::McpServer) -> (String, String) {
     (
         mcp_servers::mcp_transport_str(server).to_string(),
         mcp_servers::mcp_target_str(server),
     )
 }
 
-async fn check_server(
-    server: agent_client_protocol::McpServer,
-    source_label: &str,
-    cwd: &Path,
-) -> McpServerStatus {
+async fn check_server(server: acp::McpServer, source_label: &str, cwd: &Path) -> McpServerStatus {
     let name = mcp_servers::mcp_server_name(&server).to_string();
     let (transport, target) = describe_server(&server);
 
     let mut checks = Vec::new();
 
-    if let agent_client_protocol::McpServer::Stdio(agent_client_protocol::McpServerStdio {
-        ref command,
-        ..
-    }) = server
-    {
+    if let acp::McpServer::Stdio(acp::McpServerStdio { ref command, .. }) = server {
         let check = check_command_exists(&command.to_string_lossy());
         let ok = check.passed;
         checks.push(check);
@@ -540,7 +533,7 @@ fn policy_subjects(
     cwd: &Path,
 ) -> Vec<(
     String,
-    agent_client_protocol::McpServer,
+    acp::McpServer,
     xai_grok_workspace::permission::resolution::McpSubject,
 )> {
     use crate::util::config::{

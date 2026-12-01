@@ -10,7 +10,7 @@ use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::Version;
 use axum::routing::post;
-use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use rustls::server::WebPkiClientVerifier;
@@ -206,19 +206,20 @@ fn generate_tls_material() -> TestTlsMaterial {
     let mut ca_params = CertificateParams::new(Vec::new()).expect("CA params");
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca_cert = ca_params.self_signed(&ca_key).expect("self-sign CA");
+    let ca_issuer = Issuer::new(ca_params, ca_key);
 
     let server_key = KeyPair::generate().expect("generate server key");
     let server_params =
         CertificateParams::new(vec!["localhost".to_owned()]).expect("server params");
     let server_cert = server_params
-        .signed_by(&server_key, &ca_cert, &ca_key)
+        .signed_by(&server_key, &ca_issuer)
         .expect("sign server cert");
 
     let client_key = KeyPair::generate().expect("generate client key");
     let client_params =
         CertificateParams::new(vec!["grok-client".to_owned()]).expect("client params");
     let client_cert = client_params
-        .signed_by(&client_key, &ca_cert, &ca_key)
+        .signed_by(&client_key, &ca_issuer)
         .expect("sign client cert");
 
     TestTlsMaterial {

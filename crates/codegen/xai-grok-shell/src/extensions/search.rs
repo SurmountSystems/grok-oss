@@ -4,7 +4,7 @@
 
 use crate::extensions::agent_runtime::AgentRuntime;
 use crate::session::ExtMethodResult;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use xai_grok_workspace::file_system::ContentSearchRequest as ContentSearchRequestParams;

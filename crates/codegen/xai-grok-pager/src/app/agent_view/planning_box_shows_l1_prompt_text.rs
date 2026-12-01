@@ -101,16 +101,16 @@ fn planning_box_shows_l1_prompt_text_and_closed_l1_still_inserts() {
         prompt_text, expected,
         "planning keys must produce the L1 prompt implementation text, not a second insert"
     );
-    assert_eq!(
-        shown, prompt_text,
-        "the painted planning box must show the L1 prompt text, not a different buffer"
+    assert!(
+        shown.is_empty(),
+        "a second in-panel boxed field is the bug; Revise paints no planning box. shown={shown:?}"
     );
     assert_eq!(
         draft, prompt_text,
         "feedback_draft must hold the same text as the L1 prompt, not a different second buffer"
     );
     assert!(
-        prompt_text.contains('a') && !shown.contains("Type a revision"),
-        "the letter a is text in the planning box, and the placeholder is not part of that text; got {shown:?}"
+        prompt_text.contains('a'),
+        "the letter a is text in the L1 composer; got {prompt_text:?}"
     );
 }

@@ -1364,7 +1364,7 @@ impl AgentBuilder {
                 )
                 .await;
         }
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         if let Some(ref display_cwd) = self.prompt_working_directory {
             for file in &mut agents_md_files {
                 file.file_path = file.file_path.replace(&working_dir_str, display_cwd);
@@ -1382,7 +1382,7 @@ impl AgentBuilder {
             system_prompt: definition.system_prompt.clone(),
             agents_md_files,
             persona_summaries: self.persona_summaries,
-            build_timestamp_utc: now.to_rfc3339(),
+            build_timestamp_utc: now.to_string(),
             memory_enabled: self.memory_enabled,
             memory_v2_enabled: self.memory_v2_enabled,
             memory_global_path: self.memory_global_path,
@@ -1393,8 +1393,8 @@ impl AgentBuilder {
             shell_path: Some(resolve_shell_for_prompt()),
             working_directory: Some(display_working_dir),
             current_date: Some(
-                now.with_timezone(&chrono::Local)
-                    .format("%Y-%m-%d")
+                now.to_zoned_datetime(jiff::tz::TimeZone::system())
+                    .strftime("%Y-%m-%d")
                     .to_string(),
             ),
             is_non_interactive: self.is_non_interactive,

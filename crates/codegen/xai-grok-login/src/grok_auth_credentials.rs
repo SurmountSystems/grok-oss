@@ -119,18 +119,16 @@ impl xai_grok_auth::HttpAuth for GrokAuthCredentials {
 mod tests {
     use super::*;
     use crate::{AuthManager, AuthMode, GrokAuth, GrokComConfig};
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use std::sync::Arc;
-    fn make_manager_with_token(
-        expires_at: chrono::DateTime<Utc>,
-    ) -> (Arc<AuthManager>, tempfile::TempDir) {
+    fn make_manager_with_token(expires_at: Timestamp) -> (Arc<AuthManager>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let mgr = Arc::new(AuthManager::new(dir.path(), GrokComConfig::default()));
         let auth = GrokAuth {
             key: "test-bearer-token".into(),
             auth_mode: AuthMode::External,
             expires_at: Some(expires_at),
-            create_time: Utc::now(),
+            create_time: Timestamp::now(),
             ..GrokAuth::test_default()
         };
         mgr.hot_swap(auth);
@@ -138,14 +136,14 @@ mod tests {
     }
     #[test]
     fn resolve_returns_token_when_not_expired() {
-        let (mgr, _dir) = make_manager_with_token(Utc::now() + Duration::hours(1));
+        let (mgr, _dir) = make_manager_with_token(Timestamp::now() + SignedDuration::from_hours(1));
         let creds = GrokAuthCredentials::new(None).with_auth_manager(mgr);
         let resolved = creds.resolve();
         assert_eq!(resolved.user_token.as_deref(), Some("test-bearer-token"));
     }
     #[test]
     fn resolve_returns_token_during_early_invalidation_window() {
-        let (mgr, _dir) = make_manager_with_token(Utc::now() + Duration::minutes(3));
+        let (mgr, _dir) = make_manager_with_token(Timestamp::now() + SignedDuration::from_mins(3));
         let creds = GrokAuthCredentials::new(None).with_auth_manager(mgr.clone());
         assert!(mgr.current().is_none());
         assert!(mgr.current_or_expired().is_some());

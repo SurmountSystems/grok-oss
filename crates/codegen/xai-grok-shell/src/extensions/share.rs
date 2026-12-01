@@ -4,7 +4,7 @@
 //! The signed URL lets large sessions bypass the proxy/backend body-size limits.
 //! Best-effort metadata upload is fire-and-forget on the spawned task.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 use super::{ExtResult, parse_params, to_raw_response};
 use crate::agent::MvpAgent;
@@ -137,7 +137,7 @@ async fn upload_share_data_to_gcs(
         }
     };
 
-    let timestamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+    let timestamp = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ");
     let gcs_path = format!("share/{}_{}_data.json", session_id, timestamp);
 
     use crate::upload::gcs::WithAuth as _;
@@ -171,14 +171,14 @@ fn require_xai_auth_for_share(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use std::sync::Arc;
     use tempfile::tempdir;
     use xai_grok_login::GrokComConfig;
     use xai_grok_login::{AuthMode, GrokAuth};
 
     fn make_auth_manager_with_token_expiring_in(
-        ttl: Duration,
+        ttl: SignedDuration,
     ) -> (Arc<xai_grok_login::AuthManager>, tempfile::TempDir) {
         let dir = tempdir().expect("tempdir for share auth test");
         let mgr = Arc::new(xai_grok_login::AuthManager::new(
@@ -186,7 +186,7 @@ mod tests {
             GrokComConfig::default(),
         ));
 
-        let expires_at = Utc::now() + ttl;
+        let expires_at = Timestamp::now() + ttl;
 
         // We must explicitly set oidc_issuer to a first-party xAI issuer.
         // Only OIDC tokens against https://auth.x.ai (or the local-dev equivalent) return true from is_xai_auth()
@@ -196,7 +196,7 @@ mod tests {
             oidc_issuer: Some("https://auth.x.ai".to_string()),
             key: "test-key".into(),
             expires_at: Some(expires_at),
-            create_time: Utc::now() - Duration::hours(1),
+            create_time: Timestamp::now() - SignedDuration::from_hours(1),
             ..Default::default()
         };
         mgr.hot_swap(auth);
@@ -205,14 +205,14 @@ mod tests {
 
     #[test]
     fn share_works_outside_the_5m_early_invalidation_window() {
-        let (mgr, _dir) = make_auth_manager_with_token_expiring_in(Duration::minutes(10));
+        let (mgr, _dir) = make_auth_manager_with_token_expiring_in(SignedDuration::from_mins(10));
         assert!(mgr.current().is_some());
         assert!(require_xai_auth_for_share(&mgr).is_ok());
     }
 
     #[test]
     fn share_succeeds_inside_the_5m_early_invalidation_window() {
-        let (mgr, _dir) = make_auth_manager_with_token_expiring_in(Duration::seconds(1));
+        let (mgr, _dir) = make_auth_manager_with_token_expiring_in(SignedDuration::from_secs(1));
         // The regression state: the token sits inside the early-invalidation buffer
         assert!(
             mgr.current().is_none(),
@@ -250,7 +250,7 @@ mod tests {
         let non_xai = GrokAuth {
             auth_mode: AuthMode::ApiKey,
             key: "xai-test-key".into(),
-            create_time: Utc::now(),
+            create_time: Timestamp::now(),
             ..Default::default()
         };
         mgr.hot_swap(non_xai);

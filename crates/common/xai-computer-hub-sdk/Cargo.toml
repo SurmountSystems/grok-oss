@@ -28,7 +28,7 @@ http = { workspace = true }
 prometheus = { workspace = true, optional = true }
 prometheus-parse = { version = "0.2.5", optional = true }
 reqwest = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 parking_lot = { workspace = true }
 
 fastrace = { workspace = true }
@@ -51,7 +51,6 @@ xai-tracing = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["full", "test-util"] }
 axum = { workspace = true, features = ["ws", "macros"] }
-chrono = { workspace = true }
 base64 = { workspace = true }
 schemars = { workspace = true }
 

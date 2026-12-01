@@ -9,7 +9,7 @@ description = "Registry of open TUI sessions in a lock-guarded JSON file under t
 # `SessionId`, the key each registry entry is filed under.
 agent-client-protocol = { workspace = true }
 # `opened_at` timestamps.
-chrono = { workspace = true, features = ["serde"] }
+jiff = { workspace = true, features = ["serde"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }

@@ -1,6 +1,6 @@
 //! `x.ai/session/rename` ext-handler coverage: resident `ManualTitleRenamed` enqueue, non-resident skip, and control-char stripping at the boundary.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_grok_test_support::EnvGuard;
 
 use super::{build_minimal_agent_for_tests, make_test_handle};
@@ -28,7 +28,7 @@ async fn drive_rename(
     title: &str,
     cwd: &str,
 ) -> Result<acp::ExtResponse, acp::Error> {
-    use acp::Agent as _;
+    use xai_acp_lib::AcpAgent as _;
     let params = serde_json::json!({
         "sessionId": session_id,
         "title": title,
@@ -41,6 +41,7 @@ async fn drive_rename(
             std::sync::Arc::from(raw),
         ))
         .await
+        .map_err(Into::into)
 }
 
 async fn seed_session(info: &Info) {
@@ -449,7 +450,7 @@ async fn drive_reset(
     cwd: &str,
     extra: serde_json::Value,
 ) -> Result<acp::ExtResponse, acp::Error> {
-    use acp::Agent as _;
+    use xai_acp_lib::AcpAgent as _;
     let mut params = serde_json::json!({
         "sessionId": session_id,
         "title": "",
@@ -466,6 +467,7 @@ async fn drive_reset(
             std::sync::Arc::from(raw),
         ))
         .await
+        .map_err(Into::into)
 }
 
 #[tokio::test]

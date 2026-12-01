@@ -7,14 +7,15 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use agent_client_protocol::{self as acp};
+use agent_client_protocol::v1::schema as acp;
+use agent_client_protocol::{Agent, ByteStreams};
 
 use crate::acp_harness;
 use serde_json::Value;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use xai_acp_lib::{
-    AcpAgentGatewayReceiver as GatewayReceiver, AcpAgentGatewaySender as GatewaySender,
-    LineBufferedRead,
+    AcpAgentGatewayReceiver as GatewayReceiver, AcpAgentGatewaySender as GatewaySender, AcpClient,
+    AcpResult,
 };
 use xai_grok_shell::agent::config::Config as AgentConfig;
 use xai_grok_shell::agent::mvp_agent::MvpAgent;
@@ -55,6 +56,7 @@ pub struct Recorded {
 pub type SharedRecorded = Rc<RefCell<Recorded>>;
 
 /// Auto-approves permissions; timestamps every client callback into a [`Recorded`] log.
+#[derive(Clone)]
 pub struct PerfRecorder {
     pub rec: SharedRecorded,
 }
@@ -120,17 +122,17 @@ impl PerfRecorder {
 }
 
 #[async_trait::async_trait(?Send)]
-impl acp::Client for PerfRecorder {
+impl AcpClient for PerfRecorder {
     async fn request_permission(
         &self,
         args: acp::RequestPermissionRequest,
-    ) -> acp::Result<acp::RequestPermissionResponse> {
+    ) -> AcpResult<acp::RequestPermissionResponse> {
         Ok(acp::RequestPermissionResponse::new(
             acp_harness::allow_once(&args),
         ))
     }
 
-    async fn session_notification(&self, args: acp::SessionNotification) -> acp::Result<()> {
+    async fn session_notification(&self, args: acp::SessionNotification) -> AcpResult<()> {
         if let Ok(v) = serde_json::to_value(&args.update) {
             let kind = json_str(&v, "sessionUpdate").unwrap_or_default();
             self.rec
@@ -142,7 +144,7 @@ impl acp::Client for PerfRecorder {
         Ok(())
     }
 
-    async fn ext_notification(&self, args: acp::ExtNotification) -> acp::Result<()> {
+    async fn ext_notification(&self, args: acp::ExtNotification) -> AcpResult<()> {
         if args.method.as_ref() != "x.ai/session_notification" {
             return Ok(());
         }
@@ -226,30 +228,36 @@ pub fn spawn_agent_thread(name: &str) -> (acp_harness::AgentPipes, AgentThread) 
                 let agent_config = AgentConfig::default();
                 let auth_manager = Arc::new(agent_config.create_auth_manager());
                 let (gw_tx, gw_rx) = tokio::sync::mpsc::unbounded_channel();
-                let agent = MvpAgent::new(
-                    GatewaySender::new(gw_tx),
-                    &agent_config,
-                    auth_manager,
-                    None,
-                    None,
-                )
-                .expect("valid config");
+                let agent = Rc::new(
+                    MvpAgent::new(
+                        GatewaySender::new(gw_tx),
+                        &agent_config,
+                        auth_manager,
+                        None,
+                        None,
+                    )
+                    .expect("valid config"),
+                );
+                let keepalive = Rc::clone(&agent);
 
-                let agent_incoming = LineBufferedRead::spawn_local(c2a_agent.compat());
-                let (agent_conn, agent_io) = acp::AgentSideConnection::new(
-                    agent,
-                    a2c_agent.compat_write(),
-                    agent_incoming,
-                    |fut| {
-                        tokio::task::spawn_local(fut);
-                    },
-                );
-                tokio::task::spawn_local(
-                    GatewayReceiver::new(gw_rx, agent_conn)
-                        .with_on_meta(xai_grok_otel::span_from_meta_traceparent)
-                        .run(),
-                );
-                tokio::task::spawn_local(agent_io);
+                // ACP 5.6.1: AgentSideConnection is gone. ByteStreams plus Agent.v1() is the
+                // v1 transport. Incoming request handlers stay on MvpAgent (skipped acp_agent.rs).
+                tokio::task::spawn_local(async move {
+                    let incoming = c2a_agent.compat();
+                    let outgoing = a2c_agent.compat_write();
+                    let _keepalive = keepalive;
+                    let io = Agent.v1().name("grok-oss").connect_with(
+                        ByteStreams::new(outgoing, incoming),
+                        async move |cx| {
+                            GatewayReceiver::new(gw_rx, cx)
+                                .with_on_meta(xai_grok_otel::span_from_meta_traceparent)
+                                .run()
+                                .await;
+                            Ok(())
+                        },
+                    );
+                    let _ = io.await;
+                });
                 let _ = shutdown_rx.await;
             });
         })

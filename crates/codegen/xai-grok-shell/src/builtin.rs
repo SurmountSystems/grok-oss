@@ -162,9 +162,18 @@ fn purge_skill_dirs_matching(grok_home: &std::path::Path, known: &[(&str, &str)]
     }
 }
 
+/// SHA-256 digest bytes as lowercase hex. sha2 0.11 `Array<u8, _>` does not implement `LowerHex`.
+fn digest_to_hex(digest: impl AsRef<[u8]>) -> String {
+    digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(bytes))
+    digest_to_hex(Sha256::digest(bytes))
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::ops::ControlFlow;
 use std::path::Path;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 use crate::sampling::{
     ConversationItem, conversation_truncate_for_prompt, fork_filter_chat,
@@ -553,17 +553,17 @@ fn fork_summary(
         pending_cwd_switch_reminder: None,
         cwd_switch_bookkeeping_generation: counters.cwd_switch_bookkeeping_generation,
         session_summary: source.session_summary,
-        created_at: chrono::Utc::now(),
-        updated_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
+        updated_at: jiff::Timestamp::now(),
         num_messages: counters.num_messages,
         num_chat_messages: counters.num_chat_messages,
         current_model_id: options
             .new_model_id
             .clone()
-            .map(acp::ModelId::new)
+            .map(acp::SessionModeId::new)
             .unwrap_or(source.current_model_id),
         parent_session_id: options.parent_session_id.clone(),
-        forked_at: Some(chrono::Utc::now()),
+        forked_at: Some(jiff::Timestamp::now()),
         collection_id: None,
         next_trace_turn: 0,
         chat_format_version: CHAT_FORMAT_VERSION,

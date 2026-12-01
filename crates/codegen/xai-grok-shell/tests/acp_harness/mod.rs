@@ -1,15 +1,20 @@
 //! Drives a real in-process `MvpAgent` over ACP on duplex pipes.
 //! This lives outside `tests/common/` because that compiles into every integration binary and would pull the transport stack into all of them.
 
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use agent_client_protocol::{self as acp, Agent as _};
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::ConnectionTo;
+use agent_client_protocol::v1::schema as acp;
+use agent_client_protocol::{Agent, ByteStreams, Client};
 use serde_json::json;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use xai_acp_lib::{
-    AcpAgentGatewayReceiver as GatewayReceiver, AcpAgentGatewaySender as GatewaySender,
-    LineBufferedRead,
+    AcpAgent, AcpAgentGatewayReceiver as GatewayReceiver, AcpAgentGatewaySender as GatewaySender,
+    AcpClient, acp_internal_error,
 };
 use xai_grok_shell::agent::config::Config as AgentConfig;
 use xai_grok_shell::agent::mvp_agent::MvpAgent;
@@ -19,20 +24,27 @@ pub const DUPLEX_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Client handle to the in-process agent. ACP 5.6.1: `ClientSideConnection` is gone.
+pub type HarnessConn = ConnectionTo<Agent>;
+
 /// This is compiled into each including binary, so a client only one uses is dead code in the others.
 #[allow(dead_code)]
+#[derive(Clone, Copy)]
 pub struct AutoApproveClient;
 
 #[async_trait::async_trait(?Send)]
-impl acp::Client for AutoApproveClient {
+impl AcpClient for AutoApproveClient {
     async fn request_permission(
         &self,
         args: acp::RequestPermissionRequest,
-    ) -> acp::Result<acp::RequestPermissionResponse> {
+    ) -> xai_acp_lib::AcpResult<acp::RequestPermissionResponse> {
         Ok(acp::RequestPermissionResponse::new(allow_once(&args)))
     }
 
-    async fn session_notification(&self, _args: acp::SessionNotification) -> acp::Result<()> {
+    async fn session_notification(
+        &self,
+        _args: acp::SessionNotification,
+    ) -> xai_acp_lib::AcpResult<()> {
         Ok(())
     }
 }
@@ -70,19 +82,22 @@ impl SubagentFinishedRecorder {
 }
 
 #[async_trait::async_trait(?Send)]
-impl acp::Client for SubagentFinishedRecorder {
+impl AcpClient for SubagentFinishedRecorder {
     async fn request_permission(
         &self,
         args: acp::RequestPermissionRequest,
-    ) -> acp::Result<acp::RequestPermissionResponse> {
+    ) -> xai_acp_lib::AcpResult<acp::RequestPermissionResponse> {
         Ok(acp::RequestPermissionResponse::new(allow_once(&args)))
     }
 
-    async fn session_notification(&self, _args: acp::SessionNotification) -> acp::Result<()> {
+    async fn session_notification(
+        &self,
+        _args: acp::SessionNotification,
+    ) -> xai_acp_lib::AcpResult<()> {
         Ok(())
     }
 
-    async fn ext_notification(&self, args: acp::ExtNotification) -> acp::Result<()> {
+    async fn ext_notification(&self, args: acp::ExtNotification) -> xai_acp_lib::AcpResult<()> {
         if args.method.as_ref() != "x.ai/session_notification" {
             return Ok(());
         }
@@ -130,26 +145,36 @@ fn spawn_agent_local(remote: Option<xai_grok_shell::util::config::RemoteSettings
     agent_config.remote_settings = remote;
     let auth_manager = Arc::new(agent_config.create_auth_manager());
     let (gw_tx, gw_rx) = tokio::sync::mpsc::unbounded_channel();
-    let agent = MvpAgent::new(
-        GatewaySender::new(gw_tx),
-        &agent_config,
-        auth_manager,
-        None,
-        None,
-    )
-    .expect("valid config");
-
-    let agent_incoming = LineBufferedRead::spawn_local(c2a_b.compat());
-    let (agent_conn, agent_io) =
-        acp::AgentSideConnection::new(agent, a2c_a.compat_write(), agent_incoming, |fut| {
-            tokio::task::spawn_local(fut);
-        });
-    tokio::task::spawn_local(
-        GatewayReceiver::new(gw_rx, agent_conn)
-            .with_on_meta(xai_grok_otel::span_from_meta_traceparent)
-            .run(),
+    let agent = Rc::new(
+        MvpAgent::new(
+            GatewaySender::new(gw_tx),
+            &agent_config,
+            auth_manager,
+            None,
+            None,
+        )
+        .expect("valid config"),
     );
-    tokio::task::spawn_local(agent_io);
+    let keepalive = Rc::clone(&agent);
+
+    // ACP 5.6.1: AgentSideConnection is gone. ByteStreams plus Agent.v1() is the
+    // v1 transport. Incoming request handlers stay on MvpAgent (skipped acp_agent.rs).
+    tokio::task::spawn_local(async move {
+        let incoming = c2a_b.compat();
+        let outgoing = a2c_a.compat_write();
+        let _keepalive = keepalive;
+        let io = Agent.v1().name("grok-oss").connect_with(
+            ByteStreams::new(outgoing, incoming),
+            async move |cx| {
+                GatewayReceiver::new(gw_rx, cx)
+                    .with_on_meta(xai_grok_otel::span_from_meta_traceparent)
+                    .run()
+                    .await;
+                Ok(())
+            },
+        );
+        let _ = io.await;
+    });
 
     AgentPipes {
         to_agent: c2a_a,
@@ -161,9 +186,9 @@ fn spawn_agent_local(remote: Option<xai_grok_shell::util::config::RemoteSettings
 pub async fn connect_and_auth<C>(
     client: C,
     client_type: &str,
-) -> (acp::ClientSideConnection, acp::InitializeResponse)
+) -> (HarnessConn, acp::InitializeResponse)
 where
-    C: acp::Client + 'static,
+    C: AcpClient + Clone + 'static,
 {
     connect_and_auth_with_remote(client, client_type, None).await
 }
@@ -174,9 +199,9 @@ pub async fn connect_and_auth_with_remote<C>(
     client: C,
     client_type: &str,
     remote: Option<xai_grok_shell::util::config::RemoteSettings>,
-) -> (acp::ClientSideConnection, acp::InitializeResponse)
+) -> (HarnessConn, acp::InitializeResponse)
 where
-    C: acp::Client + 'static,
+    C: AcpClient + Clone + 'static,
 {
     let pipes = spawn_agent_local(remote);
     connect_client(client, client_type, pipes).await
@@ -187,25 +212,122 @@ pub async fn connect_client<C>(
     client: C,
     client_type: &str,
     pipes: AgentPipes,
-) -> (acp::ClientSideConnection, acp::InitializeResponse)
+) -> (HarnessConn, acp::InitializeResponse)
 where
-    C: acp::Client + 'static,
+    C: AcpClient + Clone + 'static,
 {
     let AgentPipes {
         to_agent,
         from_agent,
     } = pipes;
-    let client_incoming = LineBufferedRead::spawn_local(from_agent.compat());
-    let (client_conn, client_io) =
-        acp::ClientSideConnection::new(client, to_agent.compat_write(), client_incoming, |fut| {
-            tokio::task::spawn_local(fut);
-        });
-    tokio::task::spawn_local(client_io);
+    let (incoming_tx, mut incoming_rx) = mpsc::unbounded_channel();
+    let gw_tx = GatewaySender::new(incoming_tx);
+    let (cx_tx, cx_rx) = oneshot::channel();
+    let perm = gw_tx.clone();
+    let session_n = gw_tx.clone();
+    let ext_m = gw_tx.clone();
+    let ext_n = gw_tx;
+
+    // ACP 5.6.1: ClientSideConnection is gone. ByteStreams plus Client.v1() is the
+    // v1 transport. Incoming client handlers stay on the gateway sender.
+    tokio::task::spawn_local(async move {
+        let incoming = from_agent.compat();
+        let outgoing = to_agent.compat_write();
+        let io = Client
+            .v1()
+            .name("acp-harness")
+            .on_receive_request(
+                async move |request: acp::RequestPermissionRequest, responder, _cx| {
+                    // ACP 5.6.1 casts this handler to `Pin<Box<dyn Future + Send>>`.
+                    // `AcpClient` is `async_trait(?Send)`, so await the boxed future on
+                    // a local task the way `xai-grok-test-support` AgentConnection does.
+                    let handler = perm.clone();
+                    tokio::task::spawn_local(async move {
+                        match handler.request_permission(request).await {
+                            Ok(response) => {
+                                let _ = responder.respond(response);
+                            }
+                            Err(error) => {
+                                let _ = responder.respond_with_error(error);
+                            }
+                        }
+                    });
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_notification(
+                async move |notification: acp::SessionNotification, _cx| {
+                    let handler = session_n.clone();
+                    tokio::task::spawn_local(async move {
+                        let _ = handler.session_notification(notification).await;
+                    });
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .on_receive_request(
+                async move |request: acp::AgentRequest, responder, _cx| {
+                    let acp::AgentRequest::ExtMethodRequest(request) = request else {
+                        let _ = responder.respond_with_error(acp::Error::method_not_found().into());
+                        return Ok(());
+                    };
+                    let handler = ext_m.clone();
+                    tokio::task::spawn_local(async move {
+                        match handler.ext_method(request).await {
+                            Ok(response) => match serde_json::from_str(response.0.get()) {
+                                Ok(value) => {
+                                    let _ = responder.respond(value);
+                                }
+                                Err(error) => {
+                                    let _ = responder
+                                        .respond_with_error(acp_internal_error(error.to_string()));
+                                }
+                            },
+                            Err(error) => {
+                                let _ = responder.respond_with_error(error);
+                            }
+                        }
+                    });
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_notification(
+                async move |notification: acp::AgentNotification, _cx| {
+                    let acp::AgentNotification::ExtNotification(notification) = notification else {
+                        return Ok(());
+                    };
+                    let handler = ext_n.clone();
+                    tokio::task::spawn_local(async move {
+                        let _ = handler.ext_notification(notification).await;
+                    });
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(ByteStreams::new(outgoing, incoming), async move |cx| {
+                let _ = cx_tx.send(cx.clone());
+                cx.incoming_closed().await;
+                Ok(())
+            });
+        let _ = io.await;
+    });
+
+    tokio::task::spawn_local(async move {
+        while let Some(msg) = incoming_rx.recv().await {
+            msg.route_to_client(client.clone(), |fut| {
+                tokio::task::spawn_local(fut);
+            });
+        }
+    });
+
+    let client_conn = cx_rx.await.expect("client connected");
 
     let init = tokio::time::timeout(
         RPC_TIMEOUT,
         client_conn.initialize(
-            acp::InitializeRequest::new(acp::ProtocolVersion::V1)
+            acp::InitializeRequest::new(ProtocolVersion::V1)
                 .client_capabilities(
                     acp::ClientCapabilities::new()
                         .fs(acp::FileSystemCapabilities::new())
@@ -251,7 +373,7 @@ where
 // Dead-code allows below: same per-binary compilation as `AutoApproveClient` above; each helper is used by some including test binaries, not all
 #[allow(dead_code)]
 pub async fn ext_method(
-    conn: &acp::ClientSideConnection,
+    conn: &HarnessConn,
     method: &str,
     params: serde_json::Value,
 ) -> serde_json::Value {
@@ -268,10 +390,7 @@ pub async fn ext_method(
 }
 
 #[allow(dead_code)]
-pub async fn new_session(
-    conn: &acp::ClientSideConnection,
-    cwd: &std::path::Path,
-) -> acp::SessionId {
+pub async fn new_session(conn: &HarnessConn, cwd: &std::path::Path) -> acp::SessionId {
     tokio::time::timeout(
         RPC_TIMEOUT,
         conn.new_session(
@@ -286,11 +405,7 @@ pub async fn new_session(
 }
 
 #[allow(dead_code)]
-pub async fn prompt_turn(
-    conn: &acp::ClientSideConnection,
-    session_id: &acp::SessionId,
-    text: &str,
-) {
+pub async fn prompt_turn(conn: &HarnessConn, session_id: &acp::SessionId, text: &str) {
     let resp = tokio::time::timeout(
         RPC_TIMEOUT,
         conn.prompt(acp::PromptRequest::new(
@@ -355,7 +470,7 @@ fn set_test_env(grok_home: &std::path::Path, server_url: &str) {
 
 /// Runs `body` against a mock inference server with `GROK_HOME` isolated to a
 /// temp dir. `body` gets the cwd and the mock, and opens its own connection,
-/// since each test wants a different `acp::Client`.
+/// since each test wants a different [`AcpClient`].
 pub fn run_agent_test<F, Fut>(body: F)
 where
     F: FnOnce(std::path::PathBuf, std::rc::Rc<xai_grok_test_support::MockInferenceServer>) -> Fut,

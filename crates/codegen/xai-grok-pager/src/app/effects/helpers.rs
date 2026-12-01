@@ -1,6 +1,6 @@
 #![cfg_attr(rustfmt, rustfmt::skip)]
 use std::path::Path;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use tokio::task::JoinSet;
 use xai_acp_lib::{AcpAgentTx, acp_send};
 use xai_grok_telemetry::events::ClipboardProbeDropReason;
@@ -1979,14 +1979,10 @@ pub(super) fn credit_balance_from_config(
         .as_ref()
         .and_then(|p| p.end.clone())
         .or(c.billing_period_end);
-    let period_end_at = period_end_raw.as_ref().and_then(|s| {
-        chrono::DateTime::parse_from_rfc3339(s)
-            .ok()
-            .map(|dt| dt.with_timezone(&chrono::Utc))
-    });
-    let period_end_display = period_end_at.map(|dt| {
-        dt.with_timezone(&chrono::Local)
-            .format("%B %-d, %H:%M")
+    let period_end_at = period_end_raw.as_ref().and_then(|s| s.parse().ok());
+    let period_end_display = period_end_at.map(|dt: jiff::Timestamp| {
+        dt.to_zoned_datetime(jiff::tz::TimeZone::system())
+            .strftime("%B %-d, %H:%M")
             .to_string()
     });
     let on_demand_val = c.on_demand_cap.map(|v| v.val).unwrap_or(0);

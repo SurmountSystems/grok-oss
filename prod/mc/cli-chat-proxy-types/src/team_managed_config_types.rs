@@ -1,7 +1,7 @@
 //! JSON types for cli-chat-proxy's `/v1/team/{team_id}/managed-config` routes;
 //! the documents written here are served to CLIs by `/v1/deployment/config`.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// Deserialize a present field into `Some(_)` even when its value is `null`.
@@ -25,7 +25,7 @@ pub struct TeamManagedConfig {
     pub requirements: Option<String>,
     pub fail_closed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<Timestamp>,
 }
 
 /// A partial update. Each document field is a double option, which is what lets
@@ -55,14 +55,14 @@ pub struct SetTeamManagedConfigRequest {
     pub requirements: Option<Option<String>>,
     /// Guard: the write fails 412 unless the stored `updated_at` equals this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_updated_at: Option<DateTime<Utc>>,
+    pub expected_updated_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)] // a typoed guard key must 400, not silently unguard
 pub struct DeleteTeamManagedConfigRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_updated_at: Option<DateTime<Utc>>,
+    pub expected_updated_at: Option<Timestamp>,
 }
 
 #[cfg(test)]
@@ -76,11 +76,7 @@ mod tests {
             managed_config: Some("[cli]\n".into()),
             requirements: Some("fail_closed = true\n".into()),
             fail_closed: true,
-            updated_at: Some(
-                DateTime::parse_from_rfc3339("2026-01-02T03:04:05.123456Z")
-                    .unwrap()
-                    .with_timezone(&Utc),
-            ),
+            updated_at: Some("2026-01-02T03:04:05.123456Z".parse::<Timestamp>().unwrap()),
         };
         let json = serde_json::to_string(&config).unwrap();
         assert!(json.contains("2026-01-02T03:04:05.123456Z"), "{json}");

@@ -99,7 +99,7 @@ pub fn arm_and_persist_process_shutdown_cancel_resume(arm: ProcessShutdownResume
         prompt_text: prompt_text.clone(),
         prompt_id: prompt_id.clone(),
     });
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = jiff::Timestamp::now().to_string();
     let Some(marker) = build_user_cancel_marker(&prompt_text, prompt_id.as_deref(), now) else {
         return;
     };
@@ -147,7 +147,7 @@ pub fn write_armed_process_shutdown_cancel_resume() -> io::Result<bool> {
     let Some(arm) = arm else {
         return Ok(false);
     };
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = jiff::Timestamp::now().to_string();
     let Some(marker) = build_user_cancel_marker(&arm.prompt_text, arm.prompt_id.as_deref(), now)
     else {
         return Ok(false);

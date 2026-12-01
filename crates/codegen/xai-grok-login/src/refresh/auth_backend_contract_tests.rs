@@ -5,7 +5,7 @@ use super::*;
 use crate::error::RefreshTokenFailedReason;
 use crate::recovery::RecoverySource;
 use crate::{GrokAuth, GrokComConfig};
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use xai_grok_telemetry::events::{AuthTokenKind, ManualAuthReason};
@@ -67,11 +67,11 @@ async fn start_idp(
 fn expired_oidc(base_url: &str) -> GrokAuth {
     GrokAuth {
         key: "expired-at".into(),
-        create_time: Utc::now() - Duration::hours(2),
+        create_time: Timestamp::now() - SignedDuration::from_hours(2),
         user_id: "user-42".into(),
         auth_mode: crate::model::AuthMode::Oidc,
         refresh_token: Some("rt-under-test".into()),
-        expires_at: Some(Utc::now() - Duration::hours(1)),
+        expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
         oidc_issuer: Some(base_url.to_owned()),
         oidc_client_id: Some("client-under-test".into()),
         ..GrokAuth::test_default()

@@ -164,8 +164,8 @@ pub(crate) fn resolve_reminder_policy(
 ///
 /// Returns `None` when the date is unchanged (already announced) or has moved backwards (e.g. a manual clock adjustment).
 pub(crate) fn date_rollover_reminder(
-    today: chrono::NaiveDate,
-    last_announced: chrono::NaiveDate,
+    today: jiff::civil::Date,
+    last_announced: jiff::civil::Date,
 ) -> Option<String> {
     if today <= last_announced {
         return None;
@@ -516,7 +516,7 @@ impl SessionActor {
         if !template_surfaces_date && !self.prefix_carries_fallback_date.get() {
             return;
         }
-        let today = chrono::Local::now().date_naive();
+        let today = jiff::ZonedDateTime::now().date();
         let last = self.last_announced_local_date.get();
         let Some(reminder) = date_rollover_reminder(today, last) else {
             return;
@@ -879,7 +879,7 @@ impl SessionActor {
             }
         }
         let session_dir = crate::session::persistence::session_dir(&self.session_info);
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let loops = match tokio::time::timeout(oneshot, bridge.list_scheduled_tasks()).await {
             Ok(tasks) => tasks
                 .into_iter()

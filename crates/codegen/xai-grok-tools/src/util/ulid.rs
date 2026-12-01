@@ -24,7 +24,7 @@ pub const WORK_ULID_FILE: &str = "work_ulid";
 /// Suitable for work ids, log row join keys, and similar artifacts where
 /// lexicographic order ≈ creation time is useful.
 pub fn mint() -> String {
-    Ulid::new().to_string()
+    Ulid::generate().to_string()
 }
 
 /// Read a session work ULID from `{session_dir}/work_ulid` if valid.

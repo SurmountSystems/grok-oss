@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_grok_tools::implementations::grok_build::task::root_control::AgentMessageGeneration;
 use xai_message_delivery_core::{AgentId, AttemptId};
 

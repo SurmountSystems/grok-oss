@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use agent_client_protocol::{self as acp, Agent as _};
+use agent_client_protocol::v1::schema as acp;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use xai_grok_shell::waterfall;

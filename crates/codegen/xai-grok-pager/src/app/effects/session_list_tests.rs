@@ -12,7 +12,7 @@ fn row(id: &str, source: &str) -> Value {
         "cwd": "/Users/me/xai",
         "summary": id,
         "source": source,
-        "updatedAt": chrono::Utc::now().to_rfc3339(),
+        "updatedAt": jiff::Timestamp::now().to_string(),
     })
 }
 fn conversation_row(id: &str) -> Value {
@@ -101,7 +101,7 @@ fn picker_keeps_untitled_conversation_as_untitled() {
 }
 #[test]
 fn picker_parses_last_recap_and_last_turn_summary() {
-    let recent = chrono::Utc::now().to_rfc3339();
+    let recent = jiff::Timestamp::now().to_string();
     let payload = serde_json::json!({
         "sessions": [{
             "sessionId": "s_recap",
@@ -129,7 +129,7 @@ fn picker_parses_last_recap_and_last_turn_summary() {
 }
 #[test]
 fn picker_parses_session_kind() {
-    let recent = chrono::Utc::now().to_rfc3339();
+    let recent = jiff::Timestamp::now().to_string();
     let payload = serde_json::json!({
         "sessions": [
             {
@@ -225,7 +225,7 @@ fn session_list_response_surfaces_error_envelope() {
 /// A grok.com chat and a Build session can carry the same id; resolving the Build id must not pull the chat off the conversation load path.
 #[test]
 fn picker_relabel_leaves_conversation_row_sharing_a_remote_id() {
-    let recent = chrono::Utc::now().to_rfc3339();
+    let recent = jiff::Timestamp::now().to_string();
     let payload = serde_json::json!({
         "sessions": [
             {
@@ -255,7 +255,7 @@ fn picker_relabel_leaves_conversation_row_sharing_a_remote_id() {
 }
 #[test]
 fn picker_skips_local_lookup_when_no_remote_rows() {
-    let recent = chrono::Utc::now().to_rfc3339();
+    let recent = jiff::Timestamp::now().to_string();
     let payload = serde_json::json!({
         "sessions": [
             {
@@ -285,7 +285,7 @@ fn picker_still_drops_build_row_with_empty_summary() {
             "cwd": "/nonexistent/effects-test",
             "summary": "",
             "source": "local",
-            "updatedAt": chrono::Utc::now().to_rfc3339()
+            "updatedAt": jiff::Timestamp::now().to_string()
         }]
     });
     let entries = parse(payload);
@@ -401,7 +401,7 @@ fn relabel_presence_keeps_shell_labels_when_resolution_fails() {
 }
 #[test]
 fn session_picker_entry_maps_to_dormant_roster_row() {
-    let updated = chrono::Utc::now();
+    let updated = jiff::Timestamp::now();
     let entry = SessionPickerEntry {
         id: "sess-1".to_string(),
         summary: "Wire up dashboard".to_string(),
@@ -433,7 +433,7 @@ fn session_picker_entry_maps_to_dormant_roster_row() {
         Some("Fixed the parser")
     );
     assert!(!roster.resident);
-    assert_eq!(roster.last_change_unix_ms, updated.timestamp_millis());
+    assert_eq!(roster.last_change_unix_ms, updated.as_millisecond());
     assert_eq!(roster.origin.kind, "local");
     assert_eq!(roster.origin.host.as_deref(), Some("box"));
 }

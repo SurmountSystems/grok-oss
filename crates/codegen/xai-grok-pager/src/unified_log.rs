@@ -5,7 +5,7 @@
 
 use std::sync::{Mutex, OnceLock};
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use tokio::runtime::Handle;
 use xai_acp_lib::AcpAgentTx;
 use xai_grok_telemetry::unified_log::{
@@ -31,7 +31,7 @@ pub fn init(tx: AcpAgentTx) {
 }
 
 fn now_ts() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    format!("{:.3}", jiff::Timestamp::now())
 }
 
 fn make_entry(

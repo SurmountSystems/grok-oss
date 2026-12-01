@@ -9,10 +9,10 @@ description = "Local, ACP, and PTY terminal runners extracted from xai-grok-shel
 agent-client-protocol = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 futures = { workspace = true }
 portable-pty = "0.9"
-process-wrap = { version = "9.0.0", features = ["tokio1", "job-object", "creation-flags"] }
+process-wrap = { version = "11.0.0", features = ["tokio1", "job-object", "creation-flags"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 shlex = { workspace = true }

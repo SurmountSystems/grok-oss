@@ -239,11 +239,12 @@ pub(crate) fn render_pdf_pages(
     file_size: usize,
 ) -> Result<ReadFileOutput, String> {
     let (doc, page_count, page_indices) = open_pdf_and_resolve_pages(bytes, pages_spec)?;
-    let render_settings = hayro::RenderSettings {
+    let cache = hayro::RenderCache::new();
+    let render_settings = hayro::RenderSettings::default();
+    let pixmap_settings = hayro::PixmapSettings {
         x_scale: PDF_RENDER_DPI as f32 / 72.0,
         y_scale: PDF_RENDER_DPI as f32 / 72.0,
         bg_color: hayro::vello_cpu::color::palette::css::WHITE,
-        ..hayro::RenderSettings::default()
     };
 
     let pages = doc.pages();
@@ -258,9 +259,10 @@ pub(crate) fn render_pdf_pages(
         })?;
         let pixmap = hayro::render(
             page,
-            &hayro::RenderCache::new(),
+            &cache,
             &hayro::hayro_interpret::InterpreterSettings::default(),
             &render_settings,
+            &pixmap_settings,
         );
         let width = pixmap.width() as u32;
         let height = pixmap.height() as u32;

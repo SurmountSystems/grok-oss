@@ -344,7 +344,9 @@ async fn resume_local_session_in_worktree(
                 );
             }
             let info = crate::session::info::Info {
-                id: agent_client_protocol::SessionId::new(resolved_session_id.to_owned()),
+                id: agent_client_protocol::v1::schema::SessionId::new(
+                    resolved_session_id.to_owned(),
+                ),
                 cwd: resolved_source_cwd.to_owned(),
             };
             let summary_path = crate::session::persistence::session_dir(&info).join("summary.json");

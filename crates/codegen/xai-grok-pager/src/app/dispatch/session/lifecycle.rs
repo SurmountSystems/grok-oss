@@ -26,7 +26,7 @@ use crate::scrollback::block::RenderBlock;
 use crate::scrollback::blocks::SessionEvent;
 use crate::scrollback::state::ScrollbackState;
 use crate::slash::commands::context_window::format_window;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use std::time::Instant;
 use xai_grok_shell::sampling::types::ReasoningEffort;
 /// A deferred model switch to apply once the session exists, plus any effort error to report.

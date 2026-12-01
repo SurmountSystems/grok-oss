@@ -116,8 +116,8 @@ impl xai_tool_runtime::Tool for SchedulerListTool {
             .tasks
             .into_iter()
             .map(|t| {
-                let next_fire = t.next_fire_at().to_rfc3339();
-                let created = t.created_at.to_rfc3339();
+                let next_fire = t.next_fire_at().to_string();
+                let created = t.created_at.to_string();
                 let prompt = if t.prompt.len() > 80 {
                     format!("{}...", crate::util::truncate_str(&t.prompt, 80))
                 } else {

@@ -1,5 +1,6 @@
 #![cfg_attr(rustfmt, rustfmt::skip)]
 use super::*;
+use agent_client_protocol::v1::schema as acp;
 use crate::session::SessionThread;
 use super::spawn::{
     inject_subagent_completed_prompt, join_worker_task, present_child_completion,
@@ -285,7 +286,7 @@ fn wedged_child_handle() -> (
             ),
             std::sync::Arc::new(crate::terminal::LocalTerminalRunner),
         ),
-        model_id: acp::ModelId::new("test-model"),
+        model_id: acp::SessionModeId::new("test-model"),
         scheduler_background_loops: false,
         reasoning_effort: None,
         yolo_mode: false,
@@ -1803,7 +1804,7 @@ async fn bootstrap_in_place_resume_reads_existing_transcript() {
     };
     let child_dir = temp.path().join("child-session");
     let storage = JsonlStorageAdapter::with_explicit_session_dir(child_dir.clone());
-    storage.init_session(&child, acp::ModelId::new("test-model")).await.unwrap();
+    storage.init_session(&child, acp::SessionModeId::new("test-model")).await.unwrap();
     storage
         .append_chat_message(&child, &ConversationItem::system("system"))
         .await
@@ -2009,7 +2010,7 @@ async fn copy_session_data_preserves_parent_chat_history() {
         id: acp::SessionId::new("parent-fork-test"),
         cwd: "/workspace".to_string(),
     };
-    adapter.init_session(&parent_info, acp::ModelId::new("test-model")).await.unwrap();
+    adapter.init_session(&parent_info, acp::SessionModeId::new("test-model")).await.unwrap();
     adapter
         .append_chat_message(&parent_info, &ConversationItem::user("What files?"))
         .await
@@ -2949,7 +2950,7 @@ async fn resolve_model_override_agent_config_auto_use_omits_console() {
     use crate::agent::auth_method::{LEGACY_XAI_API_KEY_ENV_VAR, XAI_API_KEY_ENV_VAR};
     use crate::agent::config::{Config, ModelEntry, ModelInfo};
     use crate::auth::{AuthMode, GrokAuth, GrokComConfig};
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use std::collections::BTreeMap;
     use xai_grok_sampler::clear_all_including_durable;
     use xai_grok_test_support::EnvGuard;
@@ -2963,7 +2964,7 @@ async fn resolve_model_override_agent_config_auto_use_omits_console() {
 
     let live = "tok-subagent-override-live";
     let base = "https://auth.x.ai::subagent-override-rank";
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mut map: BTreeMap<String, GrokAuth> = BTreeMap::new();
     map.insert(
         base.to_owned(),
@@ -2972,7 +2973,7 @@ async fn resolve_model_override_agent_config_auto_use_omits_console() {
             auth_mode: AuthMode::Oidc,
             user_id: "user-sub".into(),
             create_time: now,
-            expires_at: Some(now + Duration::hours(6)),
+            expires_at: Some(now + SignedDuration::from_hours(6)),
             ..Default::default()
         },
     );
@@ -3008,10 +3009,10 @@ async fn resolve_model_override_agent_config_auto_use_omits_console() {
         auth_mode: AuthMode::Oidc,
         user_id: "user-sub".into(),
         create_time: now,
-        expires_at: Some(now + Duration::hours(6)),
+        expires_at: Some(now + SignedDuration::from_hours(6)),
         ..Default::default()
     });
-    ctx.auth_method_id = agent_client_protocol::AuthMethodId::new("xai.oauth");
+    ctx.auth_method_id = acp::AuthMethodId::new("xai.oauth");
     ctx.available_models
         .insert("override-model".to_string(), entry);
 
@@ -3045,7 +3046,7 @@ async fn resolve_model_override_config_missing_parent_supergrok_only_omits_conso
     use crate::agent::auth_method::{LEGACY_XAI_API_KEY_ENV_VAR, XAI_API_KEY_ENV_VAR};
     use crate::agent::config::{ModelEntry, ModelInfo};
     use crate::auth::{AuthMode, GrokAuth};
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use std::collections::BTreeMap;
     use xai_grok_sampler::clear_all_including_durable;
     use xai_grok_test_support::EnvGuard;
@@ -3058,7 +3059,7 @@ async fn resolve_model_override_config_missing_parent_supergrok_only_omits_conso
     let _legacy = EnvGuard::unset(LEGACY_XAI_API_KEY_ENV_VAR);
 
     let live = "tok-parent-supergrok-only";
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mut map: BTreeMap<String, GrokAuth> = BTreeMap::new();
     map.insert(
         "https://auth.x.ai::parent-sg-only".to_owned(),
@@ -3067,7 +3068,7 @@ async fn resolve_model_override_config_missing_parent_supergrok_only_omits_conso
             auth_mode: AuthMode::Oidc,
             user_id: "user-pso".into(),
             create_time: now,
-            expires_at: Some(now + Duration::hours(6)),
+            expires_at: Some(now + SignedDuration::from_hours(6)),
             ..Default::default()
         },
     );
@@ -3096,14 +3097,14 @@ async fn resolve_model_override_config_missing_parent_supergrok_only_omits_conso
         auth_mode: AuthMode::Oidc,
         user_id: "user-pso".into(),
         create_time: now,
-        expires_at: Some(now + Duration::hours(6)),
+        expires_at: Some(now + SignedDuration::from_hours(6)),
         ..Default::default()
     });
     // Parent already on SuperGrok-only chain (empty failover).
     ctx.sampling_config.api_key = Some(live.into());
     ctx.sampling_config.failover_api_keys.clear();
     ctx.sampling_config.base_url = proxy.to_string();
-    ctx.auth_method_id = agent_client_protocol::AuthMethodId::new("xai.oauth");
+    ctx.auth_method_id = acp::AuthMethodId::new("xai.oauth");
     ctx.available_models
         .insert("override-model".to_string(), entry);
 
@@ -3134,7 +3135,7 @@ async fn resolve_model_override_api_key_pin_keeps_console_primary() {
     use crate::agent::auth_method::{LEGACY_XAI_API_KEY_ENV_VAR, XAI_API_KEY_ENV_VAR};
     use crate::agent::config::{Config, ModelEntry, ModelInfo};
     use crate::auth::{AuthMode, GrokAuth, GrokComConfig, PreferredAuthMethod};
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use xai_grok_sampler::clear_all_including_durable;
     use xai_grok_test_support::EnvGuard;
 
@@ -3146,7 +3147,7 @@ async fn resolve_model_override_api_key_pin_keeps_console_primary() {
     let _legacy = EnvGuard::unset(LEGACY_XAI_API_KEY_ENV_VAR);
 
     let live = "tok-session-under-pin";
-    let now = Utc::now();
+    let now = Timestamp::now();
     let agent_cfg = Config {
         grok_com_config: GrokComConfig {
             preferred_method: Some(PreferredAuthMethod::ApiKey),
@@ -3174,10 +3175,10 @@ async fn resolve_model_override_api_key_pin_keeps_console_primary() {
         auth_mode: AuthMode::Oidc,
         user_id: "user-pin".into(),
         create_time: now,
-        expires_at: Some(now + Duration::hours(6)),
+        expires_at: Some(now + SignedDuration::from_hours(6)),
         ..Default::default()
     });
-    ctx.auth_method_id = agent_client_protocol::AuthMethodId::new("xai.api_key");
+    ctx.auth_method_id = acp::AuthMethodId::new("xai.api_key");
     ctx.available_models
         .insert("override-model".to_string(), entry);
 

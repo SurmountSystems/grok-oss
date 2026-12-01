@@ -1,6 +1,6 @@
 //! Safe text helpers for untrusted foreign-session history.
 
-use chrono::{TimeZone, Utc};
+use jiff::{Timestamp, civil::DateTime, tz::TimeZone};
 use std::fmt;
 use std::path::Path;
 
@@ -87,38 +87,34 @@ pub fn timestamp_to_millis(value: &serde_json::Value) -> Option<i64> {
                 number
             })
         }
-        serde_json::Value::String(s) if !s.is_empty() => {
-            let candidate = s.replace('Z', "+00:00");
-            chrono::DateTime::parse_from_rfc3339(&candidate)
-                .or_else(|_| chrono::DateTime::parse_from_str(&candidate, "%Y-%m-%dT%H:%M:%S%.f%z"))
-                .ok()
-                .map(|dt| dt.timestamp_millis())
-                .or_else(|| {
-                    // Naive ISO without offset → UTC
-                    chrono::NaiveDateTime::parse_from_str(
-                        s.trim_end_matches('Z'),
-                        "%Y-%m-%dT%H:%M:%S%.f",
-                    )
-                    .or_else(|_| {
-                        chrono::NaiveDateTime::parse_from_str(
-                            s.trim_end_matches('Z'),
-                            "%Y-%m-%dT%H:%M:%S",
-                        )
-                    })
-                    .ok()
-                    .map(|ndt| Utc.from_utc_datetime(&ndt).timestamp_millis())
-                })
-        }
+        serde_json::Value::String(s) if !s.is_empty() => parse_timestamp_to_millis(s),
         _ => None,
     }
+}
+
+fn parse_timestamp_to_millis(s: &str) -> Option<i64> {
+    let candidate = s.replace('Z', "+00:00");
+    if let Ok(ts) = candidate.parse::<Timestamp>() {
+        return Some(ts.as_millisecond());
+    }
+    if let Ok(ts) = s.parse::<Timestamp>() {
+        return Some(ts.as_millisecond());
+    }
+    // Naive ISO without offset → UTC
+    let naive = s.trim_end_matches('Z');
+    DateTime::strptime("%Y-%m-%dT%H:%M:%S%.f", naive)
+        .or_else(|_| DateTime::strptime("%Y-%m-%dT%H:%M:%S", naive))
+        .ok()
+        .and_then(|dt| TimeZone::UTC.to_timestamp(dt).ok())
+        .map(|ts| ts.as_millisecond())
 }
 
 /// Host `_iso_from_millis`.
 pub fn iso_from_millis(ms: Option<i64>) -> Option<String> {
     let ms = ms?;
-    Utc.timestamp_millis_opt(ms)
-        .single()
-        .map(|dt| dt.to_rfc3339())
+    Timestamp::from_millisecond(ms)
+        .ok()
+        .map(|ts| ts.to_string())
 }
 
 /// Host `_within`.

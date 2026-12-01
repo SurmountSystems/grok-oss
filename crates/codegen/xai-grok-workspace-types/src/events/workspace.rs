@@ -13,7 +13,7 @@
 //! Either way, other subscribers and the sampler's UI need to re-fetch `tool_definitions`.
 //! Tool execution itself is **not** broadcast here; it stays on the sampler-caused tool-result path.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -48,7 +48,7 @@ pub enum WorkspaceEvent {
     GitLockHeld {
         /// Best-effort wall-clock estimate of when the lock will be released.
         /// Not an `Instant`: `std::time::Instant` is process-local and not `Serialize`, so it is meaningless to a receiver in another process.
-        until: DateTime<Utc>,
+        until: Timestamp,
     },
     /// Skill discovery found changes.
     SkillsChanged {

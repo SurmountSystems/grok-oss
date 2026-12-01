@@ -27,7 +27,7 @@ use crate::upload::trace::{
     upload_metadata, upload_session_state, upload_subagent_metadata, upload_turn_result,
 };
 use crate::upload::turn::{PromptTraceContext, complete_prompt_trace};
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -204,7 +204,7 @@ pub(crate) struct SubagentSpawnContext {
     /// Used when building subagent `SamplerConfig`s for auth-flow tracking and for `inject_url_derived_headers` in the construction helpers.
     pub alpha_test_key: Option<String>,
     pub auth_method_id: acp::AuthMethodId,
-    pub model_id: acp::ModelId,
+    pub model_id: acp::SessionModeId,
     pub auth: Option<xai_grok_login::GrokAuth>,
     pub parent_cwd: PathBuf,
     pub parent_session_id: String,
@@ -355,7 +355,7 @@ pub(crate) struct SubagentSpawnContext {
     pub allowed_subagent_types: Option<Vec<String>>,
     /// Parent's MCP server configs for resolving named references in agent mcpServers. NOTE: This is a snapshot from `SessionHandle` (populated at spawn_session_actor time).
     /// Servers added later via `UpdateMcpServers` (managed MCPs, plugin reload) will not appear here. Named references only resolve against the initial config.
-    pub parent_mcp_configs: Vec<agent_client_protocol::McpServer>,
+    pub parent_mcp_configs: Vec<acp::McpServer>,
     /// Parent's managed MCP state handle (Arc-shared, no re-fetch).
     pub managed_mcp_state: crate::session::managed_mcp::ManagedMcpStateHandle,
     /// Snapshot of the parent session's MCP client pool at spawn time.
@@ -713,7 +713,7 @@ async fn resolve_subagent_sampling_config(
     agent_name: &str,
     agent_model: &xai_grok_agent::config::ModelOverride,
     ctx: &SubagentSpawnContext,
-) -> (xai_grok_sampler::SamplerConfig, acp::ModelId) {
+) -> (xai_grok_sampler::SamplerConfig, acp::SessionModeId) {
     let (parent_config, parent_mid) = read_parent_sampling_config(ctx).await;
     let try_pin = async |model_id: &str, source: &'static str, unknown_msg: &'static str| {
         match resolve_model_override_to_config(model_id, ctx).await {
@@ -771,7 +771,7 @@ async fn resolve_effective_model_config(
     subagent_type: &str,
     definition_model: &xai_grok_agent::config::ModelOverride,
     ctx: &SubagentSpawnContext,
-) -> (xai_grok_sampler::SamplerConfig, acp::ModelId) {
+) -> (xai_grok_sampler::SamplerConfig, acp::SessionModeId) {
     if let Some(model_id) = runtime_override_model {
         if let Some(resolved) = resolve_model_override_to_config(model_id, ctx).await {
             return resolved;
@@ -796,7 +796,7 @@ fn log_subagent_model_resolution(
     agent_name: &str,
     priority: &str,
     resolved: &xai_grok_sampler::SamplerConfig,
-    resolved_id: &acp::ModelId,
+    resolved_id: &acp::SessionModeId,
     parent: &xai_grok_sampler::SamplerConfig,
 ) {
     let child_key = key_prefix(&resolved.api_key);
@@ -893,18 +893,18 @@ fn apply_nested_cli_chat_proxy_headers(
         parent_extra_headers,
     );
 }
-fn parent_catalog_model_id(ctx: &SubagentSpawnContext, routing_model: &str) -> acp::ModelId {
+fn parent_catalog_model_id(ctx: &SubagentSpawnContext, routing_model: &str) -> acp::SessionModeId {
     let models = ctx.models_manager.models();
     resolve_catalog_key(&models, &ctx.model_id)
-        .or_else(|| resolve_catalog_key(&models, &acp::ModelId::new(routing_model)))
+        .or_else(|| resolve_catalog_key(&models, &acp::SessionModeId::new(routing_model)))
         .unwrap_or_else(|| ctx.model_id.clone())
 }
 /// Read the parent session's actual current sampling config. Prefers the live state from `ChatStateHandle` (authoritative). Falls back to the baseline on `SubagentSpawnContext` if the actor is unavailable.
-/// The returned [`acp::ModelId`] is the parent session catalog id (`ctx.model_id`), not the process-global default or chat-state routing slug.
+/// The returned [`acp::SessionModeId`] is the parent session catalog id (`ctx.model_id`), not the process-global default or chat-state routing slug.
 #[tracing::instrument(level = "debug", skip_all)]
 async fn read_parent_sampling_config(
     ctx: &SubagentSpawnContext,
-) -> (xai_grok_sampler::SamplerConfig, acp::ModelId) {
+) -> (xai_grok_sampler::SamplerConfig, acp::SessionModeId) {
     if let Some(ref chat_state) = ctx.parent_chat_state {
         if let Some(cfg) = chat_state.get_sampling_config().await {
             let creds = chat_state.get_credentials().await;
@@ -1114,11 +1114,11 @@ pub(crate) fn subagent_override_auth_rank_flags(
     (None, false)
 }
 
-/// Resolve a model override string (config key or model ID) to a `(SamplerConfig, ModelId)` pair.
+/// Resolve a model override string (config key or model ID) to a `(SamplerConfig, SessionModeId)` pair.
 async fn resolve_model_override_to_config(
     model_id: &str,
     ctx: &SubagentSpawnContext,
-) -> Option<(xai_grok_sampler::SamplerConfig, acp::ModelId)> {
+) -> Option<(xai_grok_sampler::SamplerConfig, acp::SessionModeId)> {
     let entry = crate::agent::config::find_model_by_id(&ctx.available_models, model_id).cloned()?;
     if !entry.info.user_selectable {
         let user_picker_only = ctx
@@ -1130,9 +1130,9 @@ async fn resolve_model_override_to_config(
         }
     }
     let canonical_model_id = if ctx.available_models.contains_key(model_id) {
-        acp::ModelId::new(model_id)
+        acp::SessionModeId::new(model_id)
     } else {
-        acp::ModelId::new(entry.info().model.clone())
+        acp::SessionModeId::new(entry.info().model.clone())
     };
     let live_jwt = ctx.live_parent_sampler_jwt().await;
     let session_key = live_jwt.as_deref();
@@ -1384,7 +1384,7 @@ fn stamp_live_fork_session_metadata(
         }
     };
     let summary_path = dir.join("summary.json");
-    let model = acp::ModelId::new(model_id);
+    let model = acp::SessionModeId::new(model_id);
     let mut summary = std::fs::read(&summary_path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -1399,7 +1399,7 @@ fn stamp_live_fork_session_metadata(
     summary.parent_session_id = Some(parent_session_id.to_string());
     summary.fork_parent_prompt_id = parent_prompt_id;
     summary.inherited_prefix_len = inherited_prefix_len;
-    summary.forked_at = Some(chrono::Utc::now());
+    summary.forked_at = Some(jiff::Timestamp::now());
     if let Ok(bytes) = serde_json::to_vec_pretty(summary)
         && let Err(e) = std::fs::write(&summary_path, bytes)
     {
@@ -2372,9 +2372,9 @@ pub(crate) struct SubagentMeta {
     pub prompt: String,
     /// "running" | "completed" | "failed" | "cancelled"
     pub status: String,
-    pub started_at: chrono::DateTime<chrono::Utc>,
+    pub started_at: jiff::Timestamp,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub completed_at: Option<jiff::Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2561,8 +2561,8 @@ impl SubagentSessionMetadata {
             worktree_path: worktree_path.map(str::to_string),
             isolation_mode: isolation_mode.map(str::to_string),
             depth,
-            started_at: meta.started_at.to_rfc3339(),
-            completed_at: meta.completed_at.map(|t| t.to_rfc3339()),
+            started_at: meta.started_at.to_string(),
+            completed_at: meta.completed_at.map(|t| t.to_string()),
             status: meta.status.clone(),
             duration_ms: meta.duration_ms,
             tool_calls: meta.tool_calls,
@@ -2703,7 +2703,7 @@ fn persist_subagent_completion_meta(
         && let Ok(mut meta) = serde_json::from_str::<SubagentMeta>(&data)
     {
         meta.status = result.status().to_string();
-        meta.completed_at = Some(chrono::Utc::now());
+        meta.completed_at = Some(jiff::Timestamp::now());
         meta.duration_ms = Some(result.duration_ms);
         meta.tool_calls = Some(result.tool_calls);
         meta.turns = Some(result.turns);
@@ -2769,8 +2769,11 @@ fn finalize_orphaned_subagent(
     if !is_on_disk_meta_running(subagent_meta_dir) {
         return false;
     }
-    let completed_at = chrono::Utc::now();
-    let duration_ms = (completed_at - meta.started_at).num_milliseconds().max(0) as u64;
+    let completed_at = jiff::Timestamp::now();
+    let duration_ms = completed_at
+        .duration_since(meta.started_at)
+        .as_millis()
+        .max(0) as u64;
     meta.status = "cancelled".to_string();
     meta.completed_at = Some(completed_at);
     meta.duration_ms = Some(duration_ms);
@@ -2816,7 +2819,7 @@ fn persist_running_meta_as_finish(
         return false;
     }
     meta.status = status.clone();
-    meta.completed_at = Some(chrono::Utc::now());
+    meta.completed_at = Some(jiff::Timestamp::now());
     meta.duration_ms = Some(*duration_ms);
     meta.tool_calls = Some(*tool_calls);
     meta.turns = Some(*turns);

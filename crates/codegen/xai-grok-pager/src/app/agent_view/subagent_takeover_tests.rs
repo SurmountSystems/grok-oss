@@ -599,7 +599,7 @@ const OWED_WAITING_ROW: &str =
 /// The specialist description is empty, so the row does not depend on that phrase.
 #[test]
 fn waiting_task_row_opens_the_waited_task() {
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     const L2: &str = "l2-coord";
     const L3: &str = "l3-open";
     let registry = ActionRegistry::defaults();
@@ -714,7 +714,7 @@ const OWED_WAITING_ARROW: &str = "The L2 overlay paints an open-arrow control on
 /// waited L3, and a left click on that arrow opens that L3.
 #[test]
 fn l2_overlay_waiting_row_paints_open_arrow_that_opens_the_waited_l3() {
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     const L2: &str = "l2-coord";
     const L3: &str = "l3-open";
     let registry = ActionRegistry::defaults();
@@ -1090,7 +1090,7 @@ const OWED_LAST_TOOL_ARROW: &str =
 /// must not overwrite that tool (`[↗]ad_file` from `read_file`).
 #[test]
 fn l2_overlay_wait_open_arrow_does_not_eat_last_tool_name() {
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     const L2: &str = "l2-coord";
     const L3: &str = "l3-gate";
     const SPECIALIST: &str = "Land check-remote full gate";
@@ -1175,7 +1175,7 @@ const OWED_LIVE_L3_ARROW: &str = "Still not seeing L3 arrows";
 /// this control. Do not mash `[↗]` into `read_file`.
 #[test]
 fn l2_overlay_clamped_wait_chrome_paints_open_arrow_that_opens_that_l3() {
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     const L2: &str = "l2-coord";
     const L3: &str = "l3-live";
     const SPECIALIST: &str = "Implement GitHub #192 L3 open-arrow on the L2 overlay wait chrome the Operator is looking at";
@@ -1294,7 +1294,7 @@ const OWED_L3_VIEWS: &str = "we still haven't recovered the L3 views";
 #[test]
 fn l2_overlay_tasks_pane_open_control_opens_each_live_l3_view() {
     use crate::views::tasks_pane::TaskEntryId;
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     const L2: &str = "l2-coord";
     const L3_A: &str = "l3-first";
     const L3_B: &str = "l3-second";
@@ -1516,7 +1516,7 @@ fn l2_overlay_tasks_pane_open_control_opens_each_live_l3_view() {
 
 #[test]
 fn l2_nested_view_prompt_enter_sends_to_that_l2_and_does_not_start_an_l1_turn() {
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     let registry = ActionRegistry::defaults();
     let mut l1 = make_agent();
     l1.session.session_id = Some(acp::SessionId::new("l1-session"));
@@ -1614,7 +1614,7 @@ fn l2_nested_view_prompt_enter_sends_to_that_l2_and_does_not_start_an_l1_turn() 
 
 #[test]
 fn enter_on_l2_opens_the_l3_view_and_the_l1_list_stays_l2_rows_plus_a_live_l3_count() {
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use std::sync::Arc;
     const L2: &str = "l2-session";
     const L3: &str = "l3-session";
@@ -1704,7 +1704,7 @@ const L3_B_TRANSCRIPT: &str = "L3_B_TRANSCRIPT";
 fn seed_running_wait(view: &mut AgentView, tool_id: &str) {
     use crate::acp::meta::NotificationMeta;
     use crate::app::agent::AgentState;
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     view.session.state = AgentState::TurnRunning;
     view.session.handle_update(
         acp::SessionUpdate::ToolCall(
@@ -1725,7 +1725,7 @@ fn seed_running_wait(view: &mut AgentView, tool_id: &str) {
 
 fn two_l2_two_l3_visibility_fixture() -> AgentView {
     use crate::app::agent::AgentState;
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     let mut l1 = make_agent();
     l1.session.session_id = Some(acp::SessionId::new("l1-session"));
 

@@ -24,7 +24,7 @@ fn model_info_with_meta_serializes_id_name_and_meta() {
 
     assert_eq!(
         json!({
-            "modelId": "voice-dual",
+            "id": "voice-dual",
             "name": "Voice Dual",
             "_meta": meta,
         }),

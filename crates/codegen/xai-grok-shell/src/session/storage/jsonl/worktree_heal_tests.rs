@@ -1,4 +1,4 @@
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serial_test::serial;
 use tempfile::TempDir;
 use xai_grok_test_support::EnvGuard;

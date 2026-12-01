@@ -1,6 +1,7 @@
 //! Pull-on-miss: fetch a session from the backend and hydrate local JSONL storage.
 
 use crate::remote::client::{BackendClient, BackendError};
+use agent_client_protocol::v1::schema as acp;
 
 #[derive(Debug)]
 pub enum PullResult {
@@ -36,7 +37,7 @@ pub async fn pull_session_to_local(
     };
 
     let info = crate::session::info::Info {
-        id: agent_client_protocol::SessionId::new(std::sync::Arc::from(session_id)),
+        id: acp::SessionId::new(std::sync::Arc::from(session_id)),
         cwd: cwd.clone(),
     };
     let dir = crate::session::persistence::session_dir(&info);
@@ -62,6 +63,7 @@ pub(crate) mod hydrate {
         CHAT_FORMAT_VERSION, Summary, default_model_id, sanitize_and_cap_title,
     };
     use crate::session::storage::{SUMMARY_FILE, UPDATES_FILE};
+    use agent_client_protocol::v1::schema as acp;
 
     fn io_err(path: &Path, source: std::io::Error) -> BackendError {
         BackendError::Hydration {
@@ -81,7 +83,7 @@ pub(crate) mod hydrate {
             .expect("caller checked session.is_some()");
 
         let info = Info {
-            id: agent_client_protocol::SessionId::new(Arc::from(remote.session_id.as_str())),
+            id: acp::SessionId::new(Arc::from(remote.session_id.as_str())),
             cwd: remote.cwd.clone().expect("caller verified cwd is Some"),
         };
 
@@ -114,7 +116,7 @@ pub(crate) mod hydrate {
         let model_id = meta
             .and_then(|m| m.get("modelId"))
             .and_then(|v| v.as_str())
-            .map(agent_client_protocol::ModelId::new)
+            .map(acp::SessionModeId::new)
             .unwrap_or_else(default_model_id);
 
         let parent_session_id = meta
@@ -229,7 +231,7 @@ pub(crate) mod hydrate {
     fn write_remote_origin_marker(dir: &Path) {
         let _ = std::fs::write(
             dir.join(".remote_origin"),
-            format!("pulled_at={}\n", chrono::Utc::now().to_rfc3339()),
+            format!("pulled_at={}\n", jiff::Timestamp::now()),
         );
     }
 
@@ -255,10 +257,9 @@ pub(crate) mod hydrate {
         .ok()
     }
 
-    fn parse_rfc3339_or_now(s: Option<&str>) -> chrono::DateTime<chrono::Utc> {
-        s.and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.with_timezone(&chrono::Utc))
-            .unwrap_or_else(chrono::Utc::now)
+    fn parse_rfc3339_or_now(s: Option<&str>) -> jiff::Timestamp {
+        s.and_then(|s| s.parse::<jiff::Timestamp>().ok())
+            .unwrap_or_else(jiff::Timestamp::now)
     }
 
     fn write_file(path: &Path, data: &[u8]) -> Result<(), BackendError> {
@@ -278,6 +279,7 @@ pub(crate) mod hydrate {
 #[cfg(test)]
 mod tests {
     use crate::remote::client::LoadedMessage;
+    use agent_client_protocol::v1::schema as acp;
 
     #[test]
     #[serial_test::serial]
@@ -352,29 +354,28 @@ mod tests {
     #[test]
     fn rebuild_chat_history_merges_chunks() {
         use crate::session::export::ExportedMessage;
-        use agent_client_protocol::{ContentBlock, ContentChunk, SessionUpdate, TextContent};
         use std::sync::Arc;
 
         // Build ACP notifications matching the RemoteSync path
-        let sid = agent_client_protocol::SessionId::new(Arc::from("test"));
+        let sid = acp::SessionId::new(Arc::from("test"));
         let notifications = [
-            agent_client_protocol::SessionNotification::new(
+            acp::SessionNotification::new(
                 sid.clone(),
-                SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(
-                    TextContent::new("hello "),
-                ))),
+                acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(
+                    acp::ContentBlock::Text(acp::TextContent::new("hello ")),
+                )),
             ),
-            agent_client_protocol::SessionNotification::new(
+            acp::SessionNotification::new(
                 sid.clone(),
-                SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(
-                    TextContent::new("world"),
-                ))),
+                acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(
+                    acp::ContentBlock::Text(acp::TextContent::new("world")),
+                )),
             ),
-            agent_client_protocol::SessionNotification::new(
+            acp::SessionNotification::new(
                 sid.clone(),
-                SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
-                    TextContent::new("hi back"),
-                ))),
+                acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                    acp::ContentBlock::Text(acp::TextContent::new("hi back")),
+                )),
             ),
         ];
 
@@ -446,31 +447,30 @@ mod tests {
     #[test]
     fn rebuild_chat_history_preserves_user_images() {
         use crate::session::export::ExportedMessage;
-        use agent_client_protocol::{
-            ContentBlock, ContentChunk, ImageContent, SessionUpdate, TextContent,
-        };
         use std::sync::Arc;
 
-        let sid = agent_client_protocol::SessionId::new(Arc::from("test"));
+        let sid = acp::SessionId::new(Arc::from("test"));
         let notifications = [
-            agent_client_protocol::SessionNotification::new(
+            acp::SessionNotification::new(
                 sid.clone(),
-                SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(
-                    TextContent::new("look at this"),
-                ))),
+                acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(
+                    acp::ContentBlock::Text(acp::TextContent::new("look at this")),
+                )),
             ),
-            agent_client_protocol::SessionNotification::new(
+            acp::SessionNotification::new(
                 sid.clone(),
-                SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Image(
-                    ImageContent::new(String::new(), String::new())
-                        .uri(Some("data:image/png;base64,abc".into())),
-                ))),
+                acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(
+                    acp::ContentBlock::Image(
+                        acp::ImageContent::new(String::new(), String::new())
+                            .uri(Some("data:image/png;base64,abc".into())),
+                    ),
+                )),
             ),
-            agent_client_protocol::SessionNotification::new(
+            acp::SessionNotification::new(
                 sid.clone(),
-                SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
-                    TextContent::new("I see an image"),
-                ))),
+                acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                    acp::ContentBlock::Text(acp::TextContent::new("I see an image")),
+                )),
             ),
         ];
 
@@ -673,14 +673,12 @@ mod tests {
         use crate::session::info::Info;
 
         let info = Info {
-            id: agent_client_protocol::SessionId::new("export-pull"),
+            id: acp::SessionId::new("export-pull"),
             cwd: "/tmp".into(),
         };
-        let mut summary = crate::session::persistence::Summary::new(
-            &info,
-            agent_client_protocol::ModelId::new("test-model"),
-        )
-        .unwrap();
+        let mut summary =
+            crate::session::persistence::Summary::new(&info, acp::SessionModeId::new("test-model"))
+                .unwrap();
         summary.generated_title = Some("Pinned hop".into());
         summary.title_is_manual = true;
         summary.session_summary = "stale auto".into();
@@ -697,14 +695,12 @@ mod tests {
         use crate::session::info::Info;
 
         let info = Info {
-            id: agent_client_protocol::SessionId::new("stale-hop"),
+            id: acp::SessionId::new("stale-hop"),
             cwd: "/tmp".into(),
         };
-        let mut summary = crate::session::persistence::Summary::new(
-            &info,
-            agent_client_protocol::ModelId::new("test-model"),
-        )
-        .unwrap();
+        let mut summary =
+            crate::session::persistence::Summary::new(&info, acp::SessionModeId::new("test-model"))
+                .unwrap();
         summary.session_summary = "auto first-prompt summary".into();
         summary.generated_title = Some("   ".into());
         summary.title_is_manual = true;

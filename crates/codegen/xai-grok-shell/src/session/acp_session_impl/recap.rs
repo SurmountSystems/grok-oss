@@ -6,7 +6,7 @@
 use super::side_call::{AuxCall, log_prompt_cache_usage};
 use super::*;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 use crate::session::SideQuestionError;
 use xai_grok_sampling_types::SamplingError;
@@ -104,7 +104,7 @@ impl SessionActor {
     ) -> Result<String, SideQuestionError> {
         let btw_session_id = format!("btw-{}", uuid::Uuid::new_v4());
         let parent_session_id = self.session_info.id.to_string();
-        let asked_at = chrono::Utc::now();
+        let asked_at = jiff::Timestamp::now();
 
         let sampling_client = self
             .prepare_chat_completion(false)
@@ -304,7 +304,7 @@ impl SessionActor {
         let last_ms = self
             .last_api_request_at
             .load(std::sync::atomic::Ordering::Relaxed);
-        let idle_ms = chrono::Utc::now().timestamp_millis() - last_ms;
+        let idle_ms = jiff::Timestamp::now().as_millisecond() - last_ms;
         let idle_ok = last_ms != 0 && idle_ms >= min_idle_ms;
 
         if let Err(reason) = session_recap::recap_gate(main_turns, last, auto, idle_ok) {
@@ -357,7 +357,7 @@ impl SessionActor {
                     return;
                 }
             };
-        let started_at = chrono::Utc::now().to_rfc3339();
+        let started_at = jiff::Timestamp::now().to_string();
         let x_grok_conv_id = format!("recap-{}", uuid::Uuid::new_v4());
         let x_grok_req_id = format!("xai-recap-{}", uuid::Uuid::new_v4());
         // The artifact is the two-item display snapshot. It is not the parent replay.

@@ -26,7 +26,7 @@ const RECOVERED_BEARER: &str = "recovered-next-bearer";
 struct WakeGapRefresher {
     calls: Arc<AtomicU32>,
     fail_pre_request: bool,
-    mint_ttl: chrono::Duration,
+    mint_ttl: jiff::SignedDuration,
 }
 
 #[async_trait::async_trait]
@@ -46,7 +46,7 @@ impl xai_grok_login::refresh::TokenRefresher for WakeGapRefresher {
             key: FRESH_TOKEN.to_string(),
             auth_mode: AuthMode::Oidc,
             refresh_token: Some("rt-new".into()),
-            expires_at: Some(chrono::Utc::now() + self.mint_ttl),
+            expires_at: Some(jiff::Timestamp::now() + self.mint_ttl),
             ..GrokAuth::test_default()
         })
     }
@@ -68,7 +68,7 @@ impl xai_grok_login::refresh::TokenRefresher for MintRecoveredBearer {
             key: RECOVERED_BEARER.to_string(),
             auth_mode: AuthMode::Oidc,
             refresh_token: Some("rt-recovered".into()),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         })
     }
@@ -85,7 +85,7 @@ fn expired_auth_manager(
         key: "initial-test-key".into(),
         auth_mode: AuthMode::Oidc,
         refresh_token: Some("rt".into()),
-        expires_at: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+        expires_at: Some(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1)),
         ..GrokAuth::test_default()
     });
     am.set_refresher(refresher);
@@ -103,8 +103,8 @@ fn aged_rejected_auth_manager(
         key: REJECTED_LIVE_BEARER.into(),
         auth_mode: AuthMode::Oidc,
         refresh_token: Some("rt-old".into()),
-        expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
-        create_time: chrono::Utc::now() - chrono::Duration::minutes(10),
+        expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
+        create_time: jiff::Timestamp::now() - jiff::SignedDuration::from_mins(10),
         ..GrokAuth::test_default()
     });
     am.set_refresher(refresher);
@@ -406,7 +406,7 @@ fn fail_closed_401_is_uncharged_and_turn_survives() {
             let refresher = Arc::new(WakeGapRefresher {
                 calls: calls.clone(),
                 fail_pre_request: true,
-                mint_ttl: chrono::Duration::hours(1),
+                mint_ttl: jiff::SignedDuration::from_hours(1),
             });
             let (_dir, am) = expired_auth_manager(refresher);
             let (actor, updates) = session_token_actor(&server, am, ActorShape::default()).await;
@@ -473,7 +473,7 @@ async fn park_disabled_recovered_401_still_resubmits() {
             let refresher = Arc::new(WakeGapRefresher {
                 calls: calls.clone(),
                 fail_pre_request: true,
-                mint_ttl: chrono::Duration::minutes(4),
+                mint_ttl: jiff::SignedDuration::from_mins(4),
             });
             let (_dir, am) = expired_auth_manager(refresher);
             let (actor, updates) = session_token_actor(
@@ -538,7 +538,7 @@ fn authenticated_401s_still_exhaust_after_three_retries() {
             let refresher = Arc::new(WakeGapRefresher {
                 calls: Arc::new(AtomicU32::new(0)),
                 fail_pre_request: false,
-                mint_ttl: chrono::Duration::hours(1),
+                mint_ttl: jiff::SignedDuration::from_hours(1),
             });
             let (_dir, am) = expired_auth_manager(refresher);
             let (actor, updates) = session_token_actor(&server, am, ActorShape::default()).await;
@@ -603,7 +603,7 @@ fn exhaust_sentence_prints_rejection_count_and_retry_cap() {
             let refresher = Arc::new(WakeGapRefresher {
                 calls: Arc::new(AtomicU32::new(0)),
                 fail_pre_request: false,
-                mint_ttl: chrono::Duration::hours(1),
+                mint_ttl: jiff::SignedDuration::from_hours(1),
             });
             let (_dir, am) = expired_auth_manager(refresher);
             let (actor, updates) = session_token_actor(&server, am, ActorShape::default()).await;
@@ -872,7 +872,7 @@ async fn deferred_recovery_credential_less_401_parks_and_survives() {
                     key: FRESH_TOKEN.to_string(),
                     auth_mode: AuthMode::Oidc,
                     refresh_token: Some("rt-new".into()),
-                    expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                    expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
                     ..GrokAuth::test_default()
                 });
                 waker.refresh_notifier().notify_waiters();
@@ -1033,7 +1033,7 @@ async fn api_5xx_during_park_does_not_unpark_or_redispatch() {
                     key: FRESH_TOKEN.to_string(),
                     auth_mode: AuthMode::Oidc,
                     refresh_token: Some("rt-new".into()),
-                    expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                    expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
                     ..GrokAuth::test_default()
                 });
                 waker.refresh_notifier().notify_waiters();
@@ -1185,7 +1185,7 @@ async fn parked_turn_does_not_respawn_two_pass_prefire() {
                     key: FRESH_TOKEN.to_string(),
                     auth_mode: AuthMode::Oidc,
                     refresh_token: Some("rt-new".into()),
-                    expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                    expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
                     ..GrokAuth::test_default()
                 });
                 waker.refresh_notifier().notify_waiters();
@@ -1263,7 +1263,7 @@ async fn parked_turn_past_compact_threshold_does_not_auto_compact() {
                     key: FRESH_TOKEN.to_string(),
                     auth_mode: AuthMode::Oidc,
                     refresh_token: Some("rt-new".into()),
-                    expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                    expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
                     ..GrokAuth::test_default()
                 });
                 waker.refresh_notifier().notify_waiters();
@@ -1322,7 +1322,7 @@ impl xai_grok_login::refresh::TokenRefresher for DeferredThenRecovers {
             key: FRESH_TOKEN.to_string(),
             auth_mode: AuthMode::Oidc,
             refresh_token: Some("rt-new".into()),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         })
     }
@@ -1358,7 +1358,7 @@ async fn parked_turn_authenticated_rejection_dispatches_and_exhausts_charged() {
                     key: FRESH_TOKEN.to_string(),
                     auth_mode: AuthMode::Oidc,
                     refresh_token: Some("rt-new".into()),
-                    expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                    expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
                     ..GrokAuth::test_default()
                 });
                 waker.refresh_notifier().notify_waiters();

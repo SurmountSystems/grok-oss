@@ -2402,7 +2402,7 @@ impl AgentView {
                     state,
                     &theme,
                     compact,
-                    chrono::Utc::now(),
+                    jiff::Timestamp::now(),
                 );
             } else if let modal::ActiveModal::MemoryBrowser { state: mem_state } = active_modal {
                 crate::views::memory_modal::render_memory_modal(buf, area, mem_state, compact);
@@ -2463,8 +2463,8 @@ mod session_picker_delete_tests {
         SessionPickerEntry {
             id: id.into(),
             summary: id.into(),
-            updated_at: chrono::Utc::now(),
-            created_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
+            created_at: jiff::Timestamp::now(),
             cwd: "/repo".into(),
             hostname: None,
             source: "local".into(),

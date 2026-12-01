@@ -1,7 +1,7 @@
 //! Feedback, remember-note, btw, and recap dispatchers.
 
 use super::ctx::{NO_SESSION_NOTICE, with_active_agent};
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 use crate::app::actions::{Effect, FeedbackSendOrigin, FeedbackTraceChoice};
 use crate::app::agent::AgentId;
@@ -390,7 +390,7 @@ pub(crate) fn log_trace_consent_selected(reenables_sharing: bool, choice: Feedba
 /// This is the single writer for both, shared with the modal submit path.
 pub(crate) fn feedback_send_effect(
     agent_id: AgentId,
-    session_id: agent_client_protocol::SessionId,
+    session_id: agent_client_protocol::v1::schema::SessionId,
     text: String,
     images: Vec<xai_grok_shell::session::FeedbackImage>,
     trace: Option<FeedbackTraceChoice>,
@@ -432,7 +432,7 @@ pub(crate) fn commit_feedback(
     agent: &mut crate::app::agent_view::AgentView,
     coding_data_retention_opt_out: bool,
     id: AgentId,
-    session_id: agent_client_protocol::SessionId,
+    session_id: agent_client_protocol::v1::schema::SessionId,
     text: String,
     images: crate::views::prompt_widget::FeedbackImages,
     trace: Option<FeedbackTraceChoice>,

@@ -465,7 +465,7 @@ impl MvpAgent {
             yolo,
             activity: self.resident_activity(id),
             resident: true,
-            last_change_unix_ms: chrono::Utc::now().timestamp_millis(),
+            last_change_unix_ms: jiff::Timestamp::now().as_millisecond(),
             origin: crate::agent::roster::RosterOrigin::Local,
         })
     }

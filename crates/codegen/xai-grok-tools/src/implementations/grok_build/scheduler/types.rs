@@ -1,6 +1,52 @@
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
+
+/// RFC 3339 text for a UTC instant. Independent of jiff's optional `serde` feature.
+mod timestamp_rfc3339 {
+    use jiff::Timestamp;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(ts: &Timestamp, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&ts.to_string())
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Timestamp, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+mod optional_timestamp_rfc3339 {
+    use jiff::Timestamp;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(value: &Option<Timestamp>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            Some(ts) => serializer.serialize_some(&ts.to_string()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Timestamp>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        match Option::<String>::deserialize(deserializer)? {
+            None => Ok(None),
+            Some(s) => s.parse().map(Some).map_err(serde::de::Error::custom),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -212,9 +258,12 @@ pub struct ScheduledTask {
     pub durable: bool,
     #[serde(default)]
     pub foreground: bool,
-    pub created_at: DateTime<Utc>,
-    pub last_fired_at: Option<DateTime<Utc>>,
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(with = "timestamp_rfc3339")]
+    pub created_at: Timestamp,
+    #[serde(default, with = "optional_timestamp_rfc3339")]
+    pub last_fired_at: Option<Timestamp>,
+    #[serde(default, with = "optional_timestamp_rfc3339")]
+    pub expires_at: Option<Timestamp>,
     #[serde(default)]
     pub last_subagent_id: Option<String>,
     #[serde(default)]
@@ -231,9 +280,14 @@ pub const LOOP_FRESH_CHAIN_EVERY: u32 = 10;
 pub const LOOP_COMPLETION_OUTPUT_CAP: usize = 4_000;
 
 /// How long a recurring scheduled task lives before auto-expiry. Single source of truth for the
-/// TTL: task construction stamps `expires_at = now + days(this)`, and user-facing copy (pager
-/// notice, tool descriptions) must read the same constant so the number cannot drift.
+/// TTL: task construction stamps `expires_at = now + this many 24-hour periods` (each 86400
+/// seconds, not DST-aware calendar days), and user-facing copy (pager notice, tool descriptions)
+/// must read the same constant so the number cannot drift.
 pub const RECURRING_TASK_TTL_DAYS: i64 = 7;
+
+fn recurring_task_ttl() -> SignedDuration {
+    SignedDuration::from_secs(RECURRING_TASK_TTL_DAYS * 86_400)
+}
 
 const MAX_SCHEDULER_TRANSITIONS: usize = 50;
 
@@ -253,11 +307,11 @@ impl ScheduledTask {
         durable: bool,
         fire_immediately: bool,
     ) -> Self {
-        let now = Utc::now();
+        let now = Timestamp::now();
         // When fire_immediately is true, anchor created_at in the past so that
         // next_fire_at() = created_at + interval = now, firing on the first tick.
         let created_at = if fire_immediately {
-            now - chrono::Duration::seconds(interval_secs as i64)
+            now - SignedDuration::from_secs(interval_secs as i64)
         } else {
             now
         };
@@ -271,7 +325,7 @@ impl ScheduledTask {
             created_at,
             last_fired_at: None,
             expires_at: if recurring {
-                Some(now + chrono::Duration::days(RECURRING_TASK_TTL_DAYS))
+                Some(now + recurring_task_ttl())
             } else {
                 None
             },
@@ -282,15 +336,15 @@ impl ScheduledTask {
     }
 
     /// Next fire time, computed from `last_fired_at` (or `created_at` if never fired).
-    pub fn next_fire_at(&self) -> DateTime<Utc> {
+    pub fn next_fire_at(&self) -> Timestamp {
         let anchor = self.last_fired_at.unwrap_or(self.created_at);
-        anchor + chrono::Duration::seconds(self.interval_secs as i64)
+        anchor + SignedDuration::from_secs(self.interval_secs as i64)
     }
 
     /// Next moment the actor must wake for this task: the sooner of the next fire and the auto-expiry deadline. Sleeping
     /// purely on `next_fire_at` would let a task whose interval stretches past `expires_at` outlive the TTL (an 8-day
     /// interval must still expire at day 7, not when its first fire comes due).
-    pub fn next_wake_at(&self) -> DateTime<Utc> {
+    pub fn next_wake_at(&self) -> Timestamp {
         match self.expires_at {
             Some(expires_at) => self.next_fire_at().min(expires_at),
             None => self.next_fire_at(),
@@ -298,12 +352,12 @@ impl ScheduledTask {
     }
 
     /// Whether this task has expired (recurring tasks only).
-    pub fn is_expired(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_expired(&self, now: Timestamp) -> bool {
         self.expires_at.is_some_and(|exp| now >= exp)
     }
 
     /// The next run still to come; `None` for an expired task or a one-shot that already ran.
-    pub fn pending_fire_at(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    pub fn pending_fire_at(&self, now: Timestamp) -> Option<Timestamp> {
         if self.is_expired(now) || (!self.recurring && self.last_fired_at.is_some()) {
             return None;
         }
@@ -369,7 +423,8 @@ mod tests {
         assert!(task.expires_at.is_some());
         let expiry = task.expires_at.unwrap();
         let diff = expiry - task.created_at;
-        assert_eq!(diff.num_days(), RECURRING_TASK_TTL_DAYS);
+        assert_eq!(diff, recurring_task_ttl());
+        assert_eq!(diff.as_secs(), RECURRING_TASK_TTL_DAYS * 86_400);
     }
 
     #[test]
@@ -381,36 +436,36 @@ mod tests {
     #[test]
     fn next_fire_at_uses_created_at_when_never_fired() {
         let task = ScheduledTask::new(300, "test".into(), true, false);
-        let expected = task.created_at + chrono::Duration::seconds(300);
+        let expected = task.created_at + SignedDuration::from_secs(300);
         assert_eq!(task.next_fire_at(), expected);
     }
 
     #[test]
     fn next_fire_at_uses_last_fired_at_when_present() {
         let mut task = ScheduledTask::new(300, "test".into(), true, false);
-        let fired = Utc::now();
+        let fired = Timestamp::now();
         task.last_fired_at = Some(fired);
-        let expected = fired + chrono::Duration::seconds(300);
+        let expected = fired + SignedDuration::from_secs(300);
         assert_eq!(task.next_fire_at(), expected);
     }
 
     #[test]
     fn is_expired_returns_true_when_past_expiry() {
         let mut task = ScheduledTask::new(300, "test".into(), true, false);
-        task.expires_at = Some(Utc::now() - chrono::Duration::hours(1));
-        assert!(task.is_expired(Utc::now()));
+        task.expires_at = Some(Timestamp::now() - SignedDuration::from_hours(1));
+        assert!(task.is_expired(Timestamp::now()));
     }
 
     #[test]
     fn is_expired_returns_false_when_before_expiry() {
         let task = ScheduledTask::new(300, "test".into(), true, false);
-        assert!(!task.is_expired(Utc::now()));
+        assert!(!task.is_expired(Timestamp::now()));
     }
 
     #[test]
     fn is_expired_returns_false_for_one_shot() {
         let task = ScheduledTask::new(300, "test".into(), false, false);
-        assert!(!task.is_expired(Utc::now()));
+        assert!(!task.is_expired(Timestamp::now()));
     }
 
     #[test]

@@ -870,8 +870,8 @@ fn tick_demand_fast_while_modal_session_picker_loads() {
     let foreign_entry = SessionPickerEntry {
         id: "claude-1".into(),
         summary: "claude".into(),
-        updated_at: chrono::Utc::now(),
-        created_at: chrono::Utc::now(),
+        updated_at: jiff::Timestamp::now(),
+        created_at: jiff::Timestamp::now(),
         cwd: String::new(),
         hostname: None,
         source: "claude".into(),
@@ -2979,8 +2979,8 @@ fn welcome_session_entry(id: &str) -> SessionPickerEntry {
     SessionPickerEntry {
         id: id.into(),
         summary: id.into(),
-        updated_at: chrono::Utc::now(),
-        created_at: chrono::Utc::now(),
+        updated_at: jiff::Timestamp::now(),
+        created_at: jiff::Timestamp::now(),
         cwd: "/tmp/repo".into(),
         hostname: None,
         source: "local".into(),
@@ -8309,8 +8309,8 @@ fn welcome_picker_f_cycle_disabled_under_chat_mode() {
     let conversation_entry = SessionPickerEntry {
         id: "conv-welcome-f".into(),
         summary: "chat".into(),
-        updated_at: chrono::Utc::now(),
-        created_at: chrono::Utc::now(),
+        updated_at: jiff::Timestamp::now(),
+        created_at: jiff::Timestamp::now(),
         cwd: String::new(),
         hostname: None,
         source: "conversation".into(),
@@ -8595,7 +8595,6 @@ fn closed_plan_header_opens_limits_and_credits_without_a_false_percent() {
     use crate::theme::Theme;
     use crate::views::credit_bar::{CreditBalance, SamplingIdentityKind};
     use crate::views::limits_modal::LIMITS_TAB;
-    use chrono::{DateTime, Utc};
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
@@ -8610,14 +8609,14 @@ fn closed_plan_header_opens_limits_and_credits_without_a_false_percent() {
     };
     use xai_grok_test_support::EnvGuard;
 
-    fn weekly_bal(pct: f64, reset_at: DateTime<Utc>) -> CreditBalance {
+    fn weekly_bal(pct: f64, reset_at: jiff::Timestamp) -> CreditBalance {
         CreditBalance {
             usage_pct: pct,
             effective_usage_pct: pct,
             period_end_display: Some(
                 reset_at
-                    .with_timezone(&chrono::Local)
-                    .format("%B %-d, %H:%M")
+                    .to_zoned_datetime(jiff::tz::TimeZone::system())
+                    .strftime("%B %-d, %H:%M")
                     .to_string(),
             ),
             period_end_at: Some(reset_at),
@@ -8703,12 +8702,10 @@ fn closed_plan_header_opens_limits_and_credits_without_a_false_percent() {
     })
     .expect("stay pin");
 
-    let end = DateTime::parse_from_rfc3339("2026-10-12T06:59:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    let end = "2026-10-12T06:59:00Z".parse::<jiff::Timestamp>().unwrap();
     let base = "https://auth.x.ai::closed-plan-limits-opener-fixture";
-    let live = chrono::Utc::now() + chrono::Duration::days(1);
-    let expired = chrono::Utc::now() - chrono::Duration::days(1);
+    let live = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24);
+    let expired = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24);
     let session = |key: &str, user_id: &str, team: bool, expires_at| GrokAuth {
         key: key.into(),
         auth_mode: AuthMode::Oidc,
@@ -8991,7 +8988,6 @@ fn header_credits_slot_matches_the_team_postpaid_dollars_the_limits_card_shows()
     use crate::views::credit_bar::{CreditBalance, SamplingIdentityKind};
     use crate::views::limits_modal::{LimitsModalState, render_limits_modal};
     use crate::views::limits_snapshot::LimitsSnapshot;
-    use chrono::{DateTime, Utc};
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
     use xai_grok_shell::auth::limits_pins::{
@@ -9005,14 +9001,14 @@ fn header_credits_slot_matches_the_team_postpaid_dollars_the_limits_card_shows()
     };
     use xai_grok_test_support::EnvGuard;
 
-    fn weekly_bal(pct: f64, reset_at: DateTime<Utc>) -> CreditBalance {
+    fn weekly_bal(pct: f64, reset_at: jiff::Timestamp) -> CreditBalance {
         CreditBalance {
             usage_pct: pct,
             effective_usage_pct: pct,
             period_end_display: Some(
                 reset_at
-                    .with_timezone(&chrono::Local)
-                    .format("%B %-d, %H:%M")
+                    .to_zoned_datetime(jiff::tz::TimeZone::system())
+                    .strftime("%B %-d, %H:%M")
                     .to_string(),
             ),
             period_end_at: Some(reset_at),
@@ -9118,15 +9114,11 @@ fn header_credits_slot_matches_the_team_postpaid_dollars_the_limits_card_shows()
         "the Team JWT team id and the Management API team id stay distinct"
     );
 
-    let end = DateTime::parse_from_rfc3339("2026-10-12T06:59:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
-    let now = DateTime::parse_from_rfc3339("2026-10-07T11:38:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    let end = "2026-10-12T06:59:00Z".parse::<jiff::Timestamp>().unwrap();
+    let now = "2026-10-07T11:38:00Z".parse::<jiff::Timestamp>().unwrap();
     let base = "https://auth.x.ai::header-card-same-remaining";
-    let live = chrono::Utc::now() + chrono::Duration::days(1);
-    let expired = chrono::Utc::now() - chrono::Duration::days(1);
+    let live = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24);
+    let expired = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24);
     let session = |key: &str, user_id: &str, team_id: Option<&str>, expires_at| GrokAuth {
         key: key.into(),
         auth_mode: AuthMode::Oidc,
@@ -9500,7 +9492,6 @@ fn clicking_the_header_credits_chip_switches_the_next_request_to_included_period
     use crate::theme::Theme;
     use crate::views::credit_bar::{CreditBalance, SamplingIdentityKind};
     use crate::views::limits_modal::LIMITS_TAB;
-    use chrono::{DateTime, Utc};
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
     use xai_grok_shell::auth::limits_pins::{
@@ -9513,14 +9504,14 @@ fn clicking_the_header_credits_chip_switches_the_next_request_to_included_period
     };
     use xai_grok_test_support::EnvGuard;
 
-    fn weekly_bal(pct: f64, reset_at: DateTime<Utc>) -> CreditBalance {
+    fn weekly_bal(pct: f64, reset_at: jiff::Timestamp) -> CreditBalance {
         CreditBalance {
             usage_pct: pct,
             effective_usage_pct: pct,
             period_end_display: Some(
                 reset_at
-                    .with_timezone(&chrono::Local)
-                    .format("%B %-d, %H:%M")
+                    .to_zoned_datetime(jiff::tz::TimeZone::system())
+                    .strftime("%B %-d, %H:%M")
                     .to_string(),
             ),
             period_end_at: Some(reset_at),
@@ -9588,11 +9579,9 @@ fn clicking_the_header_credits_chip_switches_the_next_request_to_included_period
     let _clear_team_postpaid_cache = ClearTeamPostpaidCache;
     clear_console_team_postpaid_cache();
 
-    let end = DateTime::parse_from_rfc3339("2026-10-12T06:59:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    let end = "2026-10-12T06:59:00Z".parse::<jiff::Timestamp>().unwrap();
     let base = "https://auth.x.ai::header-chip-included-switch-fixture";
-    let live = chrono::Utc::now() + chrono::Duration::days(1);
+    let live = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24);
     let mut map = std::collections::BTreeMap::new();
     upsert_supergrok_session(
         &mut map,
@@ -9619,7 +9608,7 @@ fn clicking_the_header_credits_chip_switches_the_next_request_to_included_period
             !auth.is_team_principal()
                 && auth
                     .expires_at
-                    .is_some_and(|expires_at| chrono::Utc::now() < expires_at)
+                    .is_some_and(|expires_at| jiff::Timestamp::now() < expires_at)
                 && !auth.key.trim().is_empty()
         }),
         "the fixture is a live personal SuperGrok session that can draw included SuperGrok period limits"
@@ -9860,10 +9849,10 @@ fn header_phrase_at(screen: &str, phrase: &str) -> Option<(u16, u16)> {
     None
 }
 
-fn header_week_end() -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::parse_from_rfc3339("2026-10-12T06:59:00Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc)
+fn header_week_end() -> jiff::Timestamp {
+    "2026-10-12T06:59:00Z"
+        .parse()
+        .expect("header week-end fixture is valid RFC 3339")
 }
 
 fn header_weekly_balance(pct: f64) -> crate::views::credit_bar::CreditBalance {
@@ -9873,8 +9862,8 @@ fn header_weekly_balance(pct: f64) -> crate::views::credit_bar::CreditBalance {
         effective_usage_pct: pct,
         period_end_display: Some(
             reset_at
-                .with_timezone(&chrono::Local)
-                .format("%B %-d, %H:%M")
+                .to_zoned_datetime(jiff::tz::TimeZone::system())
+                .strftime("%B %-d, %H:%M")
                 .to_string(),
         ),
         period_end_at: Some(reset_at),
@@ -10028,7 +10017,7 @@ fn seed_team_postpaid_decoy(cents: i64) -> (Option<xai_grok_test_support::EnvGua
 }
 
 fn write_live_personal(home: &std::path::Path, base: &str, user_id: &str) {
-    let live = chrono::Utc::now() + chrono::Duration::days(1);
+    let live = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24);
     let mut map = std::collections::BTreeMap::new();
     xai_grok_shell::auth::upsert_supergrok_session(
         &mut map,
@@ -10052,8 +10041,8 @@ fn write_live_personal(home: &std::path::Path, base: &str, user_id: &str) {
 }
 
 fn write_team_only_jwt(home: &std::path::Path, base: &str, jwt_team: &str) {
-    let live = chrono::Utc::now() + chrono::Duration::days(1);
-    let expired = chrono::Utc::now() - chrono::Duration::days(1);
+    let live = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24);
+    let expired = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24);
     let session = |key: &str, user_id: &str, team_id: Option<&str>, expires_at| {
         xai_grok_shell::auth::GrokAuth {
             key: key.into(),

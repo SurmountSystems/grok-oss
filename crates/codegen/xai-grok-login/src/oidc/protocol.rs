@@ -6,7 +6,7 @@ use super::super::config::{ForceLoginTeam, GrokComConfig, OAuth2ProviderConfig, 
 use super::super::{AuthMode, GrokAuth};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use parking_lot::RwLock;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -203,7 +203,7 @@ pub(super) fn build_grok_auth(
     issuer: &str,
     client_id: &str,
 ) -> GrokAuth {
-    let now = Utc::now();
+    let now = Timestamp::now();
     GrokAuth {
         key: tokens.access_token,
         auth_mode: AuthMode::Oidc,
@@ -227,7 +227,9 @@ pub(super) fn build_grok_auth(
         can_administer_team: user_info.can_administer_team,
         has_grok_code_access: None,
         refresh_token: tokens.refresh_token,
-        expires_at: tokens.expires_in.map(|s| now + Duration::seconds(s as i64)),
+        expires_at: tokens
+            .expires_in
+            .map(|s| now + SignedDuration::from_secs(s as i64)),
         oidc_issuer: Some(issuer.to_owned()),
         oidc_client_id: Some(client_id.to_owned()),
     }
@@ -988,7 +990,7 @@ mod tests {
             jsonwebtoken::encode(
                 &header,
                 &claims,
-                &jsonwebtoken::EncodingKey::from_secret(b"test-secret"),
+                &jsonwebtoken::EncodingKey::from_secret(b"test-secret").expect("HS256 test secret"),
             )
             .unwrap()
         }
@@ -1028,7 +1030,7 @@ mod tests {
             jsonwebtoken::encode(
                 &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
                 &claims,
-                &jsonwebtoken::EncodingKey::from_secret(b"test-secret"),
+                &jsonwebtoken::EncodingKey::from_secret(b"test-secret").expect("HS256 test secret"),
             )
             .unwrap()
         }

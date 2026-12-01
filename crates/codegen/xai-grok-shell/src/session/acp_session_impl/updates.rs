@@ -29,6 +29,8 @@ fn scrub_inbound_session_summary(
 }
 #[cfg(test)]
 mod inbound_title_scrub_tests {
+    use agent_client_protocol::v1::schema as acp;
+
     use super::scrub_inbound_session_summary;
     use crate::extensions::notification::{
         SessionNotification, SessionUpdate, TITLE_IS_MANUAL_META_KEY,
@@ -37,7 +39,7 @@ mod inbound_title_scrub_tests {
     fn strips_controls_caps_and_drops_manual_meta() {
         use crate::session::persistence::MAX_TITLE_SCALARS;
         let mut n = SessionNotification {
-            session_id: agent_client_protocol::SessionId::new("s"),
+            session_id: acp::SessionId::new("s"),
             update: SessionUpdate::SessionSummaryGenerated {
                 session_summary: format!("\u{1b}]0;X\u{07}{}", "é".repeat(MAX_TITLE_SCALARS + 8)),
             },
@@ -60,7 +62,7 @@ mod inbound_title_scrub_tests {
     #[test]
     fn leaves_other_variants_untouched() {
         let mut n = SessionNotification {
-            session_id: agent_client_protocol::SessionId::new("s"),
+            session_id: acp::SessionId::new("s"),
             update: SessionUpdate::MemoryFlushStarted,
             meta: Some(serde_json::json!({ TITLE_IS_MANUAL_META_KEY: true })),
         };
@@ -286,7 +288,7 @@ impl SessionActor {
             .unwrap_or((None, None));
         let event_id = self.generate_event_id();
         let agent_timestamp_ms =
-            agent_timestamp_ms_override.unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+            agent_timestamp_ms_override.unwrap_or_else(|| jiff::Timestamp::now().as_millisecond());
         let (update_type, update_params) = Self::extract_update_info(&update);
         let mut meta = json!({
             "totalTokens": total_tokens,
@@ -485,7 +487,7 @@ impl SessionActor {
             session_id: self.session_info.id.clone(),
             update,
             meta: Some(serde_json::json!({
-                "agentTimestampMs": chrono::Utc::now().timestamp_millis(),
+                "agentTimestampMs": jiff::Timestamp::now().as_millisecond(),
             })),
         };
         let params = serde_json::to_value(&notification)
@@ -623,7 +625,7 @@ impl SessionActor {
     /// Use this for all notifications (including user message chunks) so the relay deduplicates on a consistent event ID format.
     pub(super) fn build_notification_meta(&self) -> serde_json::Value {
         let event_id = self.generate_event_id();
-        let agent_timestamp_ms = chrono::Utc::now().timestamp_millis();
+        let agent_timestamp_ms = jiff::Timestamp::now().as_millisecond();
         json!({
             "eventId": event_id,
             "agentTimestampMs": agent_timestamp_ms,

@@ -249,8 +249,9 @@ pub async fn run_startup_recovery(workspace_home: &Path, queue: &UploadQueue) ->
 /// Age of an orphan pair: prefer the sidecar's recorded `enqueued_at`; if it is unparseable, fall back to the temp file's mtime.
 /// If neither resolves, treat it as fresh (`Duration::ZERO`) so a parsing hiccup never deletes live data.
 fn sidecar_age(sidecar: &QueueItemSidecar, temp_path: &Path) -> Duration {
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&sidecar.enqueued_at) {
-        let enqueued: SystemTime = dt.with_timezone(&chrono::Utc).into();
+    if let Ok(dt) = sidecar.enqueued_at.parse::<jiff::Timestamp>()
+        && let Ok(enqueued) = SystemTime::try_from(dt)
+    {
         // `Err` means `enqueued` is in the future (clock skew), so treat it as fresh
         return SystemTime::now()
             .duration_since(enqueued)
@@ -474,13 +475,15 @@ mod tests {
     }
 
     fn now_rfc3339() -> String {
-        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        format!("{:.3}", jiff::Timestamp::now())
     }
 
     /// Hours-ago RFC3339 timestamp for the age/expiry tests.
     fn hours_ago_rfc3339(hours: i64) -> String {
-        (chrono::Utc::now() - chrono::Duration::hours(hours))
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        format!(
+            "{:.3}",
+            jiff::Timestamp::now() - jiff::SignedDuration::from_hours(hours)
+        )
     }
 
     fn sidecar_with(session_id: &str, artifact_name: &str, gcs_path: &str) -> QueueItemSidecar {

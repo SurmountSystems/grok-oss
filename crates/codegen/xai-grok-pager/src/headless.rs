@@ -18,13 +18,14 @@ use crate::client_identity::{HEADLESS_CLIENT_TYPE, PAGER_CLIENT_VERSION};
 use crate::headless::reducer::{
     Lifecycle, Reducer, SessionContext, StreamEvent, TurnEnd, map_session_update, reducer_for,
 };
-use agent_client_protocol as acp;
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema as acp;
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
-use xai_acp_lib::{AcpAgentTx, AcpClientMessageBox, AcpClientRx, acp_send};
+use xai_acp_lib::{AcpAgentTx, AcpClientMessageBox, AcpClientRx, SetSessionModelRequest, acp_send};
 use xai_grok_shell::agent::auth_method::AuthMethodKind;
 use xai_grok_shell::agent::config::Config as AgentConfig;
 use xai_grok_shell::extensions::memory::MemoryFlushResponse;
@@ -488,7 +489,7 @@ fn build_headless_init_request(
             }),
         );
     }
-    acp::InitializeRequest::new(acp::ProtocolVersion::V1)
+    acp::InitializeRequest::new(ProtocolVersion::V1)
         .client_capabilities(
             acp::ClientCapabilities::new()
                 .fs(acp::FileSystemCapabilities::new())
@@ -757,7 +758,13 @@ async fn apply_headless_model_and_effort(
         m
     });
     acp_send(
-        acp::SetSessionModelRequest::new(session_id.clone(), model_id.clone()).meta(meta),
+        SetSessionModelRequest(
+            acp::SetSessionModeRequest::new(
+                session_id.clone(),
+                acp::SessionModeId::new(model_id.0.clone()),
+            )
+            .meta(meta),
+        ),
         acp_tx,
     )
     .await
@@ -1084,7 +1091,7 @@ pub async fn run_single_turn(
             session_id.clone(),
             std::process::id(),
             cwd.display().to_string(),
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         ));
     }
     {

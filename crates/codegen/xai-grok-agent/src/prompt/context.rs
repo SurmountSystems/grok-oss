@@ -182,7 +182,7 @@ impl Default for PromptContext {
             system_prompt: TemplateOverride::None,
             agents_md_files: vec![],
             persona_summaries: vec![],
-            build_timestamp_utc: chrono::Utc::now().to_rfc3339(),
+            build_timestamp_utc: jiff::Timestamp::now().to_string(),
             memory_enabled: false,
             memory_v2_enabled: false,
             memory_global_path: None,

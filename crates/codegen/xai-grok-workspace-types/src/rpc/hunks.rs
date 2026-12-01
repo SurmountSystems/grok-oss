@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use super::{RpcActivityClass, WorkspaceRpc};
@@ -159,7 +159,7 @@ pub struct HunkWire {
     pub old_text: Option<String>,
     pub new_text: String,
     pub patch: Option<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 /// Wire mirror of `xai_hunk_tracker::types::HunkLineInfo`.

@@ -3,7 +3,7 @@
 //! PUTs the new opt-out flag to cli-chat-proxy and updates local auth state to match.
 //! The local update only refreshes the cached copy, so its errors are ignored.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::Deserialize;
 
 use super::{ExtResult, parse_params, to_raw_response};

@@ -297,7 +297,7 @@ struct SessionResources {
     presence: Option<SessionPresence>,
     /// Running actor threads that lost the presence's slot to another; the sweep drops each once it exits.
     retired_threads: Vec<SessionThread>,
-    unavailable_model: Option<acp::ModelId>,
+    unavailable_model: Option<acp::SessionModeId>,
 }
 #[derive(Default)]
 pub(super) struct SessionCounts {
@@ -1063,13 +1063,13 @@ impl SessionRegistry {
     pub(super) fn clear_resident(&self, id: &acp::SessionId) {
         self.clear(id, |e| e.resident = None);
     }
-    pub(super) fn set_unavailable_model(&self, id: &acp::SessionId, model: acp::ModelId) {
+    pub(super) fn set_unavailable_model(&self, id: &acp::SessionId, model: acp::SessionModeId) {
         self.edit(id, |e| e.unavailable_model = Some(model));
     }
-    pub(super) fn unavailable_model(&self, id: &acp::SessionId) -> Option<acp::ModelId> {
+    pub(super) fn unavailable_model(&self, id: &acp::SessionId) -> Option<acp::SessionModeId> {
         self.with(id, |e| e.unavailable_model.clone()).flatten()
     }
-    pub(super) fn take_unavailable_model(&self, id: &acp::SessionId) -> Option<acp::ModelId> {
+    pub(super) fn take_unavailable_model(&self, id: &acp::SessionId) -> Option<acp::SessionModeId> {
         let model = self
             .sessions
             .borrow_mut()

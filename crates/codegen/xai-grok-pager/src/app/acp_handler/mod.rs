@@ -16,7 +16,7 @@ use crate::views::permission_view::{
     McpScope, McpScopeState, PermissionFocus, PermissionViewState, SubagentInfo,
 };
 use crate::views::plan_approval_view::PlanReviewSource;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 use std::sync::Arc;

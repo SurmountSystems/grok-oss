@@ -250,7 +250,7 @@ fn leader_kill_reconnect_reloads_without_duplicating_history() {
         let _init: acp::InitializeResponse = bounded(
             "reconnect re-initialize",
             acp_send(
-                acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
+                acp::InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
                     acp::ClientCapabilities::new()
                         .fs(acp::FileSystemCapabilities::new())
                         .terminal(false),

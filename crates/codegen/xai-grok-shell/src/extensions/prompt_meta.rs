@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use agent_client_protocol::v1::schema as acp;
+
 /// Typed metadata for a prompt `TextContent._meta` field.
 /// Use this instead of ad-hoc `serde_json::json!()` on the sender side and manual `.get()` parsing on the receiver side.
 /// Wire-compatible with the existing format: `{"bash_command": "ls -la"}`
@@ -19,14 +21,14 @@ impl PromptBlockMeta {
     }
 
     /// Try to parse from a freeform `_meta` map.
-    pub fn from_value(value: &agent_client_protocol::Meta) -> Option<Self> {
+    pub fn from_value(value: &acp::Meta) -> Option<Self> {
         serde_json::from_value(serde_json::Value::Object(value.clone())).ok()
     }
 
     /// The first text block that carries a `bash_command`. Other `_meta` is skipped.
-    pub fn command_in(blocks: &[agent_client_protocol::ContentBlock]) -> Option<String> {
+    pub fn command_in(blocks: &[acp::ContentBlock]) -> Option<String> {
         blocks.iter().find_map(|block| {
-            let agent_client_protocol::ContentBlock::Text(text) = block else {
+            let acp::ContentBlock::Text(text) = block else {
                 return None;
             };
             Self::from_value(text.meta.as_ref()?)?.bash_command
@@ -83,12 +85,8 @@ mod tests {
             .as_object()
             .cloned();
         let blocks = vec![
-            agent_client_protocol::ContentBlock::Text(
-                agent_client_protocol::TextContent::new("! ls -la").meta(meta),
-            ),
-            agent_client_protocol::ContentBlock::Text(agent_client_protocol::TextContent::new(
-                "ignored",
-            )),
+            acp::ContentBlock::Text(acp::TextContent::new("! ls -la").meta(meta)),
+            acp::ContentBlock::Text(acp::TextContent::new("ignored")),
         ];
         assert_eq!(
             Some("ls -la".to_owned()),
@@ -98,9 +96,7 @@ mod tests {
 
     #[test]
     fn command_in_is_none_without_bash_meta() {
-        let blocks = vec![agent_client_protocol::ContentBlock::Text(
-            agent_client_protocol::TextContent::new("hello"),
-        )];
+        let blocks = vec![acp::ContentBlock::Text(acp::TextContent::new("hello"))];
         assert_eq!(None, PromptBlockMeta::command_in(&blocks));
     }
 
@@ -112,12 +108,8 @@ mod tests {
             .as_object()
             .cloned();
         let blocks = vec![
-            agent_client_protocol::ContentBlock::Text(
-                agent_client_protocol::TextContent::new("plain").meta(unrelated),
-            ),
-            agent_client_protocol::ContentBlock::Text(
-                agent_client_protocol::TextContent::new("! pwd").meta(bash),
-            ),
+            acp::ContentBlock::Text(acp::TextContent::new("plain").meta(unrelated)),
+            acp::ContentBlock::Text(acp::TextContent::new("! pwd").meta(bash)),
         ];
         assert_eq!(Some("pwd".to_owned()), PromptBlockMeta::command_in(&blocks));
     }

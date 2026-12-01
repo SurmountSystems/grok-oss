@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_acp_lib::{AcpAgentTx, acp_send};
 use xai_grok_shell::util::config as cli_config;
 

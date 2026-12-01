@@ -1675,7 +1675,7 @@ fn extract_auto_mode_change_returns_none_when_no_auto_signal() {
 fn extract_model_id_from_set_model_returns_value() {
     let payload = format!(
         r#"{{"jsonrpc":"2.0","method":"{}","id":1,"params":{{"sessionId":"sess-123","modelId":"grok-3-fast"}}}}"#,
-        AGENT_METHOD_NAMES.session_set_model
+        SESSION_SET_MODEL_METHOD
     );
     assert_eq!(
         extract_model_id_from_set_model(&pv(&payload)),
@@ -1687,7 +1687,7 @@ fn extract_model_id_from_set_model_returns_value() {
 fn extract_model_id_from_set_model_handles_snake_case() {
     let payload = format!(
         r#"{{"jsonrpc":"2.0","method":"{}","id":1,"params":{{"session_id":"sess-123","model_id":"grok-3"}}}}"#,
-        AGENT_METHOD_NAMES.session_set_model
+        SESSION_SET_MODEL_METHOD
     );
     assert_eq!(
         extract_model_id_from_set_model(&pv(&payload)),
@@ -1706,7 +1706,7 @@ fn extract_model_id_from_set_model_returns_none_for_other_methods() {
 fn extract_model_id_from_set_model_returns_none_for_empty_model() {
     let payload = format!(
         r#"{{"jsonrpc":"2.0","method":"{}","id":1,"params":{{"sessionId":"sess-123","modelId":""}}}}"#,
-        AGENT_METHOD_NAMES.session_set_model
+        SESSION_SET_MODEL_METHOD
     );
     assert_eq!(extract_model_id_from_set_model(&pv(&payload)), None);
 }
@@ -1715,17 +1715,17 @@ fn extract_model_id_from_set_model_returns_none_for_empty_model() {
 fn extract_model_id_from_set_model_returns_none_for_missing_model() {
     let payload = format!(
         r#"{{"jsonrpc":"2.0","method":"{}","id":1,"params":{{"sessionId":"sess-123"}}}}"#,
-        AGENT_METHOD_NAMES.session_set_model
+        SESSION_SET_MODEL_METHOD
     );
     assert_eq!(extract_model_id_from_set_model(&pv(&payload)), None);
 }
 
 fn set_config_option_envelope(
     config_id: &'static str,
-    value: agent_client_protocol::SessionConfigOptionValue,
+    value: agent_client_protocol::v1::schema::SessionConfigOptionValue,
 ) -> serde_json::Value {
-    let request = agent_client_protocol::SetSessionConfigOptionRequest::new(
-        agent_client_protocol::SessionId::from("sess-123"),
+    let request = agent_client_protocol::v1::schema::SetSessionConfigOptionRequest::new(
+        agent_client_protocol::v1::schema::SessionId::from("sess-123"),
         config_id,
         value,
     );
@@ -1756,7 +1756,7 @@ fn extract_model_id_from_set_config_option_ignores_non_model_config() {
 fn extract_model_id_from_set_config_option_ignores_boolean_value() {
     let envelope = set_config_option_envelope(
         "model",
-        agent_client_protocol::SessionConfigOptionValue::boolean(true),
+        agent_client_protocol::v1::schema::SessionConfigOptionValue::boolean(true),
     );
     assert_eq!(extract_model_id_from_set_config_option(&envelope), None);
 }
@@ -2325,7 +2325,7 @@ async fn model_injected_after_set_model(response: Option<serde_json::Value>) -> 
 
     let set_model_payload = format!(
         r#"{{"jsonrpc":"2.0","method":"{}","id":1,"params":{{"sessionId":"sess-1","modelId":"grok-4.5"}}}}"#,
-        AGENT_METHOD_NAMES.session_set_model
+        SESSION_SET_MODEL_METHOD
     );
     write_message(
         &mut writer,

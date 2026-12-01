@@ -552,7 +552,7 @@ impl SessionActor {
         let prompt_id = prompt_id_owned.as_str();
         let handle_prompt_start = std::time::Instant::now();
         self.chat_state_handle
-            .record_turn_start(chrono::Utc::now().timestamp_millis());
+            .record_turn_start(jiff::Timestamp::now().as_millisecond());
         Box::pin(self.apply_supported_context_window_selection()).await;
         *self.active_skill.lock() = None;
         xai_grok_telemetry::unified_log::info(
@@ -3170,7 +3170,7 @@ impl SessionActor {
         Box::pin(self.maybe_refresh_model_metadata_on_resume()).await;
         Box::pin(self.maybe_compact_on_model_switch()).await?;
         self.chat_state_handle
-            .record_turn_start(chrono::Utc::now().timestamp_millis());
+            .record_turn_start(jiff::Timestamp::now().as_millisecond());
         {
             let span = tracing::Span::current();
             if let Some(agent) = self.active_agent_type.lock().clone() {

@@ -1934,7 +1934,7 @@ mod tests {
                 session_id,
                 &ClaimRequest {
                     owner: "test-worker".to_owned(),
-                    now: chrono::Utc::now().timestamp(),
+                    now: jiff::Timestamp::now().as_second(),
                     duration: Duration::from_secs(60),
                 },
             )
@@ -1945,7 +1945,7 @@ mod tests {
     /// Commit one observation and hold the Dream lease over it so
     /// `promote_hidden_observations` keeps returning `Conflict`.
     fn hold_dream_lease(global: &Path, workspace: &Path) -> xai_grok_memory::ConsolidationLease {
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let capture = V2CaptureStore::open(workspace, V2MemoryScope::Workspace).unwrap();
         let lease = claimed_lease(&capture, "seed-session");
         capture
@@ -2129,7 +2129,7 @@ mod tests {
                 init_v2_scopes(&root, storage.global_dir(), &workspace);
                 let session_id = actor.session_info.id.to_string();
                 let store = V2CaptureStore::open(&workspace, V2MemoryScope::Workspace).unwrap();
-                let now = chrono::Utc::now().timestamp();
+                let now = jiff::Timestamp::now().as_second();
                 store
                     .enqueue_for_prompt_with_visibility(&session_id, seed_range(), 0, true)
                     .unwrap();

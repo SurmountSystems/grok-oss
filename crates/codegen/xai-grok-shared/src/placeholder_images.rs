@@ -56,8 +56,8 @@ pub const MAX_PLACEHOLDER_AGGREGATE_BYTES: usize = 200 * 1024 * 1024;
 pub const IMAGE_DISPLAY_NUMBER_META_KEY: &str = "xai.dev/imageDisplayNumber";
 
 /// Build an ACP image-block `_meta` value carrying `display_number` under [`IMAGE_DISPLAY_NUMBER_META_KEY`].
-pub fn display_number_meta(display_number: usize) -> agent_client_protocol::Meta {
-    let mut meta = agent_client_protocol::Meta::new();
+pub fn display_number_meta(display_number: usize) -> agent_client_protocol::v1::schema::Meta {
+    let mut meta = agent_client_protocol::v1::schema::Meta::new();
     meta.insert(
         IMAGE_DISPLAY_NUMBER_META_KEY.to_owned(),
         serde_json::json!(display_number),
@@ -66,7 +66,9 @@ pub fn display_number_meta(display_number: usize) -> agent_client_protocol::Meta
 }
 
 /// Read the `[Image #N]` display number recorded in an image block's `_meta`, if present.
-pub fn display_number_from_meta(meta: Option<&agent_client_protocol::Meta>) -> Option<usize> {
+pub fn display_number_from_meta(
+    meta: Option<&agent_client_protocol::v1::schema::Meta>,
+) -> Option<usize> {
     meta?
         .get(IMAGE_DISPLAY_NUMBER_META_KEY)?
         .as_u64()
@@ -80,7 +82,7 @@ pub fn display_number_from_meta(meta: Option<&agent_client_protocol::Meta>) -> O
 /// The reference is one `image_edit`'s resolver can read directly.
 /// It is the bare durable path (from the `file://` URI) when present, else a `data:<mime>;base64,<data>` URL.
 pub fn attached_image_references(
-    images: &[agent_client_protocol::ImageContent],
+    images: &[agent_client_protocol::v1::schema::ImageContent],
 ) -> Vec<(usize, String)> {
     images
         .iter()
@@ -423,7 +425,7 @@ fn decode_image_mime(data: &[u8]) -> Option<&'static str> {
 /// The unit tests of this module show the pattern.
 pub fn recover_orphan_placeholders(
     query: &str,
-    raw_images: &mut Vec<agent_client_protocol::ImageContent>,
+    raw_images: &mut Vec<agent_client_protocol::v1::schema::ImageContent>,
     workspace_cwd: &Path,
 ) -> usize {
     let allowed = default_allowed_prefixes(workspace_cwd);
@@ -445,7 +447,7 @@ pub fn recover_orphan_placeholders(
 /// Returns the number of recovered images so the caller can log a summary.
 pub fn recover_orphan_placeholders_with_prefixes(
     query: &str,
-    raw_images: &mut Vec<agent_client_protocol::ImageContent>,
+    raw_images: &mut Vec<agent_client_protocol::v1::schema::ImageContent>,
     allowed_prefixes: &[PathBuf],
 ) -> usize {
     recover_orphan_placeholders_with_prefixes_and_caps(
@@ -469,7 +471,7 @@ pub fn recover_orphan_placeholders_with_prefixes(
 /// See test `recover_orphan_placeholders_aggregate_cap_inclusive_boundary`.
 pub fn recover_orphan_placeholders_with_prefixes_and_caps(
     query: &str,
-    raw_images: &mut Vec<agent_client_protocol::ImageContent>,
+    raw_images: &mut Vec<agent_client_protocol::v1::schema::ImageContent>,
     allowed_prefixes: &[PathBuf],
     per_image_max: usize,
     aggregate_max: usize,
@@ -520,7 +522,7 @@ pub fn recover_orphan_placeholders_with_prefixes_and_caps(
                 aggregate_bytes = next_total;
                 let data = base64::engine::general_purpose::STANDARD.encode(&loaded.data);
                 raw_images.push(
-                    agent_client_protocol::ImageContent::new(data, loaded.mime_type)
+                    agent_client_protocol::v1::schema::ImageContent::new(data, loaded.mime_type)
                         .uri(format!("file://{}", canonical.display()))
                         // Record the real `[Image #N]` number so it resolves by number
                         // TUI-attached images set it too, so position-based collisions are avoided
@@ -1041,8 +1043,9 @@ mod tests {
     // ----- recover_orphan_placeholders (hermetic, no ambient $HOME) -------
 
     /// Build a non-empty ACP `ImageContent` so a future dedup change that short-circuits on `data.is_empty()` cannot silently pass these tests.
-    fn make_acp_image(uri: &str) -> agent_client_protocol::ImageContent {
-        agent_client_protocol::ImageContent::new("AAAA", "image/png").uri(Some(uri.to_string()))
+    fn make_acp_image(uri: &str) -> agent_client_protocol::v1::schema::ImageContent {
+        agent_client_protocol::v1::schema::ImageContent::new("AAAA", "image/png")
+            .uri(Some(uri.to_string()))
     }
 
     #[test]
@@ -1051,7 +1054,7 @@ mod tests {
         let path = write_png(dir.path(), "rec.png");
         let canon = dunce::canonicalize(&path).unwrap();
         let query = format!("look at [Image #1: {}]", canon.display());
-        let mut raw: Vec<agent_client_protocol::ImageContent> = Vec::new();
+        let mut raw: Vec<agent_client_protocol::v1::schema::ImageContent> = Vec::new();
         let allowed = vec![dunce::canonicalize(dir.path()).unwrap()];
         let n = recover_orphan_placeholders_with_prefixes(&query, &mut raw, &allowed);
         assert_eq!(n, 1);
@@ -1157,7 +1160,7 @@ mod tests {
     #[test]
     fn recover_orphan_placeholders_zero_placeholders_short_circuits() {
         let dir = tempfile::tempdir().unwrap();
-        let mut raw: Vec<agent_client_protocol::ImageContent> = Vec::new();
+        let mut raw: Vec<agent_client_protocol::v1::schema::ImageContent> = Vec::new();
         let allowed = vec![dunce::canonicalize(dir.path()).unwrap()];
         let n = recover_orphan_placeholders_with_prefixes("just a message", &mut raw, &allowed);
         assert_eq!(n, 0);
@@ -1168,7 +1171,7 @@ mod tests {
     fn recover_orphan_placeholders_failed_load_leaves_raw_images_untouched() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("nope.png");
-        let mut raw: Vec<agent_client_protocol::ImageContent> = Vec::new();
+        let mut raw: Vec<agent_client_protocol::v1::schema::ImageContent> = Vec::new();
         let query = format!("[Image #1: {}]", missing.display());
         let allowed = vec![dunce::canonicalize(dir.path()).unwrap()];
         let n = recover_orphan_placeholders_with_prefixes(&query, &mut raw, &allowed);
@@ -1182,7 +1185,7 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         let png = write_png(outside.path(), "secret.png");
         let canon = dunce::canonicalize(&png).unwrap();
-        let mut raw: Vec<agent_client_protocol::ImageContent> = Vec::new();
+        let mut raw: Vec<agent_client_protocol::v1::schema::ImageContent> = Vec::new();
         let query = format!("[Image #1: {}]", canon.display());
         // Allowlist is workspace only; the placeholder canon is outside it
         let allowed = vec![dunce::canonicalize(workspace.path()).unwrap()];
@@ -1203,7 +1206,7 @@ mod tests {
         let c1 = dunce::canonicalize(&p1).unwrap();
         let c2 = dunce::canonicalize(&p2).unwrap();
         let query = format!("[Image #1: {}] [Image #2: {}]", c1.display(), c2.display());
-        let mut raw: Vec<agent_client_protocol::ImageContent> = Vec::new();
+        let mut raw: Vec<agent_client_protocol::v1::schema::ImageContent> = Vec::new();
         let allowed = vec![dunce::canonicalize(dir.path()).unwrap()];
         // Per-image cap permissive; aggregate cap admits exactly one image (PNG_BYTES is 67 bytes; cap at 100 lets one through, blocks the second)
         let n = recover_orphan_placeholders_with_prefixes_and_caps(
@@ -1232,7 +1235,7 @@ mod tests {
         let p = write_png(dir.path(), "one.png");
         let c = dunce::canonicalize(&p).unwrap();
         let query = format!("[Image #1: {}]", c.display());
-        let mut raw: Vec<agent_client_protocol::ImageContent> = Vec::new();
+        let mut raw: Vec<agent_client_protocol::v1::schema::ImageContent> = Vec::new();
         let allowed = vec![dunce::canonicalize(dir.path()).unwrap()];
         // The cap equals the image size, so the `>` comparison admits this image
         let n = recover_orphan_placeholders_with_prefixes_and_caps(
@@ -1254,7 +1257,7 @@ mod tests {
         let p = write_png(dir.path(), "one.png");
         let c = dunce::canonicalize(&p).unwrap();
         let query = format!("[Image #1: {}]", c.display());
-        let mut raw: Vec<agent_client_protocol::ImageContent> = Vec::new();
+        let mut raw: Vec<agent_client_protocol::v1::schema::ImageContent> = Vec::new();
         let allowed = vec![dunce::canonicalize(dir.path()).unwrap()];
         let n = recover_orphan_placeholders_with_prefixes_and_caps(
             &query,
@@ -1316,7 +1319,7 @@ mod tests {
     fn attached_image_references_prefers_file_path_over_data() {
         // `[Image #N]` resolution should hand `image_edit` a bare on-disk path (from the durable `file://` URI)
         // `image_edit` then reads the session copy rather than re-decoding a large base64 blob
-        let img = agent_client_protocol::ImageContent::new("AAAA", "image/png")
+        let img = agent_client_protocol::v1::schema::ImageContent::new("AAAA", "image/png")
             .uri(Some(
                 "file:///Users/me/.grok/sessions/s/images/image-1.png".into(),
             ))
@@ -1334,7 +1337,7 @@ mod tests {
     #[test]
     fn attached_image_references_falls_back_to_data_url() {
         // No durable URI (e.g. persistence failed): keep the inline bytes as a data URL so the token still resolves to the right image.
-        let img = agent_client_protocol::ImageContent::new("BBBB", "image/jpeg")
+        let img = agent_client_protocol::v1::schema::ImageContent::new("BBBB", "image/jpeg")
             .meta(display_number_meta(2));
         let refs = attached_image_references(std::slice::from_ref(&img));
         assert_eq!(refs, vec![(2, "data:image/jpeg;base64,BBBB".to_string())]);
@@ -1345,7 +1348,8 @@ mod tests {
         // Non-contiguous numbers (`#1`, `#3`) survive a mid-compose chip removal
         // The registry must key on the recorded number, not the list position
         let mk = |data: &str, n: usize| {
-            agent_client_protocol::ImageContent::new(data, "image/png").meta(display_number_meta(n))
+            agent_client_protocol::v1::schema::ImageContent::new(data, "image/png")
+                .meta(display_number_meta(n))
         };
         let refs = attached_image_references(&[mk("first", 1), mk("third", 3)]);
         assert_eq!(
@@ -1360,7 +1364,8 @@ mod tests {
     #[test]
     fn attached_image_references_falls_back_to_position_without_meta() {
         // Older client / non-TUI caller with no recorded number: fall back to 1-based position so the common contiguous case still resolves
-        let mk = |data: &str| agent_client_protocol::ImageContent::new(data, "image/png");
+        let mk =
+            |data: &str| agent_client_protocol::v1::schema::ImageContent::new(data, "image/png");
         let refs = attached_image_references(&[mk("first"), mk("second")]);
         assert_eq!(
             refs,

@@ -35,9 +35,12 @@ pub(crate) fn build_turn_completed(
 /// It carries the terminal fields from [`crate::sampling::error::prompt_complete_fields`] plus the optional typed `errorKind` stamp.
 /// Producers append their rail-specific fields (`turnId`, cancel meta).
 pub fn prompt_complete_payload(
-    session_id: &agent_client_protocol::SessionId,
+    session_id: &agent_client_protocol::v1::schema::SessionId,
     prompt_id: &str,
-    result: &std::result::Result<agent_client_protocol::StopReason, agent_client_protocol::Error>,
+    result: &std::result::Result<
+        agent_client_protocol::v1::schema::StopReason,
+        agent_client_protocol::v1::schema::Error,
+    >,
 ) -> serde_json::Value {
     let (stop_reason, agent_result, error_kind) =
         crate::sampling::error::prompt_complete_fields(result);
@@ -196,7 +199,7 @@ mod tests {
 
     #[test]
     fn prompt_complete_payload_stamps_error_kind_for_truncation_only() {
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
 
         let sid = acp::SessionId::new("s1".to_string());
         let result = Err(crate::sampling::error::map_sampling_err_to_acp(

@@ -6,7 +6,7 @@ use crate::app::agent::AgentId;
 use crate::app::app_view::{ActiveView, AppView};
 use crate::scrollback::block::{BlockContent, RenderBlock};
 use crate::scrollback::blocks::ToolCallBlock;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_grok_telemetry::session_ctx::log_event;
 
 /// Copy the selected block's content to the system clipboard.
@@ -582,7 +582,7 @@ pub(super) fn dispatch_open_config_agents_modal(
 }
 
 /// `agentType` / `agent_type` from a catalog `ModelInfo` meta blob.
-fn model_agent_type_from_info(info: &agent_client_protocol::ModelInfo) -> Option<String> {
+fn model_agent_type_from_info(info: &acp::ModelInfo) -> Option<String> {
     let meta = info.meta.as_ref()?;
     ["agentType", "agent_type"]
         .into_iter()
@@ -634,9 +634,9 @@ pub(super) fn dispatch_dump_input_log(app: &mut AppView) -> Vec<Effect> {
     let session_id = agent.session.session_id.as_ref().map(|s| s.0.to_string());
     let pager_version = crate::client_identity::PAGER_CLIENT_VERSION;
 
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let dump = crate::input_log::InputDump {
-        dumped_at: now.to_rfc3339(),
+        dumped_at: now.to_string(),
         session_id: session_id.clone(),
         pager_version,
         terminal,

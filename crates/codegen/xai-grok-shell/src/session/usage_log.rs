@@ -14,7 +14,6 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use chrono::Utc;
 use serde::Serialize;
 use xai_grok_sampling_types::{TokenUsage, reported_cost_ticks};
 
@@ -132,7 +131,9 @@ impl UsageRecord {
             schema_version: SCHEMA_VERSION,
             event_ulid: xai_grok_tools::util::ulid::mint(),
             work_ulid: identity.work_ulid,
-            timestamp: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            timestamp: jiff::Timestamp::now()
+                .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+                .to_string(),
             turn_type: identity.turn_type,
             agent_kind: identity.agent_kind,
             session_id: session_id.into(),
@@ -161,7 +162,9 @@ impl UsageRecord {
             schema_version: SCHEMA_VERSION,
             event_ulid: xai_grok_tools::util::ulid::mint(),
             work_ulid: identity.work_ulid,
-            timestamp: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            timestamp: jiff::Timestamp::now()
+                .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+                .to_string(),
             turn_type: identity.turn_type,
             agent_kind: identity.agent_kind,
             session_id: session_id.into(),

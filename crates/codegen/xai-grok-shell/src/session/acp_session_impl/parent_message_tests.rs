@@ -805,7 +805,7 @@ async fn delivered_message_is_durable_in_updates_and_chat_history_before_shutdow
         let persistence = crate::session::persistence::new_with_explicit_dir(
             &info,
             session_dir.path().to_path_buf(),
-            acp::ModelId::new("test-model"),
+            acp::SessionModeId::new("test-model"),
             sampling_client,
             "test-model".to_owned(),
             crate::session::persistence::ExplicitSessionOpen::New {

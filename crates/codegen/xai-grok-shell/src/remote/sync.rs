@@ -15,7 +15,7 @@
 
 use crate::remote::BackendClient;
 use crate::session::export::{ExportedMessage, ExportedMetadata};
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use tokio::sync::mpsc;
 use xai_grok_telemetry::id::agent_id;
 
@@ -177,7 +177,7 @@ async fn sync_task(
                         "Writeback: buffer full, attempting emergency flush"
                     );
 
-                    metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
+                    metadata.updated_at = Some(jiff::Timestamp::now().to_string());
                     if !do_flush(&client, &session_id, &metadata, &mut pending).await {
                         let dropped = pending.drain(0..DROP_BATCH_SIZE.min(pending.len())).count();
                         tracing::error!(
@@ -189,13 +189,13 @@ async fn sync_task(
                 pending.push(*n);
             }
             SyncMsg::Flush => {
-                metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
+                metadata.updated_at = Some(jiff::Timestamp::now().to_string());
                 do_flush(&client, &session_id, &metadata, &mut pending).await;
             }
             SyncMsg::SetTitle { title, is_manual } => {
                 metadata.title = Some(title);
                 metadata.title_is_manual = is_manual.then_some(true);
-                metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
+                metadata.updated_at = Some(jiff::Timestamp::now().to_string());
                 if let Err(e) = client
                     .save_session_data(&session_id, &[], Some(&metadata))
                     .await
@@ -214,7 +214,7 @@ async fn sync_task(
                 // Empty string, not `None`: an omitted field leaves the backend's prior pin in place
                 metadata.title = Some(String::new());
                 metadata.title_is_manual = Some(false);
-                metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
+                metadata.updated_at = Some(jiff::Timestamp::now().to_string());
                 // Session-row first. save_session_data does not clear the
                 // list/--resume title (backend upsert title=None). A
                 // reader that has already seen the metadata blob must also
@@ -235,7 +235,7 @@ async fn sync_task(
             }
             SyncMsg::SetModelId(id) => {
                 metadata.model_id = Some(id);
-                metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
+                metadata.updated_at = Some(jiff::Timestamp::now().to_string());
                 if let Err(e) = client
                     .save_session_data(&session_id, &[], Some(&metadata))
                     .await
@@ -245,7 +245,7 @@ async fn sync_task(
             }
             SyncMsg::SetAgentId(id) => {
                 metadata.agent_id = Some(id);
-                metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
+                metadata.updated_at = Some(jiff::Timestamp::now().to_string());
                 if let Err(e) = client
                     .save_session_data(&session_id, &[], Some(&metadata))
                     .await

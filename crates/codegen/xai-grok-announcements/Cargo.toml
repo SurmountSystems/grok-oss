@@ -11,7 +11,7 @@ description = "Shared announcement types, persistence, and formatting for Grok C
 ts = ["dep:ts-rs", "xai-grok-config/ts"]
 
 [dependencies]
-chrono = { workspace = true }
+jiff = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["fs"] }

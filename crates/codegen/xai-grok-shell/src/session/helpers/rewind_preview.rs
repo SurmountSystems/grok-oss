@@ -19,10 +19,10 @@ pub fn rewind_prompt_preview(prompt: &str) -> Option<String> {
     }
 }
 
-/// Empty when `ms` is out of chrono's range
+/// Empty when `ms` is out of jiff's timestamp range.
 pub fn ms_to_rfc3339(ms: i64) -> String {
-    chrono::DateTime::from_timestamp_millis(ms)
-        .map(|dt| dt.to_rfc3339())
+    jiff::Timestamp::from_millisecond(ms)
+        .map(|ts| ts.to_string())
         .unwrap_or_default()
 }
 

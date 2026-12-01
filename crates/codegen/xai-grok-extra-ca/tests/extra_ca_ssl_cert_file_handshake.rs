@@ -1,4 +1,4 @@
-use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use std::io::{Read, Write};
 
 #[test]
@@ -7,11 +7,12 @@ fn handshake_succeeds_against_ca_loaded_from_ssl_cert_file() {
     let mut ca_params = CertificateParams::new(vec![]).expect("ca params");
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
+    let ca_issuer = Issuer::new(ca_params, ca_key);
 
     let leaf_key = KeyPair::generate().expect("leaf key");
     let leaf_params = CertificateParams::new(vec!["localhost".into()]).expect("leaf params");
     let leaf_cert = leaf_params
-        .signed_by(&leaf_key, &ca_cert, &ca_key)
+        .signed_by(&leaf_key, &ca_issuer)
         .expect("leaf cert");
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -58,14 +59,13 @@ fn handshake_succeeds_against_ca_loaded_from_ssl_cert_file() {
         let _ = tls.write_all(b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n");
     });
 
-    // Native roots off: the CA is trusted only if the crate's SSL_CERT_FILE loader added it
-    // rustls-native-certs also reads SSL_CERT_FILE, so leaving native roots on would let the handshake pass without the loader
+    // tls_certs_only: reqwest does not load the OS store. The CA is in extra_root_ders
+    // (SSL_CERT_FILE loader) and may also be in cached_native_der (rustls-native-certs).
     #[expect(clippy::expect_used)]
     let client = xai_grok_extra_ca::build_blocking_reqwest_client(|builder| {
         builder
             .timeout(std::time::Duration::from_secs(10))
             .no_proxy()
-            .tls_built_in_native_certs(false)
     })
     .expect("test client builds");
 

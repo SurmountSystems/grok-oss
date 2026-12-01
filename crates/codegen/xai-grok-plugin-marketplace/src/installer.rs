@@ -306,7 +306,7 @@ pub fn update_from_marketplace_entry_transactional(
     let new_plugins = plugins_to_repo_plugins(&plugins);
     let new_version = first_plugin_version(&new_plugins);
     let changed = old_version != new_version;
-    let updated_at = chrono::Utc::now().to_rfc3339();
+    let updated_at = jiff::Timestamp::now().to_string();
     let kind = if let Some((url, git_ref, git_sha)) = remote_source {
         remote_install_kind(
             url,

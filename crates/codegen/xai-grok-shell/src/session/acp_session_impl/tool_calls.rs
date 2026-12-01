@@ -2,6 +2,7 @@
 use super::hooks::RewriteProblem;
 use super::mcp_argument_coercion;
 use super::*;
+use agent_client_protocol::Error;
 use futures::StreamExt;
 use tracing::Instrument;
 use xai_grok_hooks::result::HookDecision;
@@ -286,7 +287,7 @@ impl PlanApprovalOutcome {
 /// Classify an `ext_method` failure.
 /// Returns `false` when it was delivered but the client went away before answering (quit / disconnect / leader restart).
 /// Any other error (including a non-`acp_send` error) defaults to `false` so the approval is kept pending and never auto-approved.
-fn ext_method_no_client(err: &acp::Error) -> bool {
+fn ext_method_no_client(err: &Error) -> bool {
     matches!(
         xai_acp_lib::acp_channel_failure(err),
         Some(xai_acp_lib::AcpChannelFailure::SendFailed)
@@ -2312,7 +2313,7 @@ impl SessionActor {
                     return Ok(Err(ToolLoop::Continue));
                 }
                 Err(err) => {
-                    if ext_method_no_client(&err) {
+                    if ext_method_no_client(&Error::from(err.clone())) {
                         tracing::debug!(
                             %err,
                             "exit_plan_mode: no client wired; honest no-panel leave"
@@ -2437,7 +2438,7 @@ impl SessionActor {
         xai_grok_tools::implementations::grok_build::exit_plan_mode::ExitPlanModeExtResponse,
         acp::Error,
     > {
-        use agent_client_protocol::Client as _;
+        use xai_acp_lib::AcpClient as _;
         use xai_grok_tools::implementations::grok_build::exit_plan_mode::{
             ExitPlanModeExtRequest, ExitPlanModeExtResponse,
         };
@@ -2475,7 +2476,7 @@ impl SessionActor {
             Ok(raw) => raw,
             Err(err) => {
                 clear_awaiting.disarm();
-                return Err(err);
+                return Err(err.into());
             }
         };
         Ok(
@@ -2665,7 +2666,7 @@ impl SessionActor {
         mode: PromptMode,
         completion_tx: mpsc::UnboundedSender<super::turn_task::TurnCompletionMsg>,
     ) {
-        let prompt_id = format!("plan-resume-{}", chrono::Utc::now().timestamp_millis());
+        let prompt_id = format!("plan-resume-{}", jiff::Timestamp::now().as_millisecond());
         let prompt_blocks = vec![acp::ContentBlock::Text(acp::TextContent::new(text.clone()))];
         let (respond_to, _rx) = oneshot::channel();
         let _ = self
@@ -3500,9 +3501,9 @@ impl SessionActor {
                 count,
                 "base64 images extracted from tool result",
             );
-            let acp_images: Vec<agent_client_protocol::ImageContent> = extracted_images
+            let acp_images: Vec<acp::ImageContent> = extracted_images
                 .into_iter()
-                .map(|img| agent_client_protocol::ImageContent::new(img.data, img.mime_type))
+                .map(|img| acp::ImageContent::new(img.data, img.mime_type))
                 .collect();
             let is_cursor_for_tool_result = self.is_cursor_harness();
             let mut norm_result = crate::session::image_normalize::normalize_images(

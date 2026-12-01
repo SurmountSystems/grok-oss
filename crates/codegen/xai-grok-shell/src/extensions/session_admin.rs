@@ -21,9 +21,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use agent_client_protocol as acp;
-use agent_client_protocol::Client as _;
+use agent_client_protocol::v1::schema as acp;
 use serde::Deserialize;
+use xai_acp_lib::AcpClient as _;
 
 use super::{ExtResult, parse_params, to_raw_response};
 use crate::agent::MvpAgent;
@@ -177,7 +177,7 @@ async fn handle_session_rename(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtR
         let mut metadata = ExportedMetadata::from_summary(summary);
         metadata.title = Some(title.clone());
         metadata.title_is_manual = Some(true);
-        metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
+        metadata.updated_at = Some(jiff::Timestamp::now().to_string());
         if let Err(e) = BackendClient::new()
             .with_auth_manager(agent.auth_manager.clone())
             .save_session_data(&req.session_id, &[], Some(&metadata))
@@ -254,7 +254,7 @@ async fn reset_session_title_to_auto(
             let mut metadata = ExportedMetadata::from_summary(summary);
             metadata.title = Some(String::new());
             metadata.title_is_manual = Some(false);
-            metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
+            metadata.updated_at = Some(jiff::Timestamp::now().to_string());
             if let Err(e) = BackendClient::new()
                 .with_auth_manager(agent.auth_manager.clone())
                 .save_session_data(session_id, &[], Some(&metadata))
@@ -1048,7 +1048,7 @@ mod sanitize_rename_title_tests {
             SessionNotification, SessionUpdate, TITLE_IS_MANUAL_META_KEY, title_is_manual_meta,
         };
         let n = SessionNotification {
-            session_id: agent_client_protocol::SessionId::new("s"),
+            session_id: agent_client_protocol::v1::schema::SessionId::new("s"),
             update: SessionUpdate::SessionSummaryGenerated {
                 session_summary: "raw & title".into(),
             },

@@ -6,7 +6,7 @@ use indexmap::IndexMap;
 
 use super::ModelGlobSet;
 use crate::agent::config::{self, ModelEntry};
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_grok_sampling_types::ReasoningEffort;
 
 /// Which sources feed the model catalog.
@@ -100,8 +100,8 @@ impl CatalogSource {
 /// Map a model id (catalog key or routing slug) to its catalog key.
 pub(crate) fn resolve_catalog_key(
     models: &IndexMap<String, ModelEntry>,
-    id: &acp::ModelId,
-) -> Option<acp::ModelId> {
+    id: &acp::SessionModeId,
+) -> Option<acp::SessionModeId> {
     let id_str = id.0.as_ref();
     if models.contains_key(id_str) {
         return Some(id.clone());
@@ -110,24 +110,24 @@ pub(crate) fn resolve_catalog_key(
         .iter()
         .rev()
         .find(|(_, entry)| entry.info.has_model_id(id_str))
-        .map(|(key, _)| acp::ModelId::new(key.clone()))
+        .map(|(key, _)| acp::SessionModeId::new(key.clone()))
 }
 
 /// Catalog key for a persisted session model id, restricted to **selectable** entries.
 pub(crate) fn selectable_catalog_key_for_persisted(
     models: &IndexMap<String, ModelEntry>,
-    available: &IndexMap<acp::ModelId, acp::ModelInfo>,
-    id: &acp::ModelId,
-) -> Option<acp::ModelId> {
+    available: &IndexMap<acp::SessionModeId, acp::SessionMode>,
+    id: &acp::SessionModeId,
+) -> Option<acp::SessionModeId> {
     if available.contains_key(id) {
         return Some(id.clone());
     }
     let id_str = id.0.as_ref();
     if let Some((key, _)) = models.iter().rev().find(|(key, entry)| {
-        available.contains_key(&acp::ModelId::new((*key).clone()))
+        available.contains_key(&acp::SessionModeId::new((*key).clone()))
             && entry.info.has_model_id(id_str)
     }) {
-        return Some(acp::ModelId::new(key.clone()));
+        return Some(acp::SessionModeId::new(key.clone()));
     }
     resolve_catalog_key(models, id).filter(|key| available.contains_key(key))
 }
@@ -149,12 +149,12 @@ pub(crate) fn refused_grok_4_7_substitution(persisted: &str) -> Option<String> {
 pub(crate) fn catalog_key_for_requested_grok_4_7(
     models: &IndexMap<String, ModelEntry>,
     persisted: &str,
-) -> Option<acp::ModelId> {
+) -> Option<acp::SessionModeId> {
     if persisted != "grok-4.7" {
         return None;
     }
     if models.contains_key("grok-4.7") {
-        return Some(acp::ModelId::new("grok-4.7"));
+        return Some(acp::SessionModeId::new("grok-4.7"));
     }
     models
         .iter()
@@ -167,13 +167,13 @@ pub(crate) fn catalog_key_for_requested_grok_4_7(
                     .as_deref()
                     .is_some_and(|name| name.eq_ignore_ascii_case("Grok 4.7"))
         })
-        .map(|(key, _)| acp::ModelId::new(key.clone()))
+        .map(|(key, _)| acp::SessionModeId::new(key.clone()))
 }
 
 /// How `session/load` maps a persisted model onto this catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RestoredModelChoice {
-    pub model_id: acp::ModelId,
+    pub model_id: acp::SessionModeId,
     pub latch_unavailable: bool,
     pub auto_switch: Option<RestoredModelNotice>,
 }
@@ -194,8 +194,8 @@ pub(crate) struct RestoredModelNotice {
 /// block, or tell the Operator to start a new session.
 pub(crate) fn choose_restored_model(
     models: &IndexMap<String, ModelEntry>,
-    available: &IndexMap<acp::ModelId, acp::ModelInfo>,
-    persisted: &acp::ModelId,
+    available: &IndexMap<acp::SessionModeId, acp::SessionMode>,
+    persisted: &acp::SessionModeId,
 ) -> RestoredModelChoice {
     let persisted_str = persisted.0.as_ref();
     if let Some(catalog_key) = selectable_catalog_key_for_persisted(models, available, persisted) {
@@ -276,7 +276,7 @@ pub(crate) fn choose_restored_model(
 /// use the same-family path.
 pub(crate) fn keep_unverified_persisted_model(
     models: &IndexMap<String, ModelEntry>,
-    id: &acp::ModelId,
+    id: &acp::SessionModeId,
 ) -> bool {
     resolve_catalog_key(models, id).is_none() && !id.0.starts_with("grok-")
 }
@@ -380,11 +380,11 @@ pub(crate) fn resolve_default_model(
     }
 }
 
-/// Keep the picker projection of `catalog` (`ModelInfo::is_picker_eligible`) in ACP wire format.
+/// Keep the picker projection of `catalog` (`config::ModelInfo::is_picker_eligible`) in ACP wire format.
 pub(crate) fn available_models(
     catalog: &IndexMap<String, ModelEntry>,
     is_session_auth: bool,
-) -> IndexMap<acp::ModelId, acp::ModelInfo> {
+) -> IndexMap<acp::SessionModeId, acp::SessionMode> {
     let visible: IndexMap<String, ModelEntry> = catalog
         .iter()
         .filter(|(_, e)| e.info.is_picker_eligible(is_session_auth))

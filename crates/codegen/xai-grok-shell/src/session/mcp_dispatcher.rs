@@ -10,7 +10,7 @@
 //! Two events with the same key collapse into the latest one.
 //! An MCP server bursting 100 `tools/list_changed` notifications inside 10 ms produces exactly one ACP push.
 //!
-//! Each surviving entry is emitted as an ACP [`agent_client_protocol::ExtNotification`] with method `x.ai/mcp/server_status`.
+//! Each surviving entry is emitted as an ACP [`agent_client_protocol::v1::schema::ExtNotification`] with method `x.ai/mcp/server_status`.
 //! The payload schema is defined by [`McpServerStatusPayload`].
 //!
 //! ## Contract
@@ -26,7 +26,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as TokioMutex;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -1166,9 +1166,9 @@ mod tests {
         assert_eq!(recover, vec!["http-mcp-server".to_string()]);
     }
 
-    fn http_cfg(name: &str) -> agent_client_protocol::McpServer {
-        agent_client_protocol::McpServer::Http(
-            agent_client_protocol::McpServerHttp::new(
+    fn http_cfg(name: &str) -> agent_client_protocol::v1::schema::McpServer {
+        agent_client_protocol::v1::schema::McpServer::Http(
+            agent_client_protocol::v1::schema::McpServerHttp::new(
                 name.to_string(),
                 format!("https://example.test/{name}"),
             )
@@ -1176,9 +1176,9 @@ mod tests {
         )
     }
 
-    fn stdio_cfg(name: &str) -> agent_client_protocol::McpServer {
-        agent_client_protocol::McpServer::Stdio(
-            agent_client_protocol::McpServerStdio::new(
+    fn stdio_cfg(name: &str) -> agent_client_protocol::v1::schema::McpServer {
+        agent_client_protocol::v1::schema::McpServer::Stdio(
+            agent_client_protocol::v1::schema::McpServerStdio::new(
                 name.to_string(),
                 std::path::PathBuf::from("x"),
             )

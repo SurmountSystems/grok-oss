@@ -1,7 +1,7 @@
 //! Marketplace browsing and install endpoints for the pager modal.
 //! Scanning and install logic live in the `xai-grok-plugin-marketplace` crate.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_hooks_plugins_types::{
     MarketplaceAction, MarketplaceActionRequest, MarketplaceListResponse, MarketplacePluginEntry,
     MarketplaceScanResult,

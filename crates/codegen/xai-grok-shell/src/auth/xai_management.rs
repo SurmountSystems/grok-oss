@@ -1639,14 +1639,20 @@ pub fn usage_analytics_day_sum_by_description_request(
     day_window: i64,
 ) -> UsageAnalyticsRequestBody {
     let days = day_window.max(1);
-    let today = chrono::Utc::now().date_naive();
-    let start = today - chrono::Duration::days(days.saturating_sub(1));
-    let end_exclusive = today + chrono::Duration::days(1);
+    let today = jiff::Timestamp::now()
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .date();
+    let start = today
+        .checked_sub(jiff::Span::new().days(days.saturating_sub(1)))
+        .expect("day window start");
+    let end_exclusive = today
+        .checked_add(jiff::Span::new().days(1))
+        .expect("day window end");
     UsageAnalyticsRequestBody {
         analytics_request: UsageAnalyticsRequestInner {
             time_range: UsageAnalyticsTimeRange {
-                start_time: format!("{} 00:00:00", start.format("%Y-%m-%d")),
-                end_time: format!("{} 00:00:00", end_exclusive.format("%Y-%m-%d")),
+                start_time: format!("{} 00:00:00", start.strftime("%Y-%m-%d")),
+                end_time: format!("{} 00:00:00", end_exclusive.strftime("%Y-%m-%d")),
                 timezone: "Etc/GMT".into(),
             },
             time_unit: "TIME_UNIT_DAY".into(),

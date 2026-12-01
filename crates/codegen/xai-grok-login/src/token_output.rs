@@ -25,15 +25,17 @@ fn reject_control_chars(token: &str) -> anyhow::Result<()> {
 }
 
 /// `now + secs`, or `None` on overflow.
-pub fn expiry_after_seconds(secs: u64) -> Option<chrono::DateTime<chrono::Utc>> {
+pub fn expiry_after_seconds(secs: u64) -> Option<jiff::Timestamp> {
     let secs = i64::try_from(secs).ok()?;
-    chrono::Utc::now().checked_add_signed(chrono::Duration::try_seconds(secs)?)
+    jiff::Timestamp::now()
+        .checked_add(jiff::SignedDuration::from_secs(secs))
+        .ok()
 }
 
 pub struct ParsedTokenOutput {
     pub access_token: String,
     pub refresh_token: Option<String>,
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub expires_at: Option<jiff::Timestamp>,
     pub issuer: Option<String>,
 }
 

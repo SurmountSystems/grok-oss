@@ -11,9 +11,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use agent_client_protocol::{self as acp, Client};
+use agent_client_protocol::v1::schema as acp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as TokioMutex;
+use xai_acp_lib::AcpClient as _;
 // rmcp is quarantined in xai-grok-mcp; see that crate's docs.
 use xai_grok_mcp::rmcp;
 // `wire::MCP_CALL` is the one cross-SDK contract literal; the agent-only siblings live in `mcp_methods` below
@@ -1686,7 +1687,11 @@ async fn handle_setup(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
     let pending_preferences = crate::util::config::McpServerPreferences {
         values: filtered_values,
         source: Some(entry.source.clone()),
-        updated_at: Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        updated_at: Some(
+            jiff::Timestamp::now()
+                .strftime("%Y-%m-%dT%H:%M:%SZ")
+                .to_string(),
+        ),
     };
     match entry.config.resolve_setup(Some(&pending_preferences)) {
         crate::util::config::McpSetupResolution::Resolved(_) => {}

@@ -27,9 +27,9 @@ use session_list::{
     session_picker_entry_to_roster,
 };
 use std::path::Path;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use tokio::task::JoinSet;
-use xai_acp_lib::{AcpAgentTx, acp_send};
+use xai_acp_lib::{AcpAgentTx, SetSessionModelRequest, acp_send};
 use xai_grok_telemetry::startup::{self, StartupPhase};
 use actions::{
     ClipboardPasteTarget, Effect, SubagentKillOutcome, SwitchModelError, TaskResult,
@@ -151,7 +151,7 @@ pub(crate) fn execute(
                     session_id,
                     std::process::id(),
                     cwd.clone(),
-                    chrono::Utc::now(),
+                    jiff::Timestamp::now(),
                 ),
             ) {
                 tracing::warn!(?e, "Failed to register active session");
@@ -2124,11 +2124,13 @@ pub(crate) fn execute(
                                 context_window_meta_value(window),
                             );
                     }
-                    let req = acp::SetSessionModelRequest::new(
-                            session_id,
-                            choice.model_id.clone(),
-                        )
-                        .meta(meta);
+                    let req = SetSessionModelRequest(
+                            acp::SetSessionModeRequest::new(
+                                session_id,
+                                acp::SessionModeId::new(choice.model_id.0.clone()),
+                            )
+                            .meta(meta),
+                        );
                     let result = acp_send(req, &tx)
                         .await
                         .map(|_| ())

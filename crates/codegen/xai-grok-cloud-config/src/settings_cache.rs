@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use xai_grok_config::RemoteSettings;
 use xai_grok_config::cache_file::{
@@ -36,7 +36,7 @@ impl SettingsCacheMode {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SettingsCache {
-    fetched_at: DateTime<Utc>,
+    fetched_at: Timestamp,
     grok_version: String,
     identity: String,
     origin: String,
@@ -124,7 +124,7 @@ impl SettingsCacheManager {
         }
 
         tracing::info!("settings cache miss; fetching");
-        let fetched_at = Utc::now();
+        let fetched_at = Timestamp::now();
         let Some(settings) = fetch() else {
             return SettingsLoad::FetchFailed;
         };
@@ -147,7 +147,7 @@ impl SettingsCacheManager {
         &self,
         scope: &SettingsCacheScope,
         settings: &RemoteSettings,
-        fetched_at: DateTime<Utc>,
+        fetched_at: Timestamp,
     ) -> std::io::Result<()> {
         match self.mode {
             SettingsCacheMode::Enabled => self.persist(scope, settings, fetched_at),
@@ -256,7 +256,7 @@ impl SettingsCacheManager {
         &self,
         scope: &SettingsCacheScope,
         settings: &RemoteSettings,
-        fetched_at: DateTime<Utc>,
+        fetched_at: Timestamp,
     ) -> std::io::Result<()> {
         // One thread at a time reads, checks, and writes the cache file
         static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -265,7 +265,7 @@ impl SettingsCacheManager {
         if let Ok(existing) = self.load_verified()
             && Self::check_scope(&existing, &scope.account, ClientScope::Only(&scope.client))
                 .is_ok()
-            && existing.fetched_at <= Utc::now()
+            && existing.fetched_at <= Timestamp::now()
             && existing.fetched_at >= fetched_at
         {
             tracing::debug!("settings cache write skipped: a newer fetch is already stored");
@@ -312,7 +312,7 @@ pub struct SettingsCacheWrite {
     manager: SettingsCacheManager,
     scope: SettingsCacheScope,
     settings: RemoteSettings,
-    fetched_at: DateTime<Utc>,
+    fetched_at: Timestamp,
 }
 
 impl SettingsCacheWrite {
@@ -334,7 +334,7 @@ const SETTINGS_CACHE_WRITE_HMAC_KEY: &[u8] =
 const SETTINGS_CACHE_READ_HMAC_KEYS: &[&[u8]] = &[SETTINGS_CACHE_WRITE_HMAC_KEY];
 
 fn sign_cache_payload(payload: &[u8]) -> Vec<u8> {
-    use hmac::Mac;
+    use hmac::{KeyInit, Mac};
     #[expect(clippy::expect_used)]
     let mut mac = HmacSha256::new_from_slice(SETTINGS_CACHE_WRITE_HMAC_KEY)
         .expect("HMAC takes a key of any length");
@@ -347,7 +347,7 @@ fn verify_cache_signature(payload: &[u8], signature: &[u8]) -> bool {
 }
 
 fn verify_with_keys(keys: &[&[u8]], payload: &[u8], signature: &[u8]) -> bool {
-    use hmac::Mac;
+    use hmac::{KeyInit, Mac};
     keys.iter().any(|key| {
         HmacSha256::new_from_slice(key).is_ok_and(|mut m| {
             m.update(payload);

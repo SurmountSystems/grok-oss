@@ -31,7 +31,7 @@ pub fn ensure_event_id_meta(
         return;
     }
     let event_id = generate_event_id(session_id);
-    let timestamp_ms = chrono::Utc::now().timestamp_millis();
+    let timestamp_ms = jiff::Timestamp::now().as_millisecond();
     let obj = meta.get_or_insert_with(serde_json::Map::new);
     obj.insert("eventId".into(), event_id.into());
     obj.entry("agentTimestampMs")

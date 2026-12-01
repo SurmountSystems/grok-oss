@@ -98,8 +98,8 @@ impl From<crate::session::persistence::Summary> for SessionRecord {
             summary: s.session_summary,
             first_prompt: None,
             model_id: Some(s.current_model_id.to_string()),
-            created_at: s.created_at.to_rfc3339(),
-            updated_at: s.updated_at.to_rfc3339(),
+            created_at: s.created_at.to_string(),
+            updated_at: s.updated_at.to_string(),
             last_turn_number: s.num_messages as i32,
             restorable_turn_number: None,
             cwd: s.info.cwd,
@@ -108,7 +108,7 @@ impl From<crate::session::persistence::Summary> for SessionRecord {
             status: "local".to_string(),
             gcs_trace_prefix: String::new(),
             gcs_bucket: String::new(),
-            last_active_at: s.last_active_at.map(|t| t.to_rfc3339()),
+            last_active_at: s.last_active_at.map(|t| t.to_string()),
         }
     }
 }
@@ -591,7 +591,7 @@ mod tests {
     #[tokio::test]
     async fn session_registry_client_uses_active_auth_for_each_request() {
         use axum::{Router, response::IntoResponse, routing::post};
-        use chrono::{Duration, Utc};
+        use jiff::{SignedDuration, Timestamp};
         use std::net::SocketAddr;
         use std::sync::Arc;
         use tokio::net::TcpListener;
@@ -620,9 +620,9 @@ mod tests {
         am.hot_swap(GrokAuth {
             key: "fresh-from-auth-manager".into(),
             auth_mode: AuthMode::ApiKey,
-            create_time: Utc::now(),
+            create_time: Timestamp::now(),
             user_id: "user-42".into(),
-            expires_at: Some(Utc::now() + Duration::hours(1)),
+            expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         });
 

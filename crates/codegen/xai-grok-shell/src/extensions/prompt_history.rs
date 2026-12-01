@@ -7,7 +7,7 @@
 //! - **slow path** (`session_id`): rebuilds prompts from session storage in chronological order with stable per-session indices.
 //!   Not used by the pager; retained for clients that request session-scoped history this way.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::{Deserialize, Serialize};
 
 use super::{ExtResult, parse_params, to_raw_response};

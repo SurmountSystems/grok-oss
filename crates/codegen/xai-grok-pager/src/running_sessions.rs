@@ -5,11 +5,16 @@
 
 use std::io::{self, Write};
 use std::path::Path;
+use std::time::SystemTime;
 
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 use xai_grok_active_sessions::{ActiveSession, SessionActivity};
+
+fn timestamp_from_system(st: impl Into<SystemTime>) -> Timestamp {
+    Timestamp::try_from(st.into()).unwrap_or(Timestamp::UNIX_EPOCH)
+}
 
 /// Safe report row for slash and CLI. Optional heartbeat fields are filled
 /// from the same registry row on both paths.
@@ -18,8 +23,8 @@ pub struct RunningSessionRow {
     pub pid: u32,
     pub session_id: String,
     pub cwd: String,
-    pub opened_at: DateTime<Utc>,
-    pub updated_at: Option<DateTime<Utc>>,
+    pub opened_at: Timestamp,
+    pub updated_at: Option<Timestamp>,
     pub activity: SessionActivity,
     pub title: Option<String>,
     pub activity_line: Option<String>,
@@ -31,8 +36,8 @@ impl From<&ActiveSession> for RunningSessionRow {
             pid: session.pid,
             session_id: session.session_id.0.to_string(),
             cwd: session.cwd.clone(),
-            opened_at: session.opened_at,
-            updated_at: session.updated_at,
+            opened_at: timestamp_from_system(session.opened_at),
+            updated_at: session.updated_at.map(timestamp_from_system),
             activity: session.activity,
             title: session.title.clone(),
             activity_line: session.activity_line.clone(),
@@ -164,7 +169,7 @@ fn format_row(row: &RunningSessionRow, this_pid: Option<u32>) -> String {
         format!("  {}", row.pid),
         short_session_id(&row.session_id),
         row.cwd.clone(),
-        row.opened_at.to_rfc3339(),
+        row.opened_at.to_string(),
         activity_label(row.activity).to_string(),
     ];
     if let Some(title) = nonempty_opt(row.title.as_deref()) {

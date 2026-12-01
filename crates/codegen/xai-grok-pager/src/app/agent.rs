@@ -8,7 +8,7 @@ use crate::acp::tracker::{AcpUpdateTracker, TurnActivity};
 use crate::app::actions::PermissionLabel;
 use crate::scrollback::EntryId;
 use crate::scrollback::state::ScrollbackState;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};

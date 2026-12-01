@@ -4,7 +4,7 @@ use crate::sampling::{ContentPart, ConversationItem};
 use crate::session::info::Info;
 use crate::session::persistence::{CHAT_FORMAT_VERSION, Summary};
 use crate::tools::todo::TodoState;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use async_trait::async_trait;
 use fs2::FileExt;
 use std::fs::OpenOptions;
@@ -1182,7 +1182,7 @@ async fn next_compaction_segment_index(compaction_dir: &std::path::Path) -> u64 
 }
 #[async_trait]
 impl StorageAdapter for JsonlStorageAdapter {
-    async fn init_session(&self, info: &Info, model_id: acp::ModelId) -> io::Result<Summary> {
+    async fn init_session(&self, info: &Info, model_id: acp::SessionModeId) -> io::Result<Summary> {
         self.create_session_dir_owner_only(info)?;
         let summary_path = self.summary_file(info);
         if Path::new(&summary_path).exists() {
@@ -1360,7 +1360,7 @@ impl StorageAdapter for JsonlStorageAdapter {
     async fn update_current_model_and_agent(
         &self,
         info: &Info,
-        model_id: &acp::ModelId,
+        model_id: &acp::SessionModeId,
         agent: Option<&crate::session::persistence::PersistedAgent>,
         reasoning_effort: Option<Option<xai_grok_sampling_types::ReasoningEffort>>,
         context_window: Option<Option<std::num::NonZeroU64>>,

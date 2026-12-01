@@ -77,7 +77,7 @@ mod tests {
     use super::*;
     use crate::acp::model_state::ModelState;
     use crate::slash::commands::effort_levels::EFFORT_LEVELS;
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use xai_grok_shell::sampling::types::ReasoningEffort;
     use xai_grok_test_support::acp_fixtures;
 

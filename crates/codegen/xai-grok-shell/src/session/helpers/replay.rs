@@ -252,10 +252,10 @@ impl ReplayState {
             }
             SessionUpdate::Acp(notification) => {
                 match &notification.update {
-                    agent_client_protocol::SessionUpdate::UserMessageChunk(chunk) => {
+                    agent_client_protocol::v1::schema::SessionUpdate::UserMessageChunk(chunk) => {
                         self.handle_user_chunk(chunk);
                     }
-                    agent_client_protocol::SessionUpdate::AgentMessageChunk(chunk) => {
+                    agent_client_protocol::v1::schema::SessionUpdate::AgentMessageChunk(chunk) => {
                         self.handle_agent_chunk(chunk);
                     }
                     _ => {
@@ -424,7 +424,7 @@ impl ReplayState {
         self.conversation.truncate(cut_pos);
     }
 
-    fn handle_user_chunk(&mut self, chunk: &agent_client_protocol::ContentChunk) {
+    fn handle_user_chunk(&mut self, chunk: &agent_client_protocol::v1::schema::ContentChunk) {
         if crate::session::storage::is_host_turn_chunk(chunk) {
             self.flush_host_turn_boundary();
             return;
@@ -440,8 +440,11 @@ impl ReplayState {
         }
         let interjection = crate::session::storage::is_interjection_chunk(chunk);
         // Each interjection's text chunk is its own item; an interjection never merges with a neighbouring prompt run
-        let opens_interjection =
-            interjection && matches!(chunk.content, agent_client_protocol::ContentBlock::Text(_));
+        let opens_interjection = interjection
+            && matches!(
+                chunk.content,
+                agent_client_protocol::v1::schema::ContentBlock::Text(_)
+            );
 
         if !self.in_user_message {
             self.flush_pending_agent();
@@ -465,12 +468,12 @@ impl ReplayState {
         }
 
         // No early stop when prompt_counter > target: a later RewindMarker can reset the counter back below the target
-        if let agent_client_protocol::ContentBlock::Text(t) = &chunk.content {
+        if let agent_client_protocol::v1::schema::ContentBlock::Text(t) = &chunk.content {
             self.current_user_text.push_str(&t.text);
         }
     }
 
-    fn handle_agent_chunk(&mut self, chunk: &agent_client_protocol::ContentChunk) {
+    fn handle_agent_chunk(&mut self, chunk: &agent_client_protocol::v1::schema::ContentChunk) {
         if crate::session::storage::is_host_turn_chunk(chunk) {
             self.flush_host_turn_boundary();
             return;
@@ -482,7 +485,7 @@ impl ReplayState {
             self.in_user_message = false;
         }
 
-        if let agent_client_protocol::ContentBlock::Text(t) = &chunk.content {
+        if let agent_client_protocol::v1::schema::ContentBlock::Text(t) = &chunk.content {
             self.current_agent_text.push_str(&t.text);
             self.has_pending_agent = true;
         }
@@ -607,7 +610,7 @@ mod tests {
         AutoContinueInfo, CompactionCheckpointFile, CompactionCheckpointInfo,
         SessionNotification as XaiNotification, SessionUpdate as XaiSessionUpdate,
     };
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use tempfile::TempDir;
 
     fn make_user_update(session_id: &str, text: &str) -> SessionUpdate {

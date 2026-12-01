@@ -6,7 +6,7 @@ use crate::app::agent::AgentState;
 use crate::app::agent_view::test_fixtures::simulate_task_output_wait;
 use crate::scrollback::block::RenderBlock;
 use crate::views::btw_overlay::BtwOverlayState;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 fn agent_ref(app: &AppView, id: AgentId) -> &AgentView {
     let Some(agent) = app.agents.get(&id) else {

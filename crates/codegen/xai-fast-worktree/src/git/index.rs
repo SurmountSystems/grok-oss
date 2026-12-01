@@ -258,8 +258,9 @@ pub(crate) fn update_index_stats(
     // Count how many entries were actually updated
     let num_updated = updated_count;
 
-    // Write the updated index
-    index.write(Default::default())?;
+    // Write the updated index. gix-index 0.59 (gix 0.91) takes write
+    // options plus core.sharedRepository permissions (Umask default).
+    index.write(Default::default(), Default::default())?;
 
     tracing::debug!(
         path = %worktree_path.display(),

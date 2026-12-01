@@ -13,7 +13,7 @@ xai-grok-telemetry = { workspace = true }
 xai-grok-tools = { path = "../xai-grok-tools" }
 xai-tty-utils = { workspace = true }
 xai-token-estimation = { workspace = true }
-minijinja = { version = "2", features = ["custom_syntax"] }
+minijinja = { version = "3.1.0" }
 git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
 regex = { workspace = true }
 serde = { workspace = true }
@@ -21,7 +21,7 @@ serde-saphyr = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "sync"] }
 tracing = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 fs2 = { workspace = true }
 ignore = { workspace = true }
 xai-grok-config = { workspace = true }

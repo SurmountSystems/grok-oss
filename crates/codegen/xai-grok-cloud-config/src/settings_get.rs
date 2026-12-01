@@ -278,7 +278,7 @@ pub async fn fetch_settings_live(
         return SettingsFetch::Retry;
     };
     let loaded = tokio::task::spawn_blocking(move || {
-        let fetched_at = chrono::Utc::now();
+        let fetched_at = jiff::Timestamp::now();
         let fetch = crate::fetch_settings_blocking(
             query.endpoint.origin(),
             &auth,

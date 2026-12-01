@@ -19,9 +19,10 @@ pub use self::{
         AcpClientGatewaySender, AcpGatewayReceiver, AcpGatewaySender, acp_gateway,
     },
     message::{
-        AcpAgentMessage, AcpAgentMessageBox, AcpAgentMessageGeneric, AcpArgs, AcpArgsBox,
-        AcpClientMessage, AcpClientMessageBox, AcpClientMessageGeneric, AcpMethod, AcpRequest,
-        AcpSide, Boxed, StorageMarker, Unboxed,
+        AcpAgent, AcpAgentMessage, AcpAgentMessageBox, AcpAgentMessageGeneric, AcpArgs, AcpArgsBox,
+        AcpClient, AcpClientMessage, AcpClientMessageBox, AcpClientMessageGeneric, AcpMethod,
+        AcpRequest, AcpSide, Boxed, SESSION_SET_MODEL_METHOD, SetSessionModelRequest,
+        StorageMarker, Unboxed,
     },
 };
 

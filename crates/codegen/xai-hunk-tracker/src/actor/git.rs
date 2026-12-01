@@ -71,6 +71,17 @@ fn canonicalize_or_parent(path: &Path) -> PathBuf {
     })
 }
 
+/// `:(top,literal)` pathspec for a repo-root-relative path.
+///
+/// `gix::path::into_bstr` is fallible on Windows when the path contains unpaired
+/// surrogates that cannot be UTF-8. Unix paths are raw bytes and convert.
+fn top_literal_pathspec(repo_rel: PathBuf) -> Result<BString, gix::Error> {
+    let repo_rel = gix::path::to_unix_separators_on_windows(gix::path::into_bstr(repo_rel)?);
+    let mut spec = BString::from(":(top,literal)");
+    spec.extend_from_slice(&repo_rel);
+    Ok(spec)
+}
+
 impl HunkTrackerActor {
     /// Refresh git dirty cache and staged cache by querying git status. Uses the combined status iterator to get both
     /// index→worktree (dirty) and HEAD→index (staged) changes in a single pass. `None` — and, by gix semantics, an empty list
@@ -140,20 +151,35 @@ impl HunkTrackerActor {
             // `:(top)` anchors each pathspec to the repo root — without it gix prepends a process-cwd-derived prefix
             // (`Repository::prefix`), which is unrelated to this actor's working_dir. `literal` stops path bytes from being
             // interpreted as globs. Separators must be `/` for gix paths.
-            let pathspecs: Vec<BString> = scope
-                .map(|rels| {
-                    rels.iter()
-                        .map(|rel| {
-                            let repo_rel = gix::path::to_unix_separators_on_windows(
-                                gix::path::into_bstr(prefix.join(rel)),
-                            );
-                            let mut spec = BString::from(":(top,literal)");
-                            spec.extend_from_slice(&repo_rel);
-                            spec
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            // An empty pathspec list is a full worktree scan, so a non-empty scope that converts to nothing
+            // must skip the scan rather than pass [].
+            let pathspecs: Vec<BString> = match scope {
+                None => Vec::new(),
+                Some(rels) => {
+                    let had_rels = !rels.is_empty();
+                    let mut specs = Vec::with_capacity(rels.len());
+                    for rel in &rels {
+                        match top_literal_pathspec(prefix.join(rel)) {
+                            Ok(spec) => specs.push(spec),
+                            Err(err) => {
+                                tracing::debug!(
+                                    error = %err,
+                                    path = %rel.display(),
+                                    "skipping pathspec: path is not convertible to git bytes"
+                                );
+                            }
+                        }
+                    }
+                    if specs.is_empty() && had_rels {
+                        return GitResult {
+                            dirty_files: HashSet::new(),
+                            staged_files: HashSet::new(),
+                            discovered,
+                        };
+                    }
+                    specs
+                }
+            };
 
             // Use the combined iterator which yields both:
             // - Item::IndexWorktree: index vs worktree changes (dirty/untracked)

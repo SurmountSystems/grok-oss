@@ -8,7 +8,7 @@ description = "SQLite FTS5 index over local grok sessions: lease-guarded bootstr
 [dependencies]
 async-trait = { workspace = true }
 blake3 = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 fs2 = { workspace = true }
 parking_lot = { workspace = true }
 # rusqlite 0.43. libsqlite3-sys `bundled` keeps SQLite self-contained (FTS5).

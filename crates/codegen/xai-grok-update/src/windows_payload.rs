@@ -125,15 +125,7 @@ pub(super) fn prune_plan(
 
 /// Lowercase hex SHA-256 of a file. Blocking.
 pub(super) fn sha256_hex_of_file(path: &Path) -> std::io::Result<String> {
-    use sha2::Digest as _;
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = sha2::Sha256::new();
-    std::io::copy(&mut file, &mut hasher)?;
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+    crate::artifact_sha256::sha256_hex_file(path)
 }
 
 /// Extract a zip into `dest`, refusing entries that escape it (any path

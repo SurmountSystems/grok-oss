@@ -160,7 +160,7 @@ fn rollout_id(path: &Path) -> Option<String> {
     if timestamp.len() != 19 {
         return None;
     }
-    chrono::NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%dT%H-%M-%S").ok()?;
+    jiff::civil::DateTime::strptime("%Y-%m-%dT%H-%M-%S", timestamp).ok()?;
     let id = value.get(id_start..)?;
     uuid::Uuid::try_parse(id).ok()?;
     Some(id.to_owned())

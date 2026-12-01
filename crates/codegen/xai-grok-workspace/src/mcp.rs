@@ -2,6 +2,7 @@
 //!
 //! Bridges [`McpClient`] to the server's [`McpTransport`] trait.
 
+use agent_client_protocol::v1::schema as acp;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -486,7 +487,7 @@ pub(crate) async fn begin_mcp_drive(
 pub(crate) async fn drive_server_starts(
     session: &WorkspaceSession,
     session_id: &str,
-    configs: Vec<agent_client_protocol::McpServer>,
+    configs: Vec<acp::McpServer>,
     discovery_timeout: Duration,
     first_party: &HashSet<String>,
     call_gates: &McpCallGates,
@@ -703,7 +704,7 @@ async fn finish_init_if_life(session: &WorkspaceSession, life: u64, claim: Optio
 
 /// Dedupe MCP server configs by name, LAST definition wins (JSON-object semantics — name-keyed sources can only produce duplicates through list-shaped construction).
 /// One helper for BOTH config chokepoints — `BindMcpConfig::new` (machine-owned) and `start_session_mcp_servers` (client-driven `workspace.configure_mcp`) — so the two paths cannot drift.
-pub(crate) fn dedupe_servers_last_wins(servers: &mut Vec<agent_client_protocol::McpServer>) {
+pub(crate) fn dedupe_servers_last_wins(servers: &mut Vec<acp::McpServer>) {
     let mut seen = std::collections::HashSet::new();
     let mut dropped = 0usize;
     // Iterate from the back so the LAST occurrence of each name is the one
@@ -729,9 +730,9 @@ pub(crate) fn dedupe_servers_last_wins(servers: &mut Vec<agent_client_protocol::
 /// Compose a host-owned built-in `entry` into `servers`: same-named entries are dropped so none
 /// can take its first-party posture, and it goes first so [`cap_servers`] keeps it.
 pub fn compose_built_in(
-    servers: Vec<agent_client_protocol::McpServer>,
-    entry: agent_client_protocol::McpServer,
-) -> Vec<agent_client_protocol::McpServer> {
+    servers: Vec<acp::McpServer>,
+    entry: acp::McpServer,
+) -> Vec<acp::McpServer> {
     let name = xai_grok_mcp::servers::mcp_server_name(&entry);
     let (same_name, mut composed): (Vec<_>, Vec<_>) = servers
         .into_iter()
@@ -750,7 +751,7 @@ pub fn compose_built_in(
 
 /// Cap a server-config list at [`crate::config::BindMcpConfig::MAX_SERVERS`], keeping the first entries in config order.
 /// Shared by BOTH config chokepoints — `BindMcpConfig::new` (machine-owned) and `start_session_mcp_servers` (client-driven `workspace.configure_mcp`) — so every entry ends up costing bounded resources (process, connection, discovery work) no matter which path configured it.
-pub(crate) fn cap_servers(servers: &mut Vec<agent_client_protocol::McpServer>) {
+pub(crate) fn cap_servers(servers: &mut Vec<acp::McpServer>) {
     if servers.len() > crate::config::BindMcpConfig::MAX_SERVERS {
         tracing::warn!(
             configured = servers.len(),
@@ -767,7 +768,7 @@ pub(crate) fn cap_servers(servers: &mut Vec<agent_client_protocol::McpServer>) {
 pub(crate) async fn connect_servers(
     session: &WorkspaceSession,
     session_id: &str,
-    configs: Vec<agent_client_protocol::McpServer>,
+    configs: Vec<acp::McpServer>,
     discovery_timeout: Duration,
     first_party: &HashSet<String>,
     event_writer: xai_grok_session_events::EventWriter,
@@ -1432,9 +1433,8 @@ pub(crate) mod tests {
     #[test]
     fn cap_servers_keeps_the_first_entries_in_config_order() {
         let http = |name: &str| {
-            agent_client_protocol::McpServer::Http(
-                agent_client_protocol::McpServerHttp::new(name, "http://cap.invalid/mcp")
-                    .headers(vec![]),
+            acp::McpServer::Http(
+                acp::McpServerHttp::new(name, "http://cap.invalid/mcp").headers(vec![]),
             )
         };
         let over = crate::config::BindMcpConfig::MAX_SERVERS + 5;
@@ -1494,9 +1494,7 @@ pub(crate) mod tests {
     #[test]
     fn dedupe_servers_last_wins_keeps_last_definition_in_place() {
         let http = |name: &str, url: &str| {
-            agent_client_protocol::McpServer::Http(
-                agent_client_protocol::McpServerHttp::new(name, url).headers(vec![]),
-            )
+            acp::McpServer::Http(acp::McpServerHttp::new(name, url).headers(vec![]))
         };
         let mut servers = vec![
             http("dup", "http://first.invalid/mcp"),
@@ -1507,7 +1505,7 @@ pub(crate) mod tests {
         let named: Vec<(&str, &str)> = servers
             .iter()
             .map(|server| {
-                let agent_client_protocol::McpServer::Http(http) = server else {
+                let acp::McpServer::Http(http) = server else {
                     panic!("fixture builds http servers only");
                 };
                 (
@@ -1526,10 +1524,8 @@ pub(crate) mod tests {
         );
     }
 
-    fn stdio(name: &str, command: &str) -> agent_client_protocol::McpServer {
-        agent_client_protocol::McpServer::Stdio(agent_client_protocol::McpServerStdio::new(
-            name, command,
-        ))
+    fn stdio(name: &str, command: &str) -> acp::McpServer {
+        acp::McpServer::Stdio(acp::McpServerStdio::new(name, command))
     }
 
     fn names(values: &[&str]) -> Vec<String> {
@@ -1705,12 +1701,9 @@ pub(crate) mod tests {
     ) -> (McpClientTransportAdapter, std::path::PathBuf) {
         let log = dir.join("received.jsonl");
         let bin = recording_server_bin();
-        let config = agent_client_protocol::McpServer::Stdio(
-            agent_client_protocol::McpServerStdio::new(
-                "recording",
-                bin.to_string_lossy().into_owned(),
-            )
-            .args(vec![log.display().to_string()]),
+        let config = acp::McpServer::Stdio(
+            acp::McpServerStdio::new("recording", bin.to_string_lossy().into_owned())
+                .args(vec![log.display().to_string()]),
         );
         let event_writer = xai_grok_session_events::EventWriter::noop();
         let ctx = McpSpawnCtx::standalone(&event_writer);

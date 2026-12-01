@@ -187,7 +187,7 @@ impl SessionActor {
             let is_bash = Self::extract_bash_command(&prompt_blocks).is_some();
             // Await inline so the append is durable before quit drops the agent runtime's detached tasks.
             let entry = crate::session::prompt_history::PromptEntry {
-                timestamp: chrono::Utc::now(),
+                timestamp: jiff::Timestamp::now(),
                 session_id,
                 prompt: raw_prompt_text,
                 is_bash,

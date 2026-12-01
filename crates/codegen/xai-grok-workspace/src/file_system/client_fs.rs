@@ -43,6 +43,15 @@ const MAX_READ_BYTES: u64 = super::walk::MAX_READ_BYTES;
 /// Bound on memoized hashes; the memo is cleared (not LRU-evicted) when full, and entries re-hash on next use.
 const HASH_MEMO_CAPACITY: usize = 4096;
 
+/// SHA-256 digest bytes as lowercase hex. sha2 0.11 `Array<u8, _>` does not implement `LowerHex`.
+fn digest_to_hex(digest: impl AsRef<[u8]>) -> String {
+    digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 struct MemoEntry {
     size: u64,
@@ -847,7 +856,7 @@ fn append_chunk(mut upload: StagedUpload, chunk: ChunkParams) -> WorkspaceResult
     temp.as_file()
         .sync_all()
         .map_err(|e| WorkspaceError::HubError(format!("sync failed for {req_path}: {e}")))?;
-    let hash = format!("{:x}", hasher.finalize());
+    let hash = digest_to_hex(hasher.finalize());
     let persisted = if overwrite {
         temp.persist(&target)
     } else {
@@ -1281,7 +1290,7 @@ mod tests {
 
         // Full-file hash regardless of the requested range.
         use sha2::{Digest, Sha256};
-        assert_eq!(res.hash, format!("{:x}", Sha256::digest(&payload)));
+        assert_eq!(res.hash, digest_to_hex(Sha256::digest(&payload)));
 
         // Memoized second read (range-only fast path) returns the identical chunk and hash
         let again = read_file(&ws, None, &req).await.unwrap();
@@ -1573,7 +1582,7 @@ mod tests {
     const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
     fn sha256_hex(bytes: &[u8]) -> String {
-        format!("{:x}", Sha256::digest(bytes))
+        digest_to_hex(Sha256::digest(bytes))
     }
 
     fn write_req(path: &str, upload_id: &str, bytes: &[u8], offset: u64) -> FsWriteFileReq {
@@ -2008,7 +2017,7 @@ mod tests {
 
     #[tokio::test]
     async fn write_file_round_trips_binary() {
-        use rand::RngCore;
+        use rand::Rng;
 
         let ws = make_handle();
         let root = ws.root_cwd().unwrap();

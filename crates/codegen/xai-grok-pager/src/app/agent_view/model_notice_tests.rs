@@ -2,7 +2,7 @@
 use super::{AgentView, AppRenderParams, BannerSlotParams, test_fixtures};
 use crate::actions::ActionRegistry;
 use crate::scrollback::render::ScratchBuffer;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use pretty_assertions::assert_eq;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;

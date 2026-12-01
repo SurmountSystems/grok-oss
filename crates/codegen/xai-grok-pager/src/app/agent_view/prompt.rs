@@ -1861,7 +1861,7 @@ mod shift_tab_cycle_mode_tests {
 mod slash_menu_enter_tests {
     use super::*;
     use crate::app::app_view::InputOutcome;
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     fn enter() -> KeyEvent {
@@ -1927,7 +1927,7 @@ mod slash_menu_enter_tests {
     }
 
     fn seed_grok_models(agent: &mut crate::app::agent_view::AgentView) {
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
         use std::sync::Arc;
         let insert = |agent: &mut crate::app::agent_view::AgentView, id: &str, name: &str| {
             let mid = acp::ModelId::new(Arc::from(id));
@@ -1963,7 +1963,7 @@ mod slash_menu_enter_tests {
         expected_effort: Option<xai_grok_shell::sampling::types::ReasoningEffort>,
         prompt: &str,
     ) {
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
         use std::sync::Arc;
         match outcome {
             InputOutcome::Action(Action::SwitchModel(choice)) => {

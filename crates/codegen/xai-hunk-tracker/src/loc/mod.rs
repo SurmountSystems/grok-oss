@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use crate::events::{HunkEvent, HunkRemovalReason};
 use crate::types::{Hunk, HunkId, HunkSource};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -107,7 +107,7 @@ pub struct HunkRecord {
     /// Session that produced this hunk.
     pub session_id: String,
     /// When the hunk was first detected.
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     /// Prompt index for agent edits, `None` for human edits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_index: Option<usize>,
@@ -422,7 +422,7 @@ async fn handle_event(
                             author_id: None,
                             agent_id: ctx.agent_id.clone(),
                             session_id: ctx.session_id.clone(),
-                            timestamp: Utc::now(),
+                            timestamp: Timestamp::now(),
                             prompt_index: None,
                             source_type: None,
                             event_type: EventType::Removed,

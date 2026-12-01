@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 
-use agent_client_protocol as acp;
-use chrono::Utc;
+use agent_client_protocol::v1::schema as acp;
+use jiff::Timestamp;
 use tokio::sync::{mpsc, oneshot};
 use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;
 
@@ -647,7 +647,7 @@ pub fn spawn_permission_manager_with_pin(
                             decision: decision_str,
                             prompt_outcome: prompt_outcome.map(|s| s.to_string()),
                             reject_reason,
-                            timestamp: Utc::now(),
+                            timestamp: Timestamp::now(),
                             subagent_session_id: request_session_id.clone(),
                             subagent_type: request_subagent_type.clone(),
                             subagent_description: request_subagent_description.clone(),
@@ -1511,7 +1511,9 @@ pub fn spawn_permission_manager_with_pin(
 mod tests {
     use super::*;
     use crate::permission::types::RequestPathContext;
+    use agent_client_protocol::Agent as AgentRole;
     use std::collections::HashSet;
+    use xai_acp_lib::{AcpClient, AcpResult};
 
     #[path = "bash_filename_arguments_tests.rs"]
     mod bash_filename_arguments_tests;
@@ -2477,11 +2479,11 @@ mod tests {
     }
 
     #[async_trait::async_trait(?Send)]
-    impl acp::Client for RecordingClient {
+    impl AcpClient for RecordingClient {
         async fn request_permission(
             &self,
             args: acp::RequestPermissionRequest,
-        ) -> acp::Result<acp::RequestPermissionResponse> {
+        ) -> AcpResult<acp::RequestPermissionResponse> {
             let option_id = args
                 .options
                 .iter()
@@ -2496,7 +2498,7 @@ mod tests {
             ))
         }
 
-        async fn session_notification(&self, _: acp::SessionNotification) -> acp::Result<()> {
+        async fn session_notification(&self, _: acp::SessionNotification) -> AcpResult<()> {
             Ok(())
         }
     }
@@ -2517,11 +2519,11 @@ mod tests {
     }
 
     #[async_trait::async_trait(?Send)]
-    impl acp::Client for IdSelectingClient {
+    impl AcpClient for IdSelectingClient {
         async fn request_permission(
             &self,
             args: acp::RequestPermissionRequest,
-        ) -> acp::Result<acp::RequestPermissionResponse> {
+        ) -> AcpResult<acp::RequestPermissionResponse> {
             let option_id = args
                 .options
                 .iter()
@@ -2536,7 +2538,7 @@ mod tests {
             ))
         }
 
-        async fn session_notification(&self, _: acp::SessionNotification) -> acp::Result<()> {
+        async fn session_notification(&self, _: acp::SessionNotification) -> AcpResult<()> {
             Ok(())
         }
     }
@@ -2554,11 +2556,11 @@ mod tests {
     }
 
     #[async_trait::async_trait(?Send)]
-    impl acp::Client for SelectingClient {
+    impl AcpClient for SelectingClient {
         async fn request_permission(
             &self,
             args: acp::RequestPermissionRequest,
-        ) -> acp::Result<acp::RequestPermissionResponse> {
+        ) -> AcpResult<acp::RequestPermissionResponse> {
             let want = if self.allow {
                 acp::PermissionOptionKind::AllowOnce
             } else {
@@ -2577,7 +2579,7 @@ mod tests {
             ))
         }
 
-        async fn session_notification(&self, _: acp::SessionNotification) -> acp::Result<()> {
+        async fn session_notification(&self, _: acp::SessionNotification) -> AcpResult<()> {
             Ok(())
         }
     }
@@ -2599,11 +2601,11 @@ mod tests {
     fn manager_with_recording_client_remember(
         cwd: &AbsPathBuf,
         config: Option<crate::permission::types::PermissionConfig>,
-        client: impl acp::Client + 'static,
+        client: impl AcpClient + 'static,
         client_type: ClientType,
         remember_tool_approvals: bool,
     ) -> (PermissionHandle, mpsc::UnboundedReceiver<PermissionEvent>) {
-        let (gateway, receiver) = xai_acp_lib::acp_gateway::<acp::AgentSide, _>(client);
+        let (gateway, receiver) = xai_acp_lib::acp_gateway::<AgentRole, _>(client);
         tokio::task::spawn_local(receiver.run());
         spawn_permission_manager_with_pin(
             acp::SessionId::new(Arc::from("test-session")),
@@ -2693,11 +2695,11 @@ mod tests {
     struct ApprovingClient;
 
     #[async_trait::async_trait(?Send)]
-    impl acp::Client for ApprovingClient {
+    impl AcpClient for ApprovingClient {
         async fn request_permission(
             &self,
             args: acp::RequestPermissionRequest,
-        ) -> acp::Result<acp::RequestPermissionResponse> {
+        ) -> AcpResult<acp::RequestPermissionResponse> {
             let option_id = args
                 .options
                 .iter()
@@ -2711,7 +2713,7 @@ mod tests {
             ))
         }
 
-        async fn session_notification(&self, _: acp::SessionNotification) -> acp::Result<()> {
+        async fn session_notification(&self, _: acp::SessionNotification) -> AcpResult<()> {
             Ok(())
         }
     }
@@ -2719,17 +2721,17 @@ mod tests {
     struct CancellingClient;
 
     #[async_trait::async_trait(?Send)]
-    impl acp::Client for CancellingClient {
+    impl AcpClient for CancellingClient {
         async fn request_permission(
             &self,
             _: acp::RequestPermissionRequest,
-        ) -> acp::Result<acp::RequestPermissionResponse> {
+        ) -> AcpResult<acp::RequestPermissionResponse> {
             Ok(acp::RequestPermissionResponse::new(
                 acp::RequestPermissionOutcome::Cancelled,
             ))
         }
 
-        async fn session_notification(&self, _: acp::SessionNotification) -> acp::Result<()> {
+        async fn session_notification(&self, _: acp::SessionNotification) -> AcpResult<()> {
             Ok(())
         }
     }
@@ -3527,7 +3529,7 @@ mod tests {
             client: RecordingClient,
             web_fetch_allowed_domains: Vec<String>,
         ) -> (PermissionHandle, mpsc::UnboundedReceiver<PermissionEvent>) {
-            let (gateway, receiver) = xai_acp_lib::acp_gateway::<acp::AgentSide, _>(client);
+            let (gateway, receiver) = xai_acp_lib::acp_gateway::<AgentRole, _>(client);
             tokio::task::spawn_local(receiver.run());
             spawn_permission_manager_with_pin(
                 acp::SessionId::new(Arc::from("test-session")),
@@ -5327,11 +5329,11 @@ mod tests {
     }
 
     #[async_trait::async_trait(?Send)]
-    impl acp::Client for HangingFirstPromptClient {
+    impl AcpClient for HangingFirstPromptClient {
         async fn request_permission(
             &self,
             args: acp::RequestPermissionRequest,
-        ) -> acp::Result<acp::RequestPermissionResponse> {
+        ) -> AcpResult<acp::RequestPermissionResponse> {
             let first = self.prompts.borrow().is_empty();
             self.prompts.borrow_mut().push(args.clone());
             if first {
@@ -5351,7 +5353,7 @@ mod tests {
             ))
         }
 
-        async fn session_notification(&self, _: acp::SessionNotification) -> acp::Result<()> {
+        async fn session_notification(&self, _: acp::SessionNotification) -> AcpResult<()> {
             Ok(())
         }
     }
@@ -5421,7 +5423,7 @@ mod tests {
                 let client = HangingFirstPromptClient {
                     prompts: prompts.clone(),
                 };
-                let (gateway, receiver) = xai_acp_lib::acp_gateway::<acp::AgentSide, _>(client);
+                let (gateway, receiver) = xai_acp_lib::acp_gateway::<AgentRole, _>(client);
                 tokio::task::spawn_local(receiver.run());
                 let (mgr, _events) = spawn_permission_manager_with_pin(
                     acp::SessionId::new(Arc::from("test-session")),
@@ -5551,11 +5553,11 @@ mod tests {
     }
 
     #[async_trait::async_trait(?Send)]
-    impl acp::Client for GatingClient {
+    impl AcpClient for GatingClient {
         async fn request_permission(
             &self,
             args: acp::RequestPermissionRequest,
-        ) -> acp::Result<acp::RequestPermissionResponse> {
+        ) -> AcpResult<acp::RequestPermissionResponse> {
             // Only the first prompt blocks, so a second request overlaps it.
             if self.seen.fetch_add(1, Ordering::Relaxed) == 0 {
                 self.gate.notified().await;
@@ -5573,7 +5575,7 @@ mod tests {
             ))
         }
 
-        async fn session_notification(&self, _: acp::SessionNotification) -> acp::Result<()> {
+        async fn session_notification(&self, _: acp::SessionNotification) -> AcpResult<()> {
             Ok(())
         }
     }
@@ -5592,7 +5594,7 @@ mod tests {
                     seen: seen.clone(),
                     gate: gate.clone(),
                 };
-                let (gateway, receiver) = xai_acp_lib::acp_gateway::<acp::AgentSide, _>(client);
+                let (gateway, receiver) = xai_acp_lib::acp_gateway::<AgentRole, _>(client);
                 tokio::task::spawn_local(receiver.run());
                 let (mgr, mut events) = spawn_permission_manager_with_pin(
                     acp::SessionId::new(Arc::from("test-session")),

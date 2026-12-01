@@ -821,7 +821,7 @@ pub(in crate::app) fn note_painted_announcement(
     #[cfg(not(test))]
     {
         let dir = crate::uptime::uptime_dir(&xai_grok_config::grok_home());
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let _ = crate::uptime::record_announcement_if_recognized(&dir, session_id, &text, now);
     }
     #[cfg(test)]
@@ -922,7 +922,7 @@ fn persist_completed(
     #[cfg(not(test))]
     {
         let dir = crate::uptime::uptime_dir(&xai_grok_config::grok_home());
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let _ = crate::uptime::record_completed_observation(
             &dir,
             &session_id_of(agent),

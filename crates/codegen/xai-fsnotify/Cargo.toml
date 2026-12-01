@@ -7,8 +7,8 @@ description = "Local-filesystem event source: single causal stream of semantic F
 
 [dependencies]
 dunce = { workspace = true }
-notify = "8"
-notify-debouncer-full = "0.5"
+notify = { workspace = true }
+notify-debouncer-full = "0.8"
 ignore = { workspace = true }
 globset = "0.4"
 tokio = { workspace = true, features = ["sync", "time", "rt"] }

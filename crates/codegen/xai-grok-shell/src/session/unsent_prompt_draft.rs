@@ -594,7 +594,7 @@ pub mod pending_prompts {
 /// Not git. Not conversation. Not model tokens. Compact must not rewrite it.
 pub mod prompt_wal {
     use super::sanitize_session_id;
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use serde::{Deserialize, Serialize};
     use std::fs::OpenOptions;
     use std::io::{self, BufRead, BufReader, Write};
@@ -629,7 +629,7 @@ pub mod prompt_wal {
         /// ULID for this line.
         pub id: String,
         /// Wall clock when the line was appended (RFC 3339).
-        pub wall_time: DateTime<Utc>,
+        pub wall_time: Timestamp,
         pub session_id: String,
         pub kind: PromptWalKind,
         /// Full operator text, including `[Image #N]` tokens.
@@ -647,8 +647,8 @@ pub mod prompt_wal {
             images: Vec<PromptWalImage>,
         ) -> Self {
             Self {
-                id: ulid::Ulid::new().to_string(),
-                wall_time: Utc::now(),
+                id: ulid::Ulid::generate().to_string(),
+                wall_time: Timestamp::now(),
                 session_id: session_id.into(),
                 kind,
                 text: text.into(),

@@ -1874,7 +1874,7 @@ impl SessionActor {
             // Bump the stream start so the summary chunk carries a fresh `streamStartMs`
             // Without it the client appends this closing message to the model's last turn message instead of a new block
             self.chat_state_handle
-                .record_stream_start(chrono::Utc::now().timestamp_millis());
+                .record_stream_start(jiff::Timestamp::now().as_millisecond());
             self.send_slash_command_output(&summary).await;
         }
     }

@@ -1100,7 +1100,7 @@ async fn turn_delta_sink() -> (
                 Json(serde_json::json!({
                     "sessionId": "test-actor",
                     "turnNumber": 1,
-                    "recordedAt": chrono::Utc::now(),
+                    "recordedAt": jiff::Timestamp::now().to_string(),
                 }))
             }
         }),

@@ -1,13 +1,15 @@
-//! The connection side of `GrokStdioClient` and `LeaderStdioClient`: the `agent_client_protocol::Client`
+//! The connection side of `GrokStdioClient` and `LeaderStdioClient`: the [`xai_acp_lib::AcpClient`]
 //! handler that answers each request from the agent by a [`ClientPolicy`] and records every message.
+//! 5.6.1 crate-root `Client` is a connection builder, not this handler.
 
 use std::sync::Arc;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::Deserialize;
 use serde_json::Value;
+use xai_acp_lib::{AcpClient, AcpResult};
 
 use crate::acp_ask_user_question::{ASK_USER_QUESTION_METHOD, AskUserQuestionRequest};
 use crate::acp_hold_registry::HoldRegistry;
@@ -127,6 +129,28 @@ impl ScriptedClient {
             .as_ref()
             .map(ClientHook::registration)
     }
+
+    pub(crate) async fn request_permission(
+        &self,
+        args: acp::RequestPermissionRequest,
+    ) -> AcpResult<acp::RequestPermissionResponse> {
+        <Self as AcpClient>::request_permission(self, args).await
+    }
+
+    pub(crate) async fn session_notification(
+        &self,
+        args: acp::SessionNotification,
+    ) -> AcpResult<()> {
+        <Self as AcpClient>::session_notification(self, args).await
+    }
+
+    pub(crate) async fn ext_method(&self, args: acp::ExtRequest) -> AcpResult<acp::ExtResponse> {
+        <Self as AcpClient>::ext_method(self, args).await
+    }
+
+    pub(crate) async fn ext_notification(&self, args: acp::ExtNotification) -> AcpResult<()> {
+        <Self as AcpClient>::ext_notification(self, args).await
+    }
 }
 
 impl ClientState {
@@ -147,11 +171,11 @@ impl ClientState {
 }
 
 #[async_trait::async_trait(?Send)]
-impl acp::Client for ScriptedClient {
+impl AcpClient for ScriptedClient {
     async fn request_permission(
         &self,
         args: acp::RequestPermissionRequest,
-    ) -> acp::Result<acp::RequestPermissionResponse> {
+    ) -> AcpResult<acp::RequestPermissionResponse> {
         let reply = self.state.permissions.next_decision().reply(&args);
         let outcome = self
             .state
@@ -163,7 +187,7 @@ impl acp::Client for ScriptedClient {
         Ok(acp::RequestPermissionResponse::new(outcome))
     }
 
-    async fn session_notification(&self, args: acp::SessionNotification) -> acp::Result<()> {
+    async fn session_notification(&self, args: acp::SessionNotification) -> AcpResult<()> {
         self.state
             .transcript
             .record(TranscriptEntry::SessionUpdate(args));
@@ -173,7 +197,7 @@ impl acp::Client for ScriptedClient {
     /// Question requests get the policy reply. Any other extension request is answered `null`, the trait
     /// default, which the shell reads as a declined plan approval rather than as a client that went away.
     /// A failing folder-trust answer is recorded with its error, then returned as the error.
-    async fn ext_method(&self, args: acp::ExtRequest) -> acp::Result<acp::ExtResponse> {
+    async fn ext_method(&self, args: acp::ExtRequest) -> AcpResult<acp::ExtResponse> {
         let method = args.method.as_ref().to_owned();
         let params: Value = serde_json::from_str(args.params.get())?;
         let reply = match method.as_str() {
@@ -189,7 +213,7 @@ impl acp::Client for ScriptedClient {
                         params,
                         reply: serde_json::to_value(&error)?,
                     });
-                    return Err(error);
+                    return Err(error.into());
                 }
                 None => Reply::Now(Value::Null),
             },
@@ -217,7 +241,7 @@ impl acp::Client for ScriptedClient {
         Ok(acp::ExtResponse::new(Arc::from(raw)))
     }
 
-    async fn ext_notification(&self, args: acp::ExtNotification) -> acp::Result<()> {
+    async fn ext_notification(&self, args: acp::ExtNotification) -> AcpResult<()> {
         let params: Value = serde_json::from_str(args.params.get())?;
         self.state
             .transcript

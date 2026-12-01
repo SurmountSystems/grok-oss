@@ -7,7 +7,7 @@ description = "Track file hunks (diffs) with agent/external attribution"
 
 [dependencies]
 # External
-chrono = { workspace = true, features = ["serde"] }
+jiff = { workspace = true, features = ["serde"] }
 dunce = { workspace = true }
 rustc-hash = { workspace = true }
 gix = { workspace = true, features = ["status", "index", "parallel"] }

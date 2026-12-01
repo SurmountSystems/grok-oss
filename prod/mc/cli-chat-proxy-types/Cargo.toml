@@ -9,7 +9,7 @@ description = "Lightweight request/response types for cli-chat-proxy API"
 default-bazel = []
 
 [dependencies]
-chrono = { workspace = true, features = ["serde"] }
+jiff = { workspace = true, features = ["serde"] }
 serde = { workspace = true }
 serde_json.workspace = true
 # The canonical requirements-TOML fail_closed parse, shared by the signer

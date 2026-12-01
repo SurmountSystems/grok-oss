@@ -619,7 +619,7 @@ mod tests {
     fn session_load_cancel_resume_does_not_enqueue_human_turn_already_in_chat_history() {
         use crate::app::actions::{Action, Effect, TaskResult};
         use crate::app::dispatch::dispatch;
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
 
         let grok_home = tempfile::tempdir().unwrap();
         let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", grok_home.path());
@@ -720,7 +720,7 @@ mod tests {
     fn last_session_restore_without_canceled_turn_file_does_not_requeue_recorded_operator_prompt() {
         use crate::app::actions::{Action, Effect, TaskResult};
         use crate::app::dispatch::dispatch;
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
 
         let grok_home = tempfile::tempdir().unwrap();
         let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", grok_home.path());

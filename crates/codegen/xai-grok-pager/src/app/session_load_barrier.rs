@@ -13,7 +13,7 @@
 use super::actions::TaskResult;
 use super::agent::AgentId;
 use crate::acp::meta::NotificationMeta;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::Deserialize;
 use std::time::{Duration, Instant};
 use xai_acp_lib::AcpClientMessage;
@@ -278,7 +278,7 @@ impl SessionLoadBarrier {
 mod tests {
     use super::*;
     use crate::app::agent::AgentId;
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use serde_json::json;
     use std::sync::Arc;
     use std::time::{Duration, Instant};

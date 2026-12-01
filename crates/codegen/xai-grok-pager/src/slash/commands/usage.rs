@@ -7,7 +7,7 @@ use crate::app::actions::Action;
 use crate::slash::command::{
     AppCtx, ArgItem, CommandExecCtx, CommandResult, SlashCommand, slash_meta,
 };
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 pub struct UsageCommand;
 

@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_grok_active_sessions::{
     HeartbeatPhrase, HeartbeatUpdate, SessionActivity, format_safe_activity_line,
 };

@@ -78,7 +78,7 @@ fn no_content(_path: &Path) -> io::Result<(String, u64)> {
 }
 
 fn write_last_bootstrap_at(db_path: &Path) -> io::Result<()> {
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     with_search_index(db_path, |index| {
         index.set_meta(META_KEY_LAST_BOOTSTRAP, &now.to_string())
     })
@@ -184,7 +184,7 @@ async fn test_waiter_adopts_peer_marker_without_reindexing() {
     let tmp = tempfile::TempDir::new().unwrap();
     let db_path = search_db_path(tmp.path());
 
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     with_search_index(&db_path, |index| {
         index.try_claim_bootstrap(now, TEST_TIMING.lease, "peer")
     })
@@ -211,7 +211,7 @@ async fn test_try_bootstrap_returns_at_once_when_peer_holds_claim() {
     let tmp = tempfile::TempDir::new().unwrap();
     let db_path = search_db_path(tmp.path());
 
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     with_search_index(&db_path, |index| {
         index.try_claim_bootstrap(now, TIMING.lease, "peer")
     })
@@ -265,7 +265,7 @@ async fn test_waiter_gives_up_after_peer_wait() {
     let tmp = tempfile::TempDir::new().unwrap();
     let db_path = search_db_path(tmp.path());
 
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     with_search_index(&db_path, |index| {
         index.try_claim_bootstrap(now, TEST_TIMING.lease, "peer")
     })

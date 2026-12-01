@@ -105,7 +105,7 @@ pub(super) async fn run_one_turn_attempt(
             trace: OneTurnTraceCapture {
                 before_copy_rx,
                 child_prompt_id: input.prompt_id,
-                turn_started_at: chrono::Utc::now().to_rfc3339(),
+                turn_started_at: jiff::Timestamp::now().to_string(),
                 turn_token_totals: None,
                 turn_number: input.turn_number,
             },
@@ -113,7 +113,7 @@ pub(super) async fn run_one_turn_attempt(
         };
     }
     let child_prompt_id = input.prompt_id;
-    let turn_started_at = chrono::Utc::now().to_rfc3339();
+    let turn_started_at = jiff::Timestamp::now().to_string();
     let _ = input.child_handle.cmd_tx.send(SessionCommand::Prompt {
         prompt_id: child_prompt_id.clone(),
         prompt_blocks: vec![acp::ContentBlock::Text(acp::TextContent::new(

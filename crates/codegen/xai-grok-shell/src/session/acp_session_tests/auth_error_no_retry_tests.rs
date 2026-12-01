@@ -22,7 +22,7 @@ impl xai_grok_login::refresh::TokenRefresher for AlwaysSucceedRefresher {
             key: "refreshed-test-token".to_string(),
             auth_mode: AuthMode::Oidc,
             refresh_token: Some("rt-new".into()),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         }))
     }
@@ -58,7 +58,7 @@ fn auth_manager_with_refresher(
         key: "initial-test-key".into(),
         auth_mode: AuthMode::Oidc,
         refresh_token: Some("rt".into()),
-        expires_at: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+        expires_at: Some(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1)),
         ..GrokAuth::test_default()
     });
     am.set_refresher(refresher);
@@ -181,7 +181,7 @@ fn auth_manager_with_valid_token(key: &str) -> (tempfile::TempDir, Arc<AuthManag
         key: key.into(),
         auth_mode: AuthMode::Oidc,
         refresh_token: Some("rt".into()),
-        expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
         ..GrokAuth::test_default()
     });
     (dir, am)
@@ -510,7 +510,7 @@ async fn credential_less_401_with_provider_authority_stays_terminal() {
             am.hot_swap(GrokAuth {
                 key: "expired-external".into(),
                 auth_mode: AuthMode::External,
-                expires_at: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+                expires_at: Some(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1)),
                 ..GrokAuth::test_default()
             });
             am.set_refresher(Arc::new(AlwaysTransientFailRefresher {
@@ -776,7 +776,7 @@ async fn pre_flight_soft_expired_transient_fail_retains_seed() {
                 key: "buffered-test-key".into(),
                 auth_mode: AuthMode::Oidc,
                 refresh_token: Some("rt".into()),
-                expires_at: Some(chrono::Utc::now() + chrono::Duration::seconds(30)),
+                expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_secs(30)),
                 ..GrokAuth::test_default()
             });
             am.set_refresher(refresher);
@@ -833,7 +833,9 @@ async fn proactive_refresh_makes_per_turn_refresh_a_cache_hit() {
                             key: "proactive-fresh".into(),
                             auth_mode: AuthMode::Oidc,
                             refresh_token: Some("rt-new".into()),
-                            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                            expires_at: Some(
+                                jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+                            ),
                             ..GrokAuth::test_default()
                         }))
                     }
@@ -1047,7 +1049,7 @@ async fn no_legacy_hint_on_401_for_oidc_auth() {
                 key: "oidc-token".into(),
                 auth_mode: AuthMode::Oidc,
                 refresh_token: Some("rt".into()),
-                expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
                 ..GrokAuth::test_default()
             });
 
@@ -1095,7 +1097,7 @@ async fn no_legacy_hint_for_oidc_auth() {
                 key: "oidc-token".into(),
                 auth_mode: AuthMode::Oidc,
                 refresh_token: Some("rt".into()),
-                expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
                 ..GrokAuth::test_default()
             });
 
@@ -2718,7 +2720,7 @@ async fn limits_mode_next_request_draws_included_period_limits_on_the_bearer() {
                 "this path is the SuperGrok session, not the console API key"
             );
             let scope = grok_cfg.auth_scope();
-            let live = chrono::Utc::now() + chrono::Duration::days(1);
+            let live = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(86400);
             let session = |key: &str, user_id: &str, team: bool| GrokAuth {
                 key: key.into(),
                 auth_mode: AuthMode::Oidc,

@@ -500,8 +500,7 @@ impl AgentView {
         let in_modal = self
             .line_viewer
             .as_ref()
-            .and_then(|v| v.last_modal_area)
-            .is_some_and(|a| a.contains((mouse.column, mouse.row).into()));
+            .is_some_and(|v| v.frame_contains_point(mouse.column, mouse.row));
         if in_modal {
             return false;
         }

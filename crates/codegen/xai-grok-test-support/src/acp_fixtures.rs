@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::Serialize;
 use serde_json::value::RawValue;
 
@@ -14,8 +14,8 @@ pub fn tool_call_id(id: &str) -> acp::ToolCallId {
     acp::ToolCallId::new(id)
 }
 
-pub fn model_id(id: &str) -> acp::ModelId {
-    acp::ModelId::new(id)
+pub fn model_id(id: &str) -> acp::SessionModeId {
+    acp::SessionModeId::new(id)
 }
 
 pub fn text_block(text: &str) -> acp::ContentBlock {
@@ -38,12 +38,12 @@ pub fn session_notification(id: &str, update: acp::SessionUpdate) -> acp::Sessio
     acp::SessionNotification::new(session_id(id), update)
 }
 
-pub fn model_info(id: &str, name: &str) -> acp::ModelInfo {
-    acp::ModelInfo::new(model_id(id), name)
+pub fn model_info(id: &str, name: &str) -> acp::SessionMode {
+    acp::SessionMode::new(model_id(id), name)
 }
 
 /// Separate from `model_info` so a caller cannot pass `None` for meta.
-pub fn model_info_with_meta(id: &str, name: &str, meta: serde_json::Value) -> acp::ModelInfo {
+pub fn model_info_with_meta(id: &str, name: &str, meta: serde_json::Value) -> acp::SessionMode {
     let serde_json::Value::Object(meta_object) = meta else {
         panic!("model meta fixture must be a JSON object");
     };

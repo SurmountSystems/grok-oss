@@ -4,9 +4,10 @@
 mod acp_harness;
 
 use acp_harness::{AutoApproveClient, RPC_TIMEOUT, connect_and_auth, prompt_turn, run_agent_test};
-use agent_client_protocol::{self as acp, Agent as _};
+use agent_client_protocol::v1::schema as acp;
 use base64::Engine as _;
 use serde_json::json;
+use xai_acp_lib::AcpAgent;
 use xai_grok_shell::sampling::{ContentPart, ConversationItem};
 use xai_grok_shell::session::info::Info;
 use xai_grok_shell::session::storage::{JsonlStorageAdapter, StorageAdapter};
@@ -37,7 +38,7 @@ async fn seed_poisoned_session(cwd: &std::path::Path, image_url: &str) -> Info {
     // Same adapter `session/load` uses.
     let storage = JsonlStorageAdapter::new();
     storage
-        .init_session(&info, acp::ModelId::new("test-model"))
+        .init_session(&info, acp::SessionModeId::new("test-model"))
         .await
         .expect("init session");
     let mut user = match ConversationItem::user("what is in this image?") {
@@ -83,10 +84,10 @@ fn poisoned_image_session_recovers_within_the_failing_turn() {
         let (conn, _init) = connect_and_auth(AutoApproveClient, "test-client").await;
         tokio::time::timeout(
             RPC_TIMEOUT,
-            conn.load_session(acp::LoadSessionRequest::new(
-                info.id.clone(),
-                cwd.to_path_buf(),
-            )),
+            AcpAgent::load_session(
+                &conn,
+                acp::LoadSessionRequest::new(info.id.clone(), cwd.to_path_buf()),
+            ),
         )
         .await
         .expect("session/load timed out")

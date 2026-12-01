@@ -50,16 +50,12 @@ pub fn ensure_default_crypto_provider() {
 
 /// Pins rustls on `builder` and adds the process-wide roots (OS store, Mozilla bundle, and any extra roots).
 /// An oversized, missing, or unreadable extra bundle contributes no extra roots, and later `.build()` still succeeds.
+/// `tls_certs_only` skips reqwest 0.13's rustls-platform-verifier, so an empty OS store does not fail `Client::build`.
 pub fn with_extra_root_certificates(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     ensure_default_crypto_provider();
-    let mut builder = builder
-        .use_rustls_tls()
-        .tls_built_in_native_certs(false)
-        .tls_built_in_webpki_certs(true);
-    for cert in shared_reqwest_roots() {
-        builder = builder.add_root_certificate(cert);
-    }
     builder
+        .tls_backend_rustls()
+        .tls_certs_only(shared_reqwest_roots())
 }
 
 /// [`with_extra_root_certificates`] for the blocking client builder.
@@ -67,14 +63,9 @@ pub fn with_extra_root_certificates_blocking(
     builder: reqwest::blocking::ClientBuilder,
 ) -> reqwest::blocking::ClientBuilder {
     ensure_default_crypto_provider();
-    let mut builder = builder
-        .use_rustls_tls()
-        .tls_built_in_native_certs(false)
-        .tls_built_in_webpki_certs(true);
-    for cert in shared_reqwest_roots() {
-        builder = builder.add_root_certificate(cert);
-    }
     builder
+        .tls_backend_rustls()
+        .tls_certs_only(shared_reqwest_roots())
 }
 
 /// Builds a reqwest client with the grok TLS policy: the shared roots (OS store, Mozilla bundle, and any extra roots).
@@ -98,8 +89,8 @@ pub fn build_blocking_reqwest_client(
 #[cfg(test)]
 static NATIVE_ROOT_LOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The OS store and extra roots as reqwest certificates, parsed once per process.
-/// Mozilla roots come from reqwest's built-in webpki bundle.
+/// The OS store, Mozilla bundle, and extra roots as reqwest certificates, parsed once per process.
+/// Mozilla roots are webpki-root-certs DERs: reqwest 0.13 rustls no longer ships a webpki toggle.
 fn shared_reqwest_roots() -> impl Iterator<Item = reqwest::Certificate> {
     static ROOTS: OnceLock<Vec<reqwest::Certificate>> = OnceLock::new();
     ROOTS
@@ -108,6 +99,11 @@ fn shared_reqwest_roots() -> impl Iterator<Item = reqwest::Certificate> {
                 .iter()
                 .map(|der| der.as_ref())
                 .chain(extra_root_ders().iter().map(Vec::as_slice))
+                .chain(
+                    webpki_root_certs::TLS_SERVER_ROOT_CERTS
+                        .iter()
+                        .map(|der| der.as_ref()),
+                )
                 .filter_map(|der| {
                     reqwest::Certificate::from_der(der)
                         .inspect_err(|error| {

@@ -9,7 +9,7 @@ fn builder_for(url: &str) -> reqwest::ClientBuilder {
     if url.starts_with("https://") {
         Client::builder()
     } else {
-        Client::builder().tls_built_in_root_certs(false)
+        Client::builder().tls_certs_only(std::iter::empty::<reqwest::Certificate>())
     }
 }
 

@@ -39,14 +39,14 @@ dashmap = { workspace = true }
 dunce = { workspace = true }
 xai-dirs = { workspace = true }
 gix = { workspace = true, features = ["status", "parallel"] }
-gix-status = { version = "0.30.0" }
+gix-status = { version = "0.38.0" }
 globset = { workspace = true }
 ignore = { workspace = true }
 libc = { workspace = true }
 num_cpus = { workspace = true }
 
 reflink-copy = { workspace = true }
-rapidhash = "4.2.0"
+rapidhash = "4.5.1"
 # rusqlite 0.43. libsqlite3-sys `bundled` keeps SQLite self-contained.
 # Required libsqlite3-sys is 0.40.0.
 rusqlite = { version = "0.43", optional = true }
@@ -80,10 +80,10 @@ libc = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-nix = { version = "0.30", features = ["fs"] }
+nix = { version = "0.32", features = ["fs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.30", features = ["fs"] }
+nix = { version = "0.32", features = ["fs"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 

@@ -3,7 +3,7 @@ use crate::extensions::notification::{
     SessionNotification as XaiNotification, SessionUpdate as XaiSessionUpdate,
 };
 use crate::session::storage::SessionUpdate;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 fn write_updates(dir: &std::path::Path, updates: &[SessionUpdate]) -> std::path::PathBuf {
     let path = dir.join("updates.jsonl");

@@ -11,7 +11,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
 use xai_grok_login::{
     AuthMode, GrokAuth, GrokComConfig, ensure_authenticated, try_ensure_fresh_auth,
 };
@@ -65,7 +64,7 @@ fn seed_expired_credential(home: &Path, scope: &str) {
     let expired = GrokAuth {
         key: STALE_TOKEN.to_owned(),
         auth_mode: AuthMode::External,
-        expires_at: Some(Utc::now() - chrono::Duration::hours(1)),
+        expires_at: Some(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1)),
         ..GrokAuth::default()
     };
     let store: BTreeMap<String, GrokAuth> = [(scope.to_owned(), expired)].into_iter().collect();

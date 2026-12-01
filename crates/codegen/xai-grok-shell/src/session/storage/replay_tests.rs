@@ -1,6 +1,6 @@
 //! Behavior tests for session transcript replay peeks, prepare, stream, and child path lookup.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 use super::replay::{
     ReplayLookupFallback, ReplayPathHint, ReplayToolCollapser, ReplayedUpdate,

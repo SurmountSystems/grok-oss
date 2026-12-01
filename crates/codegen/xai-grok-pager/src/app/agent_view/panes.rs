@@ -550,7 +550,7 @@ impl AgentView {
         let mut loops: Vec<&crate::app::agent::ScheduledTaskInfo> =
             self.session.scheduled_tasks.values().collect();
         loops.sort_by_key(|s| s.created_at);
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         rows.extend(loops.into_iter().map(|s| {
             (
                 DockWatcherId::Loop(s.task_id.clone()),

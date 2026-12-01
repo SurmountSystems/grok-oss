@@ -2,7 +2,7 @@
 //!
 //! Prefers a device input config that natively supports the target rate (16 kHz) so no resampling is needed.
 //! Otherwise it uses the device default (typically 48 kHz stereo F32 on macOS) and downmixes and resamples to 16 kHz mono for the STT API.
-//! cpal streams are not `Send` on all platforms; capture runs on a dedicated std thread and forwards PCM chunks through a sync channel.
+//! Capture runs on a dedicated std thread and forwards PCM chunks through a sync channel.
 //!
 //! # Two roles: in-process backend and `__mic-capture` child
 //!
@@ -19,7 +19,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, Sample, SampleFormat, SizedSample};
+use cpal::{FromSample, I24, Sample, SampleFormat, SizedSample, U24};
 use tokio::sync::mpsc as async_mpsc;
 
 use crate::error::VoiceError;
@@ -111,14 +111,22 @@ fn default_input_device() -> Result<cpal::Device, VoiceError> {
         .ok_or_else(|| VoiceError::Config("no default input audio device".into()))
 }
 
+/// User-facing device name from `description()`; `"<unknown>"` if the device is already gone.
+fn input_device_name(device: &cpal::Device) -> String {
+    device
+        .description()
+        .map(|d| d.name().to_string())
+        .unwrap_or_else(|_| "<unknown>".to_string())
+}
+
 /// Default input device without opening a stream ([`crate::probe::input_device_info`]).
 pub fn input_device_info() -> Result<crate::probe::InputDeviceInfo, VoiceError> {
     let device = default_input_device()?;
-    let name = device.name().unwrap_or_else(|_| "<unknown>".to_string());
+    let name = input_device_name(&device);
     let detail = match device.default_input_config() {
         Ok(c) => format!(
             "{} Hz, {} ch, {:?}",
-            c.sample_rate().0,
+            c.sample_rate(),
             c.channels(),
             c.sample_format()
         ),
@@ -220,7 +228,7 @@ pub(super) fn open_capture_stream(
 ) -> Result<(cpal::Stream, String), VoiceError> {
     let device = default_input_device()?;
 
-    let device_name = device.name().unwrap_or_else(|_| "<unknown>".to_string());
+    let device_name = input_device_name(&device);
 
     let default_config = device.default_input_config().map_err(|e| {
         VoiceError::Config(format!(
@@ -232,7 +240,7 @@ pub(super) fn open_capture_stream(
     // Fall back to the device default and the linear resampler when no native config matches
     let supported = native_rate_config(&device, sample_rate).unwrap_or(default_config);
 
-    let stream_rate = supported.sample_rate().0;
+    let stream_rate = supported.sample_rate();
     let in_channels = supported.channels();
     let sample_format = supported.sample_format();
     let stream_config: cpal::StreamConfig = supported.into();
@@ -262,16 +270,18 @@ pub(super) fn open_capture_stream(
         SampleFormat::F64 => build_capture_stream::<f64>(params)?,
         SampleFormat::I8 => build_capture_stream::<i8>(params)?,
         SampleFormat::I16 => build_capture_stream::<i16>(params)?,
+        SampleFormat::I24 => build_capture_stream::<I24>(params)?,
         SampleFormat::I32 => build_capture_stream::<i32>(params)?,
         SampleFormat::I64 => build_capture_stream::<i64>(params)?,
         SampleFormat::U8 => build_capture_stream::<u8>(params)?,
         SampleFormat::U16 => build_capture_stream::<u16>(params)?,
+        SampleFormat::U24 => build_capture_stream::<U24>(params)?,
         SampleFormat::U32 => build_capture_stream::<u32>(params)?,
         SampleFormat::U64 => build_capture_stream::<u64>(params)?,
         other => {
             return Err(VoiceError::Config(format!(
                 "unsupported input sample format {other:?} on {device_name} \
-                 (supported: f32/f64/i8/i16/i32/i64/u8/u16/u32/u64)"
+                 (supported: f32/f64/i8/i16/i24/i32/i64/u8/u16/u24/u32/u64)"
             )));
         }
     };
@@ -328,22 +338,19 @@ fn native_rate_config(
     device: &cpal::Device,
     target_rate: u32,
 ) -> Option<cpal::SupportedStreamConfig> {
-    let target = cpal::SampleRate(target_rate);
     let preferred_format = device
         .default_input_config()
         .ok()
         .map(|c| c.sample_format());
 
     let configs: Vec<_> = device.supported_input_configs().ok()?.collect();
-    let contains_target = |c: &cpal::SupportedStreamConfigRange| {
-        c.min_sample_rate() <= target && target <= c.max_sample_rate()
-    };
+    let contains_target = |c: &cpal::SupportedStreamConfigRange| c.contains_rate(target_rate);
 
     configs
         .iter()
         .find(|c| contains_target(c) && Some(c.sample_format()) == preferred_format)
         .or_else(|| configs.iter().find(|c| contains_target(c)))
-        .map(|c| c.with_sample_rate(target))
+        .map(|c| c.with_sample_rate(target_rate))
 }
 
 fn build_capture_stream<T>(params: CaptureStreamParams<'_>) -> Result<cpal::Stream, VoiceError>
@@ -366,7 +373,7 @@ where
 
     let stream = device
         .build_input_stream(
-            &stream_config,
+            stream_config,
             move |data: &[T], _: &cpal::InputCallbackInfo| {
                 if stop_cb.load(Ordering::Acquire) {
                     return;

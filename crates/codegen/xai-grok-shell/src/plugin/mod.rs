@@ -337,7 +337,7 @@ fn apply_update_to_registry(
     if let InstallKind::Git { ref mut commit, .. } = entry.kind {
         *commit = result.new_commit.clone().unwrap_or_default();
     }
-    entry.updated_at = chrono::Utc::now().to_rfc3339();
+    entry.updated_at = jiff::Timestamp::now().to_string();
     entry.plugins = git_install::repo_plugin_map(&result.plugins);
 }
 

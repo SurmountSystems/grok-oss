@@ -847,8 +847,8 @@ fn utf8_truncate_boundary(buf: &[u8], desired: usize) -> usize {
 /// Returns `0` (the unix epoch) on parse failure so the walkdir fallback degrades to "everything that exists is newer than the epoch".
 /// That shows too much diff but is preferable to silently rendering `(unavailable)` when the agent committed real work.
 pub(crate) fn parse_created_at_to_unix(rfc3339: &str) -> i64 {
-    match chrono::DateTime::parse_from_rfc3339(rfc3339) {
-        Ok(dt) => dt.timestamp(),
+    match rfc3339.parse::<jiff::Timestamp>() {
+        Ok(dt) => dt.as_second(),
         Err(err) => {
             // Loud warn: the epoch fallback can dump every file in the workspace into the synthetic diff
             tracing::warn!(
@@ -861,7 +861,7 @@ pub(crate) fn parse_created_at_to_unix(rfc3339: &str) -> i64 {
     }
 }
 
-/// Current wall-clock time as unix seconds (helper for tests and sites that need a "now" baseline without pulling chrono).
+/// Current wall-clock time as unix seconds (helper for tests and sites that need a "now" baseline without pulling jiff).
 #[cfg_attr(
     not(test),
     expect(

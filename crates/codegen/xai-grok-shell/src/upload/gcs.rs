@@ -101,7 +101,7 @@ pub(crate) async fn upload_to_auth_diagnostics(
     auth_manager: Arc<xai_grok_login::AuthManager>,
 ) {
     let user_id = user_id.replace('/', "_");
-    let ts = chrono::Utc::now().timestamp_millis();
+    let ts = jiff::Timestamp::now().as_millisecond();
     let version = xai_grok_version::VERSION;
     let object_path = format!("auth-diagnostics/{version}/{user_id}/{ts}.jsonl");
     let config = crate::session::repo_changes::TraceExportConfig {

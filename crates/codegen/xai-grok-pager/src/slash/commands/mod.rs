@@ -490,7 +490,7 @@ pub(crate) mod tests {
     use crate::app::actions::Action;
     use crate::slash::command::{CommandExecCtx, CommandResult, SlashCommand};
     use crate::slash::registry::CommandRegistry;
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     /// Build a ModelState with two models for testing.
     fn sample_models() -> ModelState {
         let mut models = ModelState::default();

@@ -5,6 +5,7 @@
 //! bundled `rg` binary. Nix already supplies `pkgs.ripgrep`.
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -109,10 +110,14 @@ fn compile_lsp_mock_server() -> Result<(), Box<dyn std::error::Error>> {
         .output()
         .map_err(|e| format!("failed to spawn cargo build --bin lsp_mock_server: {e}"))?;
     if !output.status.success() {
+        // Result Termination prints Debug (`Error: "..."`), which escapes rustc
+        // spans into one string. Write inner cargo streams as raw text first.
+        let mut stderr = std::io::stderr();
+        let _ = stderr.write_all(&output.stdout);
+        let _ = stderr.write_all(&output.stderr);
         return Err(format!(
-            "cargo build --bin lsp_mock_server failed with {}: {}",
-            output.status,
-            stderr_tail(&output.stderr)
+            "cargo build --bin lsp_mock_server failed with {}",
+            output.status
         )
         .into());
     }
@@ -173,15 +178,6 @@ fn compile_lsp_mock_server() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
-}
-
-fn stderr_tail(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    let count = text.chars().count();
-    if count <= 2000 {
-        return text.into_owned();
-    }
-    text.chars().skip(count - 2000).collect()
 }
 
 fn executables_from_cargo_json(stdout: &str) -> Vec<PathBuf> {

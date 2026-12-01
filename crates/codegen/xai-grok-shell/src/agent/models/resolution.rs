@@ -3,8 +3,8 @@ use super::*;
 /// Map a model id (catalog key or routing slug) to its catalog key.
 pub(crate) fn resolve_catalog_key(
     models: &IndexMap<String, ModelEntry>,
-    id: &acp::ModelId,
-) -> Option<acp::ModelId> {
+    id: &acp::SessionModeId,
+) -> Option<acp::SessionModeId> {
     let id_str = id.0.as_ref();
     if models.contains_key(id_str) {
         return Some(id.clone());
@@ -13,23 +13,24 @@ pub(crate) fn resolve_catalog_key(
         .iter()
         .rev()
         .find(|(_, entry)| entry.info.model == id_str)
-        .map(|(key, _)| acp::ModelId::new(key.clone()))
+        .map(|(key, _)| acp::SessionModeId::new(key.clone()))
 }
 
 /// Catalog key for a persisted session model id, restricted to **selectable**
 pub(crate) fn selectable_catalog_key_for_persisted(
     models: &IndexMap<String, ModelEntry>,
-    available: &IndexMap<acp::ModelId, acp::ModelInfo>,
-    id: &acp::ModelId,
-) -> Option<acp::ModelId> {
+    available: &IndexMap<acp::SessionModeId, acp::SessionMode>,
+    id: &acp::SessionModeId,
+) -> Option<acp::SessionModeId> {
     if available.contains_key(id) {
         return Some(id.clone());
     }
     let id_str = id.0.as_ref();
     if let Some((key, _)) = models.iter().rev().find(|(key, entry)| {
-        available.contains_key(&acp::ModelId::new((*key).clone())) && entry.info.model == id_str
+        available.contains_key(&acp::SessionModeId::new((*key).clone()))
+            && entry.info.model == id_str
     }) {
-        return Some(acp::ModelId::new(key.clone()));
+        return Some(acp::SessionModeId::new(key.clone()));
     }
     resolve_catalog_key(models, id).filter(|key| available.contains_key(key))
 }
@@ -40,7 +41,7 @@ pub(crate) fn selectable_catalog_key_for_persisted(
 /// use the same-family path.
 pub(crate) fn keep_unverified_persisted_model(
     models: &IndexMap<String, ModelEntry>,
-    id: &acp::ModelId,
+    id: &acp::SessionModeId,
 ) -> bool {
     resolve_catalog_key(models, id).is_none() && !id.0.starts_with("grok-")
 }
@@ -162,7 +163,7 @@ pub(crate) fn resolve_default_model(
 pub(crate) fn available_models(
     catalog: &IndexMap<String, ModelEntry>,
     is_session_auth: bool,
-) -> IndexMap<acp::ModelId, acp::ModelInfo> {
+) -> IndexMap<acp::SessionModeId, acp::SessionMode> {
     let visible: IndexMap<String, ModelEntry> = catalog
         .iter()
         .filter(|(_, e)| e.info.visible_for_auth(is_session_auth))

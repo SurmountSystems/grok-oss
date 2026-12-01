@@ -15,7 +15,7 @@ fn content_hit(id: &str) -> xai_grok_shell::extensions::session_search::SearchSe
         session_id: id.into(),
         summary: id.into(),
         cwd: "/repo".into(),
-        updated_at: chrono::Utc::now().to_rfc3339(),
+        updated_at: jiff::Timestamp::now().to_string(),
         snippet: Some("native transcript match".into()),
         score: 1.0,
         matched_fields: vec![],

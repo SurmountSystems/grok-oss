@@ -7,7 +7,7 @@
 //! `memory/flush` and `memory/dream` back the pager-local `/flush` and `/dream` commands; each
 //! returns a typed disposition so the client can render the outcome.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 

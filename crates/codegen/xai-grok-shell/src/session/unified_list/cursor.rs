@@ -153,11 +153,7 @@ pub(super) fn merge_and_paginate(
     }
 }
 
-type SortKey = (
-    Reverse<Option<chrono::DateTime<chrono::FixedOffset>>>,
-    SessionKind,
-    String,
-);
+type SortKey = (Reverse<Option<jiff::Timestamp>>, SessionKind, String);
 
 fn row_sort_key(row: &UnifiedRow) -> SortKey {
     (
@@ -183,14 +179,11 @@ fn boundary_of(row: &UnifiedRow) -> BoundaryKey {
     }
 }
 
-fn parse_ts(s: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
-    chrono::DateTime::parse_from_rfc3339(s).ok()
+fn parse_ts(s: &str) -> Option<jiff::Timestamp> {
+    s.parse::<jiff::Timestamp>().ok()
 }
 
-pub(super) fn timestamp_desc(
-    a: Option<chrono::DateTime<chrono::FixedOffset>>,
-    b: Option<chrono::DateTime<chrono::FixedOffset>>,
-) -> Ordering {
+pub(super) fn timestamp_desc(a: Option<jiff::Timestamp>, b: Option<jiff::Timestamp>) -> Ordering {
     match (a, b) {
         (Some(x), Some(y)) => y.cmp(&x),
         (Some(_), None) => Ordering::Less,

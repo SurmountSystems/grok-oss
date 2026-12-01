@@ -1,16 +1,16 @@
 //! Runs the full session flow in one temp directory: register, clean unregister, then a register
 //! that drops the entry whose PID is dead and keeps the live one.
 
-use chrono::Utc;
+use jiff::Timestamp;
 use tempfile::TempDir;
 use xai_grok_active_sessions::{ActiveSession, list_in, register_in, try_unregister_in};
 
 fn session(id: &str, pid: u32) -> ActiveSession {
     ActiveSession::new(
-        agent_client_protocol::SessionId::new(id),
+        agent_client_protocol::v1::schema::SessionId::new(id),
         pid,
         "/tmp/test",
-        Utc::now(),
+        Timestamp::now(),
     )
 }
 
@@ -19,7 +19,7 @@ fn full_lifecycle() {
     let dir = TempDir::new().unwrap();
     let r = dir.path();
     let pid = std::process::id();
-    let sid = |s: &str| agent_client_protocol::SessionId::new(s);
+    let sid = |s: &str| agent_client_protocol::v1::schema::SessionId::new(s);
 
     register_in(r, session("s1", pid)).unwrap();
     assert_eq!(1, list_in(r).unwrap().len());

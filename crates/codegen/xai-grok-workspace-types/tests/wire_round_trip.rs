@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use chrono::{DateTime, TimeZone, Utc};
+use jiff::Timestamp;
 use xai_grok_workspace_types::*;
 
 fn round_trip<T>(value: T)
@@ -15,9 +15,12 @@ where
     assert_eq!(value, back);
 }
 
-/// Fixed timestamp used in tests (avoids non-deterministic `Utc::now`).
-fn fixed_ts() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 4, 23, 12, 0, 0).unwrap()
+/// Fixed timestamp used in tests (avoids non-deterministic `Timestamp::now`).
+fn fixed_ts() -> Timestamp {
+    // Same instant as the former `Utc.with_ymd_and_hms(2026, 4, 23, 12, 0, 0)`.
+    "2026-04-23T12:00:00Z"
+        .parse()
+        .expect("fixed RFC 3339 test timestamp")
 }
 
 #[test]

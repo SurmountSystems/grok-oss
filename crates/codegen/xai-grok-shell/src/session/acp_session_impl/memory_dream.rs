@@ -725,7 +725,7 @@ impl SessionActor {
                                 None,
                             )
                         } else if let Some(storage) = self.memory.storage() {
-                            let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
+                            let date = jiff::Timestamp::now().strftime("%Y-%m-%d").to_string();
                             let session_id = &self.session_info.id.0;
                             match storage
                                 .write_daily_log(&date, trigger, session_id, &content, true)

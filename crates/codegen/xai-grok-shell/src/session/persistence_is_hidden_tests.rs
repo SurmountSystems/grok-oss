@@ -89,7 +89,7 @@ fn unused_husk_excludes_fork_and_titled_or_used() {
     let mut worktree_fork = summary_with_kind(Some("worktree"));
     worktree_fork.worktree_label = Some("fix-bug".into());
     worktree_fork.parent_session_id = Some("parent-session".into());
-    worktree_fork.forked_at = Some(Utc::now());
+    worktree_fork.forked_at = Some(Timestamp::now());
     assert!(
         !worktree_fork.is_unused_optimistic_husk(),
         "worktree fork provenance must stay visible"

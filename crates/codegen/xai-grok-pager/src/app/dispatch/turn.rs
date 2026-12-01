@@ -908,7 +908,7 @@ pub(crate) fn reconcile_overdue_turn_ends(app: &mut AppView) -> Option<Vec<Effec
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
             {
-                let now = chrono::Utc::now().to_rfc3339();
+                let now = jiff::Timestamp::now().to_string();
                 if let Some(marker) =
                     xai_grok_shell::session::canceled_turn_resume::build_user_cancel_marker(
                         text,

@@ -1307,7 +1307,7 @@ impl SessionActor {
                 "key_prefix": auth.as_ref().map(|a| xai_grok_auth::bearer_suffix(&a.key).to_owned()),
                 "expires_at": auth
                     .as_ref()
-                    .and_then(|a| a.expires_at.map(|e| e.to_rfc3339())),
+                    .and_then(|a| a.expires_at.map(|e| e.to_string())),
                 "message": crate::util::truncate(message, 300),
             })),
         );
@@ -2236,7 +2236,7 @@ impl SessionActor {
         let model_id = self
             .models_manager
             .catalog_key(&cfg.model)
-            .unwrap_or_else(|| acp::ModelId::new(cfg.model.clone()));
+            .unwrap_or_else(|| acp::SessionModeId::new(cfg.model.clone()));
         let agent_name = self.agent.borrow().definition().name.clone();
         let _ = self
             .notifications
@@ -2691,7 +2691,7 @@ impl SessionActor {
         // JWT from config.toml: a separate mechanism for BYOK tokens
         use xai_grok_login::{is_jwt_expired_or_near, parse_jwt_expiration};
 
-        const REFRESH_THRESHOLD: chrono::Duration = chrono::Duration::minutes(5);
+        const REFRESH_THRESHOLD: jiff::SignedDuration = jiff::SignedDuration::from_mins(5);
 
         let creds = self.chat_state_handle.get_credentials().await;
         let current_key = creds.api_key;
@@ -2718,7 +2718,7 @@ impl SessionActor {
 
         if !is_jwt_expired_or_near(key, REFRESH_THRESHOLD) {
             if let Some(exp) = parse_jwt_expiration(key) {
-                let remaining_secs = (exp - chrono::Utc::now()).num_seconds();
+                let remaining_secs = (exp - jiff::Timestamp::now()).as_secs();
                 tracing::debug!(
                     model = %current_model_id,
                     remaining_secs,
@@ -2736,7 +2736,7 @@ impl SessionActor {
 
         // is_jwt_expired_or_near(true) guarantees parse_jwt_expiration is Some
         let remaining_secs =
-            parse_jwt_expiration(key).map_or(0, |exp| (exp - chrono::Utc::now()).num_seconds());
+            parse_jwt_expiration(key).map_or(0, |exp| (exp - jiff::Timestamp::now()).as_secs());
         tracing::info!(
             model = %current_model_id,
             remaining_secs,
@@ -2756,7 +2756,7 @@ impl SessionActor {
         }
 
         let new_remaining_secs = parse_jwt_expiration(&new_key)
-            .map_or(0, |exp| (exp - chrono::Utc::now()).num_seconds());
+            .map_or(0, |exp| (exp - jiff::Timestamp::now()).as_secs());
         tracing::info!(
             model = %current_model_id,
             new_remaining_secs,

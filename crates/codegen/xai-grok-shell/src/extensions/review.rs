@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 use super::{ExtResult, parse_params};
 use crate::agent::MvpAgent;
@@ -40,7 +40,7 @@ pub(super) async fn handle_review(agent: &MvpAgent, args: &acp::ExtRequest) -> E
                 "citation": request.citation,
                 "agentId": agent_id().to_string(),
                 "clientType": format!("{:?}", agent.client_type()),
-                "timestamp": chrono::Utc::now().to_rfc3339(),
+                "timestamp": jiff::Timestamp::now().to_string(),
             });
 
             if let Some(gcs_config) = agent
@@ -99,7 +99,7 @@ pub(super) async fn handle_review(agent: &MvpAgent, args: &acp::ExtRequest) -> E
                 "sessionId": request.session_id,
                 "agentId": agent_id().to_string(),
                 "clientType": format!("{:?}", agent.client_type()),
-                "timestamp": chrono::Utc::now().to_rfc3339(),
+                "timestamp": jiff::Timestamp::now().to_string(),
             });
 
             if let Some(gcs_config) = agent

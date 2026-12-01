@@ -16,7 +16,8 @@ use crate::client_identity::{PAGER_CLIENT_TYPE, PAGER_CLIENT_VERSION};
 use crate::render::draw::{EscapeWriter, WriterDrain, WriterEvent};
 use crate::theme::system_appearance::{self, SystemAppearanceWatcher};
 use crate::theme::{Theme, ThemeKind, cache as theme_cache};
-use agent_client_protocol as acp;
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema as acp;
 use anyhow::Context as _;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::time::Duration;
@@ -1211,7 +1212,7 @@ pub(crate) async fn run(
     app.cli_model_override = args
         .model
         .as_deref()
-        .map(agent_client_protocol::ModelId::new);
+        .map(agent_client_protocol::v1::schema::ModelId::new);
     app.cli_effort_token = args.reasoning_effort.clone();
     app.auth_use_oauth = args.oauth;
     app.show_resolved_model = remote_settings
@@ -1483,7 +1484,7 @@ pub(crate) async fn run(
         );
         app.active_announcements = xai_grok_announcements::filter_expired(announcements);
         if !app.active_announcements.is_empty() {
-            use rand::Rng;
+            use rand::RngExt;
             let idx = rand::rng().random_range(0..app.active_announcements.len());
             app.announcement = app.active_announcements.get(idx).cloned();
         }
@@ -2864,7 +2865,7 @@ pub(crate) async fn run(
                                     xai_grok_shell::session::USER_MESSAGE_ECHO_CAPABILITY.to_owned(),
                                     serde_json::Value::Bool(true),
                                 );
-                                let init_req = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
+                                let init_req = acp::InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
                                     acp::ClientCapabilities::new()
                                         .fs(acp::FileSystemCapabilities::new())
                                         .terminal(false)

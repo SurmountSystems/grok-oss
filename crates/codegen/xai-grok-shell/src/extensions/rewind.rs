@@ -9,7 +9,7 @@ use super::{ExtResult, parse_params, to_raw_response};
 use crate::agent::MvpAgent;
 use crate::session::handle::SessionHandle;
 use crate::session::{RewindMode, RewindRequest, SessionCommand};
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::Deserialize;
 use tokio::sync::oneshot;
 #[tracing::instrument(skip_all, fields(method = %args.method))]

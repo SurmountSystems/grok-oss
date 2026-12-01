@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use globset::GlobSet;
 use notify::RecursiveMode;
-use notify_debouncer_full::{DebounceEventResult, Debouncer, NoCache, new_debouncer_opt};
+use notify_debouncer_full::{
+    Config as DebouncerConfig, DebounceEventResult, Debouncer, NoCache, new_debouncer_opt,
+};
 use tokio::sync::mpsc;
 
 use crate::handle::{StartProgress, WatchCommand, WatchStrategy};
@@ -76,12 +78,13 @@ impl Watcher {
     pub(crate) fn run(self, cmd_rx: std::sync::mpsc::Receiver<WatchCommand>, ready_tx: Ready) {
         self.stage("watcher_thread_started");
         self.stage("creating_debouncer");
+        let config = DebouncerConfig::default()
+            .with_timeout(self.debounce)
+            .with_notify_config(notify::Config::default().with_follow_symlinks(false));
         let mut debouncer = match new_debouncer_opt::<_, notify::RecommendedWatcher, _>(
-            self.debounce,
-            /*tick_rate*/ None,
+            config,
             self.event_sink(),
             NoCache,
-            notify::Config::default().with_follow_symlinks(false),
         ) {
             Ok(debouncer) => debouncer,
             Err(e) => {

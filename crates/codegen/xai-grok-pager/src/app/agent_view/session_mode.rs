@@ -1,6 +1,6 @@
 //! Session modes an agent publishes, kept next to the plan flags every plan surface already reads.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_grok_tools::types::SessionMode;
 
 use crate::app::agent_view::AgentView;

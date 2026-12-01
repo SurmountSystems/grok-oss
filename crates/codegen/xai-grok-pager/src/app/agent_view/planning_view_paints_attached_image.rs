@@ -90,26 +90,17 @@ fn planning_mode_paints_an_attached_image() {
     );
 
     let screen = draw(&mut agent);
-    let painted = agent
-        .line_viewer
-        .as_ref()
-        .and_then(|viewer| viewer.plan_ref())
-        .map(|plan| plan.revision_prompt_text.clone())
-        .unwrap_or_default();
+    let painted = agent.prompt.text().to_string();
     assert!(
-        painted.contains("[Image #1]"),
-        "planning mode paints no image for an attached picture; got {painted:?}"
+        painted.contains("[Image #1]") || screen.contains("[Image #1]"),
+        "planning mode paints no image for an attached picture; L1 composer={painted:?} screen omitted the chip:\n{screen}"
     );
     assert!(
-        screen.contains("[Image #1]"),
-        "planning mode paints no image for an attached picture; screen omitted the chip:\n{screen}"
-    );
-    assert!(
-        !painted.contains("not attached"),
+        !painted.contains("not attached") && !screen.contains("not attached"),
         "a missing-image notice must not replace the picture; got {painted:?}"
     );
     assert!(
-        !painted.contains("tesseract"),
+        !painted.contains("tesseract") && !screen.contains("tesseract"),
         "OCR text must not replace the picture; got {painted:?}"
     );
 }

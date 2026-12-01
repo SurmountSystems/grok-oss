@@ -244,7 +244,7 @@ fn expired_manager_for_pace() -> (
         key: "expired-key".into(),
         auth_mode: xai_grok_login::AuthMode::Oidc,
         refresh_token: Some("rt".into()),
-        expires_at: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+        expires_at: Some(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1)),
         ..xai_grok_login::GrokAuth::test_default()
     });
     (dir, am)
@@ -263,7 +263,7 @@ async fn pace_early_wake_on_token_landing_returns_promptly() {
         waker.hot_swap(xai_grok_login::GrokAuth {
             key: "fresh-key".into(),
             auth_mode: xai_grok_login::AuthMode::Oidc,
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
             ..xai_grok_login::GrokAuth::test_default()
         });
         waker.refresh_notifier().notify_waiters();
@@ -296,7 +296,7 @@ async fn pace_release_matches_resolver_authority_predicate() {
         key: "fresh-key".into(),
         auth_mode: xai_grok_login::AuthMode::Oidc,
         oidc_issuer: Some("https://cursor.com".into()),
-        expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
         ..xai_grok_login::GrokAuth::test_default()
     });
     let started = tokio::time::Instant::now();
@@ -333,7 +333,7 @@ async fn pace_wakes_on_token_adopted_without_notify() {
         waker.hot_swap(xai_grok_login::GrokAuth {
             key: "adopted-key".into(),
             auth_mode: xai_grok_login::AuthMode::Oidc,
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
             ..xai_grok_login::GrokAuth::test_default()
         });
     });
@@ -372,7 +372,7 @@ async fn pace_adopts_token_written_to_auth_json_mid_park() {
         let landed = xai_grok_login::GrokAuth {
             key: "disk-landed-key".into(),
             auth_mode: xai_grok_login::AuthMode::Oidc,
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
             ..xai_grok_login::GrokAuth::test_default()
         };
         let store = std::collections::BTreeMap::from([(scope, landed)]);

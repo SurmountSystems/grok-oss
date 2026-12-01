@@ -13,7 +13,7 @@
 //! A user turn that contains image blocks is routed through the vision model before being pushed onto chat state.
 //! If the describe call fails the whole turn fails; we never silently drop the images.
 use crate::sampling::{Client as OaiCompatClient, ConversationRequest, SyntheticReason};
-use agent_client_protocol::ImageContent;
+use agent_client_protocol::v1::schema::ImageContent;
 use base64::Engine as _;
 use parking_lot::Mutex;
 use std::collections::HashMap;

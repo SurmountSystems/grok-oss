@@ -246,7 +246,7 @@ impl QuestionViewState {
             bottom_panel_index: None,
             local_kind: None,
             opened_at: Instant::now(),
-            opened_at_wall_ms: chrono::Utc::now().timestamp_millis(),
+            opened_at_wall_ms: jiff::Timestamp::now().as_millisecond(),
             no_freeform: false,
         }
     }

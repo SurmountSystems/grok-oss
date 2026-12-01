@@ -4,7 +4,7 @@
 //! Resume, new-with-id, and fork are thus not re-derived in three places.
 use super::cli::PagerArgs;
 use std::path::{Path, PathBuf};
-pub(crate) fn stamp_phase_traceparent(meta: &mut Option<agent_client_protocol::Meta>) {
+pub(crate) fn stamp_phase_traceparent(meta: &mut Option<agent_client_protocol::v1::schema::Meta>) {
     let Some(span) = xai_grok_telemetry::startup::current_phase_span() else {
         return;
     };
@@ -12,11 +12,11 @@ pub(crate) fn stamp_phase_traceparent(meta: &mut Option<agent_client_protocol::M
 }
 /// Stamp `span`'s traceparent into `meta` so the agent-side leg of the send nests under `span`.
 pub(crate) fn stamp_span_traceparent(
-    meta: &mut Option<agent_client_protocol::Meta>,
+    meta: &mut Option<agent_client_protocol::v1::schema::Meta>,
     span: &tracing::Span,
 ) {
     if let Some(tp) = xai_grok_otel::traceparent_of_span(span) {
-        meta.get_or_insert_with(agent_client_protocol::Meta::new)
+        meta.get_or_insert_with(agent_client_protocol::v1::schema::Meta::new)
             .insert("traceparent".into(), serde_json::Value::String(tp));
     }
 }
@@ -1421,7 +1421,7 @@ mod tests {
         let parent = tracing::info_span!("startup");
         let _entered = parent.enter();
         let child = tracing::info_span!("startup.session_create.backend_rpc");
-        let mut meta: Option<agent_client_protocol::Meta> = None;
+        let mut meta: Option<agent_client_protocol::v1::schema::Meta> = None;
         stamp_span_traceparent(&mut meta, &child);
         let stamped = meta
             .as_ref()

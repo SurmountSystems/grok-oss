@@ -2590,7 +2590,7 @@ impl WorkspaceHandle {
     pub async fn start_session_mcp_servers(
         &self,
         session_id: &str,
-        mut configs: Vec<agent_client_protocol::McpServer>,
+        mut configs: Vec<agent_client_protocol::v1::schema::McpServer>,
     ) -> crate::error::WorkspaceResult<crate::mcp::McpStartResult> {
         crate::mcp::dedupe_servers_last_wins(&mut configs);
         crate::mcp::cap_servers(&mut configs);
@@ -4306,10 +4306,18 @@ pub(crate) async fn run_activity_feed(
         apply_background_task_notification(&tracker, &notification);
     }
 }
+/// SHA-256 digest bytes as lowercase hex. sha2 0.11 `Array<u8, _>` does not implement `LowerHex`.
+fn digest_to_hex(digest: impl AsRef<[u8]>) -> String {
+    digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
 /// Compute SHA-256 hex digest.
 fn sha256_hex(data: &[u8]) -> String {
     use sha2::Digest;
-    format!("{:x}", sha2::Sha256::digest(data))
+    digest_to_hex(sha2::Sha256::digest(data))
 }
 /// What triggered a [`WorkspaceHandle::two_phase_drain`] (the metric label).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::AsRefStr, strum::IntoStaticStr)]
@@ -4451,7 +4459,7 @@ pub(crate) async fn stream_hash_and_range(
         }
         pos += n as u64;
     }
-    Ok((format!("{:x}", hasher.finalize()), chunk, pos))
+    Ok((digest_to_hex(hasher.finalize()), chunk, pos))
 }
 /// Everything [`connect_local_workspace`] needs beyond the connection identity (cwd, hub URL, auth). One options struct instead of a positional flag tail, so call sites read as named decisions and adding a knob is non-breaking.
 /// `Default` is the fail-closed configuration.

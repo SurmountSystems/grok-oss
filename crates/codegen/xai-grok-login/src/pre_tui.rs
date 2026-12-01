@@ -126,7 +126,7 @@ mod tests {
         let (_dir, mgr) = isolated_manager(Some("printf '%s' should-not-run"));
         mgr.hot_swap(GrokAuth {
             key: "cached-token".into(),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         });
         assert!(mgr.current().is_some());

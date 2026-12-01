@@ -5,7 +5,7 @@ use super::{build_minimal_agent_for_tests, make_live_session_handle};
 use crate::agent::subagent::{LIVE_ORPHAN_RECONCILE_REASON, SubagentMeta};
 use crate::extensions::notification::SessionUpdate;
 use crate::session::SessionCommand;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_grok_tools::implementations::grok_build::task::types::{
     SubagentEvent, SubagentInspection, SubagentSnapshot, SubagentSnapshotStatus,
 };
@@ -20,7 +20,7 @@ fn running_meta(id: &str, parent: &str) -> SubagentMeta {
         description: "task".into(),
         prompt: "do work".into(),
         status: "running".into(),
-        started_at: chrono::Utc::now(),
+        started_at: jiff::Timestamp::now(),
         completed_at: None,
         duration_ms: None,
         tool_calls: None,

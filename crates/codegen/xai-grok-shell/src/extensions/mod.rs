@@ -50,7 +50,7 @@ pub mod usage;
 pub mod worktree;
 pub(crate) mod worktree_seed;
 use crate::session::ExtMethodResult;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::sync::Arc;

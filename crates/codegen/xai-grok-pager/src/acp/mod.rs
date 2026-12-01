@@ -21,7 +21,8 @@ pub(crate) fn is_session_update_ext_method(method: &str) -> bool {
     matches!(method, "x.ai/session_notification" | "x.ai/session/update")
 }
 use crate::client_identity::{HEADLESS_CLIENT_TYPE, PAGER_CLIENT_TYPE, PAGER_CLIENT_VERSION};
-use agent_client_protocol as acp;
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema as acp;
 use anyhow::Result;
 pub use model_state::ModelState;
 use std::io::Write;
@@ -495,7 +496,7 @@ pub(crate) struct InitializedAgent {
 async fn initialize(tx: &AcpAgentTx, flags: &ConnectFlags) -> Result<InitializedAgent> {
     let mut meta = build_initialize_meta(flags).as_object().cloned();
     crate::app::session_startup::stamp_phase_traceparent(&mut meta);
-    let req = acp::InitializeRequest::new(acp::ProtocolVersion::V1)
+    let req = acp::InitializeRequest::new(ProtocolVersion::V1)
         .client_capabilities(
             acp::ClientCapabilities::new()
                 .fs(acp::FileSystemCapabilities::new()

@@ -392,7 +392,7 @@ pub fn render_subagent_system_prompt(
         )),
         shell_path: std::env::var("SHELL").ok(),
         working_directory: Some(working_directory.to_string_lossy().into_owned()),
-        current_date: Some(chrono::Local::now().format("%Y-%m-%d").to_string()),
+        current_date: Some(jiff::ZonedDateTime::now().strftime("%Y-%m-%d").to_string()),
         is_non_interactive: true,
         ..Default::default()
     };

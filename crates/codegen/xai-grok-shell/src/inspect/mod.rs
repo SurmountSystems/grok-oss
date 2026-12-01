@@ -1087,20 +1087,19 @@ fn list_mcp_servers(
     sourced
         .into_iter()
         .map(|(server, origin)| {
-            let (name, transport, target) =
-                match &server {
-                    agent_client_protocol::McpServer::Stdio(
-                        agent_client_protocol::McpServerStdio { name, command, .. },
-                    ) => (name.clone(), "stdio", command.display().to_string()),
-                    agent_client_protocol::McpServer::Http(
-                        agent_client_protocol::McpServerHttp { name, url, .. },
-                    ) => (name.clone(), "http", url.clone()),
-                    agent_client_protocol::McpServer::Sse(
-                        agent_client_protocol::McpServerSse { name, url, .. },
-                    ) => (name.clone(), "sse", url.clone()),
-                    // TODO(acp-0.10): `McpServer` is #[non_exhaustive].
-                    _ => ("unknown".to_string(), "unknown", String::new()),
-                };
+            let (name, transport, target) = match &server {
+                agent_client_protocol::v1::schema::McpServer::Stdio(
+                    agent_client_protocol::v1::schema::McpServerStdio { name, command, .. },
+                ) => (name.clone(), "stdio", command.display().to_string()),
+                agent_client_protocol::v1::schema::McpServer::Http(
+                    agent_client_protocol::v1::schema::McpServerHttp { name, url, .. },
+                ) => (name.clone(), "http", url.clone()),
+                agent_client_protocol::v1::schema::McpServer::Sse(
+                    agent_client_protocol::v1::schema::McpServerSse { name, url, .. },
+                ) => (name.clone(), "sse", url.clone()),
+                // TODO(acp-0.10): `McpServer` is #[non_exhaustive].
+                _ => ("unknown".to_string(), "unknown", String::new()),
+            };
             let subject = crate::session::managed_mcp::mcp_subject(&server, &origin, &project);
             let source = ConfigSource::from(origin);
             // The verdict mirrors the merge's deny/allow and project-MCP pin

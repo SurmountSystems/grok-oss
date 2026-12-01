@@ -1,14 +1,14 @@
 //! Sampling error types.
 //!
 //! The canonical error types live in `xai_grok_sampling_types::error`.
-//! This module re-exports them and adds `map_sampling_err_to_acp`, which depends on `agent_client_protocol::Error` (a grok-shell dependency).
+//! This module re-exports them and adds `map_sampling_err_to_acp`, which depends on `agent_client_protocol::v1::schema::Error` (a grok-shell dependency).
 
 pub use xai_grok_sampling_types::error::*;
 
 // Clients carry this typed kind from parsing the wire error to choosing the user-facing copy; re-exported so the pager shares the exact type
 pub use xai_grok_sampler::SamplingErrorKind;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 /// ACP error code for rate-limited requests (HTTP 429). Uses the JSON-RPC implementation-defined server error range (-32000 to -32099). Contract: set only for actual HTTP 429 responses from the sampling client.
 /// Clients derive user-facing text via [`format_rate_limited_user_message`]. The desktop path (`prompt_complete_fields`) reports the stop reason with no detail.
@@ -106,7 +106,7 @@ pub(crate) fn idle_timeout_user_message(elapsed_secs: u64) -> String {
 }
 
 /// Map a `SamplingError` to an ACP `Error` for client-facing responses.
-/// This stays in xai-grok-shell because it depends on `agent_client_protocol::Error`.
+/// This stays in xai-grok-shell because it depends on `agent_client_protocol::v1::schema::Error`.
 pub(crate) fn map_sampling_err_to_acp(err: SamplingError) -> acp::Error {
     use reqwest::StatusCode;
     // Capacity/overload gets the same short copy everywhere

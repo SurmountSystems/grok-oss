@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize)]
@@ -72,9 +72,9 @@ pub struct SessionReplicaResponse {
     pub summary: String,
     pub first_prompt: Option<String>,
     pub model_id: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub ended_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    pub ended_at: Option<Timestamp>,
     pub last_turn_number: i32,
     /// See `UpdateSessionRequest.restorable_turn_number`.  Optional in the wire
     /// type so newer CLI builds can parse responses from older servers gracefully.
@@ -89,7 +89,7 @@ pub struct SessionReplicaResponse {
     pub hostname: Option<String>,
     pub parent_session_id: Option<String>,
     pub status: String,
-    pub last_active_at: Option<DateTime<Utc>>,
+    pub last_active_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Serialize)]

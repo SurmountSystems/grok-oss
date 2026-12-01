@@ -4,7 +4,7 @@
 //! billing period. Never dollar-izes SuperGrok period %. Missing bounds → omit
 //! (never invent).
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 /// Ahead / behind relative to linear burn through the included SuperGrok period.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -73,28 +73,27 @@ impl PeriodPacing {
 /// Returns `None` when start/end missing, end ≤ start, or usage is not finite.
 pub fn compute_period_pacing(
     usage_pct: f64,
-    period_start: DateTime<Utc>,
-    period_end: DateTime<Utc>,
-    now: DateTime<Utc>,
+    period_start: Timestamp,
+    period_end: Timestamp,
+    now: Timestamp,
 ) -> Option<PeriodPacing> {
     if !usage_pct.is_finite() {
         return None;
     }
-    let length = period_end.signed_duration_since(period_start);
-    if length <= Duration::zero() {
+    let length = period_end - period_start;
+    if length <= SignedDuration::ZERO {
         return None;
     }
-    let elapsed = now.signed_duration_since(period_start);
+    let elapsed = now - period_start;
     // Before period start or after end: clamp elapsed into [0, length].
-    let elapsed_clamped = if elapsed < Duration::zero() {
-        Duration::zero()
+    let elapsed_clamped = if elapsed < SignedDuration::ZERO {
+        SignedDuration::ZERO
     } else if elapsed > length {
         length
     } else {
         elapsed
     };
-    let expected_pct =
-        100.0 * (elapsed_clamped.num_milliseconds() as f64) / (length.num_milliseconds() as f64);
+    let expected_pct = 100.0 * (elapsed_clamped.as_millis() as f64) / (length.as_millis() as f64);
     let expected_pct = expected_pct.clamp(0.0, 100.0);
     let delta_pct = usage_pct - expected_pct;
     Some(PeriodPacing {
@@ -110,14 +109,14 @@ pub fn compute_period_pacing(
 /// - Monthly → end − 30 days
 /// - Unknown type → `None` (omit pacing rather than invent)
 pub fn derive_period_start_from_end_and_type(
-    period_end: DateTime<Utc>,
+    period_end: Timestamp,
     period_type: Option<&str>,
-) -> Option<DateTime<Utc>> {
+) -> Option<Timestamp> {
     let t = period_type.unwrap_or("");
     if t.contains("WEEKLY") {
-        Some(period_end - Duration::days(7))
+        Some(period_end - SignedDuration::from_hours(7 * 24))
     } else if t.contains("MONTHLY") {
-        Some(period_end - Duration::days(30))
+        Some(period_end - SignedDuration::from_hours(30 * 24))
     } else {
         None
     }
@@ -125,10 +124,10 @@ pub fn derive_period_start_from_end_and_type(
 
 /// Resolve period start: prefer explicit start, else derive from end + type.
 pub fn resolve_period_start(
-    period_start: Option<DateTime<Utc>>,
-    period_end: Option<DateTime<Utc>>,
+    period_start: Option<Timestamp>,
+    period_end: Option<Timestamp>,
     period_type: Option<&str>,
-) -> Option<DateTime<Utc>> {
+) -> Option<Timestamp> {
     if let Some(s) = period_start {
         return Some(s);
     }
@@ -137,10 +136,8 @@ pub fn resolve_period_start(
 }
 
 /// Parse RFC 3339 (or similar) into UTC. Fail → None.
-pub fn parse_rfc3339_utc(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s.trim())
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc))
+pub fn parse_rfc3339_utc(s: &str) -> Option<Timestamp> {
+    s.trim().parse::<Timestamp>().ok()
 }
 
 /// High-level helper: usage % + optional start/end/type + now → pacing.
@@ -149,7 +146,7 @@ pub fn period_pacing_from_bounds(
     period_start_raw: Option<&str>,
     period_end_raw: Option<&str>,
     period_type: Option<&str>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Option<PeriodPacing> {
     let usage = usage_pct?;
     let end = period_end_raw.and_then(parse_rfc3339_utc)?;
@@ -161,10 +158,15 @@ pub fn period_pacing_from_bounds(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use jiff::civil::date;
+    use jiff::tz::TimeZone;
 
-    fn dt(y: i32, m: u32, d: u32, h: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(y, m, d, h, 0, 0).unwrap()
+    fn dt(y: i16, m: i8, d: i8, h: i8) -> Timestamp {
+        date(y, m, d)
+            .at(h, 0, 0, 0)
+            .to_zoned_datetime(TimeZone::UTC)
+            .expect("UTC civil time")
+            .timestamp()
     }
 
     #[test]
@@ -212,7 +214,7 @@ mod tests {
                 None,
                 None,
                 Some("USAGE_PERIOD_TYPE_WEEKLY"),
-                Utc::now()
+                Timestamp::now()
             )
             .is_none()
         );
@@ -222,7 +224,7 @@ mod tests {
                 None,
                 Some("2026-08-08T00:00:00Z"),
                 None, // unknown type, no start
-                Utc::now()
+                Timestamp::now()
             )
             .is_none()
         );

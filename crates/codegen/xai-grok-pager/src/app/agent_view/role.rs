@@ -5,7 +5,7 @@
 use crate::app::actions::Effect;
 use crate::app::agent::AgentState;
 use crate::app::agent_view::AgentView;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AgentRole {

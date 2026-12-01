@@ -40,7 +40,7 @@ pub(crate) fn construct_user_message_minimal(
             )
         }
     };
-    let today = chrono::Local::now().format("%Y-%m-%d");
+    let today = jiff::Timestamp::now().strftime("%Y-%m-%d");
     format!(
         r#"<user_info>
 OS Version: {os}

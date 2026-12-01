@@ -6,9 +6,10 @@
 //! baseline only.
 mod acp_harness;
 use acp_harness::{
-    AutoApproveClient, connect_and_auth, ext_method, new_session, prompt_turn, run_agent_test,
+    AutoApproveClient, HarnessConn, connect_and_auth, ext_method, new_session, prompt_turn,
+    run_agent_test,
 };
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde_json::json;
 /// Enough that a per-cycle leak is unambiguous; well under a minute
 /// against the loopback mock.
@@ -41,14 +42,14 @@ struct Counts {
     workspace_bindings: Option<usize>,
     workspace_activity_sessions: Option<usize>,
 }
-async fn read_counts(conn: &acp::ClientSideConnection) -> Counts {
+async fn read_counts(conn: &HarnessConn) -> Counts {
     let resp = ext_method(conn, "x.ai/debug/agent", json!({})).await;
     serde_json::from_value(resp["result"]["registries"].clone())
         .unwrap_or_else(|e| panic!("x.ai/debug/agent: bad registries payload: {e}\n{resp}"))
 }
 /// Counts read once the actor threads are reaped. Nothing signals a thread
 /// exit, so this polls; both ends settle, so neither catches one mid-exit.
-async fn settled_counts(conn: &acp::ClientSideConnection) -> Counts {
+async fn settled_counts(conn: &HarnessConn) -> Counts {
     let mut counts = read_counts(conn).await;
     for _ in 0..100 {
         if counts.session_threads == 0 {
@@ -59,7 +60,7 @@ async fn settled_counts(conn: &acp::ClientSideConnection) -> Counts {
     }
     counts
 }
-async fn close_session(conn: &acp::ClientSideConnection, session_id: &acp::SessionId) {
+async fn close_session(conn: &HarnessConn, session_id: &acp::SessionId) {
     let resp = ext_method(
         conn,
         "x.ai/session/close",
@@ -73,7 +74,7 @@ async fn close_session(conn: &acp::ClientSideConnection, session_id: &acp::Sessi
         session_id.0
     );
 }
-async fn churn_one(conn: &acp::ClientSideConnection, cwd: &std::path::Path, label: usize) {
+async fn churn_one(conn: &HarnessConn, cwd: &std::path::Path, label: usize) {
     let sid = new_session(conn, cwd).await;
     prompt_turn(conn, &sid, &format!("churn ping {label}")).await;
     close_session(conn, &sid).await;

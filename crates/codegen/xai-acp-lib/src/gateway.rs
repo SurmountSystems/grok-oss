@@ -2,7 +2,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::ConnectionTo;
+use agent_client_protocol::v1::schema as acp;
+use agent_client_protocol::{Agent as AgentRole, Client as ClientRole};
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 use tracing::Instrument;
@@ -10,7 +12,10 @@ use tracing::Instrument;
 use crate::{
     AcpMethod, acp_send,
     common::AcpResult,
-    message::{AcpAgentMessage, AcpArgs, AcpClientMessage, AcpRequest, AcpSide},
+    message::{
+        AcpAgent, AcpAgentMessage, AcpArgs, AcpClient, AcpClientMessage, AcpRequest, AcpSide,
+        SetSessionModelRequest,
+    },
 };
 
 type SpawnFn = Rc<dyn Fn(Pin<Box<dyn Future<Output = ()>>>)>;
@@ -101,10 +106,14 @@ pub fn acp_gateway<S: AcpSide, C>(conn: C) -> (AcpGatewaySender<S>, AcpGatewayRe
     (sender, receiver)
 }
 
-pub type AcpAgentGatewayReceiver = AcpGatewayReceiver<acp::AgentSide, acp::AgentSideConnection>;
-pub type AcpAgentGatewaySender = AcpGatewaySender<acp::AgentSide>;
-pub type AcpClientGatewayReceiver = AcpGatewayReceiver<acp::ClientSide, acp::ClientSideConnection>;
-pub type AcpClientGatewaySender = AcpGatewaySender<acp::ClientSide>;
+pub type AcpAgentGatewayReceiver = AcpGatewayReceiver<AgentRole, ConnectionTo<ClientRole>>;
+pub type AcpAgentGatewaySender = AcpGatewaySender<AgentRole>;
+pub type AcpClientGatewayReceiver = AcpGatewayReceiver<ClientRole, ConnectionTo<AgentRole>>;
+pub type AcpClientGatewaySender = AcpGatewaySender<ClientRole>;
+
+fn ext_response_from_value(value: serde_json::Value) -> AcpResult<acp::ExtResponse> {
+    serde_json::from_value(value).map_err(|err| crate::common::acp_internal_error(err.to_string()))
+}
 
 fn before_request<T: AcpRequest>(args: &AcpArgs<T>, tracing: bool) -> Option<String> {
     tracing.then(|| {
@@ -166,7 +175,7 @@ macro_rules! handle {
     };
 }
 
-impl<C: acp::Agent + 'static> AcpGatewayReceiver<acp::ClientSide, C> {
+impl<C: AcpAgent + 'static> AcpGatewayReceiver<ClientRole, C> {
     pub async fn run(mut self) {
         let conn = Rc::new(self.conn);
         let spawn = self.spawn_fn.clone();
@@ -218,7 +227,19 @@ impl<C: acp::Agent + 'static> AcpGatewayReceiver<acp::ClientSide, C> {
                     );
                 }
                 AcpAgentMessage::SetSessionModel(args) => {
-                    handle!(args, self.tracing, conn, set_session_model, spawn, on_meta);
+                    let span = on_meta
+                        .as_ref()
+                        .zip(args.request.0.meta.as_ref())
+                        .map(|(f, meta)| f(meta))
+                        .unwrap_or_else(tracing::Span::none);
+                    (spawn)(Box::pin(
+                        async move {
+                            let method = before_request(&args, self.tracing);
+                            let response = conn.set_session_model(args.request.0).await;
+                            let _ = after_request(args.response_tx, response, method);
+                        }
+                        .instrument(span),
+                    ));
                 }
             }
         }
@@ -228,7 +249,7 @@ impl<C: acp::Agent + 'static> AcpGatewayReceiver<acp::ClientSide, C> {
     }
 }
 
-impl<C: acp::Client + 'static> AcpGatewayReceiver<acp::AgentSide, C> {
+impl<C: AcpClient + 'static> AcpGatewayReceiver<AgentRole, C> {
     pub async fn run(mut self) {
         let conn = Rc::new(self.conn);
         let spawn = self.spawn_fn.clone();
@@ -383,7 +404,7 @@ impl<S: AcpSide> AcpGatewaySender<S> {
 }
 
 #[async_trait::async_trait(?Send)]
-impl acp::Client for AcpGatewaySender<acp::AgentSide> {
+impl AcpClient for AcpGatewaySender<AgentRole> {
     async fn request_permission(
         &self,
         args: acp::RequestPermissionRequest,
@@ -461,7 +482,7 @@ impl acp::Client for AcpGatewaySender<acp::AgentSide> {
 }
 
 #[async_trait::async_trait(?Send)]
-impl acp::Agent for AcpGatewaySender<acp::ClientSide> {
+impl AcpAgent for AcpGatewaySender<ClientRole> {
     async fn initialize(&self, args: acp::InitializeRequest) -> AcpResult<acp::InitializeResponse> {
         self.forward(args).await
     }
@@ -496,9 +517,9 @@ impl acp::Agent for AcpGatewaySender<acp::ClientSide> {
 
     async fn set_session_model(
         &self,
-        args: acp::SetSessionModelRequest,
-    ) -> AcpResult<acp::SetSessionModelResponse> {
-        self.forward(args).await
+        args: acp::SetSessionModeRequest,
+    ) -> AcpResult<acp::SetSessionModeResponse> {
+        self.forward(SetSessionModelRequest(args)).await
     }
 
     async fn prompt(&self, args: acp::PromptRequest) -> AcpResult<acp::PromptResponse> {
@@ -518,27 +539,170 @@ impl acp::Agent for AcpGatewaySender<acp::ClientSide> {
     }
 }
 
+#[async_trait::async_trait(?Send)]
+impl AcpClient for ConnectionTo<ClientRole> {
+    async fn request_permission(
+        &self,
+        args: acp::RequestPermissionRequest,
+    ) -> AcpResult<acp::RequestPermissionResponse> {
+        self.send_request(args).block_task().await
+    }
+
+    async fn write_text_file(
+        &self,
+        args: acp::WriteTextFileRequest,
+    ) -> AcpResult<acp::WriteTextFileResponse> {
+        self.send_request(args).block_task().await
+    }
+
+    async fn read_text_file(
+        &self,
+        args: acp::ReadTextFileRequest,
+    ) -> AcpResult<acp::ReadTextFileResponse> {
+        self.send_request(args).block_task().await
+    }
+
+    async fn create_terminal(
+        &self,
+        args: acp::CreateTerminalRequest,
+    ) -> AcpResult<acp::CreateTerminalResponse> {
+        self.send_request(args).block_task().await
+    }
+
+    async fn terminal_output(
+        &self,
+        args: acp::TerminalOutputRequest,
+    ) -> AcpResult<acp::TerminalOutputResponse> {
+        self.send_request(args).block_task().await
+    }
+
+    async fn release_terminal(
+        &self,
+        args: acp::ReleaseTerminalRequest,
+    ) -> AcpResult<acp::ReleaseTerminalResponse> {
+        self.send_request(args).block_task().await
+    }
+
+    async fn wait_for_terminal_exit(
+        &self,
+        args: acp::WaitForTerminalExitRequest,
+    ) -> AcpResult<acp::WaitForTerminalExitResponse> {
+        self.send_request(args).block_task().await
+    }
+
+    async fn kill_terminal(
+        &self,
+        args: acp::KillTerminalRequest,
+    ) -> AcpResult<acp::KillTerminalResponse> {
+        self.send_request(args).block_task().await
+    }
+
+    async fn session_notification(&self, args: acp::SessionNotification) -> AcpResult<()> {
+        self.send_notification(args)?;
+        Ok(())
+    }
+
+    async fn ext_method(&self, args: acp::ExtRequest) -> AcpResult<acp::ExtResponse> {
+        let value = self
+            .send_request(acp::AgentRequest::ExtMethodRequest(args))
+            .block_task()
+            .await?;
+        ext_response_from_value(value)
+    }
+
+    async fn ext_notification(&self, args: acp::ExtNotification) -> AcpResult<()> {
+        self.send_notification(acp::AgentNotification::ExtNotification(args))?;
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl AcpAgent for ConnectionTo<AgentRole> {
+    async fn initialize(&self, args: acp::InitializeRequest) -> AcpResult<acp::InitializeResponse> {
+        self.send_request(args).block_task().await
+    }
+
+    async fn authenticate(
+        &self,
+        args: acp::AuthenticateRequest,
+    ) -> AcpResult<acp::AuthenticateResponse> {
+        self.send_request(args).block_task().await
+    }
+
+    async fn new_session(
+        &self,
+        args: acp::NewSessionRequest,
+    ) -> AcpResult<acp::NewSessionResponse> {
+        self.send_request(args).block_task().await
+    }
+
+    async fn load_session(
+        &self,
+        args: acp::LoadSessionRequest,
+    ) -> AcpResult<acp::LoadSessionResponse> {
+        self.send_request(args).block_task().await
+    }
+
+    async fn set_session_mode(
+        &self,
+        args: acp::SetSessionModeRequest,
+    ) -> AcpResult<acp::SetSessionModeResponse> {
+        self.send_request(args).block_task().await
+    }
+
+    async fn set_session_model(
+        &self,
+        args: acp::SetSessionModeRequest,
+    ) -> AcpResult<acp::SetSessionModeResponse> {
+        self.send_request(SetSessionModelRequest(args))
+            .block_task()
+            .await
+    }
+
+    async fn prompt(&self, args: acp::PromptRequest) -> AcpResult<acp::PromptResponse> {
+        self.send_request(args).block_task().await
+    }
+
+    async fn cancel(&self, args: acp::CancelNotification) -> AcpResult<()> {
+        self.send_notification(args)?;
+        Ok(())
+    }
+
+    async fn ext_method(&self, args: acp::ExtRequest) -> AcpResult<acp::ExtResponse> {
+        let value = self
+            .send_request(acp::ClientRequest::ExtMethodRequest(args))
+            .block_task()
+            .await?;
+        ext_response_from_value(value)
+    }
+
+    async fn ext_notification(&self, args: acp::ExtNotification) -> AcpResult<()> {
+        self.send_notification(acp::ClientNotification::ExtNotification(args))?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use agent_client_protocol as acp;
+    use super::{AcpClient, AgentRole};
 
     struct OrderTrackingClient {
         log: Rc<RefCell<Vec<String>>>,
     }
 
     #[async_trait::async_trait(?Send)]
-    impl acp::Client for OrderTrackingClient {
+    impl AcpClient for OrderTrackingClient {
         async fn request_permission(
             &self,
             _: acp::RequestPermissionRequest,
-        ) -> acp::Result<acp::RequestPermissionResponse> {
+        ) -> AcpResult<acp::RequestPermissionResponse> {
             unimplemented!()
         }
-        async fn session_notification(&self, args: acp::SessionNotification) -> acp::Result<()> {
+        async fn session_notification(&self, args: acp::SessionNotification) -> AcpResult<()> {
             if let acp::SessionUpdate::AgentMessageChunk(chunk) = &args.update
                 && let acp::ContentBlock::Text(text) = &chunk.content
             {
@@ -565,7 +729,7 @@ mod tests {
             .run_until(async {
                 let log = Rc::new(RefCell::new(Vec::<String>::new()));
                 let (sender, receiver) =
-                    acp_gateway::<acp::AgentSide, _>(OrderTrackingClient { log: log.clone() });
+                    acp_gateway::<AgentRole, _>(OrderTrackingClient { log: log.clone() });
                 tokio::task::spawn_local(receiver.run());
 
                 const N: usize = 100;
@@ -600,7 +764,7 @@ mod tests {
             .run_until(async {
                 let log = Rc::new(RefCell::new(Vec::<String>::new()));
                 let (sender, receiver) =
-                    acp_gateway::<acp::AgentSide, _>(OrderTrackingClient { log: log.clone() });
+                    acp_gateway::<AgentRole, _>(OrderTrackingClient { log: log.clone() });
                 tokio::task::spawn_local(receiver.run());
 
                 const DELTA: usize = 50;

@@ -123,7 +123,7 @@ fn refresh_local_installs(
             Ok(Some(plugins)) => {
                 if let Some(repo) = registry.get_repo_mut(&key) {
                     repo.plugins = plugins;
-                    repo.updated_at = chrono::Utc::now().to_rfc3339();
+                    repo.updated_at = jiff::Timestamp::now().to_string();
                 }
                 summary.refreshed += 1;
             }
@@ -405,7 +405,7 @@ mod tests {
             false,
         )
         .unwrap();
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = jiff::Timestamp::now().to_string();
         registry.insert(
             installed.repo_key.clone(),
             InstalledRepo {
@@ -671,7 +671,7 @@ mod tests {
 
         // Legacy entry: install-level `subdir` was never persisted (None), but the per-plugin RepoPlugin recorded the correct scope
         let mut registry = InstallRegistry::empty(install_dir);
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = jiff::Timestamp::now().to_string();
         registry.insert(
             "foo-legacy".to_string(),
             InstalledRepo {

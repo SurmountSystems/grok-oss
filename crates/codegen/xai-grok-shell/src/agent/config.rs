@@ -5,7 +5,7 @@ use crate::agent::model_providers::{
 use crate::auth::GrokComConfig;
 use crate::remote::DEFAULT_CONTEXT_WINDOW;
 use crate::{config::StorageMode, sampling::ApiBackend, tools::config::ShellToolsetConfig};
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -5693,12 +5693,12 @@ pub fn resolve_web_search_sampling_config_preferring(
 }
 pub(crate) fn to_acp_model_info(
     models: &IndexMap<String, ModelEntry>,
-) -> IndexMap<acp::ModelId, acp::ModelInfo> {
+) -> IndexMap<acp::SessionModeId, acp::SessionMode> {
     models
         .iter()
         .map(|(key, model)| {
             let info = model.info();
-            let model_id = acp::ModelId::new(Arc::from(key.clone()));
+            let model_id = acp::SessionModeId::new(Arc::from(key.clone()));
 
             // Economic mode caps the advertised window so the pager context bar
             // matches the session effective budget (pricing tier soft-cap).
@@ -5738,7 +5738,7 @@ pub(crate) fn to_acp_model_info(
             };
             (
                 model_id.clone(),
-                acp::ModelInfo::new(
+                acp::SessionMode::new(
                     model_id,
                     info.name.clone().unwrap_or_else(|| info.model.clone()),
                 )

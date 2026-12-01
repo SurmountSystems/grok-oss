@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use chrono::Utc;
+use jiff::{SignedDuration, Timestamp};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -63,7 +63,7 @@ fn task_created_payload(task: &ScheduledTask, version: SchedulerVersion) -> Sche
         task_id: task.id.clone(),
         prompt: task.prompt.clone(),
         human_schedule: interval_to_human(task.interval_secs),
-        next_fire_at: Some(task.next_fire_at().to_rfc3339()),
+        next_fire_at: Some(task.next_fire_at().to_string()),
         generation: version.generation(),
         revision: version.revision(),
     }
@@ -248,7 +248,7 @@ impl SchedulerActor {
         loop {
             let (needs_wiring, wired) = {
                 let res = self.resources.lock().await;
-                let soon = Utc::now() + chrono::Duration::seconds(2);
+                let soon = Timestamp::now() + SignedDuration::from_secs(2);
                 // Every fire is a subagent now, so a due one-shot needs the wiring just as much as
                 // a recurring task; leaving it out let it fire, skip, and sleep another interval on
                 // its stale `last_fired_at`.
@@ -280,11 +280,11 @@ impl SchedulerActor {
                     .map(ScheduledTask::next_wake_at)
                     .min()
                     .map(|next| {
-                        let now = Utc::now();
+                        let now = Timestamp::now();
                         if next <= now {
                             Duration::ZERO
                         } else {
-                            (next - now).to_std().unwrap_or(Duration::ZERO)
+                            Duration::try_from(next - now).unwrap_or(Duration::ZERO)
                         }
                     })
                     .unwrap_or(Duration::MAX)
@@ -294,7 +294,7 @@ impl SchedulerActor {
 
     async fn fire_next_task(&mut self) {
         debug_assert!(self.pending_removal.is_none());
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut res = self.resources.lock().await;
         let state = res.get_or_default::<State<SchedulerState>>();
         let idx = state.tasks.iter().position(|task| {
@@ -447,7 +447,7 @@ impl SchedulerActor {
             return;
         };
         task.last_fired_at = Some(now);
-        let next_fire_at = task.recurring.then(|| task.next_fire_at().to_rfc3339());
+        let next_fire_at = task.recurring.then(|| task.next_fire_at().to_string());
         let events = res.get::<SubagentEventSender>().cloned();
         let session = res.get::<SessionIdResource>().map(|s| s.0.clone());
         let spawn_deps = events.zip(session);
@@ -863,7 +863,7 @@ impl SchedulerActor {
             if state.tasks.is_empty() {
                 return;
             }
-            let now = Utc::now();
+            let now = Timestamp::now();
             // Iteration order matters: the pager sorts the tasks pane by created_at, but every re-announced task gets a synthetic
             // `Instant::now()` on the pager side, so the relative order is determined by the order we send notifications here.
             // Keep state.tasks as a Vec so insertion order survives.
@@ -942,8 +942,8 @@ impl SchedulerActor {
                 }
                 if let Some(interval_secs) = interval_secs {
                     task.interval_secs = interval_secs;
-                    if task.next_fire_at() <= Utc::now() {
-                        task.last_fired_at = Some(Utc::now());
+                    if task.next_fire_at() <= Timestamp::now() {
+                        task.last_fired_at = Some(Timestamp::now());
                     }
                 }
                 let updated = task.clone();
@@ -1088,8 +1088,8 @@ mod tests {
     fn expired_task(id: &str, durable: bool) -> ScheduledTask {
         let mut task = ScheduledTask::new(1, id.into(), true, durable);
         task.id = id.into();
-        task.created_at = Utc::now() - chrono::Duration::seconds(10);
-        task.expires_at = Some(Utc::now() - chrono::Duration::seconds(1));
+        task.created_at = Timestamp::now() - SignedDuration::from_secs(10);
+        task.expires_at = Some(Timestamp::now() - SignedDuration::from_secs(1));
         task
     }
 
@@ -1114,7 +1114,7 @@ mod tests {
     fn due_one_shot(id: &str) -> ScheduledTask {
         let mut task = ScheduledTask::new(1, id.into(), false, false);
         task.id = id.into();
-        task.created_at = Utc::now() - chrono::Duration::seconds(10);
+        task.created_at = Timestamp::now() - SignedDuration::from_secs(10);
         task
     }
 
@@ -1352,7 +1352,7 @@ mod tests {
     #[tokio::test]
     async fn one_shot_boundary_rotates_generation_without_retrying() {
         let mut task = ScheduledTask::new(1, "due one-shot".into(), false, false);
-        task.created_at = Utc::now() - chrono::Duration::seconds(10);
+        task.created_at = Timestamp::now() - SignedDuration::from_secs(10);
         let (mut actor, mut notifications) = make_boundary_actor(vec![task], u64::MAX - 1);
         let old_generation = actor.clock.snapshot().generation();
 
@@ -1368,8 +1368,8 @@ mod tests {
     #[tokio::test]
     async fn expired_task_and_explicit_delete_rotate_at_boundary() {
         let mut expired = ScheduledTask::new(300, "expired".into(), true, false);
-        expired.expires_at = Some(Utc::now() - chrono::Duration::seconds(1));
-        expired.created_at = Utc::now() - chrono::Duration::seconds(600);
+        expired.expires_at = Some(Timestamp::now() - SignedDuration::from_secs(1));
+        expired.created_at = Timestamp::now() - SignedDuration::from_secs(600);
         let mut deleted = ScheduledTask::new(300, "delete me".into(), true, false);
         deleted.id = "delete-me".into();
         let (mut actor, mut notifications) = make_boundary_actor(vec![expired, deleted], u64::MAX);
@@ -1418,8 +1418,8 @@ mod tests {
     async fn expiry_fires_at_ttl_when_interval_outlives_it() {
         let mut task = ScheduledTask::new(8 * 86_400, "interval outlives ttl".into(), true, false);
         task.id = "slow-loop".into();
-        task.created_at = Utc::now() - chrono::Duration::seconds(10);
-        task.expires_at = Some(Utc::now() - chrono::Duration::seconds(1));
+        task.created_at = Timestamp::now() - SignedDuration::from_secs(10);
+        task.expires_at = Some(Timestamp::now() - SignedDuration::from_secs(1));
         let (mut actor, mut notifications) = make_boundary_actor(vec![task], 0);
 
         assert_eq!(actor.compute_next_fire_delay().await, Duration::ZERO);
@@ -1508,7 +1508,7 @@ mod tests {
         let persistence = Arc::new(crate::persistence::ResourcesPersistence::new(path.clone()));
         let mut task = ScheduledTask::new(1, "babysit the pipeline".into(), true, false);
         task.id = "loop-1".into();
-        task.created_at = Utc::now() - chrono::Duration::seconds(10);
+        task.created_at = Timestamp::now() - SignedDuration::from_secs(10);
         let mut resources = Resources::new();
         resources.register_state::<SchedulerState>();
         wire_drained_subagents(&mut resources);
@@ -1597,7 +1597,7 @@ mod tests {
         let (handle, cancel, mut notif_rx) = make_test_actor();
 
         let mut task = ScheduledTask::new(1, "recurring".into(), true, false);
-        task.created_at = chrono::Utc::now() - chrono::Duration::seconds(10);
+        task.created_at = Timestamp::now() - SignedDuration::from_secs(10);
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         handle
             .0
@@ -1735,7 +1735,7 @@ mod tests {
         let state = resources.get_or_default::<State<SchedulerState>>();
         let mut task = ScheduledTask::new(1, "legacy one-shot".into(), false, false);
         task.id = "legacy-1".to_string();
-        task.created_at = chrono::Utc::now() - chrono::Duration::seconds(60);
+        task.created_at = Timestamp::now() - SignedDuration::from_secs(60);
         state.tasks.push(task);
 
         let shared = Arc::new(Mutex::new(resources));
@@ -1845,7 +1845,7 @@ mod tests {
         let (handle, cancel, mut notif_rx) = make_test_actor();
 
         let mut task = ScheduledTask::new(3600, "check deploy".into(), true, false);
-        task.created_at = chrono::Utc::now() - chrono::Duration::seconds(600);
+        task.created_at = Timestamp::now() - SignedDuration::from_secs(600);
         let task_id = task.id.clone();
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         handle
@@ -1869,7 +1869,7 @@ mod tests {
             .unwrap();
         let updated = up_rx.await.unwrap().unwrap();
         assert!(
-            updated.next_fire_at() > chrono::Utc::now(),
+            updated.next_fire_at() > Timestamp::now(),
             "an update must never leave the task immediately due"
         );
 
@@ -2077,7 +2077,7 @@ mod tests {
 
     async fn create_due_task(handle: &SchedulerHandle, prompt: &str) -> String {
         let mut task = ScheduledTask::new(1, prompt.into(), true, false);
-        task.created_at = chrono::Utc::now() - chrono::Duration::seconds(10);
+        task.created_at = Timestamp::now() - SignedDuration::from_secs(10);
         let task_id = task.id.clone();
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         handle
@@ -2230,7 +2230,7 @@ mod tests {
             else {
                 panic!("expected a scheduler task");
             };
-            task.last_fired_at = Some(Utc::now() - chrono::Duration::seconds(1));
+            task.last_fired_at = Some(Timestamp::now() - SignedDuration::from_secs(1));
         }
 
         let first = next_subagent_spawn(&mut subagent_rx).await;
@@ -2293,7 +2293,7 @@ mod tests {
             else {
                 panic!("expected a scheduler task");
             };
-            task.last_fired_at = Some(Utc::now() - chrono::Duration::seconds(1));
+            task.last_fired_at = Some(Timestamp::now() - SignedDuration::from_secs(1));
         }
         let second = next_subagent_spawn(&mut subagent_rx).await;
         let fired = notification!(next_event(&mut notif_rx).await, ScheduledTaskFired);
@@ -2323,7 +2323,7 @@ mod tests {
             else {
                 panic!("expected a scheduler task");
             };
-            task.last_fired_at = Some(Utc::now() - chrono::Duration::seconds(2));
+            task.last_fired_at = Some(Timestamp::now() - SignedDuration::from_secs(2));
         }
         tokio::time::advance(Duration::from_secs(2)).await;
 
@@ -2484,7 +2484,7 @@ mod tests {
         // One-hour interval, backdated to fire exactly once: the assertion
         // window cannot be raced by a second fire re-pointing the anchor.
         let mut task = ScheduledTask::new(3600, "watch ci".into(), true, false);
-        task.created_at = chrono::Utc::now() - chrono::Duration::seconds(3610);
+        task.created_at = Timestamp::now() - SignedDuration::from_secs(3610);
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         handle
             .0
@@ -2604,7 +2604,7 @@ mod tests {
         let state = resources.get_or_default::<State<SchedulerState>>();
         let mut task = ScheduledTask::new(1, "one and done".into(), false, false);
         task.id = "one-shot-refused".to_string();
-        task.created_at = Utc::now() - chrono::Duration::seconds(60);
+        task.created_at = Timestamp::now() - SignedDuration::from_secs(60);
         state.tasks.push(task);
 
         let shared = Arc::new(Mutex::new(resources));
@@ -2708,7 +2708,7 @@ mod tests {
             else {
                 panic!("expected a scheduler task");
             };
-            task.last_fired_at = Some(Utc::now() - chrono::Duration::seconds(1));
+            task.last_fired_at = Some(Timestamp::now() - SignedDuration::from_secs(1));
         }
 
         let first = next_subagent_spawn(&mut subagent_rx).await;

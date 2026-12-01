@@ -147,7 +147,8 @@ pub fn workspace_id_for_cwd(cwd: &Path) -> Result<String, MemoryError> {
     }
 
     let digest = Sha256::digest(id_source.as_bytes());
-    let hex = format!("{digest:x}");
+    // sha2 0.11 digest is hybrid_array::Array (no LowerHex). Encode bytes.
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     let short = &hex[..12];
 
     let mut raw_name = id_source

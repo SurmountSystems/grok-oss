@@ -31,10 +31,11 @@ use tokio::time::Duration;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::{info, warn};
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
+use agent_client_protocol::{Agent, ByteStreams};
 use xai_acp_lib::{
     AcpAgentGatewayReceiver as GatewayReceiver, AcpAgentGatewaySender as GatewaySender,
-    AcpClientMessage, LineBufferedRead,
+    AcpClientMessage,
 };
 
 use crate::agent::config::{Config as AgentConfig, ModelEntry};
@@ -544,16 +545,22 @@ fn setup_acp_connection(
 
     *relay_dest.borrow_mut() = Some(conn_gw_tx);
 
-    // `Agent` is implemented for `Rc<T: Agent>` so this works.
-    let incoming = LineBufferedRead::spawn_local(incoming);
-    let (conn, handle_io) = acp::AgentSideConnection::new(agent, outgoing, incoming, |fut| {
-        tokio::task::spawn_local(fut);
+    // ACP 5.6.1: AgentSideConnection is gone. ByteStreams plus Agent.v1() is the
+    // v1 transport. Incoming request handlers stay on MvpAgent (skipped acp_agent.rs).
+    tokio::task::spawn_local(async move {
+        let _keepalive = agent;
+        let io = Agent.v1().name("grok-oss").connect_with(
+            ByteStreams::new(outgoing, incoming),
+            async move |cx| {
+                GatewayReceiver::new(conn_gw_rx, cx)
+                    .with_on_meta(xai_grok_otel::span_from_meta_traceparent)
+                    .run()
+                    .await;
+                Ok(())
+            },
+        );
+        let _ = io.await;
     });
-    tokio::task::spawn_local(
-        GatewayReceiver::new(conn_gw_rx, conn)
-            .with_on_meta(xai_grok_otel::span_from_meta_traceparent)
-            .run(),
-    );
 
     tokio::task::spawn_local(async move {
         while let Some(msg) = from_ws_rx.recv().await {
@@ -575,9 +582,9 @@ fn setup_acp_connection(
                 break;
             }
         }
-        // WS disconnected: the simplex writer is dropped, causing `handle_io` to complete
-        // The GatewayReceiver for this connection will also stop
-        // But the MvpAgent and session actors stay alive, ready for the next connection
+        // WS disconnected: the simplex writer is dropped, causing Agent.v1() ByteStreams
+        // to complete. The GatewayReceiver for this connection will also stop.
+        // The MvpAgent and session actors stay alive, ready for the next connection.
     });
 
     tokio::task::spawn_local(async move {
@@ -597,13 +604,6 @@ fn setup_acp_connection(
                 Err(_) => break,
             }
         }
-    });
-
-    // Run the ACP IO handler fire-and-forget so the connection loop is not blocked
-    // It completes when the WS disconnects
-    tokio::task::spawn_local(async move {
-        let _ = handle_io.await;
-        info!("ACP connection IO handler completed");
     });
 }
 

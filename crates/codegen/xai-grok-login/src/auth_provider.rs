@@ -128,7 +128,7 @@ struct MintedProviderToken {
     refresh_token: Option<String>,
     /// Drives the 401 fresh-mint guard.
     minted_at: std::time::Instant,
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    expires_at: Option<jiff::Timestamp>,
     /// The table version that minted the token; a different version reads as stale (see [`token_identity`]), so edits re-mint.
     minted_with: AuthProviderConfig,
 }
@@ -151,8 +151,8 @@ fn provider_slot(name: &str) -> ProviderSlot {
 
 /// Pre-refresh margin: re-mint when the token expires within this window.
 pub const PROVIDER_TOKEN_EXPIRY_SKEW_SECS: u64 = 60;
-const PROVIDER_TOKEN_EXPIRY_SKEW: chrono::Duration =
-    chrono::Duration::seconds(PROVIDER_TOKEN_EXPIRY_SKEW_SECS as i64);
+const PROVIDER_TOKEN_EXPIRY_SKEW: jiff::SignedDuration =
+    jiff::SignedDuration::from_secs(PROVIDER_TOKEN_EXPIRY_SKEW_SECS as i64);
 /// 401 fresh-mint guard: a token minted this recently is never re-minted on rejection.
 /// Same idea as the guard in `unauthorized_recovery`, with a shorter window because a provider mint is local and cheap.
 const PROVIDER_TOKEN_FRESH_MINT_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
@@ -185,7 +185,7 @@ fn minted_token_is_stale(minted: &MintedProviderToken, config: &AuthProviderConf
     token_identity(&minted.minted_with) != token_identity(config)
         || minted
             .expires_at
-            .is_some_and(|at| chrono::Utc::now() + PROVIDER_TOKEN_EXPIRY_SKEW >= at)
+            .is_some_and(|at| jiff::Timestamp::now() + PROVIDER_TOKEN_EXPIRY_SKEW >= at)
 }
 
 /// Log the missing-command warning once per provider, then at debug, so a misconfigured model doesn't warn on every turn.
@@ -355,7 +355,7 @@ async fn mint_provider_token(
             cmd.env("GROK_AUTH_PROVIDER_REFRESH_TOKEN", refresh);
         }
         if let Some(expires_at) = prev.expires_at {
-            cmd.env("GROK_AUTH_PROVIDER_EXPIRES_AT", expires_at.to_rfc3339());
+            cmd.env("GROK_AUTH_PROVIDER_EXPIRES_AT", expires_at.to_string());
         }
     }
     xai_grok_tools::util::detach_command(&mut cmd);
@@ -532,7 +532,7 @@ impl AuthProviderRef {
                 // The server rejected the cached token and the re-mint failed; mark it stale so it is not re-served next turn (fail closed)
                 // The entry stays so its refresh token is still handed back to the next run
                 if let Some(minted) = slot.as_mut() {
-                    minted.expires_at = Some(chrono::Utc::now());
+                    minted.expires_at = Some(jiff::Timestamp::now());
                 }
                 return None;
             }
@@ -583,7 +583,7 @@ fn test_expire_provider_token(name: &str) {
         .try_lock()
         .expect("no mint in flight during test mutation");
     if let Some(ref mut minted) = *slot {
-        minted.expires_at = Some(chrono::Utc::now() - chrono::Duration::seconds(1));
+        minted.expires_at = Some(jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1));
     }
 }
 

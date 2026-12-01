@@ -3,7 +3,7 @@
 use super::*;
 use pretty_assertions::assert_eq;
 // `acp` binds to the protocol crate here to avoid resolving to the sibling module through `use super::*`.
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 fn at<'a>(v: &'a Value, path: &str) -> &'a Value {
     static NULL: Value = Value::Null;

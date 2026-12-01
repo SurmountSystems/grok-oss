@@ -1,5 +1,6 @@
 #![cfg_attr(rustfmt, rustfmt::skip)]
 use super::*;
+use agent_client_protocol::v1::schema as acp;
 use super::super::resume_window::resume_inherited_prefix_len;
 use crate::session::storage::UnfinishedSubagent;
 use crate::test_support::lsp_runtime::{ctx_with_toggle, test_gateway};
@@ -394,7 +395,7 @@ fn snapshot_ref_field_in_meta_roundtrips() {
         subagent_id: "sa-snap".into(),
         description: "snapshot task".into(),
         status: "completed".into(),
-        completed_at: Some(chrono::Utc::now()),
+        completed_at: Some(jiff::Timestamp::now()),
         duration_ms: Some(10),
         tool_calls: Some(1),
         turns: Some(1),
@@ -437,7 +438,7 @@ fn base_meta() -> SubagentMeta {
         description: "task".into(),
         prompt: "do work".into(),
         status: "running".into(),
-        started_at: chrono::Utc::now(),
+        started_at: jiff::Timestamp::now(),
         completed_at: None,
         duration_ms: None,
         tool_calls: None,
@@ -461,7 +462,7 @@ fn snapshot_test_meta(id: &str) -> SubagentMeta {
         parent_session_id: "session-A".into(),
         child_session_id: format!("child-{id}"),
         status: "completed".into(),
-        completed_at: Some(chrono::Utc::now()),
+        completed_at: Some(jiff::Timestamp::now()),
         duration_ms: Some(1),
         tool_calls: Some(0),
         turns: Some(1),
@@ -738,7 +739,7 @@ fn subagent_session_metadata_roundtrip() {
         description: "test task".into(),
         prompt: "do something".into(),
         status: "completed".into(),
-        completed_at: Some(chrono::Utc::now()),
+        completed_at: Some(jiff::Timestamp::now()),
         duration_ms: Some(1234),
         tool_calls: Some(5),
         turns: Some(2),
@@ -866,7 +867,7 @@ fn upload_lifecycle_spawn_then_completion_preserves_fields() {
     assert_eq!(spawn_gcs.depth, 1);
     let mut completed_meta = spawn_meta.clone();
     completed_meta.status = "completed".to_string();
-    completed_meta.completed_at = Some(chrono::Utc::now());
+    completed_meta.completed_at = Some(jiff::Timestamp::now());
     completed_meta.duration_ms = Some(5000);
     completed_meta.tool_calls = Some(12);
     completed_meta.turns = Some(3);
@@ -911,7 +912,7 @@ fn upload_lifecycle_failure_preserves_error() {
         description: "d".into(),
         prompt: "p".into(),
         status: "failed".to_string(),
-        completed_at: Some(chrono::Utc::now()),
+        completed_at: Some(jiff::Timestamp::now()),
         duration_ms: Some(100),
         tool_calls: Some(0),
         turns: Some(0),
@@ -1230,7 +1231,7 @@ fn durable_fallback_roundtrips_child_cwd_and_worktree() {
         description: "d".into(),
         prompt: "p".into(),
         status: "completed".into(),
-        completed_at: Some(chrono::Utc::now()),
+        completed_at: Some(jiff::Timestamp::now()),
         duration_ms: Some(100),
         tool_calls: Some(1),
         turns: Some(1),
@@ -2008,7 +2009,7 @@ fn durable_meta_roundtrips_effective_model_id() {
         description: "d".into(),
         prompt: "p".into(),
         status: "completed".into(),
-        completed_at: Some(chrono::Utc::now()),
+        completed_at: Some(jiff::Timestamp::now()),
         duration_ms: Some(100),
         tool_calls: Some(1),
         turns: Some(1),
@@ -2143,7 +2144,7 @@ fn ctx_with_parent_chat_state(
     available_models: indexmap::IndexMap<String, crate::agent::config::ModelEntry>,
 ) -> SubagentSpawnContext {
     let mut ctx = ctx_with_toggle(HashMap::new());
-    ctx.model_id = acp::ModelId::new(session_model_id);
+    ctx.model_id = acp::SessionModeId::new(session_model_id);
     let parent_chat_state = spawn_test_parent_chat_state(inference_slug);
     let mut parent_sampling_config = test_sampling_config(inference_slug);
     parent_sampling_config.max_retries = available_models
@@ -2157,7 +2158,7 @@ fn ctx_with_parent_chat_state(
     ctx.models_manager = crate::agent::remote_config::ModelsManager::new(
         None,
         available_models.clone(),
-        acp::ModelId::new(global_model_id),
+        acp::SessionModeId::new(global_model_id),
         ctx.auth_manager.clone(),
         crate::agent::config::Config::default(),
     );
@@ -2233,14 +2234,14 @@ async fn read_parent_sampling_config_fallback_uses_session_model_id() {
     let mut models = indexmap::IndexMap::new();
     models.insert("composer-2-fast".to_string(), test_model_entry("composer-2-fast"));
     let mut ctx = ctx_with_toggle(HashMap::new());
-    ctx.model_id = acp::ModelId::new("composer-2-fast");
+    ctx.model_id = acp::SessionModeId::new("composer-2-fast");
     ctx.parent_chat_state = None;
     ctx.sampling_config.model = "composer-2-fast".to_string();
     ctx.available_models = models;
     ctx.models_manager = crate::agent::remote_config::ModelsManager::new(
         None,
         indexmap::IndexMap::new(),
-        acp::ModelId::new("auto"),
+        acp::SessionModeId::new("auto"),
         ctx.auth_manager.clone(),
         crate::agent::config::Config::default(),
     );
@@ -2600,8 +2601,8 @@ async fn resolve_model_override_wires_resolver_for_fresh_and_hard_expired_sessio
         },
         xai_grok_login::GrokAuth {
             key: "hard-expired-session-jwt".into(),
-            create_time: chrono::Utc::now() - chrono::Duration::hours(2),
-            expires_at: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+            create_time: jiff::Timestamp::now() - jiff::SignedDuration::from_hours(2),
+            expires_at: Some(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1)),
             ..xai_grok_login::GrokAuth::test_default()
         },
     ] {
@@ -2679,7 +2680,7 @@ async fn read_parent_sampling_config_fallback_resolves_backend_search_from_catal
     let mut models = indexmap::IndexMap::new();
     models.insert("grok-4.5".to_string(), entry);
     let mut ctx = ctx_with_toggle(HashMap::new());
-    ctx.model_id = acp::ModelId::new("auto");
+    ctx.model_id = acp::SessionModeId::new("auto");
     ctx.parent_chat_state = None;
     ctx.sampling_config.model = "grok-4.5".to_string();
     ctx.sampling_config.api_backend = crate::sampling::ApiBackend::Responses;
@@ -2688,7 +2689,7 @@ async fn read_parent_sampling_config_fallback_resolves_backend_search_from_catal
     ctx.models_manager = crate::agent::remote_config::ModelsManager::new(
         None,
         models,
-        acp::ModelId::new("auto"),
+        acp::SessionModeId::new("auto"),
         ctx.auth_manager.clone(),
         crate::agent::config::Config::default(),
     );
@@ -2721,14 +2722,14 @@ async fn read_parent_sampling_config_fallback_resolves_compactions_remaining_fro
     let mut models = indexmap::IndexMap::new();
     models.insert("grok-4.5".to_string(), entry);
     let mut ctx = ctx_with_toggle(HashMap::new());
-    ctx.model_id = acp::ModelId::new("auto");
+    ctx.model_id = acp::SessionModeId::new("auto");
     ctx.parent_chat_state = None;
     ctx.sampling_config.model = "grok-4.5".to_string();
     ctx.sampling_config.compactions_remaining = None;
     ctx.models_manager = crate::agent::remote_config::ModelsManager::new(
         None,
         models,
-        acp::ModelId::new("auto"),
+        acp::SessionModeId::new("auto"),
         ctx.auth_manager.clone(),
         crate::agent::config::Config::default(),
     );
@@ -2804,7 +2805,7 @@ async fn fork_context_pins_parent_model_over_overrides() {
     let build_ctx = || {
         let mut ctx = ctx_with_toggle(HashMap::new());
         ctx.sampling_config.model = "parent-model".to_string();
-        ctx.model_id = acp::ModelId::new("parent-model");
+        ctx.model_id = acp::SessionModeId::new("parent-model");
         ctx.available_models
             .insert("parent-model".to_string(), test_model_entry("parent-model"));
         ctx.available_models
@@ -2856,7 +2857,7 @@ async fn resolve_subagent_inherits_parent_model_without_pins() {
     for parent_model in ["grok-4.5", "composer-2-fast", "my-custom-byok-model"] {
         let mut ctx = ctx_with_toggle(HashMap::new());
         ctx.sampling_config.model = parent_model.to_string();
-        ctx.model_id = acp::ModelId::new(parent_model);
+        ctx.model_id = acp::SessionModeId::new(parent_model);
         let (config, model_id) = resolve_subagent_sampling_config(
                 "explore",
                 &ModelOverride::Inherit,
@@ -2877,7 +2878,7 @@ async fn resolve_subagent_config_override_pin_applies_for_any_parent() {
     for parent_model in ["grok-4.5", "composer-2-fast"] {
         let mut ctx = ctx_with_toggle(HashMap::new());
         ctx.sampling_config.model = parent_model.to_string();
-        ctx.model_id = acp::ModelId::new(parent_model);
+        ctx.model_id = acp::SessionModeId::new(parent_model);
         ctx.available_models
             .insert("pinned-model".to_string(), test_model_entry("pinned-model"));
         ctx.subagent_model_overrides
@@ -2901,7 +2902,7 @@ async fn resolve_subagent_agent_definition_pin_applies_for_light_parent() {
     use xai_grok_agent::config::ModelOverride;
     let mut ctx = ctx_with_toggle(HashMap::new());
     ctx.sampling_config.model = "grok-4.5".to_string();
-    ctx.model_id = acp::ModelId::new("grok-4.5");
+    ctx.model_id = acp::SessionModeId::new("grok-4.5");
     ctx.available_models
         .insert("pinned-model".to_string(), test_model_entry("pinned-model"));
     let agent_model = ModelOverride::Override("pinned-model".to_string());
@@ -2920,7 +2921,7 @@ async fn resolve_subagent_config_override_wins_over_agent_definition() {
     use xai_grok_agent::config::ModelOverride;
     let mut ctx = ctx_with_toggle(HashMap::new());
     ctx.sampling_config.model = "grok-4.5".to_string();
-    ctx.model_id = acp::ModelId::new("grok-4.5");
+    ctx.model_id = acp::SessionModeId::new("grok-4.5");
     ctx.available_models
         .insert("config-pin".to_string(), test_model_entry("config-pin"));
     ctx.available_models
@@ -2944,7 +2945,7 @@ async fn resolve_subagent_config_override_unselectable_model_falls_through_to_in
     use xai_grok_agent::config::ModelOverride;
     let mut ctx = ctx_with_toggle(HashMap::new());
     ctx.sampling_config.model = "grok-4.5".to_string();
-    ctx.model_id = acp::ModelId::new("grok-4.5");
+    ctx.model_id = acp::SessionModeId::new("grok-4.5");
     let mut blocked = test_model_entry("blocked-model");
     blocked.info.user_selectable = false;
     ctx.available_models.insert("blocked-model".to_string(), blocked);
@@ -2975,7 +2976,7 @@ async fn resolve_subagent_config_override_user_allowlist_still_applies() {
     use xai_grok_agent::config::ModelOverride;
     let mut ctx = ctx_with_toggle(HashMap::new());
     ctx.sampling_config.model = "grok-4.5".to_string();
-    ctx.model_id = acp::ModelId::new("grok-4.5");
+    ctx.model_id = acp::SessionModeId::new("grok-4.5");
     let mut picker_hidden = test_model_entry("subagent-only");
     picker_hidden.info.user_selectable = false;
     ctx.available_models.insert("subagent-only".to_string(), picker_hidden);
@@ -3000,7 +3001,7 @@ async fn resolve_subagent_config_override_none_agent_config_blocks_unselectable(
     use xai_grok_agent::config::ModelOverride;
     let mut ctx = ctx_with_toggle(HashMap::new());
     ctx.sampling_config.model = "grok-4.5".to_string();
-    ctx.model_id = acp::ModelId::new("grok-4.5");
+    ctx.model_id = acp::SessionModeId::new("grok-4.5");
     let mut blocked = test_model_entry("blocked-model");
     blocked.info.user_selectable = false;
     ctx.available_models.insert("blocked-model".to_string(), blocked);
@@ -3022,7 +3023,7 @@ async fn resolve_subagent_config_override_unknown_model_falls_through_to_inherit
     use xai_grok_agent::config::ModelOverride;
     let mut ctx = ctx_with_toggle(HashMap::new());
     ctx.sampling_config.model = "grok-4.5".to_string();
-    ctx.model_id = acp::ModelId::new("grok-4.5");
+    ctx.model_id = acp::SessionModeId::new("grok-4.5");
     ctx.subagent_model_overrides
         .insert("explore".to_string(), "does-not-exist".to_string());
     let (config, model_id) = resolve_subagent_sampling_config(
@@ -3040,7 +3041,7 @@ async fn resolve_subagent_agent_definition_unknown_model_falls_through_to_inheri
     use xai_grok_agent::config::ModelOverride;
     let mut ctx = ctx_with_toggle(HashMap::new());
     ctx.sampling_config.model = "grok-4.5".to_string();
-    ctx.model_id = acp::ModelId::new("grok-4.5");
+    ctx.model_id = acp::SessionModeId::new("grok-4.5");
     let agent_model = ModelOverride::Override("does-not-exist".to_string());
     let (config, model_id) = resolve_subagent_sampling_config(
             "explore",
@@ -3067,7 +3068,7 @@ async fn subagent_override_provider_model_spawns_cache_only_credentials() {
     models.insert("proxied".to_string(), entry);
     let mut ctx = ctx_with_toggle(HashMap::new());
     ctx.sampling_config.model = "grok-4.5".to_string();
-    ctx.model_id = acp::ModelId::new("grok-4.5");
+    ctx.model_id = acp::SessionModeId::new("grok-4.5");
     ctx.available_models = models;
     ctx.auth = Some(xai_grok_login::GrokAuth {
         key: "parent-session-jwt".to_string(),

@@ -1,6 +1,6 @@
 //! Wire types for the `xai-grok-workspace` API.
 //!
-//! This crate is intentionally pure-data and depends on nothing more than `base64`, `serde`, `serde_json`, `thiserror`, and `chrono`.
+//! This crate is intentionally pure-data and depends on nothing more than `base64`, `serde`, `serde_json`, `thiserror`, and `jiff`.
 //! There is no tokio, no async-trait, no I/O.
 //! This makes it cheap to depend on from anywhere, including the eventual WASM browser SDK.
 //!

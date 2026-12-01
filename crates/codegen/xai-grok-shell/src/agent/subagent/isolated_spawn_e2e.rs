@@ -3,7 +3,8 @@ use super::spawn::present_child_completion;
 use super::{ShellChildRuntime, ShellCompletionData, SubagentSpawnContext, run_shell_child};
 use crate::session::SessionCommand;
 use crate::util::config::RemoteSettings;
-use agent_client_protocol as acp;
+use agent_client_protocol::Agent as AgentRole;
+use agent_client_protocol::v1::schema as acp;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,7 +26,7 @@ fn test_gateway() -> GatewaySender {
 }
 fn test_gateway_with_receiver() -> (
     GatewaySender,
-    mpsc::UnboundedReceiver<<acp::AgentSide as xai_acp_lib::AcpSide>::OutMessage>,
+    mpsc::UnboundedReceiver<<AgentRole as xai_acp_lib::AcpSide>::OutMessage>,
 ) {
     let (tx, rx) = mpsc::unbounded_channel();
     (GatewaySender::new(tx), rx)
@@ -49,7 +50,7 @@ fn spawn_ctx(parent_cwd: PathBuf) -> SubagentSpawnContext {
         fail_start_metadata_write: false,
         alpha_test_key: None,
         auth_method_id: acp::AuthMethodId::new("test"),
-        model_id: acp::ModelId::new("test"),
+        model_id: acp::SessionModeId::new("test"),
         auth: None,
         parent_cwd,
         parent_session_id: "grove-e2e-parent".into(),
@@ -222,7 +223,7 @@ pub async fn spawn_isolated_subagent_for_e2e(
     ctx.sampling_config.base_url = mock_base_url.to_owned();
     ctx.sampling_config.model = "test-model".into();
     ctx.sampling_config.api_backend = crate::sampling::ApiBackend::Responses;
-    ctx.model_id = acp::ModelId::new("test-model");
+    ctx.model_id = acp::SessionModeId::new("test-model");
     let (parent_cmd_tx, parent_cmd_rx) = mpsc::unbounded_channel();
     ctx.parent_cmd_tx = Some(parent_cmd_tx);
     let usage_ack = tokio::task::spawn_local(acknowledge_parent_usage(parent_cmd_rx));

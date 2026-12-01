@@ -1000,7 +1000,7 @@ pub(super) fn make_viewer_chunk_with_turn_start(
     start_ms_ago: i64,
 ) -> AcpClientMessage {
     let (tx, _rx) = tokio::sync::oneshot::channel();
-    let turn_start_ms = chrono::Utc::now().timestamp_millis() - start_ms_ago;
+    let turn_start_ms = jiff::Timestamp::now().as_millisecond() - start_ms_ago;
     let request = acp_fixtures::session_notification(
             session_id,
             acp::SessionUpdate::AgentMessageChunk(
@@ -1028,7 +1028,7 @@ pub(super) fn make_replay_chunk_with_turn_start(
     start_ms_ago: i64,
 ) -> AcpClientMessage {
     let (tx, _rx) = tokio::sync::oneshot::channel();
-    let turn_start_ms = chrono::Utc::now().timestamp_millis() - start_ms_ago;
+    let turn_start_ms = jiff::Timestamp::now().as_millisecond() - start_ms_ago;
     let request = acp_fixtures::session_notification(
             session_id,
             acp::SessionUpdate::AgentMessageChunk(

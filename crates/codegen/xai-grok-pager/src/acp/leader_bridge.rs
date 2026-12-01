@@ -1,7 +1,8 @@
 //! Bridge a leader IPC connection into an `AcpClientChannel`.
 //!
 //! Adapts the leader's raw JSON string channels into the typed ACP channel interface.
-//! Reuses `ClientSideConnection` from `agent_client_protocol` for JSON-RPC ser/deser.
+//! ACP 5.6.1: crate-root `Client` is a connection builder. ByteStreams plus `Client.v1()`
+//! is the v1 transport.
 
 use std::sync::Arc;
 use std::thread;
@@ -12,9 +13,11 @@ use tokio::sync::{Mutex as TokioMutex, mpsc};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tokio_util::sync::CancellationToken;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema as acp;
+use agent_client_protocol::{ByteStreams, Client};
 use xai_acp_lib::{
-    AcpClientChannel, AcpGatewayReceiver, AcpGatewaySender, LineBufferedRead, acp_channels,
+    AcpClient, AcpClientChannel, AcpGatewayReceiver, AcpGatewaySender, acp_channels,
 };
 pub use xai_grok_shell::leader::ConnectionStatus;
 use xai_grok_shell::leader::{LeaderConnection, LeaderReconnector, ReconnectPolicy};
@@ -84,7 +87,7 @@ pub fn bridge_leader_connection(
 }
 
 /// Bridge raw IPC channels into an `AcpClientChannel`.
-/// Spawns a dedicated thread with a `LocalSet` because `ClientSideConnection` uses `spawn_local` internally.
+/// Spawns a dedicated thread with a `LocalSet` because `Client.v1()` ByteStreams I/O is local.
 /// On leader disconnect, reconnects via `reconnector` (if provided) or fires the cancel token.
 pub(crate) fn bridge_channels(
     leader_tx: mpsc::UnboundedSender<String>,
@@ -108,7 +111,7 @@ pub(crate) fn bridge_channels(
             local.block_on(&rt, async move {
                 let leader_tx_shared = Arc::new(TokioMutex::new(leader_tx));
 
-                // Reader: forwards leader IPC lines into the incoming simplex pipe read by ClientSideConnection
+                // Reader: forwards leader IPC lines into the incoming simplex pipe read by Client.v1() ByteStreams
                 let cancel_r = bridge_cancel.clone();
                 let leader_tx_for_reader = leader_tx_shared.clone();
                 let reader_task = tokio::task::spawn_local(async move {
@@ -158,7 +161,7 @@ pub(crate) fn bridge_channels(
                     }
                 });
 
-                // Writer: forwards ClientSideConnection output from the outgoing simplex pipe to leader IPC
+                // Writer: forwards Client.v1() ByteStreams output from the outgoing simplex pipe to leader IPC
                 let cancel_w = bridge_cancel.clone();
                 let leader_tx_for_writer = leader_tx_shared;
                 let writer_task = tokio::task::spawn_local(async move {
@@ -216,18 +219,57 @@ pub(crate) fn bridge_channels(
                     }
                 });
 
-                // Wire ClientSideConnection for JSON-RPC ser/deser.
+                // ACP 5.6.1: ClientSideConnection is gone. ByteStreams plus Client.v1() is the
+                // v1 transport. Incoming client handlers stay on the gateway sender.
                 let gw_tx = AcpGatewaySender::new(agent_channel.tx).with_tracing(true);
-                let incoming = LineBufferedRead::spawn_local(incoming_read.compat());
-                let (conn, handle_io) = acp::ClientSideConnection::new(
-                    gw_tx,
-                    outgoing_write.compat_write(),
-                    incoming,
-                    |fut| { tokio::task::spawn_local(fut); },
-                );
-                let gw_rx = AcpGatewayReceiver::new(agent_channel.rx, conn).with_tracing(true);
-                tokio::task::spawn_local(handle_io);
-                tokio::task::spawn_local(gw_rx.run());
+                let incoming = incoming_read.compat();
+                let outgoing = outgoing_write.compat_write();
+                let perm = gw_tx.clone();
+                let session_n = gw_tx.clone();
+                let ext_m = gw_tx.clone();
+                let ext_n = gw_tx.clone();
+                tokio::task::spawn_local(async move {
+                    let io = Client
+                        .v1()
+                        .name("pager-leader-bridge")
+                        .on_receive_request(
+                            async move |request: acp::RequestPermissionRequest, responder, _cx| {
+                                responder.respond(perm.request_permission(request).await?)
+                            },
+                            agent_client_protocol::on_receive_request!(),
+                        )
+                        .on_receive_notification(
+                            async move |notification: acp::SessionNotification, _cx| {
+                                session_n.session_notification(notification).await?;
+                                Ok(())
+                            },
+                            agent_client_protocol::on_receive_notification!(),
+                        )
+                        .on_receive_request(
+                            async move |request: acp::ExtRequest, responder, _cx| {
+                                responder.respond(ext_m.ext_method(request).await?)
+                            },
+                            agent_client_protocol::on_receive_request!(),
+                        )
+                        .on_receive_notification(
+                            async move |notification: acp::ExtNotification, _cx| {
+                                ext_n.ext_notification(notification).await?;
+                                Ok(())
+                            },
+                            agent_client_protocol::on_receive_notification!(),
+                        )
+                        .connect_with(
+                            ByteStreams::new(outgoing, incoming),
+                            async move |cx| {
+                                AcpGatewayReceiver::new(agent_channel.rx, cx)
+                                    .with_tracing(true)
+                                    .run()
+                                    .await;
+                                Ok(())
+                            },
+                        );
+                    let _ = io.await;
+                });
                 tokio::task::yield_now().await;
 
                 bridge_cancel.cancelled().await;
@@ -360,7 +402,7 @@ mod tests {
         });
 
         let _resp: acp::InitializeResponse = acp_send(
-            acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
+            acp::InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
                 acp::ClientCapabilities::new()
                     .fs(acp::FileSystemCapabilities::new())
                     .terminal(false),
@@ -423,7 +465,7 @@ mod tests {
         let tx = bridge.channel.tx.clone();
         tokio::spawn(async move {
             let _ = acp_send(
-                acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
+                acp::InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
                     acp::ClientCapabilities::new()
                         .fs(acp::FileSystemCapabilities::new())
                         .terminal(false),

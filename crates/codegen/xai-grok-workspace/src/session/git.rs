@@ -2127,7 +2127,7 @@ pub async fn stash_before_destructive_op(
     let message = format!(
         "grok: pre-{label} {} {}",
         session_id,
-        chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ")
+        jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ")
     );
     if let Err(e) = git_cli_mut(
         git_root,

@@ -8,7 +8,6 @@
 use crate::config::{TelemetryConfig, TelemetryMode, deployment_id_from_key};
 use crate::http::OriginClientInfo;
 use crate::session_ctx::EmitterOrigin;
-use chrono::{Local, SecondsFormat};
 use serde_json::json;
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use xai_grok_env::env_bool;
@@ -156,15 +155,22 @@ pub struct UserContext {
 }
 impl UserContext {
     pub fn collect() -> Self {
-        let default_language = whoami::Language::En(whoami::Country::Any);
-        let lang = whoami::langs()
+        let lang = whoami::lang_prefs()
             .ok()
-            .and_then(|mut langs| langs.next())
-            .unwrap_or(default_language);
+            .and_then(|prefs| prefs.message_langs().next())
+            .unwrap_or_default();
+        let language = lang.to_string();
+        let country = language
+            .split_once('/')
+            .map(|(_, country)| country.to_string())
+            .unwrap_or_default();
         Self {
-            country: lang.country().to_string(),
-            language: lang.to_string(),
-            timestamp: Local::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            country,
+            language,
+            timestamp: {
+                let zdt = jiff::ZonedDateTime::now();
+                format!("{:.3}", zdt.timestamp().display_with_offset(zdt.offset()))
+            },
         }
     }
 }
@@ -339,7 +345,7 @@ pub async fn track(event_name: &str, request_id: &str, ctx: &UserContext, mut me
             .await;
     }
     if let Some(ref mixpanel) = client.mixpanel {
-        let time_secs = chrono::Utc::now().timestamp();
+        let time_secs = jiff::Timestamp::now().as_second();
         let insert_id = product_analytics_insert_id();
         let mut props: std::collections::HashMap<String, serde_json::Value> =
             metadata.into_iter().collect();

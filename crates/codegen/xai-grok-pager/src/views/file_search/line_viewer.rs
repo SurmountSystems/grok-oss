@@ -765,13 +765,15 @@ pub struct PlanViewerExtras {
     pub comment_close_areas: Vec<(u64, Rect)>,
     pub hovered_comment_id: Option<u64>,
     pub close_button_hovered: bool,
-    /// Draft shown in the revision prompt above the approval footer.
-    /// Empty paints the placeholder. The footer word `revise` is not this.
+    /// Draft shown in the comment note box above the approval footer.
+    /// Empty paints the placeholder. Revise does not use this box.
     pub revision_prompt_text: String,
-    /// Hit target for that prompt input. None when the footer is not up.
+    /// Hit target for the Comment note box. None after Revise: planning
+    /// click, type, and paste use `AgentView.prompt`.
     pub revision_prompt_area: Option<Rect>,
-    /// After Revise (prompt focus + Revise intent) the in-panel box is the
-    /// only input. Idle Preview with the four CTAs leaves this false.
+    /// Comment (the selected footer button) paints the in-panel note box.
+    /// Revise leaves this true in older latches but must not paint a second
+    /// boxed field. Idle Preview with the four CTAs leaves this false.
     pub show_revision_prompt: bool,
 }
 
@@ -1136,6 +1138,21 @@ impl LineViewerState {
 
     pub fn feedback_active(&self) -> bool {
         self.plan.as_ref().is_some_and(|p| p.feedback_active)
+    }
+
+    /// Hit-test for the painted pane including the top border where copy,
+    /// fullscreen, and close live. `last_modal_area` is the inner content.
+    pub fn frame_contains_point(&self, col: u16, row: u16) -> bool {
+        let Some(inner) = self.last_modal_area else {
+            return false;
+        };
+        let frame = Rect {
+            x: inner.x.saturating_sub(1),
+            y: inner.y.saturating_sub(1),
+            width: inner.width.saturating_add(2),
+            height: inner.height.saturating_add(2),
+        };
+        frame.contains((col, row).into())
     }
 
     /// Soft plan review: right-side pane, not the 75% centered overlay.
@@ -2274,17 +2291,16 @@ pub fn render_line_viewer(
     }
 
     // Plan modes reserve 2 rows at the bottom of `inner` for the divider and action-button row
-    // (rendered in step 8 below). The approval screen also reserves a prompt
-    // input above that footer. The footer word `revise` is not the prompt.
-    // A short pane keeps the footer and skips the prompt.
-    // Idle Preview (four CTAs) does not reserve this box. A short note is
-    // three rows. A longer note grows up to four text lines so the footer stays.
+    // (rendered in step 8 below). Comment paints a note box above that
+    // footer. Revise does not: planning uses the L1 composer. Idle Preview
+    // (four CTAs) does not reserve this box. A short note is three rows.
+    // A longer note grows up to four text lines so the footer stays.
     let show_revision_prompt = viewer.kind == LineViewerKind::PlanPreview
         && viewer.show_footer()
         && inner.height >= 9
-        && viewer
-            .plan_ref()
-            .is_some_and(|plan| plan.show_revision_prompt);
+        && viewer.plan_ref().is_some_and(|plan| {
+            plan.show_revision_prompt && plan.selected_cta == Some(SelectedPlanCta::Comment)
+        });
     let revision_prompt_rows: u16 = if show_revision_prompt {
         let prompt_width = if viewer.is_soft_plan_side_pane() {
             inner.width.saturating_sub(SCROLLBAR_TOTAL_COLS)
@@ -4880,6 +4896,7 @@ mod tests {
             viewer.plan_mut().feedback_active = true;
             viewer.plan_mut().show_action_buttons = true;
             viewer.plan_mut().show_revision_prompt = true;
+            viewer.plan_mut().selected_cta = Some(SelectedPlanCta::Comment);
             viewer.plan_mut().revision_prompt_text.clear();
 
             let full = Rect::new(0, 0, width, 30);
@@ -5044,9 +5061,10 @@ mod tests {
 
     /// Approval screen: plan text is visible and the idle footer is
     /// `approve | comment | revise | exit`. Idle Preview does not paint
-    /// `Type a revision...`. After Revise, that placeholder is in the
-    /// panel. This is not the drafting screen, and it is not the pane
-    /// after Approve has started implement.
+    /// `Type a revision...`. After Revise, planning uses the L1 composer
+    /// and the pane still has no second boxed field. This is not the
+    /// drafting screen, and it is not the pane after Approve has started
+    /// implement.
     #[test]
     fn plan_approval_screen_shows_a_prompt_input_while_the_revise_footer_is_up() {
         let mut viewer = LineViewerState::open_markdown_content(
@@ -5105,6 +5123,7 @@ mod tests {
         );
 
         viewer.plan_mut().show_revision_prompt = true;
+        viewer.plan_mut().selected_cta = Some(SelectedPlanCta::Revise);
         let mut buf = Buffer::empty(full);
         render_line_viewer(&mut buf, full, &mut viewer, Path::new("/tmp"), &theme, 0);
         let revise_screen = (0..full.height)
@@ -5117,34 +5136,20 @@ mod tests {
                 .iter()
                 .all(|word| lower.contains(word))
         });
-        let revise_footer_y = revise_footer_y.unwrap_or_else(|| {
+        let _revise_footer_y = revise_footer_y.unwrap_or_else(|| {
             panic!(
                 "Revise-clicked footer approve | comment | revise | exit is missing:\n{revise_screen}"
             )
         });
-        let arrow = crate::glyphs::prompt_arrow().trim();
-        let prompt_y =
-            (0..full.height).find(|&y| y != revise_footer_y && row_text(&buf, y).contains(arrow));
-        let prompt_row = prompt_y.map(|y| row_text(&buf, y)).unwrap_or_default();
         assert!(
-            prompt_y.is_some(),
-            "after Revise the in-panel box is the only input; footer={:?}\n{revise_screen}",
-            row_text(&buf, revise_footer_y)
-        );
-        let prompt_lower = prompt_row.to_ascii_lowercase();
-        assert!(
-            !prompt_lower.contains("approve") && !prompt_lower.contains("exit"),
-            "the footer word revise is not the prompt; prompt row={prompt_row:?}"
-        );
-        assert!(
-            prompt_row.contains("Type a revision"),
-            "after Revise the in-panel box may show Type a revision...; got {prompt_row:?}"
+            !revise_screen.contains("Type a revision"),
+            "after Revise the plan pane must not paint Type a revision...; planning uses the L1 composer:\n{revise_screen}"
         );
         assert!(
             viewer
                 .plan_ref()
-                .is_some_and(|plan| plan.revision_prompt_area.is_some()),
-            "after Revise the in-panel box is a hit target"
+                .is_some_and(|plan| plan.revision_prompt_area.is_none()),
+            "after Revise a second in-panel boxed field is the bug"
         );
     }
 

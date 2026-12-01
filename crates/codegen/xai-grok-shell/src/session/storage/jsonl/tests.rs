@@ -4,7 +4,7 @@ use crate::session::info::Info;
 use crate::session::persistence::default_model_id;
 use crate::session::storage::{CopySessionOptions, SessionUpdate};
 use crate::tools::todo::TodoState;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use tempfile::TempDir;
 fn create_test_info() -> Info {
     Info {
@@ -155,7 +155,7 @@ async fn test_jsonl_round_trip() {
         .unwrap();
     let plan_state = create_test_plan_state();
     adapter.write_plan_state(&info, &plan_state).await.unwrap();
-    let new_model = acp::ModelId::new("grok-4.3");
+    let new_model = acp::SessionModeId::new("grok-4.3");
     adapter.update_current_model(&info, &new_model).await.unwrap();
     let loaded = adapter.load_session(&info).await.unwrap();
     assert_eq!(loaded.summary.info.id, info.id);
@@ -168,7 +168,7 @@ async fn test_jsonl_round_trip() {
 /// The update stream is the durable source of truth.
 #[tokio::test]
 async fn load_rebuilds_chat_history_from_updates() {
-    use agent_client_protocol::{
+    use agent_client_protocol::v1::schema::{
         ContentBlock, ContentChunk, SessionUpdate as Acp, TextContent,
     };
     let temp_dir = TempDir::new().unwrap();
@@ -1156,7 +1156,7 @@ async fn test_append_feedback_creates_file_and_persists() {
     let info = create_test_info();
     adapter.init_session(&info, default_model_id()).await.unwrap();
     let user_entry = LocalFeedbackEntry::UserFeedback(UserFeedbackEntry {
-        submitted_at: chrono::Utc::now(),
+        submitted_at: jiff::Timestamp::now(),
         session_id: "test-session-123".into(),
         turn_number: Some(3),
         solicited: false,
@@ -1176,7 +1176,7 @@ async fn test_append_feedback_creates_file_and_persists() {
     });
     adapter.append_feedback(&info, &user_entry).await.unwrap();
     let dismiss_entry = LocalFeedbackEntry::UserFeedback(UserFeedbackEntry {
-        submitted_at: chrono::Utc::now(),
+        submitted_at: jiff::Timestamp::now(),
         session_id: "test-session-123".into(),
         turn_number: None,
         solicited: true,
@@ -1260,8 +1260,8 @@ fn write_test_summary(
     root: &std::path::Path,
     cwd_encoded: &str,
     session_id: &str,
-    updated_at: chrono::DateTime<chrono::Utc>,
-    last_active_at: Option<chrono::DateTime<chrono::Utc>>,
+    updated_at: jiff::Timestamp,
+    last_active_at: Option<jiff::Timestamp>,
     hidden: Option<bool>,
     session_kind: Option<&str>,
 ) -> PathBuf {
@@ -1332,7 +1332,7 @@ fn scan_session_dirs_returns_empty_when_no_sessions_dir() {
 #[test]
 fn scan_session_dirs_finds_all_sessions() {
     let tmp = TempDir::new().unwrap();
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let cwd = crate::util::grok_home::encode_cwd_dirname("/home/user/project");
     write_test_summary(tmp.path(), &cwd, "s1", now, None, None, None);
     write_test_summary(tmp.path(), &cwd, "s2", now, None, None, None);
@@ -1343,7 +1343,7 @@ fn scan_session_dirs_finds_all_sessions() {
 #[test]
 fn scan_session_dirs_filters_by_cwd() {
     let tmp = TempDir::new().unwrap();
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let cwd_a = crate::util::grok_home::encode_cwd_dirname("/home/user/project-a");
     let cwd_b = crate::util::grok_home::encode_cwd_dirname("/home/user/project-b");
     write_test_summary(tmp.path(), &cwd_a, "s1", now, None, None, None);
@@ -1372,7 +1372,7 @@ fn scan_session_dirs_skips_non_directory_entries() {
 #[test]
 fn scan_session_dirs_continues_when_a_cwd_bucket_is_gone() {
     let tmp = TempDir::new().unwrap();
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let keep = crate::util::grok_home::encode_cwd_dirname("/keep");
     write_test_summary(tmp.path(), &keep, "s1", now, None, None, None);
     let gone = tmp.path().join("sessions").join("gone-bucket");
@@ -1387,9 +1387,9 @@ fn scan_session_dirs_continues_when_a_cwd_bucket_is_gone() {
 async fn list_sessions_recent_returns_most_recent_by_mtime() {
     let tmp = TempDir::new().unwrap();
     let cwd = crate::util::grok_home::encode_cwd_dirname("/workspace");
-    let t1 = chrono::Utc::now() - chrono::Duration::hours(3);
-    let t2 = chrono::Utc::now() - chrono::Duration::hours(2);
-    let t3 = chrono::Utc::now() - chrono::Duration::hours(1);
+    let t1 = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(3);
+    let t2 = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(2);
+    let t3 = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1);
     let dir1 = write_test_summary(tmp.path(), &cwd, "old", t1, None, None, None);
     let dir2 = write_test_summary(tmp.path(), &cwd, "mid", t2, None, None, None);
     let dir3 = write_test_summary(tmp.path(), &cwd, "new", t3, None, None, None);
@@ -1406,7 +1406,7 @@ async fn list_sessions_recent_returns_most_recent_by_mtime() {
 async fn list_sessions_recent_excludes_hidden_sessions() {
     let tmp = TempDir::new().unwrap();
     let cwd = crate::util::grok_home::encode_cwd_dirname("/workspace");
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     write_test_summary(tmp.path(), &cwd, "visible", now, None, None, None);
     write_test_summary(tmp.path(), &cwd, "hidden-explicit", now, None, Some(true), None);
     write_test_summary(
@@ -1427,7 +1427,7 @@ async fn list_sessions_recent_excludes_hidden_sessions() {
 async fn list_sessions_recent_excludes_unused_optimistic_husks() {
     let tmp = TempDir::new().unwrap();
     let cwd = crate::util::grok_home::encode_cwd_dirname("/workspace");
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     write_test_summary(tmp.path(), &cwd, "real", now, None, None, None);
     let husk_dir = write_test_summary(tmp.path(), &cwd, "husk", now, None, None, None);
     let husk_path = husk_dir.join("summary.json");
@@ -1446,8 +1446,8 @@ async fn list_sessions_recent_excludes_unused_optimistic_husks() {
 async fn list_sessions_recent_skips_headless_without_shorting_the_page() {
     let tmp = TempDir::new().unwrap();
     let cwd = crate::util::grok_home::encode_cwd_dirname("/workspace");
-    let now = chrono::Utc::now();
-    let times: Vec<_> = (0..4).map(|i| now - chrono::Duration::hours(i)).collect();
+    let now = jiff::Timestamp::now();
+    let times: Vec<_> = (0..4).map(|i| now - jiff::SignedDuration::from_hours(i)).collect();
     for (i, (id, kind)) in [
         ("h-new", Some("headless")),
         ("h-mid", Some("headless")),
@@ -1476,12 +1476,12 @@ async fn list_sessions_recent_skips_headless_without_shorting_the_page() {
 async fn list_sessions_recent_bounds_reads_on_headless_dominated_store() {
     let tmp = TempDir::new().unwrap();
     let cwd = crate::util::grok_home::encode_cwd_dirname("/workspace");
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let newest_interactive = 40;
     for i in 0..50 {
         let id = format!("s{i}");
         let kind = (i != newest_interactive).then_some("headless");
-        let ts = now - chrono::Duration::minutes(i);
+        let ts = now - jiff::SignedDuration::from_mins(i);
         let dir = write_test_summary(tmp.path(), &cwd, &id, ts, None, None, kind);
         set_mtime(&dir.join("summary.json"), ts);
     }
@@ -1504,13 +1504,13 @@ async fn list_sessions_sorts_by_last_active_at_over_updated_at() {
     let tmp = TempDir::new().unwrap();
     let cwd_path = "/ws/resume-sort";
     let cwd = crate::util::grok_home::encode_cwd_dirname(cwd_path);
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     write_test_summary(
         tmp.path(),
         &cwd,
         "stale_activity",
         now,
-        Some(now - chrono::Duration::hours(20)),
+        Some(now - jiff::SignedDuration::from_hours(20)),
         None,
         None,
     );
@@ -1518,8 +1518,8 @@ async fn list_sessions_sorts_by_last_active_at_over_updated_at() {
         tmp.path(),
         &cwd,
         "recent_activity",
-        now - chrono::Duration::hours(10),
-        Some(now - chrono::Duration::hours(1)),
+        now - jiff::SignedDuration::from_hours(10),
+        Some(now - jiff::SignedDuration::from_hours(1)),
         None,
         None,
     );
@@ -1533,8 +1533,8 @@ async fn list_sessions_sorts_by_last_active_at_over_updated_at() {
 async fn list_sessions_recent_sorts_by_updated_at() {
     let tmp = TempDir::new().unwrap();
     let cwd = crate::util::grok_home::encode_cwd_dirname("/ws");
-    let now = chrono::Utc::now();
-    let t_old = now - chrono::Duration::hours(10);
+    let now = jiff::Timestamp::now();
+    let t_old = now - jiff::SignedDuration::from_hours(10);
     let t_new = now;
     write_test_summary(tmp.path(), &cwd, "a-old", t_old, None, None, None);
     write_test_summary(tmp.path(), &cwd, "b-new", t_new, None, None, None);
@@ -1549,12 +1549,12 @@ async fn list_sessions_recent_spans_multiple_workspaces() {
     let tmp = TempDir::new().unwrap();
     let cwd_a = crate::util::grok_home::encode_cwd_dirname("/project-a");
     let cwd_b = crate::util::grok_home::encode_cwd_dirname("/project-b");
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     write_test_summary(
         tmp.path(),
         &cwd_a,
         "a1",
-        now - chrono::Duration::hours(1),
+        now - jiff::SignedDuration::from_hours(1),
         None,
         None,
         None,
@@ -1570,7 +1570,7 @@ async fn list_sessions_recent_spans_multiple_workspaces() {
 async fn list_sessions_recent_skips_corrupt_summary() {
     let tmp = TempDir::new().unwrap();
     let cwd = crate::util::grok_home::encode_cwd_dirname("/ws");
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     write_test_summary(tmp.path(), &cwd, "good", now, None, None, None);
     let bad_dir = tmp.path().join("sessions").join(&cwd).join("bad");
     std::fs::create_dir_all(&bad_dir).unwrap();
@@ -1580,9 +1580,9 @@ async fn list_sessions_recent_skips_corrupt_summary() {
     assert_eq!(recent.len(), 1);
     assert_eq!(recent.first().map(|s| &s.info.id), Some(&acp::SessionId::new("good")));
 }
-fn set_mtime(path: &std::path::Path, time: chrono::DateTime<chrono::Utc>) {
+fn set_mtime(path: &std::path::Path, time: jiff::Timestamp) {
     use std::time::{Duration, UNIX_EPOCH};
-    let secs = time.timestamp() as u64;
+    let secs = time.as_second() as u64;
     let system_time = UNIX_EPOCH + Duration::from_secs(secs);
     std::fs::set_times(path, std::fs::FileTimes::new().set_modified(system_time)).unwrap();
 }

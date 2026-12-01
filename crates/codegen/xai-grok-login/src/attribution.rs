@@ -296,7 +296,7 @@ fn compute_attribution_payload(
     consumer: &str,
     sent_bearer: Option<&str>,
 ) -> JsonValue {
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
 
     // Last-12-char suffix of the bearer the wire actually carried (see [`bearer_suffix`]: JWT headers share a common base64 prefix)
     // `""` when the request had no bearer at all
@@ -322,9 +322,9 @@ fn compute_attribution_payload(
     // TODO: mirror the full External-with-ttl branch from `AuthManager::is_token_expired` (uses `grok_com_config.auth_token_ttl` when `expires_at` is `None` and `auth_mode == External`) The current 2-branch fallback (`expires_at` if Some else `create_time + TOKEN_TTL`) is good enough for diagnostic metadata The External-ttl branch is worth wiring once a real consumer needs it
     let (mint_age_seconds, expires_at_seconds_from_now) = match current_auth {
         Some(auth) => {
-            let mint_age = now.signed_duration_since(auth.create_time).num_seconds();
+            let mint_age = (now - auth.create_time).as_secs();
             let expiry = auth.expires_at.unwrap_or(auth.create_time + TOKEN_TTL);
-            (mint_age, expiry.signed_duration_since(now).num_seconds())
+            (mint_age, (expiry - now).as_secs())
         }
         None => (-1_i64, 0_i64),
     };
@@ -343,7 +343,7 @@ fn compute_attribution_payload(
 mod tests {
     use std::sync::Arc;
 
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
 
     use crate::{AuthManager, GrokAuth, GrokComConfig};
 
@@ -361,8 +361,8 @@ mod tests {
     fn fresh_auth(key: &str) -> GrokAuth {
         GrokAuth {
             key: key.to_string(),
-            create_time: Utc::now(),
-            expires_at: Some(Utc::now() + Duration::hours(1)),
+            create_time: Timestamp::now(),
+            expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         }
     }
@@ -449,8 +449,8 @@ mod tests {
     fn hard_expired_auth(key: &str) -> GrokAuth {
         GrokAuth {
             key: key.to_string(),
-            create_time: Utc::now() - Duration::hours(2),
-            expires_at: Some(Utc::now() - Duration::hours(1)),
+            create_time: Timestamp::now() - SignedDuration::from_hours(2),
+            expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         }
     }
@@ -532,7 +532,7 @@ mod tests {
         let (_dir, am) = empty_auth_manager();
         let auth = GrokAuth {
             key: "k".into(),
-            create_time: Utc::now() - Duration::seconds(60),
+            create_time: Timestamp::now() - SignedDuration::from_secs(60),
             // No expires_at falls through to create_time + TOKEN_TTL (30 days)
             ..GrokAuth::test_default()
         };
@@ -552,7 +552,7 @@ mod tests {
         let expires = payload_field(&payload, "expires_at_seconds_from_now")
             .as_i64()
             .unwrap();
-        let expected = TOKEN_TTL.num_seconds() - 60;
+        let expected = TOKEN_TTL.as_secs() - 60;
         assert!(
             (expected - 10..=expected + 10).contains(&expires),
             "expires_at_seconds_from_now should be ~{expected}, got {expires}"

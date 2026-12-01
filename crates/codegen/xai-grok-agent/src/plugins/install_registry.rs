@@ -165,7 +165,7 @@ impl InstallRegistry {
         let temp_path = self.install_dir.join(format!(
             ".registry.json.tmp-{}-{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            i64::try_from(jiff::Timestamp::now().as_nanosecond()).unwrap_or_default()
         ));
         std::fs::write(&temp_path, content).map_err(|e| InstallError::Io {
             path: temp_path.clone(),

@@ -4,7 +4,7 @@ pub use xai_grok_shell_session_support::managed_mcp::*;
 
 use std::collections::HashMap;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_grok_config::mcp_servers::{McpServerOrigin, SessionMcpTier};
 use xai_grok_workspace::permission::resolution::{
     McpBlockReason, McpSubject, McpVerdict, PolicySubjectOrigin,

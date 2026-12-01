@@ -1797,7 +1797,6 @@ mod background_and_tasks_shortcut_tests {
     }
     #[test]
     fn l2_coordinator_overlay_thought_row_shows_local_clock() {
-        use chrono::TimeZone;
         use ratatui::buffer::Buffer;
         use ratatui::layout::Rect;
 
@@ -1813,9 +1812,9 @@ mod background_and_tasks_shortcut_tests {
                 "deep thoughts",
                 15_400,
             ));
-        let created_at = chrono::Local
-            .with_ymd_and_hms(2026, 9, 24, 11, 12, 36)
-            .single()
+        let created_at = jiff::civil::date(2026, 9, 24)
+            .at(11, 12, 36, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
             .expect("2026-09-24 11:12:36 is a real local time");
         {
             let entry = child.scrollback.last_mut().expect("thought");
@@ -2745,7 +2744,7 @@ mod plan_approval_model_handoff_tests {
     use crate::actions::ActionRegistry;
     use crate::key;
     use crate::views::modal::ActiveModal;
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use crossterm::event::Event;
     use std::sync::Arc;
     #[test]

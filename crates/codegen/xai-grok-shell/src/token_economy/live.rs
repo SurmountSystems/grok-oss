@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use chrono::Utc;
+use jiff::Timestamp;
 
 use super::ledger::{
     LocalUsageEvent, ModelCallCost, insert_local_usage_event, local_usage_events_for_session,
@@ -261,7 +261,9 @@ fn json_err(err: serde_json::Error) -> rusqlite::Error {
 /// Inserts `job_cost` with estimates. Does not invent actuals.
 pub fn persist_job_cost(store: &GrokOssStore, job: &JobCostRecord) -> Result<(), rusqlite::Error> {
     let session_ids_json = serde_json::to_string(&job.session_ids).map_err(json_err)?;
-    let started_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let started_at = Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
     store.connection().execute(
         r#"
 INSERT INTO job_cost (
@@ -310,7 +312,9 @@ pub fn finish_job_cost(
     let (actual_input, actual_output, actual_cached, actual_reasoning) =
         display_slot_sums_for_sessions(store, &session_refs)?;
     let missing_json = serde_json::to_string(&cost.missing_event_ulids).map_err(json_err)?;
-    let finished_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let finished_at = Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
     store.connection().execute(
         r#"
 UPDATE job_cost SET

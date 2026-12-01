@@ -1307,7 +1307,7 @@ pub fn apply_meter_source(source: MeterSource) -> Result<(), std::io::Error> {
 fn auth_is_live_supergrok_session(auth: &super::model::GrokAuth) -> bool {
     super::model::is_supergrok_session_mode(auth.auth_mode)
         && !auth.key.trim().is_empty()
-        && !super::model::is_expired_with_buffer(auth, chrono::Duration::zero())
+        && !super::model::is_expired_with_buffer(auth, jiff::SignedDuration::ZERO)
 }
 
 /// `(personal, team)` from `auth.json`. Read-only. An unread meter is not a percent.
@@ -1966,14 +1966,13 @@ preferred_method = "api_key"
         use crate::auth::{
             SupergrokAccountRole, SupergrokIdentityHeadroom, SupergrokSessionCandidate,
         };
-        use chrono::TimeZone;
         vec![
             SupergrokSessionCandidate {
                 headroom: SupergrokIdentityHeadroom {
                     identity_id: "personal-1".into(),
                     role: SupergrokAccountRole::Personal,
                     included_remaining: 80,
-                    reset_at: Some(chrono::Utc.timestamp_opt(2_000, 0).single().expect("ts")),
+                    reset_at: Some(jiff::Timestamp::from_second(2_000).expect("ts")),
                 },
                 access_token: "tok-personal".into(),
                 prepaid_balance_cents: Some(0),
@@ -2349,7 +2348,7 @@ preferred_method = "api_key"
 
         let home = TempDir::new().expect("temp grok home");
         let _env = EnvGuard::set("GROK_HOME", home.path());
-        let live = chrono::Utc::now() + chrono::Duration::days(7);
+        let live = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(7 * 24);
         let base = "https://auth.x.ai::included-choice-personal";
         let personal = "tok-personal-live";
         let team = "tok-team-jwt";
@@ -2512,8 +2511,8 @@ preferred_method = "api_key"
 
         let home = TempDir::new().expect("temp grok home");
         let _env = EnvGuard::set("GROK_HOME", home.path());
-        let live = chrono::Utc::now() + chrono::Duration::days(7);
-        let expired = chrono::Utc::now() - chrono::Duration::hours(1);
+        let live = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(7 * 24);
+        let expired = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1);
         let base = "https://auth.x.ai::fresh-personal-install";
         let mut map = std::collections::BTreeMap::new();
         upsert_supergrok_session(
@@ -2662,7 +2661,7 @@ preferred_method = "api_key"
         key: &str,
         user_id: &str,
         team: bool,
-        expires_at: chrono::DateTime<chrono::Utc>,
+        expires_at: jiff::Timestamp,
     ) {
         use crate::auth::{AuthMode, GrokAuth, upsert_supergrok_session};
         upsert_supergrok_session(
@@ -2710,7 +2709,7 @@ preferred_method = "api_key"
         );
 
         let base = "https://auth.x.ai::limits-meter-fixture";
-        let live = chrono::Utc::now() + chrono::Duration::days(1);
+        let live = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24);
         let mut map = std::collections::BTreeMap::new();
         write_live_session(&mut map, base, "tok-team-only", "u-team", true, live);
         fs::write(
@@ -2771,7 +2770,7 @@ preferred_method = "api_key"
         use crate::auth::{AuthMode, GrokAuth, upsert_supergrok_session};
 
         crate::auth::clear_included_billing_cache();
-        let live = chrono::Utc::now() + chrono::Duration::days(7);
+        let live = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(7 * 24);
         let base = "https://auth.x.ai::four-meter-cells";
         let mut map = std::collections::BTreeMap::new();
         upsert_supergrok_session(
@@ -3069,7 +3068,7 @@ preferred_method = "api_key"
         team: bool,
     ) {
         use crate::auth::{AuthMode, GrokAuth, upsert_supergrok_session};
-        let live = chrono::Utc::now() + chrono::Duration::days(7);
+        let live = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(7 * 24);
         upsert_supergrok_session(
             map,
             base,

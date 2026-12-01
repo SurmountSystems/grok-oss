@@ -18,9 +18,9 @@ fn disabling_preview_frees_list_space_and_stays_off_across_selection() {
             .map(|id| {
                 let mut agent = make_agent();
                 agent.display_name = Some(format!("Session {id}"));
-                agent.session.session_id = Some(agent_client_protocol::SessionId::new(format!(
-                    "session-{id}"
-                )));
+                agent.session.session_id = Some(agent_client_protocol::v1::schema::SessionId::new(
+                    format!("session-{id}"),
+                ));
                 (AgentId(id), agent)
             })
             .collect();

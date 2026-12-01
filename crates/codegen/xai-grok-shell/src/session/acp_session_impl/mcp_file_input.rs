@@ -1,6 +1,6 @@
 //! Source-authorized MCP loading and immutable dispatch payloads.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde_json::Value;
 use std::{
     io,

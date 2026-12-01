@@ -1,4 +1,4 @@
-use agent_client_protocol::{self as acp};
+use agent_client_protocol::v1::schema as acp;
 use serde::{Deserialize, Serialize};
 
 use super::super::mvp_agent::MvpAgent;

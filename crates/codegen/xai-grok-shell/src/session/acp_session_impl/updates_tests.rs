@@ -159,7 +159,7 @@ async fn orphan_finish_without_token_record_persists_once_and_stops_reheal() {
             let persistence = crate::session::persistence::new_with_explicit_dir(
                 &info,
                 session_dir.path().to_path_buf(),
-                acp::ModelId::new("test-model"),
+                acp::SessionModeId::new("test-model"),
                 test_persistence_sampling_client(),
                 "test-model".to_owned(),
                 crate::session::persistence::ExplicitSessionOpen::New {
@@ -257,7 +257,7 @@ async fn duplicate_spawn_after_finish_is_not_persisted_or_rehealed() {
             let persistence = crate::session::persistence::new_with_explicit_dir(
                 &info,
                 session_dir.path().to_path_buf(),
-                acp::ModelId::new("test-model"),
+                acp::SessionModeId::new("test-model"),
                 test_persistence_sampling_client(),
                 "test-model".to_owned(),
                 crate::session::persistence::ExplicitSessionOpen::New {

@@ -568,7 +568,11 @@ impl BackendToolCallItem {
                     }
                     Some(rs::WebSearchToolCallAction::Find(f))
                     | Some(rs::WebSearchToolCallAction::FindInPage(f)) => {
-                        format!("find \"{}\" in {}", f.pattern, f.url)
+                        format!(
+                            "find \"{}\" in {}",
+                            f.pattern,
+                            f.url.as_deref().unwrap_or("?")
+                        )
                     }
                     None => "in progress".to_string(),
                 };
@@ -4809,6 +4813,8 @@ mod tests {
             prompt_cache_options: None,
             prompt_cache_diagnostics: None,
             moderation: None,
+            access_programs: None,
+            tool_usage: None,
         };
 
         let items = response_to_conversation_items(response);

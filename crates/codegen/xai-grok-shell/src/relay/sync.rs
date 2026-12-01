@@ -11,7 +11,7 @@
 use crate::agent::relay::{RelayConfig, spawn_relay_connection};
 use crate::relay::types::AgentType;
 use crate::tprintln;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;

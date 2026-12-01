@@ -131,7 +131,7 @@ pub fn build_session_tar(
             grok_version: xai_grok_version::full_version().to_owned(),
             os: std::env::consts::OS.to_owned(),
             arch: std::env::consts::ARCH.to_owned(),
-            exported_at: chrono::Utc::now().to_rfc3339(),
+            exported_at: jiff::Timestamp::now().to_string(),
             memtrace_files: memtrace.len(),
         };
         let meta_bytes = serde_json::to_vec_pretty(&metadata)?;
@@ -646,7 +646,7 @@ impl UploadAttempt<'_> {
         let mut log = String::new();
         let _ = writeln!(log, "Trace upload debug log");
         let _ = writeln!(log, "======================");
-        let _ = writeln!(log, "Timestamp:    {}", chrono::Utc::now().to_rfc3339());
+        let _ = writeln!(log, "Timestamp:    {}", jiff::Timestamp::now());
         let _ = writeln!(log, "Grok version: {}", xai_grok_version::full_version());
         let _ = writeln!(
             log,

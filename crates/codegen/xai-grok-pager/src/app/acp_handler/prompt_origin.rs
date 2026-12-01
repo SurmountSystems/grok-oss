@@ -180,8 +180,8 @@ pub(super) fn viewer_turn_anchor(turn_start_ms: Option<i64>) -> std::time::Insta
     let Some(start_ms) = turn_start_ms else {
         return now;
     };
-    let elapsed_ms = chrono::Utc::now()
-        .timestamp_millis()
+    let elapsed_ms = jiff::Timestamp::now()
+        .as_millisecond()
         .saturating_sub(start_ms);
     if elapsed_ms <= 0 {
         return now;
@@ -233,8 +233,8 @@ pub(super) fn finish_wake_turn(
     let anchor_is_ours = agent.turn_start_ms_prompt.as_deref() == Some(prompt_id);
     let elapsed = if had_output && anchor_is_ours {
         agent.turn_start_ms.and_then(|start_ms| {
-            let ms = chrono::Utc::now()
-                .timestamp_millis()
+            let ms = jiff::Timestamp::now()
+                .as_millisecond()
                 .saturating_sub(start_ms);
             (ms >= 0).then(|| std::time::Duration::from_millis(ms as u64))
         })

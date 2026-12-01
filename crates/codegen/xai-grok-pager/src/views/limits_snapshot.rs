@@ -109,7 +109,7 @@ pub struct IncludedAllowanceMeter {
     /// Wall-clock next reset when billing provided it (local display string).
     pub next_reset_display: Option<String>,
     /// Absolute next reset (UTC) for live countdown; `None` when unknown.
-    pub next_reset_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub next_reset_at: Option<jiff::Timestamp>,
 }
 
 impl IncludedAllowanceMeter {
@@ -1010,12 +1010,9 @@ fn included_from_balance(bal: &CreditBalance) -> Option<IncludedAllowanceMeter> 
 ///
 /// Pure; tests inject `now`. Days can be zero. Always includes all four units
 /// so the modal can tick in place without layout jump.
-pub fn format_reset_countdown(
-    now: chrono::DateTime<chrono::Utc>,
-    reset_at: chrono::DateTime<chrono::Utc>,
-) -> String {
-    let remaining = reset_at.signed_duration_since(now);
-    let total_secs = remaining.num_seconds().max(0) as u64;
+pub fn format_reset_countdown(now: jiff::Timestamp, reset_at: jiff::Timestamp) -> String {
+    let remaining = reset_at - now;
+    let total_secs = remaining.as_secs().max(0) as u64;
     let days = total_secs / 86_400;
     let hours = (total_secs % 86_400) / 3_600;
     let mins = (total_secs % 3_600) / 60;
@@ -1024,16 +1021,13 @@ pub fn format_reset_countdown(
 }
 
 /// True when the live countdown has reached zero (reset time is now or past).
-pub fn countdown_is_zero(
-    now: chrono::DateTime<chrono::Utc>,
-    reset_at: chrono::DateTime<chrono::Utc>,
-) -> bool {
-    reset_at.signed_duration_since(now).num_seconds() <= 0
+pub fn countdown_is_zero(now: jiff::Timestamp, reset_at: jiff::Timestamp) -> bool {
+    (reset_at - now).as_secs() <= 0
 }
 
 /// Earliest absolute next-reset across all SuperGrok principal rows, if any.
-pub fn earliest_reset_at(snap: &LimitsSnapshot) -> Option<chrono::DateTime<chrono::Utc>> {
-    let mut times: Vec<chrono::DateTime<chrono::Utc>> = Vec::new();
+pub fn earliest_reset_at(snap: &LimitsSnapshot) -> Option<jiff::Timestamp> {
+    let mut times: Vec<jiff::Timestamp> = Vec::new();
     if let Some(t) = snap.primary.included.as_ref().and_then(|i| i.next_reset_at) {
         times.push(t);
     }
@@ -1429,7 +1423,7 @@ fn format_principal_pacing(inc: &IncludedAllowanceMeter, console_live: bool) -> 
         inc.used_pct,
         start,
         end,
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
     )?;
     Some(if console_live {
         p.full_sentence_console_live()
@@ -3467,21 +3461,13 @@ mod tests {
 
     #[test]
     fn format_reset_countdown_includes_days_hours_minutes_seconds() {
-        let reset = chrono::DateTime::parse_from_rfc3339("2026-08-03T19:25:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
-        let now = chrono::DateTime::parse_from_rfc3339("2026-08-01T12:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let reset: jiff::Timestamp = "2026-08-03T19:25:00Z".parse().expect("reset");
+        let now: jiff::Timestamp = "2026-08-01T12:00:00Z".parse().expect("now");
         // 2d 7h 25m 0s
         assert_eq!(format_reset_countdown(now, reset), "2d 7h 25m 0s");
-        let almost = chrono::DateTime::parse_from_rfc3339("2026-08-03T19:24:59Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let almost: jiff::Timestamp = "2026-08-03T19:24:59Z".parse().expect("almost");
         assert_eq!(format_reset_countdown(almost, reset), "0d 0h 0m 1s");
-        let past = chrono::DateTime::parse_from_rfc3339("2026-08-03T19:25:01Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let past: jiff::Timestamp = "2026-08-03T19:25:01Z".parse().expect("past");
         assert_eq!(format_reset_countdown(past, reset), "0d 0h 0m 0s");
         assert!(countdown_is_zero(past, reset));
         assert!(!countdown_is_zero(almost, reset));
@@ -3578,12 +3564,8 @@ mod tests {
 
     #[test]
     fn earliest_reset_at_picks_soonest_principal() {
-        let early = chrono::DateTime::parse_from_rfc3339("2026-08-03T19:25:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
-        let late = chrono::DateTime::parse_from_rfc3339("2026-08-10T00:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let early: jiff::Timestamp = "2026-08-03T19:25:00Z".parse().expect("early");
+        let late: jiff::Timestamp = "2026-08-10T00:00:00Z".parse().expect("late");
         let mut bal = weekly(50.0, "August 3, 19:25", None);
         bal.period_end_at = Some(early);
         let mut bal2 = weekly(10.0, "August 10, 00:00", None);

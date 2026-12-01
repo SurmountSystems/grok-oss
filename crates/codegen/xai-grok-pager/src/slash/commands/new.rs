@@ -60,7 +60,7 @@ mod tests {
         role_details: Vec::new(),
     };
 
-    fn run_clear(sid: Option<&agent_client_protocol::SessionId>) -> CommandResult {
+    fn run_clear(sid: Option<&agent_client_protocol::v1::schema::SessionId>) -> CommandResult {
         let models = ModelState::default();
         let mut ctx = CommandExecCtx {
             models: &models,
@@ -84,7 +84,7 @@ mod tests {
 
     #[test]
     fn clear_with_session_is_not_new_session() {
-        let sid = agent_client_protocol::SessionId::from("s1".to_string());
+        let sid = agent_client_protocol::v1::schema::SessionId::from("s1".to_string());
         let result = run_clear(Some(&sid));
         assert!(
             !matches!(result, CommandResult::Action(Action::NewSession)),

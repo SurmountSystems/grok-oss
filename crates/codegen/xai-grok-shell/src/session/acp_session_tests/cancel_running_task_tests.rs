@@ -112,7 +112,7 @@ fn persist_ack_waits_for_disk_flush_before_success() {
                     cwd: session_info.cwd.clone(),
                 },
                 session_dir.clone(),
-                acp::ModelId::new("test-model"),
+                acp::SessionModeId::new("test-model"),
                 sampling_client,
                 crate::test_support::TEST_MODEL.to_owned(),
                 crate::session::persistence::ExplicitSessionOpen::New {
@@ -352,7 +352,7 @@ fn persist_ack_waits_for_disk_flush_before_success() {
                 weak_self: std::sync::Weak::new(),
                 startup_tasks: Default::default(),
                 extension_registry: xai_agent_lifecycle::LocalExtensionRegistry::default(),
-                last_announced_local_date: std::cell::Cell::new(chrono::Local::now().date_naive()),
+                last_announced_local_date: std::cell::Cell::new(jiff::ZonedDateTime::now().date()),
                 prefix_carries_fallback_date: std::cell::Cell::new(false),
                 last_search_prompt_index: std::sync::atomic::AtomicI64::new(-1),
                 last_api_request_at: std::sync::atomic::AtomicI64::new(0),
@@ -542,7 +542,7 @@ async fn first_turn_memory_injection_persists_to_chat_history() {
                     cwd: session_info.cwd.clone(),
                 },
                 session_dir.path().to_path_buf(),
-                acp::ModelId::new("test-model"),
+                acp::SessionModeId::new("test-model"),
                 sampling_client,
                 crate::test_support::TEST_MODEL.to_owned(),
                 crate::session::persistence::ExplicitSessionOpen::New {
@@ -649,7 +649,7 @@ fn first_turn_memory_injection_disabled_does_not_persist_to_chat_history() {
                     cwd: session_info.cwd.clone(),
                 },
                 session_dir.path().to_path_buf(),
-                acp::ModelId::new("test-model"),
+                acp::SessionModeId::new("test-model"),
                 sampling_client,
                 crate::test_support::TEST_MODEL.to_owned(),
                 crate::session::persistence::ExplicitSessionOpen::New {
@@ -928,7 +928,7 @@ fn first_turn_memory_injection_disabled_does_not_persist_to_chat_history() {
                 weak_self: std::sync::Weak::new(),
                 startup_tasks: Default::default(),
                 extension_registry: xai_agent_lifecycle::LocalExtensionRegistry::default(),
-                last_announced_local_date: std::cell::Cell::new(chrono::Local::now().date_naive()),
+                last_announced_local_date: std::cell::Cell::new(jiff::ZonedDateTime::now().date()),
                 prefix_carries_fallback_date: std::cell::Cell::new(false),
                 last_search_prompt_index: std::sync::atomic::AtomicI64::new(-1),
                 last_api_request_at: std::sync::atomic::AtomicI64::new(0),
@@ -1301,7 +1301,7 @@ async fn cancel_running_task_teardown_clears_running_and_pending_work() {
                 startup_tasks: Default::default(),
                 extension_registry: xai_agent_lifecycle::LocalExtensionRegistry::default(),
                 last_announced_local_date: std::cell::Cell::new(
-                    chrono::Local::now().date_naive(),
+                    jiff::ZonedDateTime::now().date(),
                 ),
                 prefix_carries_fallback_date: std::cell::Cell::new(false),
                 last_search_prompt_index: std::sync::atomic::AtomicI64::new(-1),
@@ -2904,7 +2904,7 @@ async fn cancel_propagates_to_sampler_handle_so_no_further_emission() {
                 startup_tasks: Default::default(),
                 extension_registry: xai_agent_lifecycle::LocalExtensionRegistry::default(),
                 last_announced_local_date: std::cell::Cell::new(
-                    chrono::Local::now().date_naive(),
+                    jiff::ZonedDateTime::now().date(),
                 ),
                 prefix_carries_fallback_date: std::cell::Cell::new(false),
                 last_search_prompt_index: std::sync::atomic::AtomicI64::new(-1),

@@ -17,7 +17,7 @@ default-bazel = ["test-support"]
 
 [dependencies]
 anyhow = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
 xai-grok-extra-ca = { workspace = true }
 serde = { workspace = true }

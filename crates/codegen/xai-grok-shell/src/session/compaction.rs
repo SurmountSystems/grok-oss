@@ -21,7 +21,7 @@ use crate::session::two_pass::{
     TWO_PASS_DEFAULT_SPLIT_FRACTION, build_two_pass_pass1_history, build_two_pass_pass2_history,
     note_for_two_pass_pass2, split_conversation_for_two_pass,
 };
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use std::sync::Arc;
 use xai_chat_state::compaction_image_context::CompactionImageContext;
 use xai_chat_state::compaction_utils::{
@@ -33,11 +33,8 @@ use xai_grok_sampling_types::{ApiBackend, ConversationItem};
 /// Prefix on the early-guard failure payloads below; the user-facing normalizer strips it (the renderer prepends its own headline).
 const COMPACTION_FAILED_GUARD_PREFIX: &str = "Compaction failed: ";
 /// Human-readable "next fire" for a scheduled loop in the compaction reminder.
-fn format_loop_next_fire(
-    next: chrono::DateTime<chrono::Utc>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> String {
-    let secs = next.signed_duration_since(now).num_seconds();
+fn format_loop_next_fire(next: jiff::Timestamp, now: jiff::Timestamp) -> String {
+    let secs = (next - now).as_secs();
     if secs <= 0 {
         return "now".to_string();
     }
@@ -52,7 +49,7 @@ fn format_loop_next_fire(
     if hours < 24 {
         return format!("in {hours}h");
     }
-    next.format("%d %b %H:%M UTC").to_string()
+    next.strftime("%d %b %H:%M UTC").to_string()
 }
 /// Reserve for the prompt and generated summary (plus reasoning on Responses/Messages); 32_768 covers p99 of prod output (~20k p95).
 const SUMMARY_BUDGET_RESERVE_TOKENS: u64 = 32_768;
@@ -1329,7 +1326,7 @@ impl SessionActor {
             CompactInputStage::Lossy
         };
         let use_short_prompt = false;
-        let started_at = chrono::Utc::now().to_rfc3339();
+        let started_at = jiff::Timestamp::now().to_string();
         let estimated_input_tokens =
             xai_chat_state::estimate_conversation_tokens(&simplified_messages);
         let auto_trigger = matches!(trigger, xai_grok_telemetry::events::CompactionTrigger::Auto);
@@ -1729,7 +1726,7 @@ impl SessionActor {
                     };
                     let scheduled_loops = {
                         use crate::session::helpers::compaction_context::ScheduledLoopSummary;
-                        let now = chrono::Utc::now();
+                        let now = jiff::Timestamp::now();
                         let bridge = self.agent.borrow().tool_bridge().clone();
                         bridge
                         .list_scheduled_tasks()
@@ -2464,7 +2461,7 @@ impl SessionActor {
                 "key_prefix": auth.as_ref().map(|a| xai_grok_auth::bearer_suffix(&a.key).to_owned()),
                 "expires_at": auth
                     .as_ref()
-                    .and_then(|a| a.expires_at.map(|e| e.to_rfc3339())),
+                    .and_then(|a| a.expires_at.map(|e| e.to_string())),
                 "message": crate::util::truncate(&message, 300),
             })),
         );
@@ -2920,7 +2917,7 @@ impl SessionActor {
         };
         let checkpoint_id = uuid::Uuid::new_v4().to_string();
         let checkpoint_file = format!("compaction_checkpoints/{checkpoint_id}.json");
-        let created_at = chrono::Utc::now().to_rfc3339();
+        let created_at = jiff::Timestamp::now().to_string();
         let file_data = CompactionCheckpointFile {
             checkpoint_id: checkpoint_id.clone(),
             prompt_index_at_compaction,

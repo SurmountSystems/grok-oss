@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use agent_client_protocol::{self as acp};
+use agent_client_protocol::v1::schema as acp;
 
 use crate::session::info::Info;
 use crate::session::storage::{JsonlStorageAdapter, SessionUpdate, StorageAdapter};
@@ -43,7 +43,7 @@ pub async fn make_session_with_size(root: &Path, target_bytes: u64) -> Info {
         cwd: "/bench/workspace".to_string(),
     };
     adapter
-        .init_session(&info, acp::ModelId::new("bench-model"))
+        .init_session(&info, acp::SessionModeId::new("bench-model"))
         .await
         .expect("init session");
     let updates_path = adapter.updates_file_path(&info).expect("updates path");

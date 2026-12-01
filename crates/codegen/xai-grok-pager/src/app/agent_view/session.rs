@@ -1207,8 +1207,10 @@ impl AgentView {
         qv: &crate::views::question_view::QuestionViewState,
     ) {
         self.turn_paused_duration += qv.opened_at.elapsed();
-        self.turn_paused_wall +=
-            wall_since_ms(qv.opened_at_wall_ms, chrono::Utc::now().timestamp_millis());
+        self.turn_paused_wall += wall_since_ms(
+            qv.opened_at_wall_ms,
+            jiff::Timestamp::now().as_millisecond(),
+        );
     }
     /// Invalidate and clear a minimal `/btw` lifecycle at a session boundary.
     pub(crate) fn clear_minimal_btw_lifecycle(&mut self) {
@@ -1723,7 +1725,7 @@ impl AgentView {
     /// Effective turn elapsed time, excluding time spent in question views (accumulated pauses plus the currently open one, on both clocks).
     pub fn turn_elapsed(&self) -> Option<std::time::Duration> {
         let instant_elapsed = self.turn_started_at?.elapsed();
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = jiff::Timestamp::now().as_millisecond();
         let mut instant_paused = self.turn_paused_duration;
         let mut wall_paused = self.turn_paused_wall;
         if let Some(qv) = &self.question_view {
@@ -2161,7 +2163,7 @@ impl AgentView {
     /// `SubagentFinished`.
     pub(crate) fn complete_satisfied_task_output_wait_tools(&mut self) {
         use crate::acp::meta::NotificationMeta;
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
         use std::sync::Arc;
         let waits = self.session.tracker.task_output_blocking_waits();
         let done: Vec<String> = waits
@@ -2666,7 +2668,7 @@ mod honest_turn_elapsed_tests {
     fn turn_elapsed_reflects_wall_span_for_current_prompt() {
         let mut view = test_agent_view(Some("s1"), std::path::PathBuf::from("/tmp"));
         view.turn_started_at = Some(Instant::now());
-        view.turn_start_ms = Some(chrono::Utc::now().timestamp_millis() - 60_000);
+        view.turn_start_ms = Some(jiff::Timestamp::now().as_millisecond() - 60_000);
         view.turn_start_ms_prompt = Some("p1".to_string());
         view.session.current_prompt_id = Some("p1".to_string());
         assert!(view.turn_elapsed().unwrap() >= Duration::from_secs(59));
@@ -2675,7 +2677,7 @@ mod honest_turn_elapsed_tests {
     fn turn_elapsed_nets_wall_pauses_against_wall_span() {
         let mut view = test_agent_view(Some("s1"), std::path::PathBuf::from("/tmp"));
         view.turn_started_at = Some(Instant::now());
-        view.turn_start_ms = Some(chrono::Utc::now().timestamp_millis() - 60_000);
+        view.turn_start_ms = Some(jiff::Timestamp::now().as_millisecond() - 60_000);
         view.turn_start_ms_prompt = Some("p1".to_string());
         view.session.current_prompt_id = Some("p1".to_string());
         view.turn_paused_wall = Duration::from_secs(45);
@@ -3017,7 +3019,7 @@ mod resolve_turn_activity_tests {
     #[test]
     fn tracker_subagent_wait_is_enriched() {
         use crate::acp::meta::NotificationMeta;
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
         use std::sync::Arc;
         let mut view = running_view();
         view.session.handle_update(
@@ -3043,7 +3045,7 @@ mod resolve_turn_activity_tests {
     fn task_output_wait_uses_bg_task_description() {
         use crate::acp::meta::NotificationMeta;
         use crate::app::agent::{BgTaskState, BgTaskStatus};
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
         use std::sync::Arc;
         use std::time::SystemTime;
         let mut view = running_view();
@@ -3117,7 +3119,7 @@ mod resolve_turn_activity_tests {
     fn task_output_wait_falls_back_to_short_command() {
         use crate::acp::meta::NotificationMeta;
         use crate::app::agent::{BgTaskState, BgTaskStatus};
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
         use std::sync::Arc;
         use std::time::SystemTime;
         let mut view = running_view();
@@ -3172,7 +3174,7 @@ mod resolve_turn_activity_tests {
     fn task_output_wait_multi_id_uses_full_task_count() {
         use crate::acp::meta::NotificationMeta;
         use crate::app::agent::{BgTaskState, BgTaskStatus};
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
         use std::sync::Arc;
         use std::time::SystemTime;
         let mut view = running_view();
@@ -3235,7 +3237,7 @@ mod resolve_turn_activity_tests {
         use crate::acp::meta::NotificationMeta;
         use crate::acp::tracker::MAX_ACTIVITY_SUBJECT_CHARS;
         use crate::app::agent::{BgTaskState, BgTaskStatus};
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
         use std::sync::Arc;
         use std::time::SystemTime;
         let long_desc = "L".repeat(80);
@@ -3304,7 +3306,7 @@ mod resolve_turn_activity_tests {
     fn task_output_wait_resolves_subagent_by_subagent_id() {
         use crate::acp::meta::NotificationMeta;
         use crate::app::subagent::SubagentInfo;
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
         use std::sync::Arc;
         use std::time::Instant;
         let mut view = running_view();
@@ -3393,7 +3395,7 @@ mod resolve_turn_activity_tests {
     fn task_output_wait_long_command_keeps_generic_label() {
         use crate::acp::meta::NotificationMeta;
         use crate::app::agent::{BgTaskState, BgTaskStatus};
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
         use std::sync::Arc;
         use std::time::SystemTime;
         let long_cmd = "cargo test --release --workspace --all-features -- --nocapture".to_string();
@@ -3465,7 +3467,7 @@ mod resolve_turn_activity_tests {
     #[test]
     fn nested_l2_task_output_wait_names_live_background_specialist() {
         use crate::acp::meta::NotificationMeta;
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
         use std::sync::Arc;
         let mut view = running_view();
         let mut specialist = running_child("prove cert DNS-01");
@@ -3605,7 +3607,7 @@ mod resolve_turn_activity_tests {
 
     fn pending_task_output_wait(view: &mut AgentView, raw_input: serde_json::Value) {
         use crate::acp::meta::NotificationMeta;
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
         use std::sync::Arc;
         let meta = NotificationMeta::default();
         view.session.handle_update(
@@ -4201,7 +4203,7 @@ mod resume_restore_occupancy_tests {
     use crate::app::agent::{AgentId, AgentState, QueueEntryKind, QueuedPrompt};
     use crate::app::dispatch::dispatch;
     use crate::scrollback::block::RenderBlock;
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use xai_grok_shell::session::unsent_prompt_draft::pending_prompts::PersistedQueuedPrompt;
 
     const BODY: &str = "resume occupancy operator prompt that must appear once";

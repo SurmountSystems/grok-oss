@@ -668,7 +668,7 @@ mod tests {
         };
         x
     }
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     use crate::app::actions::{Action, Effect, SharedQueueTarget};

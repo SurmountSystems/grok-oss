@@ -151,7 +151,7 @@ impl WorkspaceEnvironment {
 
     /// Assemble the record from already-resolved facts.
     /// Separated from [`capture`](Self::capture) so unit tests can inject every field without mutating process-global env.
-    /// Only `recorded_at` (`Utc::now()`) cannot be injected.
+    /// Only `recorded_at` (`jiff::Timestamp::now()`) cannot be injected.
     fn assemble(
         session_id: &str,
         cwd: &Path,
@@ -167,7 +167,7 @@ impl WorkspaceEnvironment {
         Self {
             schema_version: SCHEMA_VERSION.to_string(),
             session_id: session_id.to_string(),
-            recorded_at: chrono::Utc::now().to_rfc3339(),
+            recorded_at: jiff::Timestamp::now().to_string(),
             workspace_version: env!("CARGO_PKG_VERSION").to_string(),
             server_id,
             user_id: identity.user_id_opt(),
@@ -296,7 +296,7 @@ mod tests {
             env.remote_url.as_deref(),
             Some("git@github.com:xai-org/example.git")
         );
-        assert!(chrono::DateTime::parse_from_rfc3339(&env.recorded_at).is_ok());
+        assert!(env.recorded_at.parse::<jiff::Timestamp>().is_ok());
     }
 
     #[test]

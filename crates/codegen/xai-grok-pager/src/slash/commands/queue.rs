@@ -5,7 +5,7 @@
 //! The dispatcher (`dispatch_show_queue`) reads the merged server and local queue and commits a read-only list.
 //! Editing the queue is out of scope here (use the queue pane in the full TUI).
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 use crate::app::actions::Action;
 use crate::slash::command::{CommandExecCtx, CommandResult, SlashCommand, slash_meta};
@@ -91,7 +91,10 @@ mod tests {
         role_details: Vec::new(),
     };
 
-    fn ctx_with_session(models: &ModelState, sid: Option<&agent_client_protocol::SessionId>) {
+    fn ctx_with_session(
+        models: &ModelState,
+        sid: Option<&agent_client_protocol::v1::schema::SessionId>,
+    ) {
         let mut ctx = CommandExecCtx {
             models,
             session_id: sid,
@@ -117,7 +120,7 @@ mod tests {
     #[test]
     fn with_session_dispatches_show_queue() {
         let models = ModelState::default();
-        let sid = agent_client_protocol::SessionId::from("s1".to_string());
+        let sid = agent_client_protocol::v1::schema::SessionId::from("s1".to_string());
         ctx_with_session(&models, Some(&sid));
     }
 }

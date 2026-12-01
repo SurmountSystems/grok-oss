@@ -478,7 +478,7 @@ pub(crate) fn snapshot_to_turn_delta(
     client_type: ClientType,
     request_id: Option<String>,
     feedback_requests_sent: u32,
-    last_feedback_request_at: Option<chrono::DateTime<chrono::Utc>>,
+    last_feedback_request_at: Option<jiff::Timestamp>,
     loc_tracking_enabled: bool,
     turn_duration_ms: Option<i64>,
     turn_outcome: TurnOutcome,
@@ -827,7 +827,7 @@ mod forbidden_tests {
 mod auth_refresh_tests {
     use super::*;
     use axum::{Router, routing::get};
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use std::net::SocketAddr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -868,9 +868,9 @@ mod auth_refresh_tests {
         am.hot_swap(GrokAuth {
             key: "fresh-from-auth-manager".into(),
             auth_mode: AuthMode::ApiKey,
-            create_time: Utc::now(),
+            create_time: Timestamp::now(),
             user_id: "user-42".into(),
-            expires_at: Some(Utc::now() + Duration::hours(1)),
+            expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         });
 
@@ -919,9 +919,9 @@ mod auth_refresh_tests {
         let fresh = GrokAuth {
             key: "fresh-from-auth-manager".into(),
             auth_mode: AuthMode::ApiKey,
-            create_time: Utc::now(),
+            create_time: Timestamp::now(),
             user_id: "user-42".into(),
-            expires_at: Some(Utc::now() + Duration::hours(1)),
+            expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         };
         am.hot_swap(fresh);
@@ -956,10 +956,10 @@ mod auth_refresh_tests {
             xai_grok_login::refresh::RefreshOutcome::Success(Box::new(GrokAuth {
                 key: "fresh-from-refresher".into(),
                 auth_mode: AuthMode::Oidc,
-                create_time: Utc::now(),
+                create_time: Timestamp::now(),
                 user_id: "user-42".into(),
                 refresh_token: Some("rt-fresh".into()),
-                expires_at: Some(Utc::now() + Duration::hours(1)),
+                expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
                 oidc_issuer: Some("https://issuer.example".into()),
                 oidc_client_id: Some("test-client".into()),
                 ..GrokAuth::test_default()
@@ -979,10 +979,10 @@ mod auth_refresh_tests {
         am.hot_swap(GrokAuth {
             key: "stale-rejected".into(),
             auth_mode: AuthMode::Oidc,
-            create_time: Utc::now() - Duration::hours(2),
+            create_time: Timestamp::now() - SignedDuration::from_hours(2),
             user_id: "user-42".into(),
             refresh_token: Some("rt-stale".into()),
-            expires_at: Some(Utc::now() + Duration::hours(1)),
+            expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
             oidc_issuer: Some("https://issuer.example".into()),
             oidc_client_id: Some("test-client".into()),
             ..GrokAuth::test_default()
@@ -992,10 +992,10 @@ mod auth_refresh_tests {
         let disk_auth = GrokAuth {
             key: "fresh-from-sibling-on-disk".into(),
             auth_mode: AuthMode::Oidc,
-            create_time: Utc::now(),
+            create_time: Timestamp::now(),
             user_id: "user-42".into(),
             refresh_token: Some("rt-fresh".into()),
-            expires_at: Some(Utc::now() + Duration::hours(1)),
+            expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
             oidc_issuer: Some("https://issuer.example".into()),
             oidc_client_id: Some("test-client".into()),
             ..GrokAuth::test_default()
@@ -1039,7 +1039,7 @@ mod auth_refresh_tests {
         am.hot_swap(GrokAuth {
             key: "legacy-rejected".into(),
             auth_mode: AuthMode::WebLogin,
-            create_time: Utc::now() - Duration::days(60),
+            create_time: Timestamp::now() - SignedDuration::from_hours(60 * 24),
             user_id: "user-42".into(),
             ..GrokAuth::test_default()
         });

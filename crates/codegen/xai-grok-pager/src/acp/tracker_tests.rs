@@ -871,9 +871,9 @@ fn user_message_uses_server_timestamp() {
 fn entry_falls_back_to_now_without_server_timestamp() {
     let mut sb = ScrollbackState::new();
     let mut tracker = AcpUpdateTracker::new();
-    let before = chrono::Local::now();
+    let before = jiff::ZonedDateTime::now();
     tracker.handle_update(agent_chunk("live message"), &meta(), &mut sb);
-    let after = chrono::Local::now();
+    let after = jiff::ZonedDateTime::now();
     let entry = sb.get(0).unwrap();
     let created = entry.created_at.expect("entry should have created_at");
     assert!(

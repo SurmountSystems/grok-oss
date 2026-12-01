@@ -1,4 +1,5 @@
 use super::*;
+use agent_client_protocol::v1::schema as acp;
 
 /// Wake-test wait bound. Same 45 seconds the coordinator join in this module already uses.
 const WAKE_WAIT_BOUND: std::time::Duration = std::time::Duration::from_secs(45);
@@ -126,8 +127,8 @@ fn prior_wake_meta(id: &str, model_id: &str) -> SubagentMeta {
         description: "prior description".to_owned(),
         prompt: "prior prompt".to_owned(),
         status: "completed".to_owned(),
-        started_at: chrono::Utc::now(),
-        completed_at: Some(chrono::Utc::now()),
+        started_at: jiff::Timestamp::now(),
+        completed_at: Some(jiff::Timestamp::now()),
         duration_ms: Some(7),
         tool_calls: Some(2),
         turns: Some(1),
@@ -158,7 +159,7 @@ async fn assert_wake_setup_failure_preserves_prior_durable_state(
 
     let mut ctx = ctx_with_toggle(HashMap::new());
     ctx.sampling_config.model = "test".to_owned();
-    ctx.model_id = acp::ModelId::new("test");
+    ctx.model_id = acp::SessionModeId::new("test");
     ctx.parent_agent_name = Some("general-purpose".to_owned());
     let meta_dir = tempfile::tempdir().expect("meta dir");
     let id = uuid::Uuid::now_v7().to_string();
@@ -177,7 +178,7 @@ async fn assert_wake_setup_failure_preserves_prior_durable_state(
     );
     within_wake_bound(
         "session init",
-        storage.init_session(&child_info, acp::ModelId::new("test")),
+        storage.init_session(&child_info, acp::SessionModeId::new("test")),
     )
     .await
     .expect("session");
@@ -195,11 +196,11 @@ async fn assert_wake_setup_failure_preserves_prior_durable_state(
     .expect("assistant message");
     within_wake_bound(
         "prior model",
-        storage.update_current_model(&child_info, &acp::ModelId::new("prior-model")),
+        storage.update_current_model(&child_info, &acp::SessionModeId::new("prior-model")),
     )
     .await
     .expect("prior model");
-    ctx.model_id = acp::ModelId::new("rejected-wake-model");
+    ctx.model_id = acp::SessionModeId::new("rejected-wake-model");
     ctx.sampling_config.model = "rejected-wake-model".to_owned();
     let child_session_dir = crate::session::persistence::session_dir(&child_info);
     let prior_transcript =
@@ -326,7 +327,7 @@ fn configure_completion_harness(
     ctx.sampling_config.base_url = server.url();
     ctx.sampling_config.model = "test-model".into();
     ctx.sampling_config.api_backend = crate::sampling::ApiBackend::Responses;
-    ctx.model_id = acp::ModelId::new("test-model");
+    ctx.model_id = acp::SessionModeId::new("test-model");
 }
 
 /// Ends the test if this guard is still alive after [`WAKE_WAIT_BOUND`].
@@ -516,7 +517,7 @@ async fn unpublished_wake_completion_preserves_prior_durable_state_and_worktree(
             );
             within_wake_bound(
                 "session init",
-                storage.init_session(&child_info, acp::ModelId::new("test-model")),
+                storage.init_session(&child_info, acp::SessionModeId::new("test-model")),
             )
             .await
             .expect("session");

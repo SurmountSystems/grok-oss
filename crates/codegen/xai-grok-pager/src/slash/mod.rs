@@ -1692,7 +1692,7 @@ pub fn scan_inline_slash_tokens(text: &str, cursor: usize) -> Vec<InlineSlashTok
 mod tests {
     use std::sync::Arc;
 
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
 
     use crate::acp::model_state::ModelState;
 
@@ -1915,12 +1915,13 @@ mod tests {
         .as_object()
         .cloned()
         .unwrap();
-        ctrl.registry_mut()
-            .set_acp_commands(&[agent_client_protocol::AvailableCommand::new(
+        ctrl.registry_mut().set_acp_commands(&[
+            agent_client_protocol::v1::schema::AvailableCommand::new(
                 "acme:login".to_string(),
                 "Acme account login".to_string(),
             )
-            .meta(meta)]);
+            .meta(meta),
+        ]);
 
         let state = SlashState::default();
         let models = ModelState::default();
@@ -2749,11 +2750,12 @@ mod tests {
             CommandRegistry::new(vec![Arc::new(TieCmd("personas"))]),
             std::path::PathBuf::from("."),
         );
-        ctrl.registry_mut()
-            .set_acp_commands(&[agent_client_protocol::AvailableCommand::new(
+        ctrl.registry_mut().set_acp_commands(&[
+            agent_client_protocol::v1::schema::AvailableCommand::new(
                 "pager-headless".to_string(),
                 String::new(),
-            )]);
+            ),
+        ]);
         let mut store = mru::SlashMru::new_in_memory();
         store.seed_for_test("", "pager-headless", 1_700_000_900);
         ctrl.set_mru(std::rc::Rc::new(std::cell::RefCell::new(store)));
@@ -2793,12 +2795,13 @@ mod tests {
         .as_object()
         .cloned()
         .unwrap();
-        ctrl.registry_mut()
-            .set_acp_commands(&[agent_client_protocol::AvailableCommand::new(
+        ctrl.registry_mut().set_acp_commands(&[
+            agent_client_protocol::v1::schema::AvailableCommand::new(
                 "acme:login".to_string(),
                 "Acme SSO helper".to_string(),
             )
-            .meta(meta)]);
+            .meta(meta),
+        ]);
 
         let state = SlashState::default();
         let models = ModelState::default();
@@ -2885,12 +2888,13 @@ mod tests {
         .as_object()
         .cloned()
         .unwrap();
-        ctrl.registry_mut()
-            .set_acp_commands(&[agent_client_protocol::AvailableCommand::new(
+        ctrl.registry_mut().set_acp_commands(&[
+            agent_client_protocol::v1::schema::AvailableCommand::new(
                 "acme:clear".to_string(),
                 "Acme clear".to_string(),
             )
-            .meta(meta)]);
+            .meta(meta),
+        ]);
 
         let state = SlashState::default();
         let models = ModelState::default();
@@ -2992,13 +2996,14 @@ mod tests {
     }
 
     /// Build a skill-shaped ACP command in `scope`.
-    fn skill_cmd(name: &str, scope: &str) -> agent_client_protocol::AvailableCommand {
+    fn skill_cmd(name: &str, scope: &str) -> agent_client_protocol::v1::schema::AvailableCommand {
         let meta =
             serde_json::json!({ "scope": scope, "path": format!("/skills/{name}/SKILL.md") })
                 .as_object()
                 .cloned()
                 .expect("skill meta is an object");
-        agent_client_protocol::AvailableCommand::new(name.to_string(), String::new()).meta(meta)
+        agent_client_protocol::v1::schema::AvailableCommand::new(name.to_string(), String::new())
+            .meta(meta)
     }
 
     /// Bundled skills sort above the other scopes, both alphabetized, and the whole skill block sits below the commands.
@@ -3118,11 +3123,16 @@ mod tests {
         .as_object()
         .cloned()
         .expect("skill meta is an object");
-        let skill_cmd =
-            agent_client_protocol::AvailableCommand::new("skill-cmd".to_string(), String::new())
-                .meta(skill_meta);
+        let skill_cmd = agent_client_protocol::v1::schema::AvailableCommand::new(
+            "skill-cmd".to_string(),
+            String::new(),
+        )
+        .meta(skill_meta);
         ctrl.registry_mut().set_acp_commands(&[
-            agent_client_protocol::AvailableCommand::new("acp-command".to_string(), String::new()),
+            agent_client_protocol::v1::schema::AvailableCommand::new(
+                "acp-command".to_string(),
+                String::new(),
+            ),
             skill_cmd,
         ]);
         assert!(

@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use parking_lot::Mutex;
 use xai_grok_workspace::trust::{is_unsafe_trust_root, workspace_key};
 

@@ -49,7 +49,8 @@ pub(super) fn reduce_prompt_turn_result(
             PromptCompletionKind::Completed | PromptCompletionKind::StationarityEnded => {
                 // MaxTokens means the report is real but the output token limit cut it off
                 // The validated-Ok arm stays raw JSON because a note would corrupt the payload
-                let truncated = turn.stop_reason == agent_client_protocol::StopReason::MaxTokens;
+                let truncated =
+                    turn.stop_reason == agent_client_protocol::v1::schema::StopReason::MaxTokens;
                 match (mode, turn.structured_output) {
                     (
                         PromptTurnResultMode::Initial {

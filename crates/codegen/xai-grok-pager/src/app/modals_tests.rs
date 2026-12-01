@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
 use crate::actions::ActionRegistry;

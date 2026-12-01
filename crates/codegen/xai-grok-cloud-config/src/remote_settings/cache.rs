@@ -1,5 +1,5 @@
-use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
+use jiff::Timestamp;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -17,11 +17,11 @@ static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct ModelsCache<E> {
-    pub fetched_at: DateTime<Utc>,
+    pub fetched_at: Timestamp,
 
     /// A TTL renewal writes this field and leaves `fetched_at` unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub renewed_at: Option<DateTime<Utc>>,
+    pub renewed_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grok_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -115,7 +115,7 @@ where
         models: &IndexMap<String, E>,
         etag: Option<&str>,
         scope: &ModelsCacheScope,
-        fetched_at: DateTime<Utc>,
+        fetched_at: Timestamp,
     ) {
         let _guard = WRITE_LOCK
             .lock()
@@ -140,7 +140,7 @@ where
         self.atomic_write(&cache);
     }
 
-    fn disk_fetched_at(&self, scope: &ModelsCacheScope) -> Option<DateTime<Utc>> {
+    fn disk_fetched_at(&self, scope: &ModelsCacheScope) -> Option<Timestamp> {
         let data = read_capped(&self.path, MODELS_CACHE_MAX_BYTES)?;
         let cache: ModelsCache<E> = serde_json::from_slice(&data).ok()?;
         if cache.auth_method.as_ref() != Some(&scope.auth_method)
@@ -149,7 +149,7 @@ where
         {
             return None;
         }
-        (cache.fetched_at <= Utc::now()).then_some(cache.fetched_at)
+        (cache.fetched_at <= Timestamp::now()).then_some(cache.fetched_at)
     }
 
     /// Bump `renewed_at` when the on-disk catalog is unchanged, extending its TTL
@@ -178,7 +178,7 @@ where
                 tracing::debug!("models cache TTL renewal skipped: scope mismatch");
                 return;
             }
-            cache.renewed_at = Some(Utc::now());
+            cache.renewed_at = Some(Timestamp::now());
             ModelsCacheManager {
                 path,
                 ttl,

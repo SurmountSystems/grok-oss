@@ -6,7 +6,7 @@ use crate::hub_ids::WORKSPACE_RPC_TOOL_ID;
 use crate::rpc_envelope::{RpcEnvelope, envelope_err};
 use crate::workspace_ops::{RpcActivityClass, WorkspaceOp, WorkspaceRpc};
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+
 use prometheus::{HistogramVec, IntCounterVec, register_histogram_vec, register_int_counter_vec};
 use serde_json::Value;
 use xai_computer_hub_sdk::ToolServerHandler;
@@ -316,7 +316,9 @@ async fn tasks_snapshot(toolset: &FinalizedToolset) -> TasksSnapshotResponse {
                         TaskKind::Bash => "bash".to_owned(),
                         TaskKind::Monitor => "monitor".to_owned(),
                     },
-                    started_at: DateTime::<Utc>::from(t.start_time).to_rfc3339(),
+                    started_at: jiff::Timestamp::try_from(t.start_time)
+                        .expect("task start_time fits Timestamp")
+                        .to_string(),
                     description: t.description,
                 }
             })
@@ -336,9 +338,9 @@ async fn tasks_snapshot(toolset: &FinalizedToolset) -> TasksSnapshotResponse {
                     task_id: t.id.clone(),
                     prompt: t.prompt.clone(),
                     human_schedule: interval_to_human(t.interval_secs),
-                    next_fire_at: t.next_fire_at().to_rfc3339(),
+                    next_fire_at: t.next_fire_at().to_string(),
                     recurring: t.recurring,
-                    created_at: t.created_at.to_rfc3339(),
+                    created_at: t.created_at.to_string(),
                 })
                 .collect()
         }
@@ -758,13 +760,14 @@ impl WorkspaceRpcHandler {
                 let session_id = bound_session.ok_or_else(|| {
                     WorkspaceError::HubError("configure_mcp requires a bound session".into())
                 })?;
-                let configs: Vec<agent_client_protocol::McpServer> = serde_json::from_value(
-                    params
-                        .get("mcp_servers")
-                        .cloned()
-                        .unwrap_or(Value::Array(vec![])),
-                )
-                .map_err(|e| WorkspaceError::HubError(format!("invalid mcp_servers: {e}")))?;
+                let configs: Vec<agent_client_protocol::v1::schema::McpServer> =
+                    serde_json::from_value(
+                        params
+                            .get("mcp_servers")
+                            .cloned()
+                            .unwrap_or(Value::Array(vec![])),
+                    )
+                    .map_err(|e| WorkspaceError::HubError(format!("invalid mcp_servers: {e}")))?;
                 let result = async {
                     if self.workspace.session(session_id).is_none() {
                         tracing::info!(

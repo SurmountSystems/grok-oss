@@ -12,15 +12,17 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use acp_harness::{
-    RPC_TIMEOUT, allow_once, connect_and_auth, ext_method, new_session, prompt_turn, run_agent_test,
+    HarnessConn, RPC_TIMEOUT, allow_once, connect_and_auth, ext_method, new_session, prompt_turn,
+    run_agent_test,
 };
 use std::time::Duration;
 
 /// How long resume is watched for a late replay after it responds. Generous,
 /// since the whole point is to outlast a slow box's scheduling.
 const POST_RESPONSE_QUIET: Duration = Duration::from_millis(600);
-use agent_client_protocol::{self as acp, Agent as _};
+use agent_client_protocol::v1::schema as acp;
 use serde_json::json;
+use xai_acp_lib::{AcpAgent, AcpClient, AcpResult};
 
 #[derive(Clone, Default)]
 struct UpdateLog(Rc<RefCell<Vec<acp::SessionNotification>>>);
@@ -53,26 +55,27 @@ fn is_conversation_content(update: &acp::SessionUpdate) -> bool {
     )
 }
 
+#[derive(Clone)]
 struct RecordingClient {
     log: UpdateLog,
 }
 
 #[async_trait::async_trait(?Send)]
-impl acp::Client for RecordingClient {
+impl AcpClient for RecordingClient {
     async fn request_permission(
         &self,
         args: acp::RequestPermissionRequest,
-    ) -> acp::Result<acp::RequestPermissionResponse> {
+    ) -> AcpResult<acp::RequestPermissionResponse> {
         Ok(acp::RequestPermissionResponse::new(allow_once(&args)))
     }
 
-    async fn session_notification(&self, args: acp::SessionNotification) -> acp::Result<()> {
+    async fn session_notification(&self, args: acp::SessionNotification) -> AcpResult<()> {
         self.log.0.borrow_mut().push(args);
         Ok(())
     }
 }
 
-async fn resident_sessions(conn: &acp::ClientSideConnection) -> u64 {
+async fn resident_sessions(conn: &HarnessConn) -> u64 {
     let resp = ext_method(conn, "x.ai/debug/agent", json!({})).await;
     resp["result"]["registries"]["sessions"]
         .as_u64()
@@ -86,7 +89,7 @@ async fn resident_sessions(conn: &acp::ClientSideConnection) -> u64 {
 /// respawned actor answers. Reverting the spawn path under resume, or the
 /// eviction itself, fails here.
 async fn assert_cold_resume_reattaches(
-    conn: &acp::ClientSideConnection,
+    conn: &HarnessConn,
     log: &UpdateLog,
     session_id: &acp::SessionId,
     cwd: &std::path::Path,
@@ -123,7 +126,7 @@ async fn assert_cold_resume_reattaches(
 /// Near-boundary: the ACP client settles responses inline but dispatches
 /// notifications on spawned tasks, which the `LocalSet` drains before re-polling.
 async fn assert_resume_does_not_replay(
-    conn: &acp::ClientSideConnection,
+    conn: &HarnessConn,
     log: &UpdateLog,
     session_id: &acp::SessionId,
     cwd: &std::path::Path,
@@ -132,10 +135,11 @@ async fn assert_resume_does_not_replay(
 
     let resumed = tokio::time::timeout(
         RPC_TIMEOUT,
-        conn.resume_session(acp::ResumeSessionRequest::new(
+        conn.send_request(acp::ResumeSessionRequest::new(
             session_id.clone(),
             cwd.to_path_buf(),
-        )),
+        ))
+        .block_task(),
     )
     .await
     .expect("session/resume timed out")
@@ -170,7 +174,7 @@ async fn assert_resume_does_not_replay(
 }
 
 async fn assert_load_replays(
-    conn: &acp::ClientSideConnection,
+    conn: &HarnessConn,
     log: &UpdateLog,
     session_id: &acp::SessionId,
     cwd: &std::path::Path,
@@ -179,10 +183,10 @@ async fn assert_load_replays(
 
     tokio::time::timeout(
         RPC_TIMEOUT,
-        conn.load_session(acp::LoadSessionRequest::new(
-            session_id.clone(),
-            cwd.to_path_buf(),
-        )),
+        AcpAgent::load_session(
+            conn,
+            acp::LoadSessionRequest::new(session_id.clone(), cwd.to_path_buf()),
+        ),
     )
     .await
     .expect("session/load timed out")
@@ -220,12 +224,12 @@ fn streamed_reply() -> String {
 /// A prompt that is mid-stream: sent, first chunk delivered, not yet finished.
 /// The caller drives the returned future to completion after its own request.
 async fn start_paced_turn<'a>(
-    conn: &'a acp::ClientSideConnection,
+    conn: &'a HarnessConn,
     log: &UpdateLog,
     session_id: &acp::SessionId,
     mock: &xai_grok_test_support::MockInferenceServer,
     text: &str,
-) -> impl std::future::Future<Output = acp::Result<acp::PromptResponse>> + 'a {
+) -> impl std::future::Future<Output = AcpResult<acp::PromptResponse>> + 'a {
     mock.set_response(streamed_reply());
     mock.set_chunk_delay(Some(STREAM_PACE));
     let _ = log.take_for(session_id);
@@ -284,7 +288,7 @@ fn streamed_text(updates: &[acp::SessionUpdate]) -> String {
 /// a session whose turn is still running silently drops the rest of that turn's
 /// output, which is the failure mode the `noReplay` branch guards against.
 async fn assert_resume_does_not_cut_a_live_turn(
-    conn: &acp::ClientSideConnection,
+    conn: &HarnessConn,
     log: &UpdateLog,
     session_id: &acp::SessionId,
     cwd: &std::path::Path,
@@ -294,10 +298,11 @@ async fn assert_resume_does_not_cut_a_live_turn(
 
     tokio::time::timeout(
         RPC_TIMEOUT,
-        conn.resume_session(acp::ResumeSessionRequest::new(
+        conn.send_request(acp::ResumeSessionRequest::new(
             session_id.clone(),
             cwd.to_path_buf(),
-        )),
+        ))
+        .block_task(),
     )
     .await
     .expect("session/resume timed out")
@@ -330,7 +335,7 @@ async fn assert_resume_does_not_cut_a_live_turn(
 /// session's turn ends and does not report a clean `EndTurn`; it will not
 /// notice a regression that merely widens the window.
 async fn assert_close_cancels_a_live_turn(
-    conn: &acp::ClientSideConnection,
+    conn: &HarnessConn,
     log: &UpdateLog,
     session_id: &acp::SessionId,
     mock: &xai_grok_test_support::MockInferenceServer,
@@ -339,7 +344,8 @@ async fn assert_close_cancels_a_live_turn(
 
     tokio::time::timeout(
         RPC_TIMEOUT,
-        conn.close_session(acp::CloseSessionRequest::new(session_id.clone())),
+        conn.send_request(acp::CloseSessionRequest::new(session_id.clone()))
+            .block_task(),
     )
     .await
     .expect("session/close timed out behind a running turn")
@@ -366,10 +372,7 @@ async fn assert_close_cancels_a_live_turn(
     );
 }
 
-async fn assert_close_frees_the_session(
-    conn: &acp::ClientSideConnection,
-    session_id: &acp::SessionId,
-) {
+async fn assert_close_frees_the_session(conn: &HarnessConn, session_id: &acp::SessionId) {
     assert_eq!(
         resident_sessions(conn).await,
         1,
@@ -378,7 +381,8 @@ async fn assert_close_frees_the_session(
 
     tokio::time::timeout(
         RPC_TIMEOUT,
-        conn.close_session(acp::CloseSessionRequest::new(session_id.clone())),
+        conn.send_request(acp::CloseSessionRequest::new(session_id.clone()))
+            .block_task(),
     )
     .await
     .expect("session/close timed out")
@@ -408,7 +412,8 @@ async fn assert_close_frees_the_session(
 
     tokio::time::timeout(
         RPC_TIMEOUT,
-        conn.close_session(acp::CloseSessionRequest::new(session_id.clone())),
+        conn.send_request(acp::CloseSessionRequest::new(session_id.clone()))
+            .block_task(),
     )
     .await
     .expect("second session/close timed out")

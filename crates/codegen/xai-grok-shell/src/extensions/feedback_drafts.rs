@@ -1,6 +1,6 @@
 //! `x.ai/feedback/drafts/*` extension handlers over a session's `FeedbackDraftStore`.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_grok_feedback::{DeleteOutcome, FeedbackDraftStore, FeedbackStoreError, UpdateOutcome};
 use xai_grok_telemetry::events::{FeedbackDraftOp, FeedbackDraftOpError, FeedbackDraftOpKind};
 use xai_grok_telemetry::session_ctx::log_event_dual;

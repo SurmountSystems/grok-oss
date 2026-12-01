@@ -6,7 +6,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 const META_KEY: &str = "x.ai/mcp/bearerTokenFile";
 

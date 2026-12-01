@@ -26,8 +26,8 @@ use crate::views::subagents_list_host_tasks::{
     HostTask, SubagentsListRow, running_host_tasks, session_context_agents_running_sentence,
     subagents_list_rows,
 };
-use chrono::{DateTime, Utc};
 use crossterm::event::{KeyEvent, MouseEventKind};
+use jiff::Timestamp;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -644,7 +644,7 @@ impl TaskEntry {
     fn from_scheduled(
         info: &ScheduledTaskInfo,
         linked: Option<(String, bool)>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Self {
         let linked_running = linked.as_ref().is_some_and(|(_, running)| *running);
         let theme = Theme::current();
@@ -1186,7 +1186,7 @@ impl TasksPane {
         } else {
             self.painted_running_host_tasks.clear();
         }
-        let now = Utc::now();
+        let now = Timestamp::now();
         for info in scheduled.values() {
             let linked = info.last_subagent_id.as_deref().and_then(|sid| {
                 subagents
@@ -4355,7 +4355,7 @@ mod tests {
     fn scheduled_label_shows_next_in_countdown() {
         let mut pane = TasksPane::new();
         let mut scheduled = HashMap::new();
-        let next = (chrono::Utc::now() + chrono::Duration::seconds(125)).to_rfc3339();
+        let next = (jiff::Timestamp::now() + jiff::SignedDuration::from_secs(125)).to_string();
         scheduled.insert(
             "t1".into(),
             make_scheduled_info("t1", "every 1m", "do x", Some(&next)),
@@ -4422,7 +4422,7 @@ mod tests {
     fn scheduled_past_shows_due_now() {
         let mut pane = TasksPane::new();
         let mut scheduled = HashMap::new();
-        let past = (chrono::Utc::now() - chrono::Duration::seconds(10)).to_rfc3339();
+        let past = (jiff::Timestamp::now() - jiff::SignedDuration::from_secs(10)).to_string();
         scheduled.insert(
             "due".into(),
             make_scheduled_info("due", "every 1h", "past", Some(&past)),

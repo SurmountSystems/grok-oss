@@ -198,10 +198,9 @@ pub fn print_rebuild(report: &RebuildReport, out: &mut impl Write) -> std::io::R
     writeln!(out, "  Already tracked: {}", report.already_tracked)
 }
 fn format_timestamp(ts: i64) -> String {
-    let dt = chrono::DateTime::from_timestamp(ts, 0);
-    match dt {
-        Some(dt) => dt.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
-        None => ts.to_string(),
+    match jiff::Timestamp::from_second(ts) {
+        Ok(dt) => dt.strftime("%Y-%m-%d %H:%M:%S UTC").to_string(),
+        Err(_) => ts.to_string(),
     }
 }
 fn abbreviate_home(path: &Path) -> String {

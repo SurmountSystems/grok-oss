@@ -7,8 +7,9 @@ use crate::permission::{
     grants::web_fetch_deny_key_from_url,
     types::{AccessKind, ClientType, HOOK_ASK_META_KEY, HookAsk},
 };
-use agent_client_protocol::{self as acp, Client as _};
+use agent_client_protocol::v1::schema as acp;
 use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;
+use xai_acp_lib::AcpClient as _;
 use xai_grok_mcp::servers::parse_mcp_qualified_name;
 use xai_grok_session_events::{Event, EventWriter, PermissionDecision};
 use xai_grok_tools::implementations::grok_build::web_fetch::domain_from_url;

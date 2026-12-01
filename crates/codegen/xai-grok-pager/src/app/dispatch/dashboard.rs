@@ -23,7 +23,7 @@ use crate::app::agent::{AgentId, DeferredModelSwitch};
 use crate::app::agent_view::AgentView;
 use crate::app::app_view::{ActiveView, AppView, DashboardReturn, TrustState};
 use crate::app::cancel_latency::CancelOrigin;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_grok_telemetry::events::CancellationScope;
 /// Keeps v1 config layout separate from v2 workspace layout.
 fn dashboard_state_for_mode(app: &mut AppView) -> crate::views::dashboard::DashboardState {
@@ -824,7 +824,7 @@ pub(super) fn dispatch_dashboard_open_location_picker(app: &mut AppView) -> Vec<
             "{}  ({})",
             crate::recent_dirs::display_path(&path),
             crate::views::session_title::format_relative_time(
-                (chrono::Utc::now() - ts).to_std().unwrap_or_default()
+                std::time::Duration::try_from(jiff::Timestamp::now() - ts).unwrap_or_default()
             ),
         );
         candidates.push(LocationCandidate {

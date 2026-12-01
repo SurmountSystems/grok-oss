@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use base64::Engine as _;
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use pretty_assertions::assert_eq;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -34,7 +34,7 @@ fn session(key: &str, mode: AuthMode, issuer: Option<&str>) -> GrokAuth {
         auth_mode: mode,
         oidc_issuer: issuer.map(str::to_owned),
         refresh_token: Some("rt".to_owned()),
-        expires_at: Some(Utc::now() + Duration::hours(1)),
+        expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
         ..GrokAuth::test_default()
     }
 }
@@ -227,7 +227,7 @@ fn an_expired_xai_login_is_missing_in_the_sync_path() {
     let mgr = manager(
         &dir,
         Some(GrokAuth {
-            expires_at: Some(Utc::now() - Duration::hours(1)),
+            expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             ..session("xai-session", AuthMode::Oidc, Some(XAI_OAUTH2_ISSUER))
         }),
     );

@@ -39,7 +39,7 @@ impl SessionActor {
     pub(super) async fn handle_set_session_model(
         self: &std::sync::Arc<Self>,
         switch: crate::session::SessionModelSwitch,
-    ) -> Result<acp::ModelId, acp::Error> {
+    ) -> Result<acp::SessionModeId, acp::Error> {
         let crate::session::SessionModelSwitch {
             mut sampling_config,
             use_concise,
@@ -64,7 +64,7 @@ impl SessionActor {
         {
             sampling_config.conversation_group_id = Some(id);
         }
-        let model_id = acp::ModelId::new(sampling_config.model.clone());
+        let model_id = acp::SessionModeId::new(sampling_config.model.clone());
         let supported = |window: &std::num::NonZeroU64| supported_context_windows.contains(window);
         let selection = match context_window_selection {
             crate::session::SwitchContextWindow::Preserve => {
@@ -276,7 +276,7 @@ impl SessionActor {
     pub(super) async fn handle_set_reasoning_effort(
         self: &std::sync::Arc<Self>,
         effort: xai_grok_sampling_types::ReasoningEffort,
-    ) -> Result<acp::ModelId, acp::Error> {
+    ) -> Result<acp::SessionModeId, acp::Error> {
         let Some(mut cfg) = self.chat_state_handle.get_sampling_config().await else {
             return Err(acp::Error::internal_error().data("session has no sampling config"));
         };
@@ -291,7 +291,7 @@ impl SessionActor {
             cfg.model = routed;
         }
         cfg.reasoning_effort = Some(effort);
-        let model_id = acp::ModelId::new(cfg.model.clone());
+        let model_id = acp::SessionModeId::new(cfg.model.clone());
         self.chat_state_handle.update_sampling_config(cfg);
         let agent_name = self.agent.borrow().definition().name.clone();
         let _ = self

@@ -1,7 +1,7 @@
 //! Backend `web_search` reconciliation for `streaming-messages-json`.
 //! Folds a completed search inline (or the generic client split on failure), and parses Grok's `WebSearchCall` output into the wire hit array.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde_json::{Value, json};
 
 use crate::headless::reducer::{ToolCallEvent, ToolCallUpdateEvent};
