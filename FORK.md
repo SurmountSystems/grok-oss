@@ -1770,6 +1770,17 @@ User-guide [`06-theming`](crates/codegen/xai-grok-pager/docs/user-guide/06-themi
 
 ### Packaging and build
 
+- [ ] **Bump the parent crate (Operator 2026-12-01).** When a workspace pin
+  cannot move because another crate exact-pins an older version, bump that
+  parent to the latest crates.io release, including majors. Do not treat
+  "we do not own that crate" as a stop when a newer parent exists.
+  crypto-common latest is 0.2.2. Leaving generic-array on 0.14.7 because
+  crypto-common 0.1.7 exact-pins it was lazy. Dual-pin: project `AGENTS.md`
+  § *Bump the parent crate*.
+- [ ] **Warnings are work (Operator 2026-12-01).** Never leave a compiler,
+  clippy, rustc, cargo, or quality warning unaddressed. A warning the
+  Operator pasted is a product miss. Do not park it. Dual-pin: project
+  `AGENTS.md` § *Warnings are work*.
 - [x] **syntect git pin 1932e0e; yaml-load is crate yaml-rust2; lock still has yaml-rust (2026-10-18).**
   Workspace `[patch.crates-io]` pins `syntect` to official git rev
   `1932e0ebb201b78a4e0f3afb31ca453246a3ce37` (syntect

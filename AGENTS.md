@@ -45,6 +45,14 @@ The product CLI is `grok-oss`. Start `grok-oss`, not bare `grok`.
 
 SuperGrok is a paid product. Never call SuperGrok free. Name which meter you mean: included SuperGrok period limits, SuperGrok dollar credits, or console team prepaid / console API credits.
 
+### Bump the parent crate
+
+When a workspace pin cannot move because another crate exact-pins an older version, bump that parent to the latest crates.io release, including majors. Do not treat "we do not own that crate" as a stop when a newer parent exists. Operator 2026-12-01: crypto-common latest is 0.2.2. Leaving generic-array on 0.14.7 because crypto-common 0.1.7 exact-pins it was lazy. Dual-pin: [`FORK.md`](FORK.md) § *Packaging and build*.
+
+### Warnings are work
+
+Never leave a compiler, clippy, rustc, cargo, or quality warning unaddressed. A warning the Operator pasted is a product miss. Do not park it, drop an unused pin without bumping the parent that made it unused, or wait for a later mop. Dual-pin: [`FORK.md`](FORK.md) § *Packaging and build*; host `~/.grok/AGENTS.md` same heading.
+
 ### Already-open L1 sibling IPC re-auth
 
 Rebuilt grok-oss retry logic and IPC auth work. SuperGrok is a paid product. Never tell the Operator to /login. Login success in one grok-oss process live-publishes IPC `{authorized, permission_mode}` on `$GROK_HOME/authorize_ask.sock`. That document never carries tokens. Already-open L1 contexts reload credentials from the shared store, resend the waiting prompt, and must not paint `Run /login to re-authenticate, then resend your message.` Inherit-on-startup of a new session is not that path. One expiry must not paint Authentication required / Run /login twice. A waiting L1 HTTP 401 retries with the live login JWT. Named tests and detail: [`FORK.md`](FORK.md) same heading.
