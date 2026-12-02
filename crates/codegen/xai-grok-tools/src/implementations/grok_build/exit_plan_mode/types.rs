@@ -19,7 +19,10 @@ pub struct ExitPlanModeExtRequest {
 pub struct ExitPlanModeExtResponse {
     /// `"approved"`, `"cancelled"`, `"abandoned"`, or `"questions"`.
     pub outcome: String,
-    /// Present on `"cancelled"` (revision notes) or `"questions"` (user question).
+    /// This click's notes. `"cancelled"` carries Revise notes. `"questions"`
+    /// carries the clarifying question. `"approved"` carries review comments
+    /// typed on this Approve, or none. A prior Revise's comment is not this
+    /// Approve's feedback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feedback: Option<String>,
 }

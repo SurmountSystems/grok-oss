@@ -201,6 +201,8 @@ mod model_notice_tests;
 #[cfg(test)]
 mod plan_approval_action_spacing_tests;
 #[cfg(test)]
+mod plan_approve_does_not_carry_prior_revise_comments;
+#[cfg(test)]
 mod planning_box_shows_l1_prompt_text;
 #[cfg(test)]
 mod planning_view_paints_attached_image;
@@ -1466,6 +1468,10 @@ pub struct AgentView {
     /// stores `Update secondary-plan.md` here. Exclusive parked `/plan`
     /// stores `Update plan.md`.
     pub(crate) last_isolated_preview_plan_feedback: Option<String>,
+    /// Operator notes from the last Revise submit. A later Approve on the
+    /// re-present must not wrap that leftover as this decision's review
+    /// comments. Inverse of Issue 260: Approve is Approve.
+    pub(crate) last_sent_plan_revise_notes: Option<String>,
     /// Session mode to apply once this agent's ACP session exists. Set when the agent is spawned from the dashboard with `/plan` active (the session does not exist yet, so the mode can't be sent immediately).
     /// Consumed in the `SessionCreated` / `WorktreeSessionCreated` handlers, mirroring `AgentSession.deferred_model_switch`.
     pub(crate) deferred_session_mode: Option<xai_grok_tools::types::SessionMode>,

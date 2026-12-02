@@ -59,7 +59,9 @@ Rebuilt grok-oss retry logic and IPC auth work. SuperGrok is a paid product. Nev
 
 ### Revise was returned as Approve
 
-The Operator clicked Revise. `exit_plan_mode` returned `The user approved the plan. Implement the plan in plan.md.` That sentence was not the click. Do not spawn implementers on that sentence when the Operator says the click was Revise. The product must return the CTA that was clicked. The planning prompt must use the same input as the L1 composer. The L1 composer works. A second planning text input is the bug. Issue 260. The 12:07 screenshots are old and are not the spec. Dual-pin: host `~/.grok/AGENTS.md` same heading.
+The Operator clicked Revise. `exit_plan_mode` returned `The user approved the plan. Implement the plan in plan.md.` That sentence was not the click. Do not spawn implementers on that sentence when the Operator says the click was Revise. The product must return the CTA that was clicked. The planning prompt must use the same input as the L1 composer. The L1 composer works. A second planning text input is the bug. Issue 260. The 12:07 screenshots are old and are not the spec.
+
+A tool return of Approve is Approve unless the Operator says the click was Revise. Stale review comments on an Approve return do not convert it to Revise. The product must not attach a prior Revise's comment as this Approve's review comments. Inverse of Issue 260. Issue 274. Dual-pin: host `~/.grok/AGENTS.md` same heading.
 
 ### Nested L2 inherit and Authentication required nag
 

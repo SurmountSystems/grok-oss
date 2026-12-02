@@ -209,7 +209,7 @@ indicatif = "0.18"
 infer = "0.22.0"
 insta = "1"
 itertools = "0.15.0"
-jiff = { version = "1.0.3", features = ["serde"] }
+jiff = { version = "1.1.0", features = ["serde"] }
 jsonschema = "0.64.0"
 kamadak-exif = "0.6.2"
 # OS credential store (v4 `v1` API). Defaults use secret-service 5 → zbus 6
@@ -306,10 +306,11 @@ terminput = "0.5.16"
 termwiz = { version = "0.23", default-features = false }
 # In-memory TUI OCR. English tessdata only at embed time
 # (TESSERACT_EMBED_LANGUAGES=eng). Do not enable use-system-tesseract.
-# See https://github.com/cafercangundogdu/tesseract-rs (accessed: 2026-12-01).
+# 0.6.0 aliases build-tesseract to bundled+download (reqwest+sha2).
+# See https://github.com/cafercangundogdu/tesseract-rs (accessed: 2026-12-02).
 # Operator TTY owns cargo update -p tesseract-rs. Do not fetch crates.io
 # to skip menhera-cooldown.
-tesseract-rs = { version = "0.5.1", features = ["build-tesseract", "embed-tessdata"] }
+tesseract-rs = { version = "0.6.0", features = ["build-tesseract", "embed-tessdata"] }
 textwrap = "0.16"
 thiserror = "2"
 tikv-jemalloc-ctl = "0.7"

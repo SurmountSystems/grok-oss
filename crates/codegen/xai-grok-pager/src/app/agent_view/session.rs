@@ -988,6 +988,7 @@ impl AgentView {
             isolated_preview_rewrite_wait_prompt: None,
             isolated_preview_shows_secondary_plan: false,
             last_isolated_preview_plan_feedback: None,
+            last_sent_plan_revise_notes: None,
             deferred_session_mode: None,
             deferred_permission_mode: None,
             pending_extensions_fetch: false,

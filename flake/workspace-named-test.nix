@@ -48,7 +48,7 @@ let
       GROK_REMOTE_TEST_ARGS = builtins.getEnv "GROK_REMOTE_TEST_ARGS";
       GROK_REMOTE_CARGO_KIND = builtins.getEnv "GROK_REMOTE_CARGO_KIND";
       buildPhaseCargoCommand = ''
-        # tesseract-rs 0.5.1: English tessdata and FOD sources, no sandbox network.
+        # tesseract-rs 0.6.0: English tessdata and FOD sources, no sandbox network.
         export TESSERACT_RS_CACHE_DIR="$NIX_BUILD_TOP/tesseract-rs-cache"
         mkdir -p "$TESSERACT_RS_CACHE_DIR/tessdata"
         if [ -n "''${TESSERACT_RS_ENG_TRAINEDDATA:-}" ]; then

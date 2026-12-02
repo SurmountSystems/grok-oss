@@ -76,9 +76,10 @@ let
   # Plan-view OCR of an attached image keeps this bundled binary.
   tesseractEng = pkgs.tesseract5.override { enableLanguages = [ "eng" ]; };
 
-  # tesseract-rs 0.5.1 build.rs downloads Leptonica 1.87.0, Tesseract 5.5.2,
+  # tesseract-rs 0.6.0 build.rs downloads Leptonica 1.87.0, Tesseract 5.5.5,
   # and traineddata unless these fixed-output sources are on disk.
-  # See https://github.com/cafercangundogdu/tesseract-rs (accessed: 2026-12-01)
+  # Feature download pulls reqwest+sha2 to verify those fetches.
+  # See https://github.com/cafercangundogdu/tesseract-rs (accessed: 2026-12-02)
   # section Building without network access. The sandbox must not fetch GitHub.
   leptonica1870Src = pkgs.fetchFromGitHub {
     owner = "DanBloomberg";
@@ -86,14 +87,13 @@ let
     rev = "1.87.0";
     hash = "sha256-d67gxWmWN3WfSPuHrjpC+emLyQswJbKV7gzm7D4bpI0=";
   };
-  tesseract552Src = pkgs.fetchFromGitHub {
+  tesseract555Src = pkgs.fetchFromGitHub {
     owner = "tesseract-ocr";
     repo = "tesseract";
-    rev = "5.5.2";
-    # nixpkgs used this hash while tesseract was 5.5.2
-    # (NixOS/nixpkgs#575490). Locked nixpkgs is 5.5.4; tesseract-rs 0.5.1
-    # still builds 5.5.2.
-    hash = "sha256-VLmKwycJK66fFkdWOSYO5OJkJC8MTWKTQWIVb243ekc=";
+    rev = "5.5.5";
+    # nixpkgs tesseract5 is 5.5.4 (`sha256-ZeQD4jipvKiiqgG3p9KWjl1QbTP0IEv8VMU1jVtBwA8=`).
+    # tesseract-rs 0.6.0 still builds 5.5.5.
+    hash = "sha256-eK+BDUcwEay7Irev35Byl3YdDuGoYbyRHTe3hulT0H8=";
   };
   # English tessdata 4.1.0 from nixpkgs languages.v4 (same family as tesseractEng).
   # See https://github.com/tesseract-ocr/tessdata (accessed: 2026-12-01).
@@ -104,7 +104,7 @@ let
 
   tesseractRsOfflineEnv = {
     TESSERACT_RS_LEPTONICA_SRC = "${leptonica1870Src}";
-    TESSERACT_RS_TESSERACT_SRC = "${tesseract552Src}";
+    TESSERACT_RS_TESSERACT_SRC = "${tesseract555Src}";
     TESSERACT_RS_ENG_TRAINEDDATA = "${tessdataEng}";
     TESSERACT_RS_SKIP_TESSDATA = "1";
     TESSERACT_RS_TESSDATA_LANGUAGES = "eng";
@@ -116,7 +116,7 @@ let
     mkdir -p "$TESSERACT_RS_CACHE_DIR/tessdata"
     cp -f ${tessdataEng} "$TESSERACT_RS_CACHE_DIR/tessdata/eng.traineddata"
     export TESSERACT_RS_LEPTONICA_SRC="${leptonica1870Src}"
-    export TESSERACT_RS_TESSERACT_SRC="${tesseract552Src}"
+    export TESSERACT_RS_TESSERACT_SRC="${tesseract555Src}"
     export TESSERACT_RS_SKIP_TESSDATA=1
     export TESSERACT_RS_TESSDATA_LANGUAGES=eng
     export TESSERACT_EMBED_LANGUAGES=eng
@@ -129,7 +129,7 @@ let
     inherit src nativeBuildInputs buildInputs;
     strictDeps = true;
     pname = "grok-oss";
-    # tesseract-rs 0.5.1 compiles bundled Leptonica 1.87.0 and Tesseract 5.5.2
+    # tesseract-rs 0.6.0 compiles bundled Leptonica 1.87.0 and Tesseract 5.5.5
     # from the FODs above. English tessdata is copied into the cache dir.
     # Do not enable use-system-tesseract. Plan-view GROK_TESSERACT_BIN stays.
     TESSERACT_RS_LEPTONICA_SRC = tesseractRsOfflineEnv.TESSERACT_RS_LEPTONICA_SRC;

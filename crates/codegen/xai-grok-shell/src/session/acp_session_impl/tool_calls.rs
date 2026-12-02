@@ -334,8 +334,10 @@ const PLAN_APPROVED_IMPLEMENT_MESSAGE: &str =
 /// Model-facing tool result after a live mid-turn Approve CTA.
 ///
 /// Completes the parked `exit_plan_mode` call. Does not run the
-/// present-only `ExitPlanModeTool` body. Non-empty feedback is appended
-/// after the implement sentence. Empty Approve stays that sentence alone.
+/// present-only `ExitPlanModeTool` body. Non-empty feedback is this
+/// Approve click's review comments, appended after the implement
+/// sentence. Empty Approve stays that sentence alone. A prior Revise's
+/// comment must not be passed in as feedback (inverse of Issue 260).
 fn approved_implement_text(feedback: Option<&str>) -> String {
     let implement = PLAN_APPROVED_IMPLEMENT_MESSAGE;
     match feedback.map(str::trim).filter(|s| !s.is_empty()) {

@@ -181,7 +181,7 @@ let
       # Order: fmt, then workspace clippy --all-targets, then nextest, doctests.
       doCheck = false;
       buildPhaseCargoCommand = ''
-        # tesseract-rs 0.5.1: English tessdata and FOD sources, no sandbox network.
+        # tesseract-rs 0.6.0: English tessdata and FOD sources, no sandbox network.
         export TESSERACT_RS_CACHE_DIR="$NIX_BUILD_TOP/tesseract-rs-cache"
         mkdir -p "$TESSERACT_RS_CACHE_DIR/tessdata"
         if [ -n "''${TESSERACT_RS_ENG_TRAINEDDATA:-}" ]; then

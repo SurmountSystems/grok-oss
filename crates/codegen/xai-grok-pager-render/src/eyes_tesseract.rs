@@ -3,7 +3,7 @@
 //! Plan-view OCR of an attached image still uses the bundled `tesseract`
 //! binary. This module does not shell out and does not write PNG under `/tmp`.
 
-use tesseract_rs::TesseractAPI;
+use tesseract_rs::{TessPageSegMode, TesseractAPI};
 
 use crate::eyes_framebuffer::RgbFramebuffer;
 
@@ -31,8 +31,8 @@ impl std::error::Error for EyesOcrError {}
 
 /// OCR RGB8 pixels in memory. English tessdata is embedded. No PNG path.
 ///
-/// Call order matches tesseract-rs 0.5.1: `init_embedded`, `set_image` on the
-/// in-memory pixel bytes, then `get_utf8_text`.
+/// Call order: `init_embedded`, variables and page-seg mode, `set_image` on
+/// the in-memory pixel bytes, source resolution, then `get_utf8_text`.
 pub fn ocr_rgb8_in_memory(pixels: &[u8], width: u32, height: u32) -> Result<String, EyesOcrError> {
     if width == 0 || height == 0 || pixels.is_empty() {
         return Err(EyesOcrError::EmptyImage);
@@ -45,15 +45,18 @@ pub fn ocr_rgb8_in_memory(pixels: &[u8], width: u32, height: u32) -> Result<Stri
     let api = TesseractAPI::new();
     api.init_embedded("eng")
         .map_err(|e| EyesOcrError::Init(e.to_string()))?;
-    api.set_image(pixels, width_i, height_i, bpp, bpl)
-        .map_err(|e| EyesOcrError::SetImage(e.to_string()))?;
     api.set_variable("tessedit_char_whitelist", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
-        .map_err(|e| EyesOcrError::Init(e.to_string()))?;
-    // PSM 7: treat the image as a single text line.
-    api.set_variable("tessedit_pageseg_mode", "7")
         .map_err(|e| EyesOcrError::Init(e.to_string()))?;
     api.set_variable("user_defined_dpi", "300")
         .map_err(|e| EyesOcrError::Init(e.to_string()))?;
+    // PSM 13: raw line. Tesseract 5.5.5 layout analysis dropped the last
+    // fixture O under PSM 7; raw line skips those layout hacks.
+    api.set_page_seg_mode(TessPageSegMode::PSM_RAW_LINE)
+        .map_err(|e| EyesOcrError::Init(e.to_string()))?;
+    api.set_image(pixels, width_i, height_i, bpp, bpl)
+        .map_err(|e| EyesOcrError::SetImage(e.to_string()))?;
+    api.set_source_resolution(300)
+        .map_err(|e| EyesOcrError::SetImage(e.to_string()))?;
     api.get_utf8_text()
         .map_err(|e| EyesOcrError::Recognize(e.to_string()))
 }

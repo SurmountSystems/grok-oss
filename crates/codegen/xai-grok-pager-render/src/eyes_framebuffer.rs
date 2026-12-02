@@ -57,9 +57,11 @@ pub const FIXTURE_OCR_TEXT: &str = "HELLO";
 
 /// Paint a large high-contrast `HELLO` in RGB8. Used as the named OCR fixture.
 pub fn hello_fixture_rgb() -> RgbFramebuffer {
-    const SCALE: u32 = 16;
-    const PAD: u32 = 32;
-    const GAP: u32 = 16;
+    // Scale and pad are large enough that Tesseract 5.5.5 LSTM keeps the
+    // trailing O. A 16px cell with 32px pad OCR'd as HELL after 0.6.0.
+    const SCALE: u32 = 32;
+    const PAD: u32 = 96;
+    const GAP: u32 = 32;
     let letters = ['H', 'E', 'L', 'L', 'O'];
     let glyph_w = 5 * SCALE;
     let glyph_h = 7 * SCALE;
@@ -67,9 +69,22 @@ pub fn hello_fixture_rgb() -> RgbFramebuffer {
     let width = PAD * 2 + n * glyph_w + (n.saturating_sub(1)) * GAP;
     let height = PAD * 2 + glyph_h;
     let mut pixels = vec![255u8; (width * height * 3) as usize];
+    let stroke = SCALE / 8;
     for (i, ch) in letters.iter().copied().enumerate() {
         let origin_x = PAD + i as u32 * (glyph_w + GAP);
-        paint_glyph_scaled(&mut pixels, width, origin_x, PAD, SCALE, ch, (0, 0, 0));
+        for dx in [0, stroke] {
+            for dy in [0, stroke] {
+                paint_glyph_scaled(
+                    &mut pixels,
+                    width,
+                    origin_x + dx,
+                    PAD + dy,
+                    SCALE,
+                    ch,
+                    (0, 0, 0),
+                );
+            }
+        }
     }
     RgbFramebuffer {
         width,

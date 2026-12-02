@@ -40,33 +40,48 @@ Publishing (`trustpub_data` on the version) when it is present. No separate
 minisign or sigstore crate-signature field appeared on the version JSON for
 the crates below.
 
-### tesseract-rs 0.5.1 (in-memory TUI OCR, 2026-12-01)
+### tesseract-rs 0.6.0 (in-memory TUI OCR, 2026-12-02)
 
-[tesseract-rs](https://crates.io/crates/tesseract-rs) (accessed: 2026-12-01)
-newest 0.5.1, 129,118 downloads, 51,412 recent, last crates.io update
-2026-11-30. Owner `cafercangundogdu` (Cafer Can Gündoğdu). GitHub
+[tesseract-rs](https://crates.io/crates/tesseract-rs) (accessed: 2026-12-02)
+newest 0.6.0, published 2026-12-01T19:45:20Z, rustc 1.88. Owner
+`cafercangundogdu` (Cafer Can Gündoğdu). GitHub
 [cafercangundogdu/tesseract-rs](https://github.com/cafercangundogdu/tesseract-rs)
-(accessed: 2026-12-01) 36 stars, not archived, last push 2026-12-01.
-Latest 0.5.1 has crates.io index checksum
-`8852340968501593df81071fd4c0692b6758b17976698d083d0f13c84d07e167`
-and no Trusted Publishing (`trustpub_data` is null). Yanked: none on
-0.5.1. License MIT. rust-version 1.88. Workspace pin is
-`tesseract-rs = { version = "0.5.1", features = ["build-tesseract",
-"embed-tessdata"] }`. Feature `use-system-tesseract` is not enabled.
-English tessdata only (`TESSERACT_EMBED_LANGUAGES=eng`). Nix compiles
-bundled Leptonica 1.87.0 and Tesseract 5.5.2 from fixed-output
+(accessed: 2026-12-02). Feature `build-tesseract` aliases
+`["bundled","download"]`. `embed-tessdata` still exists. Feature
+`use-system-tesseract` is not enabled. Workspace pin is
+`tesseract-rs = { version = "0.6.0", features = ["build-tesseract",
+"embed-tessdata"] }`. English tessdata only
+(`TESSERACT_EMBED_LANGUAGES=eng`). The `download` feature pulls
+reqwest and sha2 to verify source and traineddata fetches. Nix compiles
+bundled Leptonica 1.87.0 and Tesseract 5.5.5 from fixed-output
 `fetchFromGitHub` (`sha256-d67gxWmWN3WfSPuHrjpC+emLyQswJbKV7gzm7D4bpI0=`
-and `sha256-VLmKwycJK66fFkdWOSYO5OJkJC8MTWKTQWIVb243ekc=`) plus
+and `sha256-eK+BDUcwEay7Irev35Byl3YdDuGoYbyRHTe3hulT0H8=`) plus
 `eng.traineddata` from tessdata 4.1.0
 (`sha256-2qDJfWUcGfujsl6BMXzWl+mQjIIICQyUw5BTgcI/wEc=`). The Nix
 sandbox does not fetch those at compile time. This wave does not vendor
 a path copy under `third_party/`. This wave does not add
 `cargo-audit --ignore`. menhera-cooldown still applies; Operator TTY
-owns `cargo update -p tesseract-rs`. Discrepancies: 36 GitHub stars
-versus 129,118 crates.io downloads; GitHub last push 2026-12-01 is
-after crates.io 0.5.1 (2026-11-30), so git HEAD may be ahead of the
-crate tarball; no Trusted Publishing; default embed languages are
-`eng,tur` and this tree pins English only.
+owns `cargo update -p tesseract-rs`. The lock still names 0.5.2
+(checksum `cfc8c270d7317f9687dc3891a4136d34b82bd4c2d26264960bde703c3d1193e8`)
+until that update. Semver `^0.5.1` is why aggressive stayed on 0.5.2.
+This repo `.cargo/config.toml` has no menhera `replace-with`; the
+expired 0-day block was deleted. 0.6.0 is about one day old on a 0-day
+index, so this wave pins 0.6.0 rather than leaving 0.6.0 leftover.
+
+### Unchanged lock rows (Revise 2026-12-02)
+
+These stay until a newer parent exists on crates.io. Do not add unused
+workspace pins for them. Quotes are live `cargo tree --invert --locked`
+and crates.io `/api/v1/crates/.../dependencies` from this Revise
+(accessed: 2026-12-02). Workspace hmac/sha1/sha2 stay `"0.13.0"` /
+`"0.11.0"` / `"0.11.3"`. Transitive hmac 0.12, sha1 0.10, and sha2 0.10
+stay from parents that are already at crates.io max.
+
+| Lock | crates.io max (2026-12-02) | Why it stays |
+|------|----------------------------|--------------|
+| generic-array 0.14.7 | 0.14.9 on the 0.14 line (1.4.5 overall) | [crypto-common 0.1.7](https://crates.io/crates/crypto-common/0.1.7/dependencies) exact-pins `generic-array =0.14.7` with feature `more_lengths`, required, not optional. Lock also has crypto-common 0.2.2 (hybrid-array). sha2 0.10 unique parents at crates.io max: dbus-secret-service 4.2.0, gcloud-storage 1.3.1, oauth2 5.0.0, wezterm-blob-leases 0.1.1; termwiz 0.23.3 sha2 is dev. hmac 0.12 is only hkdf 0.12.4. sha1 0.10 from aws-config 1.13.4 and tungstenite 0.29.0. Do not add an unused workspace generic-array pin. |
+| matchit 0.8.4 | 0.8.6 on the 0.8 line; max 0.9.2 | Invert: only [axum 0.8.9](https://crates.io/crates/axum). No newer axum. axum 0.8.9 exact-pins `matchit =0.8.4`. cargo hinted 0.8.6 because that is the last 0.8 line; 0.9.2 is a different major and axum cannot take it. |
+| sse-stream 0.2.6 | 0.3.0 (2026-09-18) | Invert: [rmcp 3.12.0](https://crates.io/crates/rmcp) and `xai-grok-mcp`. rmcp 3.12.0 optional `sse-stream req ^0.2.4` (`>=0.2.4, <0.3.0`) on `client-side-sse` / `server-side-http`. `crates/codegen/xai-grok-mcp/Cargo.toml` pins `sse-stream = "0.2.6"` so trait types unify. Forcing 0.3.0 duplicates two majors. Leave that member pin at 0.2.6. |
 
 ### Audit rows
 
@@ -128,14 +143,15 @@ Discrepancy: the GitHub repository is not archived and still received a
 version has an index checksum and no Trusted Publishing. Yanked sample
 includes 0.4.36 and 0.4.14.
 
-[jiff](https://crates.io/crates/jiff) (accessed: 2026-11-30) newest 1.0.3,
-317,703,449 downloads, 141,481,745 recent, last crates.io update 2026-11-24.
-Owner Andrew Gallant (`BurntSushi`). GitHub
-[BurntSushi/jiff](https://github.com/BurntSushi/jiff) 3,323 stars, not
-archived, last push 2026-11-30. crates.io marks the crate
-`trustpub_only`. Latest 1.0.3 has Trusted Publishing from GitHub
-`BurntSushi/jiff` (run 45388463655, sha `6251312ca1ccb078f53896e11847cd9a5decae93`).
-Yanked: 0.2.36. Workspace pin already names jiff 1.0.3.
+[jiff](https://crates.io/crates/jiff) (accessed: 2026-12-02) newest 1.1.0,
+published 2026-12-02T00:48:06Z. Owner Andrew Gallant (`BurntSushi`). GitHub
+[BurntSushi/jiff](https://github.com/BurntSushi/jiff). crates.io marks the crate
+`trustpub_only`. Workspace pin is `jiff = { version = "1.1.0", features =
+["serde"] }`. The lock already named 1.1.0 because `^1.0.3` includes it.
+Yanked: 0.2.36. The 2026-11-30 1.0.3 Trusted Publishing row (GitHub
+`BurntSushi/jiff`, run 45388463655, sha
+`6251312ca1ccb078f53896e11847cd9a5decae93`) is the prior pin, not a
+reason to stay on 1.0.3.
 
 [time](https://crates.io/crates/time) (accessed: 2026-11-30) newest 0.3.55,
 1,136,907,452 downloads, last crates.io update 2026-08-01. Owner Jacob
@@ -152,14 +168,12 @@ clear [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543)
 (accessed: 2026-11-30) `localtime_r` segfault. That older row is patched
 `>=0.4.20`. Lock chrono 0.4.45 is already in that patched range.
 
-jiff 1.0.3 on crates.io has Trusted Publishing from GitHub
-`BurntSushi/jiff` and an empty classic `published_by` on that version.
-Older jiff 0.2.38 and 0.2.37 still show `published_by` BurntSushi. That
-is a publish-path change, not a different crate owner. The owners API
-still lists only BurntSushi. [rustsec.org/packages/jiff.html](https://rustsec.org/packages/jiff.html)
-(accessed: 2026-11-30) returned 404. That is no advisory page this turn,
-not a proof that none will exist later. The lock can keep jiff 0.2.46
-and 1.0.3 until parents drop 0.2.
+jiff 1.1.0 is the workspace pin this wave. The lock can keep jiff 0.2.46
+and 1.1.0 until parents drop 0.2. Older jiff 0.2.38 and 0.2.37 still show
+`published_by` BurntSushi. That is a publish-path change, not a different
+crate owner. [rustsec.org/packages/jiff.html](https://rustsec.org/packages/jiff.html)
+(accessed: 2026-11-30) returned 404. That is no advisory page that turn,
+not a proof that none will exist later.
 
 #### humantime ([RUSTSEC-2026-0542](https://rustsec.org/advisories/RUSTSEC-2026-0542), accessed: 2026-11-30)
 
@@ -429,8 +443,10 @@ newest 0.3.0, 41,737,582 downloads, last update 2026-09-18. Owner `4t145`
 with an empty display name. GitHub
 [4t145/sse-stream](https://github.com/4t145/sse-stream) 11 stars, not
 archived. Discrepancy: very high download count against 11 stars and a
-single-user owner with no display name. No Trusted Publishing. This wave
-still takes 0.3.0 because the alternative is staying on 0.2.
+single-user owner with no display name. No Trusted Publishing. The
+2026-11-30 wave named 0.3.0. Revise 2026-12-02 leaves lock 0.2.6 because
+rmcp 3.12.0 optional `sse-stream req ^0.2.4` plus `xai-grok-mcp`
+`sse-stream = "0.2.6"` unify traits. Forcing 0.3.0 duplicates two majors.
 
 #### Telemetry: OpenTelemetry 0.33.1, fastrace family, sentry 0.49.6, tracing-opentelemetry 0.34.0
 
@@ -817,6 +833,10 @@ replacements in code we own. They get this note. They do not get
 4. zbus 6.6.0 still has optional chrono 0.4 and optional heapless ^0.9.0.
    heapless must resolve to 0.9.4 or newer. 0.9.0 stays out because it
    is yanked.
+5. Workspace tesseract-rs is `"0.6.0"`. The lock still names 0.5.2 until
+   Operator TTY runs `cargo update -p tesseract-rs`. Do not fetch crates.io
+   to skip menhera-cooldown. generic-array 0.14.7, matchit 0.8.4, and
+   sse-stream 0.2.6 stay Unchanged as tabled above.
 
 ### What this file is not
 

@@ -1411,6 +1411,16 @@ User-guide [`06-theming`](crates/codegen/xai-grok-pager/docs/user-guide/06-themi
   (`plan_approval_park_*`). Prefer these exact names over a vague
   `exit_plan_mode_soft` substring. User-guide `19-plan-mode`,
   `22-permissions-and-safety`.
+- [x] **Approve after Revise plus re-present does not carry leftover Revise
+  comments**: a tool return of Approve is Approve unless the Operator says
+  the click was Revise. Stale review comments on an Approve return do not
+  convert it to Revise. The product must not attach a prior Revise's comment
+  as this Approve's review comments. Inverse of Issue 260 (Revise must not
+  be returned as Approve). Issue 274. Tests:
+  `approve_after_revise_and_represent_does_not_carry_prior_revise_comment`,
+  `approve_after_revise_and_represent_still_sends_new_notes`,
+  `revise_submit_is_cancelled_not_approved`
+  (`app/agent_view/plan_approve_does_not_carry_prior_revise_comments.rs`).
 - [x] **Soft plan present is a real right-side pane**: default soft park
   docks the existing plan list plus four idle CTAs (Approve / Comment /
   Revise / Exit) on the right, full overlay

@@ -885,9 +885,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-sts"
-version = "1.129.0"
+version = "1.130.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "801a8310fa3cb59c4f74679421170c2a93b3e91ccb02f9e1305cc99f4dc5aaa6"
+checksum = "a08c6cd0304172f42fcfd618a606f26fd00bd6cab248bc22a492f6c821b31dd1"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -1552,9 +1552,9 @@ dependencies = [
 
 [[package]]
 name = "byteorder"
-version = "1.5.0"
+version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 
 [[package]]
 name = "byteorder-lite"
@@ -2039,6 +2039,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "affbf0190ed2caf063e3def54ff444b449371d55c58e513a95ab98eca50adb49"
 dependencies = [
  "unicode-segmentation",
+]
+
+[[package]]
+name = "core-foundation"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "91e195e091a93c46f7102ec7818a2aa394e1e1771c3ab4825963fa03e45afb8f"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
 ]
 
 [[package]]
@@ -3036,7 +3046,7 @@ dependencies = [
  "anstream",
  "anstyle",
  "env_filter",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "log",
 ]
 
@@ -3951,7 +3961,7 @@ dependencies = [
  "gix-error",
  "gix-macros",
  "itoa",
- "jiff 1.0.3",
+ "jiff 1.1.0",
 ]
 
 [[package]]
@@ -5118,9 +5128,9 @@ dependencies = [
 
 [[package]]
 name = "http"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "918d3568bebf352712bc2ef3d46a8bcf1a75b373be6539de198e9105cbbf9ce0"
+checksum = "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05"
 dependencies = [
  "bytes",
  "itoa",
@@ -5241,9 +5251,11 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "socket2",
+ "system-configuration",
  "tokio",
  "tower-service",
  "tracing",
+ "windows-registry",
 ]
 
 [[package]]
@@ -5463,9 +5475,9 @@ dependencies = [
 
 [[package]]
 name = "image-webp"
-version = "0.2.4"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "525e9ff3e1a4be2fbea1fdf0e98686a6d98b4d8f937e1bf7402245af1909e8c3"
+checksum = "7c8d2831f3eb9706eeac62164959a288f12c047a3c53b353c6c00d5d60eb5c7f"
 dependencies = [
  "byteorder-lite",
  "quick-error",
@@ -5684,12 +5696,12 @@ dependencies = [
 
 [[package]]
 name = "jiff"
-version = "1.0.3"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "107f2e89536b6818514025f6787b0d94d819e54fe3b40365275fc753de485b3f"
+checksum = "379ed44bd4e16d3926160e2b3a78b79ca0952ef5c037f124f554842ba272ef92"
 dependencies = [
- "jiff-core 1.0.2",
- "jiff-static 1.0.3",
+ "jiff-core 1.1.0",
+ "jiff-static 1.1.0",
  "jiff-tzdb-platform 1.0.0",
  "log",
  "portable-atomic",
@@ -5709,9 +5721,9 @@ dependencies = [
 
 [[package]]
 name = "jiff-core"
-version = "1.0.2"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d44c923edf2bf456a982253f1a9ee1f6e89e421dffd0065d9b9a581da0def58f"
+checksum = "0df46fc314b4f458aee614afcd8676ed6cb3637413aa359d47d2646cbc038b79"
 dependencies = [
  "log",
 ]
@@ -5730,11 +5742,11 @@ dependencies = [
 
 [[package]]
 name = "jiff-static"
-version = "1.0.3"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4996f71e569e3a3e32b925c28ef8f0027dc30bb1d594b33eeda409eea185f5c8"
+checksum = "27b729c549d3efb5855b3c80b0ee8ee1850d56330a127382fe2760965741c1f3"
 dependencies = [
- "jiff-core 1.0.2",
+ "jiff-core 1.1.0",
  "proc-macro2",
  "quote",
  "syn 3.0.10",
@@ -6401,7 +6413,7 @@ version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c813f5753f8a7ed74ebbfb0202d731671a164874f8809681bdb62ad68741277a"
 dependencies = [
- "core-foundation",
+ "core-foundation 0.10.1",
  "hex",
  "hmac-sha256",
  "nanoid",
@@ -8244,7 +8256,7 @@ dependencies = [
 name = "prod-mc-cli-chat-proxy-types"
 version = "0.1.0"
 dependencies = [
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "serde",
  "serde_json",
  "toml",
@@ -8424,7 +8436,7 @@ dependencies = [
  "clap",
  "dirs 7.0.0",
  "env_logger",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "ptyctl",
  "reqwest 0.13.5",
  "serde",
@@ -9151,7 +9163,7 @@ dependencies = [
  "futures",
  "http",
  "indexmap 2.14.2",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "libc",
  "oauth2",
  "pastey",
@@ -9406,7 +9418,7 @@ version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1167586491e2b18b8bfbb293e8180ec17c201c4f076d7cb3070ca964e7598f98"
 dependencies = [
- "core-foundation",
+ "core-foundation 0.10.1",
  "core-foundation-sys",
  "jni",
  "log",
@@ -9599,7 +9611,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d"
 dependencies = [
  "bitflags 2.13.2",
- "core-foundation",
+ "core-foundation 0.10.1",
  "core-foundation-sys",
  "libc",
  "security-framework-sys",
@@ -9936,7 +9948,7 @@ dependencies = [
  "indexmap 1.9.3",
  "indexmap 2.14.2",
  "jiff 0.2.46",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "schemars 0.9.0",
  "schemars 1.2.3",
  "serde_core",
@@ -10421,7 +10433,7 @@ version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e739c9b449374b4e9435857e0084895a59ef79b46d1c2b0f976c1c564ae7e4bc"
 dependencies = [
- "core-foundation",
+ "core-foundation 0.10.1",
  "core-foundation-sys",
  "getopts",
  "io-kit-sys",
@@ -10755,6 +10767,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "system-configuration"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a13f3d0daba03132c0aa9767f98351b3488edc2c100cda2d2ec2b04f3d8d3c8b"
+dependencies = [
+ "bitflags 2.13.2",
+ "core-foundation 0.9.4",
+ "system-configuration-sys",
+]
+
+[[package]]
+name = "system-configuration-sys"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e1d1b10ced5ca923a1fcb8d03e96b8d3268065d724548c0211415ff6ac6bac4"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
+]
+
+[[package]]
 name = "tagptr"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10901,6 +10934,20 @@ dependencies = [
  "wezterm-dynamic",
  "wezterm-input-types",
  "winapi",
+]
+
+[[package]]
+name = "tesseract-rs"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d374fe6a908ee8c66826a3f4ac3d43b6ba47f9c8711e9a79cf6be5c295d92d95"
+dependencies = [
+ "cc",
+ "cmake",
+ "reqwest 0.13.5",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "zip",
 ]
 
 [[package]]
@@ -12863,6 +12910,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "windows-registry"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02752bf7fbdcce7f2a27a742f798510f3e5ad88dbe84871e5168e2120c3d5720"
+dependencies = [
+ "windows-link 0.2.1",
+ "windows-result 0.4.1",
+ "windows-strings 0.5.1",
+]
+
+[[package]]
 name = "windows-result"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13358,7 +13416,7 @@ dependencies = [
  "async-trait",
  "dashmap",
  "futures",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -13401,7 +13459,7 @@ dependencies = [
  "futures",
  "http",
  "indexmap 2.14.2",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry_sdk",
@@ -13505,7 +13563,7 @@ dependencies = [
  "futures",
  "gcloud-storage",
  "indexmap 2.14.2",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "prod-mc-cli-chat-proxy-types",
  "rcgen",
  "reflink-copy",
@@ -13581,7 +13639,7 @@ name = "xai-grok-active-sessions"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "libc",
  "serde",
  "serde_json",
@@ -13600,7 +13658,7 @@ dependencies = [
  "fs2",
  "git2",
  "ignore",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "minijinja",
  "regex",
  "serde",
@@ -13630,7 +13688,7 @@ dependencies = [
 name = "xai-grok-announcements"
 version = "0.1.0"
 dependencies = [
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "serde",
  "serde_json",
  "tokio",
@@ -13679,7 +13737,7 @@ dependencies = [
  "globset",
  "hmac 0.13.0",
  "indexmap 2.14.2",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "prod-mc-cli-chat-proxy-types",
  "reqwest 0.13.5",
  "serde",
@@ -13724,11 +13782,11 @@ dependencies = [
  "agent-client-protocol",
  "base64 0.23.1",
  "blake3",
- "core-foundation",
+ "core-foundation 0.10.1",
  "dunce",
  "fs2",
  "indexmap 2.14.2",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "prod-mc-cli-chat-proxy-types",
  "ring",
  "semver",
@@ -13883,7 +13941,7 @@ dependencies = [
  "dunce",
  "filetime",
  "git2",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "libc",
  "libsqlite3-sys",
  "md5",
@@ -13992,7 +14050,7 @@ dependencies = [
  "filetime",
  "fs2",
  "indexmap 2.14.2",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "jsonwebtoken",
  "keyring",
  "keyring-core",
@@ -14130,7 +14188,7 @@ dependencies = [
  "filetime",
  "flate2",
  "git2",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "libc",
  "libsqlite3-sys",
  "nix 0.32.0",
@@ -14224,7 +14282,7 @@ dependencies = [
  "blake3",
  "clap",
  "clap_complete",
- "core-foundation",
+ "core-foundation 0.10.1",
  "criterion",
  "crossterm",
  "dunce",
@@ -14234,7 +14292,7 @@ dependencies = [
  "image",
  "indexmap 2.14.2",
  "insta",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "libc",
  "nix 0.32.0",
  "nucleo",
@@ -14387,7 +14445,7 @@ name = "xai-grok-pager-minimal"
 version = "0.1.0"
 dependencies = [
  "crossterm",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "ratatui",
  "serial_test",
  "similar 3.2.1",
@@ -14447,7 +14505,7 @@ dependencies = [
  "documented",
  "dunce",
  "image",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "libc",
  "linkify",
  "notify",
@@ -14463,6 +14521,7 @@ dependencies = [
  "supports-color",
  "syntect",
  "tempfile",
+ "tesseract-rs",
  "textwrap",
  "tokio",
  "toml",
@@ -14535,7 +14594,7 @@ name = "xai-grok-plugin-marketplace"
 version = "0.1.0"
 dependencies = [
  "dunce",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "serde",
  "serde_json",
  "tempfile",
@@ -14563,7 +14622,7 @@ dependencies = [
  "futures-util",
  "grok-rate-limit",
  "indexmap 2.14.2",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "rcgen",
  "reqwest 0.13.5",
  "rustls",
@@ -14593,7 +14652,7 @@ dependencies = [
  "assert_matches",
  "async-openai",
  "indexmap 2.14.2",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "reqwest 0.13.5",
  "schemars 1.2.3",
  "serde",
@@ -14615,7 +14674,7 @@ dependencies = [
  "fs2",
  "globset",
  "ignore",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "libc",
  "nono",
  "regex",
@@ -14648,7 +14707,7 @@ dependencies = [
 name = "xai-grok-session-events"
 version = "0.1.0"
 dependencies = [
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "serde",
  "serde_json",
  "strum",
@@ -14663,7 +14722,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "fs2",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "libsqlite3-sys",
  "parking_lot 0.13.0",
  "rusqlite",
@@ -14744,7 +14803,7 @@ dependencies = [
  "image",
  "indexmap 2.14.2",
  "infer",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "jsonschema",
  "keyring",
  "keyring-core",
@@ -14866,7 +14925,7 @@ name = "xai-grok-shell-base"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "libc",
  "nix 0.32.0",
  "pprof",
@@ -14912,7 +14971,7 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "futures",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "libc",
  "portable-pty",
  "process-wrap",
@@ -14948,7 +15007,7 @@ dependencies = [
 name = "xai-grok-subagent-resolution"
 version = "0.1.0"
 dependencies = [
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "serde",
  "serde_json",
  "tempfile",
@@ -14975,7 +15034,7 @@ dependencies = [
  "filetime",
  "git2",
  "http",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "mid",
  "obfstr",
  "opentelemetry",
@@ -15085,7 +15144,7 @@ dependencies = [
  "image",
  "indexmap 2.14.2",
  "infer",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "kamadak-exif",
  "libc",
  "libsqlite3-sys",
@@ -15263,7 +15322,7 @@ dependencies = [
  "ignore",
  "indexmap 2.14.2",
  "infer",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "libc",
  "nix 0.32.0",
  "nohash-hasher",
@@ -15380,7 +15439,7 @@ name = "xai-grok-workspace-types"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "serde",
  "serde_json",
  "strum",
@@ -15401,7 +15460,7 @@ version = "0.1.0"
 dependencies = [
  "dunce",
  "gix",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",

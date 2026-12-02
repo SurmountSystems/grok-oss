@@ -1330,6 +1330,24 @@ impl AgentView {
         Self::queue_text_matches_committed_human_turn(text, &committed)
     }
 
+    /// Leftover composer text from the last Revise submit. Click Approve on
+    /// the re-present must not wrap that leftover as this decision's review
+    /// comments. A second Revise with the same sentence still sends.
+    fn composer_text_is_prior_plan_revise(&self, text: &str) -> bool {
+        let Some(prior) = self.last_sent_plan_revise_notes.as_ref() else {
+            return false;
+        };
+        Self::queue_text_matches_committed_human_turn(text, std::slice::from_ref(prior))
+    }
+
+    /// Remember operator notes from a Revise submit so a later Approve on
+    /// the re-present does not wrap that leftover as review comments.
+    fn remember_sent_plan_revise_notes(&mut self, notes: Option<&str>) {
+        if let Some(text) = notes.map(str::trim).filter(|s| !s.is_empty()) {
+            self.last_sent_plan_revise_notes = Some(text.to_owned());
+        }
+    }
+
     pub(crate) fn approve_plan(&mut self) -> InputOutcome {
         self.finish_approve_plan(false)
     }
@@ -1431,7 +1449,14 @@ impl AgentView {
         let already_submitted = typed
             .as_deref()
             .is_some_and(|text| self.composer_text_already_submitted(text));
-        let freeform = if carried_revise || already_submitted {
+        let prompt_intent = pav.prompt_intent;
+        // Click Approve already set ApproveNotes. Enter on the Revise box
+        // still revises. Only drop leftover Revise notes on an Approve path.
+        let drop_prior_revise_on_approve = typed.as_deref().is_some_and(|text| {
+            prompt_intent != PlanPromptIntent::Revise
+                && self.composer_text_is_prior_plan_revise(text)
+        });
+        let freeform = if carried_revise || already_submitted || drop_prior_revise_on_approve {
             None
         } else {
             typed.clone()
@@ -1449,7 +1474,6 @@ impl AgentView {
             }
         };
         let prompt_focus = pav.focus == PlanApprovalFocus::Prompt;
-        let prompt_intent = pav.prompt_intent;
         // Reopen freeform is not the Revise-box snapshot `carried_revise`
         // already dropped. That snapshot must not become review notes.
         let reopen_freeform = pav.keep_draft_is_next_operator_turn && freeform.is_some();
@@ -1502,6 +1526,7 @@ impl AgentView {
             self.line_viewer = None;
             self.casual_commenting_range = None;
             self.plan_approved_implement = true;
+            self.last_sent_plan_revise_notes = None;
             return InputOutcome::Action(Action::ExecutePlan {
                 plan_file_content: Self::plan_content_with_review(snapshot, notes),
                 plan_file_uri: notes
@@ -1550,6 +1575,7 @@ impl AgentView {
                 || (!from_enter && reopen_freeform)
                 || prompt_box_click_notes);
         let sent = pav.send_approved(review_comments.clone());
+        self.last_sent_plan_revise_notes = None;
         self.close_plan_review_and_forget(PlanReviewOutcome::Approved);
         self.plan_decision_resolved = true;
         self.plan_approved_implement = true;
@@ -1871,6 +1897,7 @@ impl AgentView {
             if self.isolated_preview_shows_secondary_plan {
                 let text = self.plan_revision_interject_text(feedback.as_deref());
                 self.last_isolated_preview_plan_feedback = Some(text.clone());
+                self.remember_sent_plan_revise_notes(feedback.as_deref());
                 self.plan_feedback_in_flight = Some(PlanFeedbackInFlight::Revising);
                 self.show_toast("Plan revision sent.");
                 log_plan_submit("revise");
@@ -1881,7 +1908,9 @@ impl AgentView {
         };
         let formatted = pav.format_feedback(feedback.as_deref());
         let to_send = if formatted.trim().is_empty() {
-            feedback
+            // Clone so `remember_sent_plan_revise_notes` can still read
+            // `feedback` after this assignment (Issue 274 leftover notes).
+            feedback.clone()
         } else {
             Some(formatted)
         };
@@ -1912,10 +1941,12 @@ impl AgentView {
         }
         if post_turn {
             self.plan_approval_view = Some(pav);
+            self.remember_sent_plan_revise_notes(feedback.as_deref().or(to_send.as_deref()));
             let text = to_send.unwrap_or_default();
             let images = self.prompt.drain_images();
             return InputOutcome::Action(Action::RevisePlan { text, images });
         }
+        self.remember_sent_plan_revise_notes(feedback.as_deref().or(to_send.as_deref()));
         let sent_acp = pav.send_cancelled(to_send.clone());
         if pav.source == PlanReviewSource::Inline {
             self.kept_plan.clear_body();
