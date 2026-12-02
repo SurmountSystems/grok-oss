@@ -83,6 +83,11 @@ blake3 = { workspace = true }
 # Image decoding/resizing for clipboard image validation before send
 image = { workspace = true, features = ["png", "jpeg", "tiff", "gif", "webp"] }
 
+# In-memory OCR of this TUI's own pixels. Plan-view OCR of an attached
+# image still uses the bundled tesseract binary. Do not enable
+# use-system-tesseract.
+tesseract-rs = { workspace = true }
+
 # ID generation
 uuid = { workspace = true, features = ["v4"] }
 

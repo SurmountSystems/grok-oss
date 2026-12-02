@@ -2,16 +2,20 @@
 //!
 //! A session that is still starting reports the ASCII status `Starting session...`
 //! (three dots). Queued text is copied from the session. Nothing here calls the model.
-//! `grok-oss eyes` verbs call [`short_toon_look`] on the pseudoterminal session
-//! they started.
+//! `grok-oss eyes` verbs call [`short_toon_look`] on the already-open leader
+//! session when one is running, or on the pseudoterminal they start otherwise.
 
 use crate::app::agent::AgentState;
 use crate::app::agent_view::{ActivePane, AgentView};
 use crate::app::app_view::{ActiveView, AppView};
 
-const LOOK_LINE_CAP: usize = 10;
+mod eyes_toon_dump;
+mod live_leader;
+pub use eyes_toon_dump::{json_to_toon_dump, short_toon_look};
+pub(crate) use live_leader::{enable_live_publisher, on_operator_tui_key, sync_live_leader};
+
 const TRANSCRIPT_TAIL: usize = 3;
-const STARTING_STATUS: &str = "Starting session...";
+pub(super) const STARTING_STATUS: &str = "Starting session...";
 
 /// UI fields the short TOON look prints.
 pub trait SessionUiState {
@@ -112,53 +116,6 @@ fn transcript_tail(agent: &AgentView) -> Vec<String> {
 
 fn one_line(text: &str) -> String {
     text.replace(['\n', '\r'], " ")
-}
-
-fn yes_no(value: bool) -> &'static str {
-    if value { "true" } else { "false" }
-}
-
-/// Short TOON list: status, composer text and focus, each queued prompt, and the last few transcript lines.
-/// At most ten lines. Not a cell grid.
-pub fn short_toon_look(session: &impl SessionUiState) -> String {
-    let mut lines = Vec::new();
-    lines.push(format!("status: {}", one_line(&session.status_text())));
-    lines.push(format!("composer: {}", one_line(&session.composer_text())));
-    lines.push(format!(
-        "composer_focused: {}",
-        yes_no(session.composer_focused())
-    ));
-    lines.push(format!(
-        "composer_caret: {}",
-        yes_no(session.composer_caret())
-    ));
-    for text in session.queued_prompts() {
-        if lines.len() >= LOOK_LINE_CAP {
-            break;
-        }
-        lines.push(format!("queue: {}", one_line(&text)));
-    }
-    if lines.len() < LOOK_LINE_CAP {
-        for text in session.transcript_lines() {
-            if lines.len() >= LOOK_LINE_CAP {
-                break;
-            }
-            let flat = one_line(&text);
-            if flat.is_empty() {
-                continue;
-            }
-            lines.push(format!("transcript: {flat}"));
-        }
-    }
-    if lines.len() < LOOK_LINE_CAP {
-        if let Some(text) = session.plan_line() {
-            let flat = one_line(&text);
-            if !flat.is_empty() {
-                lines.push(format!("plan: {flat}"));
-            }
-        }
-    }
-    lines.join("\n")
 }
 
 #[path = "eyes/session.rs"]

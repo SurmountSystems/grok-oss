@@ -48,6 +48,12 @@ let
       GROK_REMOTE_TEST_ARGS = builtins.getEnv "GROK_REMOTE_TEST_ARGS";
       GROK_REMOTE_CARGO_KIND = builtins.getEnv "GROK_REMOTE_CARGO_KIND";
       buildPhaseCargoCommand = ''
+        # tesseract-rs 0.5.1: English tessdata and FOD sources, no sandbox network.
+        export TESSERACT_RS_CACHE_DIR="$NIX_BUILD_TOP/tesseract-rs-cache"
+        mkdir -p "$TESSERACT_RS_CACHE_DIR/tessdata"
+        if [ -n "''${TESSERACT_RS_ENG_TRAINEDDATA:-}" ]; then
+          cp -f "$TESSERACT_RS_ENG_TRAINEDDATA" "$TESSERACT_RS_CACHE_DIR/tessdata/eng.traineddata"
+        fi
         # Same desktop installer path as workspace-cargo-quality. The pin body
         # stays in the tracked CLI installer.
         mkdir -p frontend/apps/grok-desktop/scripts

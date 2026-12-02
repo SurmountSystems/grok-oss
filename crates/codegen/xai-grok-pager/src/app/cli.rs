@@ -203,16 +203,16 @@ See ~/.grok/README.md for more information.
     /// Disabled by default and enabled server-side per account; set `GROK_WORKSPACE_COMMAND=1` to enable it locally for testing.
     #[command(hide = true)]
     Workspace(WorkspaceMgmtArgs),
-    /// Print a short text view of a pseudoterminal session this command starts.
-    /// Later eyes verbs use that same session.
-    /// This does not attach to a window that is already open, and it does not call the model.
+    /// Print a short text view of the already-open grok-oss session when a leader is running.
+    /// Later eyes verbs use that same session. A pseudoterminal starts only when no session is open.
+    /// This does not call the model.
     Eyes(EyesArgs),
     /// Open the Agent Dashboard view at startup.
     /// The dashboard shows every session, top-level and subagents.
     /// Disabled when `[dashboard].enabled = false` in `~/.grok/config.toml` or when the `GROK_AGENT_DASHBOARD=0` env var is set.
     Dashboard,
 }
-/// `grok-oss eyes` verbs. They share the pseudoterminal session the first verb starts.
+/// `grok-oss eyes` verbs. They share the already-open leader session when one is running.
 #[derive(Debug, clap::Args, Clone)]
 pub struct EyesArgs {
     #[command(subcommand)]
@@ -220,8 +220,8 @@ pub struct EyesArgs {
 }
 #[derive(Debug, Subcommand, Clone)]
 pub enum EyesCommand {
-    /// Print at most ten lines from the session this command started.
-    /// This does not call the model.
+    /// Print at most ten lines from the already-open session when a leader is running.
+    /// Otherwise start a pseudoterminal. This does not call the model.
     Look,
     /// Insert text into the composer. Does not press Enter.
     Type {

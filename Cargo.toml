@@ -304,6 +304,12 @@ tar = "0.4"
 tempfile = "3"
 terminput = "0.5.16"
 termwiz = { version = "0.23", default-features = false }
+# In-memory TUI OCR. English tessdata only at embed time
+# (TESSERACT_EMBED_LANGUAGES=eng). Do not enable use-system-tesseract.
+# See https://github.com/cafercangundogdu/tesseract-rs (accessed: 2026-12-01).
+# Operator TTY owns cargo update -p tesseract-rs. Do not fetch crates.io
+# to skip menhera-cooldown.
+tesseract-rs = { version = "0.5.1", features = ["build-tesseract", "embed-tessdata"] }
 textwrap = "0.16"
 thiserror = "2"
 tikv-jemalloc-ctl = "0.7"

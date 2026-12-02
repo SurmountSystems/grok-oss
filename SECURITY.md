@@ -40,6 +40,34 @@ Publishing (`trustpub_data` on the version) when it is present. No separate
 minisign or sigstore crate-signature field appeared on the version JSON for
 the crates below.
 
+### tesseract-rs 0.5.1 (in-memory TUI OCR, 2026-12-01)
+
+[tesseract-rs](https://crates.io/crates/tesseract-rs) (accessed: 2026-12-01)
+newest 0.5.1, 129,118 downloads, 51,412 recent, last crates.io update
+2026-11-30. Owner `cafercangundogdu` (Cafer Can Gündoğdu). GitHub
+[cafercangundogdu/tesseract-rs](https://github.com/cafercangundogdu/tesseract-rs)
+(accessed: 2026-12-01) 36 stars, not archived, last push 2026-12-01.
+Latest 0.5.1 has crates.io index checksum
+`8852340968501593df81071fd4c0692b6758b17976698d083d0f13c84d07e167`
+and no Trusted Publishing (`trustpub_data` is null). Yanked: none on
+0.5.1. License MIT. rust-version 1.88. Workspace pin is
+`tesseract-rs = { version = "0.5.1", features = ["build-tesseract",
+"embed-tessdata"] }`. Feature `use-system-tesseract` is not enabled.
+English tessdata only (`TESSERACT_EMBED_LANGUAGES=eng`). Nix compiles
+bundled Leptonica 1.87.0 and Tesseract 5.5.2 from fixed-output
+`fetchFromGitHub` (`sha256-d67gxWmWN3WfSPuHrjpC+emLyQswJbKV7gzm7D4bpI0=`
+and `sha256-VLmKwycJK66fFkdWOSYO5OJkJC8MTWKTQWIVb243ekc=`) plus
+`eng.traineddata` from tessdata 4.1.0
+(`sha256-2qDJfWUcGfujsl6BMXzWl+mQjIIICQyUw5BTgcI/wEc=`). The Nix
+sandbox does not fetch those at compile time. This wave does not vendor
+a path copy under `third_party/`. This wave does not add
+`cargo-audit --ignore`. menhera-cooldown still applies; Operator TTY
+owns `cargo update -p tesseract-rs`. Discrepancies: 36 GitHub stars
+versus 129,118 crates.io downloads; GitHub last push 2026-12-01 is
+after crates.io 0.5.1 (2026-11-30), so git HEAD may be ahead of the
+crate tarball; no Trusted Publishing; default embed languages are
+`eng,tur` and this tree pins English only.
+
 ### Audit rows
 
 #### bincode via syntect ([RUSTSEC-2025-0141](https://rustsec.org/advisories/RUSTSEC-2025-0141), accessed: 2026-11-30)

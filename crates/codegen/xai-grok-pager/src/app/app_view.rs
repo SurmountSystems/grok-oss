@@ -2416,6 +2416,9 @@ impl AppView {
             Event::Key(k) if k.kind != KeyEventKind::Release => Some(k),
             _ => None,
         };
+        if key_event.is_some() {
+            crate::app::eyes::on_operator_tui_key(self);
+        }
         if let Event::Resize(_, rows) = ev {
             for agent in self.agents.values_mut() {
                 agent.note_terminal_resize();
@@ -5427,6 +5430,7 @@ impl AppView {
     /// Called at a fixed rate (~30fps) from the event loop.
     /// Produces redraws when there are running entries with animated accents.
     pub fn tick(&mut self) -> bool {
+        crate::app::eyes::sync_live_leader(self);
         self.fps_hud.note_tick();
         let mut needs_redraw = false;
         needs_redraw |= self.minimal_state.needs_frames();

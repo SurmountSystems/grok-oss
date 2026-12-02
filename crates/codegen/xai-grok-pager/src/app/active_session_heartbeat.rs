@@ -96,6 +96,7 @@ pub(crate) fn register_effect(agent: &AgentView) -> Option<Effect> {
 
 pub(crate) fn enable_writer() {
     HEARTBEAT_WRITER_ENABLED.store(true, Ordering::Relaxed);
+    crate::app::eyes::enable_live_publisher();
 }
 
 pub(crate) fn write_blocking(
