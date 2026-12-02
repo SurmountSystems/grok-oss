@@ -49,6 +49,14 @@ SuperGrok is a paid product. Never call SuperGrok free. Name which meter you mea
 
 When a workspace pin cannot move because another crate exact-pins an older version, bump that parent to the latest crates.io release, including majors. Do not treat "we do not own that crate" as a stop when a newer parent exists. Operator 2026-12-01: crypto-common latest is 0.2.2. Leaving generic-array on 0.14.7 because crypto-common 0.1.7 exact-pins it was lazy. Dual-pin: [`FORK.md`](FORK.md) § *Packaging and build*.
 
+### An Unchanged exact-pin row is not Operator preference
+
+A `cargo update --aggressive` Unchanged row that exists because another crate exact-pins an older version is cargo's resolver. It is not Operator leftover policy and not a grok-oss workspace pin. Do not report that row as how we pin, or as what the Operator wants. Name the parent crate and the quoted req. If a newer parent exists on crates.io, bump that parent including majors. If no newer parent exists, say that. Do not treat "no newer parent" as "the Operator wants the exact pin." Taking the available version then needs a patch, a fork, or waiting; those are product choices, not a silent leave-it. This does not weaken § *Bump the parent crate*. Dual-pin: [`FORK.md`](FORK.md) § *Packaging and build*; host `~/.grok/AGENTS.md` same heading.
+
+### Never copy a crates.io crate tree to loosen a parent pin
+
+Never copy a crates.io crate tree into `patches/`, `third_party/`, or this git working tree to loosen a parent exact-pin. Use git `[patch.crates-io]` like syntect, or a one-line `.patch` applied by Nix/helper without committing upstream `src/`. Operator 2026-12-03: the axum-0.8.9 and crypto-common-0.1.7 dumps are unacceptable. Dual-pin: [`FORK.md`](FORK.md) § *Packaging and build*; host `~/.grok/AGENTS.md` same heading.
+
 ### Warnings are work
 
 Never leave a compiler, clippy, rustc, cargo, or quality warning unaddressed. A warning the Operator pasted is a product miss. Do not park it, drop an unused pin without bumping the parent that made it unused, or wait for a later mop. Dual-pin: [`FORK.md`](FORK.md) § *Packaging and build*; host `~/.grok/AGENTS.md` same heading.

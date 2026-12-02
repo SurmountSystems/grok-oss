@@ -10,6 +10,13 @@
 # update -p syntect.
 # See https://github.com/trishume/syntect/pull/602 (accessed: 2026-11-30).
 syntect = { git = "https://github.com/trishume/syntect", rev = "1932e0ebb201b78a4e0f3afb31ca453246a3ce37" }
+# No public git rev of advertised axum 0.8.9 has a matchit req that includes
+# 0.8.6. No public git rev of advertised crypto-common 0.1.7 has a
+# generic-array req that includes 0.14.9. Do not path-vendor those crates.
+# One-line Cargo.toml patches live under patches/*.toml.patch for an
+# Operator-owned git fork. Until that remote exists, cargo resolves
+# crates.io matchit 0.8.4 and generic-array 0.14.7. sse-stream 0.3.0 is
+# leftover as a git patch of rmcp, not a copied tree.
 
 [workspace]
 resolver = "2"

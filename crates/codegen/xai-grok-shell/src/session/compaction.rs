@@ -2841,7 +2841,7 @@ impl SessionActor {
             }
         }
     }
-    /// `created_at` is taken from the caller-supplied `started_at` (captured before the retry loop) rather than `Utc::now()` here.
+    /// `created_at` is taken from the caller-supplied `started_at` (captured before the retry loop) rather than `jiff::Timestamp::now()` here.
     /// Transient retries then don't skew the timestamp away from when the call actually started.
     /// Best-effort: send-failures are logged at `warn` and never shown to the user, because the artifact is purely for offline analysis.
     #[allow(clippy::too_many_arguments)]

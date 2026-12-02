@@ -46,8 +46,9 @@ webbrowser = { workspace = true }
 xai-grok-config = { workspace = true }
 
 # For mcp_http_client.rs (rmcp trait signatures). Must match rmcp 3.x's own
-# versions or the trait types won't unify. rmcp 3.12.0 pins sse-stream 0.2.4
-# (`>=0.2.4, <0.3.0`) and this lock resolves 0.2.6; it cannot take 0.3.0.
+# versions or the trait types won't unify. crates.io rmcp 3.12.1 uses
+# sse-stream ^0.2.4. This crate pins 0.2.6 so `Sse` unifies. There is no
+# rmcp path overlay in this tree.
 http = { workspace = true }
 sse-stream = "0.2.6"
 

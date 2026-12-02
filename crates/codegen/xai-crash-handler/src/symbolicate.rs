@@ -57,7 +57,6 @@ pub fn format_report(blob: &CrashBlob, frames: &[ResolvedFrame]) -> String {
     out.push_str(&format!("PID:     {}\n", blob.pid));
     out.push_str(&format!("Version: {}\n", blob.app_version));
 
-    // Format timestamp as ISO 8601 (best-effort without chrono dependency).
     out.push_str(&format!("Time:    {} (unix)\n", blob.timestamp));
 
     out.push_str(&format!("\nBacktrace ({} frames):\n", frames.len()));

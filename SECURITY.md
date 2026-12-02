@@ -68,20 +68,27 @@ This repo `.cargo/config.toml` has no menhera `replace-with`; the
 expired 0-day block was deleted. 0.6.0 is about one day old on a 0-day
 index, so this wave pins 0.6.0 rather than leaving 0.6.0 leftover.
 
-### Unchanged lock rows (Revise 2026-12-02)
+### Parent patches for Unchanged lock rows (2026-12-03)
 
-These stay until a newer parent exists on crates.io. Do not add unused
-workspace pins for them. Quotes are live `cargo tree --invert --locked`
-and crates.io `/api/v1/crates/.../dependencies` from this Revise
-(accessed: 2026-12-02). Workspace hmac/sha1/sha2 stay `"0.13.0"` /
-`"0.11.0"` / `"0.11.3"`. Transitive hmac 0.12, sha1 0.10, and sha2 0.10
-stay from parents that are already at crates.io max.
+Waiting is not a product choice. There is no public git rev of advertised
+axum 0.8.9 whose matchit req includes 0.8.6, and no public git rev of
+advertised crypto-common 0.1.7 whose generic-array req includes 0.14.9.
+Do not copy those crate trees into this working tree. One-line
+`patches/*.toml.patch` files of Cargo.toml only wait for an Operator-owned
+git fork. Until that remote exists, cargo resolves crates.io matchit 0.8.4
+and generic-array 0.14.7. sse-stream 0.3.0 stays leftover as a git patch of
+rmcp, not a path copy of `patches/rmcp-3.12.1/`. Do not add unused workspace
+pins for matchit, generic-array, or sse-stream. Do not spoof child versions.
 
-| Lock | crates.io max (2026-12-02) | Why it stays |
-|------|----------------------------|--------------|
-| generic-array 0.14.7 | 0.14.9 on the 0.14 line (1.4.5 overall) | [crypto-common 0.1.7](https://crates.io/crates/crypto-common/0.1.7/dependencies) exact-pins `generic-array =0.14.7` with feature `more_lengths`, required, not optional. Lock also has crypto-common 0.2.2 (hybrid-array). sha2 0.10 unique parents at crates.io max: dbus-secret-service 4.2.0, gcloud-storage 1.3.1, oauth2 5.0.0, wezterm-blob-leases 0.1.1; termwiz 0.23.3 sha2 is dev. hmac 0.12 is only hkdf 0.12.4. sha1 0.10 from aws-config 1.13.4 and tungstenite 0.29.0. Do not add an unused workspace generic-array pin. |
-| matchit 0.8.4 | 0.8.6 on the 0.8 line; max 0.9.2 | Invert: only [axum 0.8.9](https://crates.io/crates/axum). No newer axum. axum 0.8.9 exact-pins `matchit =0.8.4`. cargo hinted 0.8.6 because that is the last 0.8 line; 0.9.2 is a different major and axum cannot take it. |
-| sse-stream 0.2.6 | 0.3.0 (2026-09-18) | Invert: [rmcp 3.12.0](https://crates.io/crates/rmcp) and `xai-grok-mcp`. rmcp 3.12.0 optional `sse-stream req ^0.2.4` (`>=0.2.4, <0.3.0`) on `client-side-sse` / `server-side-http`. `crates/codegen/xai-grok-mcp/Cargo.toml` pins `sse-stream = "0.2.6"` so trait types unify. Forcing 0.3.0 duplicates two majors. Leave that member pin at 0.2.6. |
+| Child lock today | Available | Public parent rev (accessed: 2026-12-03) |
+|------------------|-----------|------------------------------------------|
+| generic-array 0.14.7 | 0.14.9 on the 0.14 line (1.4.5 overall) | None. Tag [crypto-common-v0.1.7](https://github.com/RustCrypto/traits/blob/crypto-common-v0.1.7/crypto-common/Cargo.toml) keeps `generic-array = { version = "=0.14.7", features = ["more_lengths"] }`. [crypto-common 0.2.2](https://crates.io/crates/crypto-common/0.2.2) uses hybrid-array. See [crypto-common 0.1.7](https://crates.io/crates/crypto-common/0.1.7/dependencies). |
+| matchit 0.8.4 | 0.8.6 on the 0.8 line; max 0.9.2 | None on advertised 0.8.9. Tag [axum-v0.8.9](https://github.com/tokio-rs/axum/blob/axum-v0.8.9/axum/Cargo.toml) keeps `matchit = "=0.8.4"`. Closed [PR 3568](https://github.com/tokio-rs/axum/pull/3568) commit `353f7466d1e6f95869ad6e65733c93f8a2b5a246` sets `matchit = "0.8.6"` but advertises axum 0.8.7. GitHub axum main still advertises 0.8.9 and pins `matchit = "=0.9.2"`, which does not include 0.8.6. See [axum 0.8.9](https://crates.io/crates/axum/0.8.9/dependencies). |
+| sse-stream 0.2.6 | 0.3.0 | Leftover. crates.io [rmcp 3.12.1](https://crates.io/crates/rmcp/3.12.1/dependencies) optional-pins `sse-stream = "0.2.4"` (`^0.2.4`). [rust-sdk main](https://github.com/modelcontextprotocol/rust-sdk/blob/main/crates/rmcp/Cargo.toml) still has `sse-stream = { version = "0.2.4", optional = true }`. Do not copy `patches/rmcp-3.12.1/`. Git `[patch.crates-io]` rmcp after an Operator-owned one-line fork. `xai-grok-mcp` already pins `sse-stream = "0.3.0"`. |
+
+Workspace hmac/sha1/sha2 stay `"0.13.0"` / `"0.11.0"` / `"0.11.3"`.
+Transitive hmac 0.12, sha1 0.10, and sha2 0.10 stay from parents that
+are already at crates.io max.
 
 ### Audit rows
 
@@ -443,10 +450,11 @@ newest 0.3.0, 41,737,582 downloads, last update 2026-09-18. Owner `4t145`
 with an empty display name. GitHub
 [4t145/sse-stream](https://github.com/4t145/sse-stream) 11 stars, not
 archived. Discrepancy: very high download count against 11 stars and a
-single-user owner with no display name. No Trusted Publishing. The
-2026-11-30 wave named 0.3.0. Revise 2026-12-02 leaves lock 0.2.6 because
-rmcp 3.12.0 optional `sse-stream req ^0.2.4` plus `xai-grok-mcp`
-`sse-stream = "0.2.6"` unify traits. Forcing 0.3.0 duplicates two majors.
+single-user owner with no display name. No Trusted Publishing. Taking
+0.3.0 needs a git `[patch.crates-io]` of rmcp after an Operator-owned
+one-line fork, not a copied `patches/rmcp-3.12.1/` tree. `xai-grok-mcp`
+already pins `sse-stream = "0.3.0"`. The lock still names 0.2.6 until
+that git patch exists and Operator TTY runs `cargo update -p sse-stream`.
 
 #### Telemetry: OpenTelemetry 0.33.1, fastrace family, sentry 0.49.6, tracing-opentelemetry 0.34.0
 
@@ -835,8 +843,11 @@ replacements in code we own. They get this note. They do not get
    is yanked.
 5. Workspace tesseract-rs is `"0.6.0"`. The lock still names 0.5.2 until
    Operator TTY runs `cargo update -p tesseract-rs`. Do not fetch crates.io
-   to skip menhera-cooldown. generic-array 0.14.7, matchit 0.8.4, and
-   sse-stream 0.2.6 stay Unchanged as tabled above.
+   to skip menhera-cooldown. generic-array 0.14.7 and matchit 0.8.4 stay
+   in the lock until an Operator-owned git fork of those parents exists
+   and Operator TTY runs `cargo update -p matchit -p generic-array` (or
+   `cargo update --aggressive`). sse-stream 0.2.6 stays leftover as a git
+   patch of rmcp, not a path-vendor of `patches/rmcp-3.12.1/`.
 
 ### What this file is not
 

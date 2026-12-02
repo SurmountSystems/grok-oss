@@ -1,0 +1,15 @@
+# One-line parent-req change only. Apply on RustCrypto/traits tag
+# crypto-common-v0.1.7 (file crypto-common/Cargo.toml). Do not commit
+# upstream src/ into grok-oss. Advertised crypto-common stays 0.1.7.
+# Accessed: 2026-12-03.
+--- a/crypto-common/Cargo.toml
++++ b/crypto-common/Cargo.toml
+@@ -12,7 +12,7 @@
+ categories = ["cryptography", "no-std"]
+ 
+ [dependencies]
+-generic-array = { version = "=0.14.7", features = ["more_lengths"] }
++generic-array = { version = "0.14.9", features = ["more_lengths"] }
+ typenum = "1.14" # earlier versions of typenum don't satisfy the 'static bound on U* types
+ 
+ # optional dependencies
