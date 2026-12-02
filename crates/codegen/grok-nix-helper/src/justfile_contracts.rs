@@ -1126,7 +1126,7 @@ fn workspace_lockfile_has_no_yanked_aes_chacha20_spin() {
             && !manifest.contains("RustCrypto/stream-ciphers")
             && !manifest.contains("git = \"https://github.com/rustls/rustls\"")
             && !manifest.contains("git = \"https://github.com/yfedoseev/office_oxide\""),
-        "chacha20 0.10.2 and rustls 0.23.46 come from the 7-day index. office_oxide 0.1.17 is the crates.io release named on 2026-11-15, ahead of that delay. None of them is a git pin or a path copy:\n{manifest}"
+        "chacha20 0.10.2 and rustls 0.23.47 come from the 7-day index. office_oxide 0.1.17 is the crates.io release named on 2026-11-15, ahead of that delay. None of them is a git pin or a path copy:\n{manifest}"
     );
     let lock = read(&root, "Cargo.lock");
     for (name, version) in [
@@ -1148,7 +1148,7 @@ fn workspace_lockfile_has_no_yanked_aes_chacha20_spin() {
     let registry = "source = \"registry+https://github.com/rust-lang/crates.io-index\"";
     for (name, version) in [
         ("chacha20", "0.10.2"),
-        ("rustls", "0.23.46"),
+        ("rustls", "0.23.47"),
         ("office_oxide", "0.1.17"),
     ] {
         let pkg = lock.split("[[package]]").find(|pkg| {

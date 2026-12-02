@@ -704,18 +704,18 @@ last push 2026-10-24. Armin Ronacher diff crate, insta sibling.
 `1.2.3` (Cargo req does not need the `+spec` build metadata).
 `toml_edit` 0.22 -> 0.25.21 is a 0.x bump in the same workspace.
 
-##### webpki-roots 0.26 -> 1.0.12; rustls stays 0.23.46
+##### webpki-roots 0.26 -> 1.0.12; rustls stays 0.23.47
 
 [webpki-roots](https://crates.io/crates/webpki-roots) (accessed:
 2026-11-30) newest 1.0.12, 990 million downloads. GitHub
 [rustls/webpki-roots](https://github.com/rustls/webpki-roots) 159 stars,
 last push 2026-11-25. rustls org Mozilla root store. Stars are low
 relative to downloads because it is a data crate. Root-store freshness
-is the real supply-chain question. rustls itself stays 0.23.46 for
+is the real supply-chain question. rustls itself stays 0.23.47 for
 [RUSTSEC-2026-0346](https://rustsec.org/advisories/RUSTSEC-2026-0346)
 (accessed: 2026-11-30) Debug-impl secret leak, patched `>=0.23.46`.
-`newest` rustls 0.24.0-dev.3 is a pre-release. This wave does not take
-it.
+0.23.47 still meets `>=0.23.46`. `newest` rustls 0.24.0-dev.3 is a
+pre-release. This wave does not take it.
 
 #### Remaining 0.x workspace pins from the rest of the paste
 

@@ -13,7 +13,7 @@ reqwest = { workspace = true, features = ["blocking", "rustls"] }
 # Mozilla CA DERs for tls_certs_only. webpki-roots TrustAnchors are not reqwest::Certificate.
 webpki-root-certs = "1.0.12"
 # Both providers stay explicit: ensure_default_crypto_provider picks one per target and unification would mask either's absence.
-rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "ring", "std"] }
+rustls = { version = "0.23.47", default-features = false, features = ["aws-lc-rs", "ring", "std"] }
 rustls-native-certs = { workspace = true }
 tracing = { workspace = true }
 webpki-roots = { workspace = true }

@@ -284,7 +284,7 @@ rstest = "0.29.1"
 runfiles = "0.3.0"
 rustc-hash = "2"
 # RUSTSEC-2026-0346 through 0349. See https://rustsec.org/advisories/RUSTSEC-2026-0346 (accessed: 2026-10-15).
-rustls = { version = "0.23.46", features = ["aws-lc-rs"] }
+rustls = { version = "0.23.47", features = ["aws-lc-rs"] }
 rustls-native-certs = "0.8"
 same-file = "1"
 schemars = "1"
