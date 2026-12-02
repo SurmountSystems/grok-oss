@@ -357,31 +357,32 @@ impl ScrollbackState {
 
     // Scrolling
 
+    /// Scroll up by n rows and leave follow. The unpadded-tail follow re-engage is `scroll_down` only.
     pub fn scroll_up(&mut self, rows: u16) {
         self.scroll_offset = self.scroll_offset.saturating_sub(rows as usize);
         self.follow_mode = false;
         self.bump_generation();
     }
 
-    /// Scroll down by n rows. A scroll that lands at the bottom moved real rows and never engages, so a fast
-    /// scroll-down ending there can't re-enter follow by accident.
+    /// Scroll down by n rows. Reaching the unpadded tail (landing or a fully
+    /// clamped overscroll) re-engages follow so later exact-height settlement
+    /// cannot hide the last rows. The page-flip pad is not that tail.
     pub fn scroll_down(&mut self, rows: u16) {
         let max_offset = self
             .total_height
             .saturating_sub(self.viewport_height as usize);
-        let before = self.scroll_offset;
         self.scroll_offset = (self.scroll_offset + rows as usize).min(max_offset);
 
         // rows > 0 keeps degenerate page/half-page calls (0-row viewports) from engaging follow without a real scroll gesture
         if rows > 0
-            && self.scroll_offset == before
             && self.scroll_offset >= max_offset
             && self.pin_reserve_pad == 0
             && self.appearance.scrollback.scroll.follow_by_overscroll
         {
             self.follow_mode = true;
-            if self.follow_preserve_scroll && self.pin_reserve_after_turn {
-                self.follow_preserve_scroll = false;
+            // Preserve would re-pin the prompt on the next follow frame and hide the tail we just reached
+            self.follow_preserve_scroll = false;
+            if self.pin_reserve_active {
                 self.release_pin_reserve();
                 self.scroll_offset = self.max_scroll_offset();
             }
@@ -1196,11 +1197,36 @@ mod tests {
         assert_eq!(state.scroll_offset(), reading);
     }
 
+    /// True when the last content row of the last entry (the bottom marker) intersects the viewport.
+    /// A tall last block can still overlap the window after a real scroll-up; that overlap is not the marker.
     fn last_entry_in_paint_window(state: &ScrollbackState, height: u16) -> bool {
         let last_idx = state.len().saturating_sub(1);
         let visible = state.visible_entry_range();
-        let (window, _) = state.paint_window(visible, state.scroll_offset, height as usize);
-        window.contains(&last_idx)
+        let (window, _) = state.paint_window(visible.clone(), state.scroll_offset, height as usize);
+        if !window.contains(&last_idx) {
+            return false;
+        }
+        let Some(cache) = state.layout_cache.as_ref() else {
+            return false;
+        };
+        let Some(&base) = cache.virtual_y.get(visible.start) else {
+            return false;
+        };
+        let Some(&last_y) = cache.virtual_y.get(last_idx) else {
+            return false;
+        };
+        let last_h = cache
+            .entries
+            .get(last_idx)
+            .map(|e| e.height as usize)
+            .unwrap_or(0);
+        if last_h == 0 {
+            return true;
+        }
+        let last_bottom_row = last_y + last_h - 1;
+        let vp_start = base + state.scroll_offset;
+        let vp_end = vp_start + height as usize;
+        last_bottom_row >= vp_start && last_bottom_row < vp_end
     }
 
     /// Scrollback follows new assistant output unless the Operator has
@@ -1289,6 +1315,55 @@ mod tests {
             !last_entry_in_paint_window(&h.state, h.height),
             "new tail rows stay below while the Operator is reading above them"
         );
+    }
+
+    #[test]
+    fn scroll_up_from_follow_bottom_then_down_returns_last_rows() {
+        let mut h = ScrollTestHarness::new(80, 8);
+        for i in 0..20 {
+            h.push_agent(&format!("history {i}"));
+        }
+        h.send_prompt("scroll test");
+        let id = h.state.start_streaming_agent();
+        for i in 0..40 {
+            assert!(
+                h.state
+                    .push_chunk_to_agent(id, &format!("scroll-marker-{i:04}\n\n"))
+            );
+        }
+        h.state.finish_running(id);
+        h.frame();
+        h.assert_at_bottom("follow mode should land near bottom after stream");
+        assert!(
+            last_entry_in_paint_window(&h.state, h.height),
+            "bottom of the response must be in the paint window after the stream"
+        );
+
+        h.state.scroll_up(40);
+        h.frame();
+        assert!(!h.is_follow());
+        assert!(
+            !last_entry_in_paint_window(&h.state, h.height),
+            "bottom marker should leave the paint window after scroll-up"
+        );
+
+        // One large down burst is a landing, not a later zero-row overscroll tick.
+        h.state.follow_preserve_scroll = true;
+        h.state.scroll_down(u16::MAX);
+        h.frame();
+        assert!(
+            h.is_follow(),
+            "landing on the unpadded tail must re-engage follow"
+        );
+        assert!(
+            !h.is_preserve(),
+            "re-engaging follow from scroll-down must drop preserve so the next frame cannot re-pin the prompt"
+        );
+        assert!(
+            last_entry_in_paint_window(&h.state, h.height),
+            "expected to return near bottom after scroll-down"
+        );
+        h.assert_at_bottom("scroll-down from follow-bottom returns to the tail");
     }
 
     #[test]
@@ -1537,8 +1612,8 @@ mod tests {
         assert!(!state.is_follow_mode());
     }
 
-    // The overscroll-to-follow contract, changed from the original double-hit shape. A scroll-down that lands at the
-    // bottom (moved real rows) still never engages, preserving the fast-scroll landing protection.
+    // Reaching the unpadded tail re-engages follow, including a landing that moved real rows.
+    // A coalesced page-down or wheel burst is that landing; waiting for a later zero-row tick hid the last rows.
 
     #[test]
     fn clamped_scroll_down_at_bottom_engages_follow_on_first_event() {
@@ -1562,21 +1637,20 @@ mod tests {
     }
 
     #[test]
-    fn landing_at_bottom_does_not_engage_follow() {
+    fn landing_at_unpadded_bottom_engages_follow() {
         let mut state = ScrollbackState::new();
         state.total_height = 100;
         state.viewport_height = 20;
         state.scroll_up(1); // exit follow (offset stays 0)
         state.scroll_offset = 50;
 
-        // Clamped from 50 to 80: real rows moved, so this is a landing, not an overscroll; a fast scroll-down ending at the bottom stays manual
+        // Clamped from 50 to 80: the operator asked to go down and hit the tail.
         state.scroll_down(40);
         assert_eq!(state.scroll_offset, 80);
-        assert!(!state.is_follow_mode());
-
-        // The next tick moves zero rows: that's the overscroll gesture.
-        state.scroll_down(1);
-        assert!(state.is_follow_mode());
+        assert!(
+            state.is_follow_mode(),
+            "landing on the unpadded tail must re-engage follow so settlement cannot hide the last rows"
+        );
     }
 
     #[test]

@@ -723,8 +723,12 @@ impl LspClient {
             tracing::debug!(server = %self.server_name, error = %e, "failed to send didSave");
         }
 
-        // Pull-model servers publish nothing; ask them instead.
-        self.pull.will_answer(uri);
+        // Pull-model servers publish nothing; ask them instead. A server that
+        // already pushed has told us how it reports — rust-analyzer leaves
+        // `cargo check` on that channel — so a pull would second-guess it.
+        if !self.diagnostics.server_publishes() {
+            self.pull.will_answer(uri);
+        }
         Some(version)
     }
 

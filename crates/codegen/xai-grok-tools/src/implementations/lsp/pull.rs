@@ -168,6 +168,10 @@ impl PullDiagnostics {
 
         let pull = self.clone();
         tokio::spawn(async move {
+            // didOpen/didChange was queued on this socket first. One yield lets
+            // the main loop write it before we submit a pull, so a publisher's
+            // push is not sitting behind `textDocument/diagnostic` on stdio.
+            tokio::task::yield_now().await;
             loop {
                 if !pull.worth_asking() {
                     // Revealed as a publisher (or wrote itself off) while this
@@ -178,6 +182,10 @@ impl PullDiagnostics {
                     break;
                 }
                 pull.resolve(&uri, &key).await;
+                if !pull.worth_asking() {
+                    pull.abandon(&key);
+                    break;
+                }
                 if !pull.finish(&key) {
                     break;
                 }
@@ -252,6 +260,13 @@ impl PullDiagnostics {
             || (!self.answered_a_pull.load(Ordering::Acquire) && !self.store.server_publishes());
 
         loop {
+            // A publish can land at any point, including after this task was
+            // queued and before the request goes out. Asking then occupies the
+            // server's stdin with a pull it never needed, and what it returns
+            // is only a slice of the picture it already pushed.
+            if !self.worth_asking() {
+                return;
+            }
             // Read afresh each time round: the id is only worth sending while
             // it names what the store holds, and the wait below is long enough
             // for that to have changed.
@@ -279,12 +294,22 @@ impl PullDiagnostics {
                 }
                 PullOutcome::Clean { result_id } => {
                     self.note_answered();
+                    // Already a publisher: its push is the report. Do not sleep
+                    // into a confirmation pull that would occupy stdin before
+                    // the next didChange.
+                    if !self.worth_asking() {
+                        tracing::debug!(
+                            server = %self.server_name, uri = %key,
+                            "server published; not confirming with another pull"
+                        );
+                        return;
+                    }
                     if confirming {
                         confirming = false;
                         tokio::time::sleep(CONFIRM_DELAY).await;
                         // A publish during the wait is the full picture;
                         // another pull only occupies the server.
-                        if self.store.server_publishes() {
+                        if !self.worth_asking() {
                             tracing::debug!(
                                 server = %self.server_name, uri = %key,
                                 "server published during confirmation wait; not asking again"
@@ -553,6 +578,25 @@ mod tests {
         assert!(
             pull.begin("file:///a.cs"),
             "abandon must drop both the running task and the queued round"
+        );
+    }
+
+    #[test]
+    fn a_server_that_publishes_is_not_asked() {
+        let pull = detached_pull();
+        pull.store.record_push(
+            "file:///a.rs",
+            vec![Diagnostic::default()],
+            Some(1),
+            Some(1),
+        );
+        assert!(
+            !pull.will_answer(Url::parse("file:///a.rs").unwrap()),
+            "a push channel is how this server reports; a pull would second-guess it"
+        );
+        assert!(
+            pull.begin("file:///a.rs"),
+            "will_answer must not have claimed the pull slot"
         );
     }
 }
