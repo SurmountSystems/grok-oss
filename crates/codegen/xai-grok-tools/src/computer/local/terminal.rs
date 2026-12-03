@@ -2184,6 +2184,12 @@ impl LocalTerminalActor {
         let mut cancelled = Vec::new();
         for id in &fg_ids {
             self.poll_process(id).await;
+            if self.processes.get(id).is_some_and(|p| p.is_running()) {
+                // SIGCHLD can lag the command-biased select. One yield lets
+                // tokio reap so a shell that already exited is not cancelled.
+                tokio::task::yield_now().await;
+                self.poll_process(id).await;
+            }
             let Some(process) = self.processes.get_mut(id) else {
                 continue;
             };
@@ -2198,8 +2204,35 @@ impl LocalTerminalActor {
 
             send_sigkill_to_group(process);
 
-            let _ =
+            let waited =
                 tokio::time::timeout(std::time::Duration::from_secs(5), process.child.wait()).await;
+            // A shell that already exited (leftover `cmd &` still holding the
+            // pipe) can lose the first try_wait. wait() then returns that
+            // natural code; keep it instead of reporting cancelled.
+            #[cfg(unix)]
+            let natural_exit = match waited {
+                Ok(Ok(status)) => {
+                    let extracted = extract_exit_status(status);
+                    (extracted.exit_code.is_some() && extracted.signal.is_none())
+                        .then_some(extracted)
+                }
+                _ => None,
+            };
+            #[cfg(not(unix))]
+            let natural_exit: Option<ExitStatus> = None;
+            #[cfg(not(unix))]
+            let _ = waited;
+            if let Some(status) = natural_exit {
+                process.draining = true;
+                spawn_detached_drain(
+                    self.self_tx.clone(),
+                    id.clone(),
+                    process.child.stdout.take(),
+                    process.child.stderr.take(),
+                    status,
+                );
+                continue;
+            }
 
             // Abort the dump reader: a grandchild that inherited fd 4 and escaped
             // the group keeps the pipe open, hanging the blocking read forever.
@@ -4624,12 +4657,32 @@ mod tests {
         let backend = std::sync::Arc::new(LocalTerminalBackend::new_with_tick_interval(
             Duration::from_millis(20),
         ));
+        // Login/static-shell capture runs on the first command. Pay it before
+        // the drain window so GHA low-mem nextest is not still initializing
+        // when kill_foreground_commands runs.
+        let _ = backend.run(make_request("true")).await;
+
+        let request = make_request("sleep 5 &\necho done");
+        let output_file = request.output_file.clone();
         let run = tokio::spawn({
             let backend = backend.clone();
-            async move { backend.run(make_request("sleep 5 &\necho done")).await }
+            async move { backend.run(request).await }
         });
 
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let text = tokio::fs::read_to_string(&output_file)
+                .await
+                .unwrap_or_default();
+            if text.contains("done") {
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
         backend.kill_foreground_commands().await;
 
         let result = run.await.unwrap().expect("run returns a result");

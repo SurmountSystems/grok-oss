@@ -1785,3 +1785,36 @@ fn long_build_is_one_nice_19_job_and_is_not_terminated_early() {
         );
     }
 }
+
+#[test]
+fn ci_tools_keeps_rsync_on_hermetic_path() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let ci = read(&root, "flake/ci-shell.nix");
+    let tools = ci
+        .split("ci-tools = pkgs.buildEnv")
+        .nth(1)
+        .expect("flake/ci-shell.nix must define ci-tools");
+    let paths = tools
+        .split("paths =")
+        .nth(1)
+        .expect("ci-tools must set paths");
+    let block = paths
+        .split("pathsToLink")
+        .next()
+        .expect("ci-tools paths must end before pathsToLink");
+    assert!(
+        block.contains("pkgs.rsync"),
+        "ci-tools must include rsync so CI_LOW_MEM hermetic-path can spawn the files-from sender:\n{block}"
+    );
+    assert!(
+        block.contains("pkgs.git"),
+        "ci-tools must keep git on the hermetic PATH:\n{block}"
+    );
+    let quality = read(&root, "flake/workspace-quality.nix");
+    assert!(
+        quality.contains("pkgs.rsync"),
+        "workspace-cargo-quality must include rsync so remote nextest can spawn the files-from sender"
+    );
+}

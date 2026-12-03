@@ -42,6 +42,7 @@ let
       nativeBuildInputs = nativeBuildInputs ++ [
         pkgs.cargo-nextest
         pkgs.git
+        pkgs.rsync
       ];
       doInstallCargoArtifacts = false;
       doCheck = false;

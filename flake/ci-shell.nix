@@ -54,14 +54,15 @@ let
   # fenix / crane) once; only the realized closure is just-only.
   justPkg = pkgs.just;
 
-  # Host-CI toolchain only: rustc, nextest, mem-guard, build deps, git.
+  # Host-CI toolchain only: rustc, nextest, mem-guard, build deps, git, rsync.
   # Do NOT add desktop audio recorders (pw-record/parec/arecord).
   # Quality tests must not see mic tools just because the developer
   # desktop has them.
   # `just cargo-ci` under CI_LOW_MEM scrubs PATH to /nix/store allowlist
   # (`grok-nix-helper hermetic-path`); git must live here so scrub does
-  # not drop VCS (cargo git deps / git unit tests). LSP, cgroup, and MCP
-  # tests run Rust binaries. They do not spawn python3.
+  # not drop VCS (cargo git deps / git unit tests). rsync must live here
+  # so the files-from sender named test can spawn it after the scrub.
+  # LSP, cgroup, and MCP tests run Rust binaries. They do not spawn python3.
   ci-tools = pkgs.buildEnv {
     name = "grok-oss-ci-tools";
     paths =
@@ -78,6 +79,7 @@ let
         pkgs.perl
         pkgs.ripgrep
         pkgs.git
+        pkgs.rsync
         justPkg
       ]
       ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
@@ -94,7 +96,7 @@ let
       "/share"
     ];
     meta = {
-      description = "Host CI toolchain: fenix rustc, cargo-nextest, cargo-mem-guard, grok-nix-helper, mold, git, build deps";
+      description = "Host CI toolchain: fenix rustc, cargo-nextest, cargo-mem-guard, grok-nix-helper, mold, git, rsync, build deps";
       homepage = "https://github.com/SurmountSystems/grok-oss";
       license = lib.licenses.asl20;
     };

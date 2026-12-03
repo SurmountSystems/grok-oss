@@ -173,6 +173,7 @@ let
         pkgs.cargo-nextest
         pkgs.git
         pkgs.ripgrep
+        pkgs.rsync
       ];
       # One workspace Cargo.lock (cargo-mem-guard and grok-nix-helper
       # are members). Do not vendor leftover crate-local locks.

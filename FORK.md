@@ -3327,7 +3327,7 @@ agents keep that gate green. See § *File-level infer-from-path verify*.
 **PATH hermeticity (CI / low-mem):** with `CI_LOW_MEM=1`, `cargo-ci` enters
 `nix develop .#ci`, then `grok-nix-helper hermetic-path` rebuilds `PATH`
 from **`/nix/store` bins only** (ci-tools + stdenv: rustc, nextest, mold, git,
-coreutils, ...). Host desktop tools (`pw-record` / `parec` / `arecord`,
+rsync, coreutils, ...). Host desktop tools (`pw-record` / `parec` / `arecord`,
 ...) are not visible to quality tests, matches headless GHA. Interactive
 `just dev` / default shell keep impure host `PATH`. Audio recorders are
 intentionally **not** in `ci-tools`. The CI shell does not include python3, and LSP, cgroup, and MCP tests run Rust binaries and do not spawn python3. Escape hatch: `GROK_CI_ALLOW_HOST_PATH=1`.
