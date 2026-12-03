@@ -1,4 +1,4 @@
-use agent_client_protocol::{self as acp};
+use agent_client_protocol::v1::schema as acp;
 
 use crate::agent::handlers::model_switch::{self, ConfigNotice};
 use crate::agent::mvp_agent::MvpAgent;
@@ -20,9 +20,9 @@ pub(crate) async fn apply(
             let value_id = value.as_value_id().ok_or_else(|| {
                 acp::Error::invalid_params().data("model requires a string value")
             })?;
-            let request = acp::SetSessionModelRequest::new(
+            let request = acp::SetSessionModeRequest::new(
                 session_id.clone(),
-                acp::ModelId::new(value_id.0.clone()),
+                acp::SessionModeId::new(value_id.0.clone()),
             );
             agent.set_model_gated(request).await?;
         }

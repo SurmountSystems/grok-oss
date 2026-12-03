@@ -5,7 +5,7 @@ use crate::session::storage::{
     CopySessionOptions, JsonlStorageAdapter, SessionUpdate, StorageAdapter,
 };
 use crate::tools::todo::TodoState;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use tempfile::TempDir;
 
 fn fork_user_chunk(session_id: &str, text: &str, prompt_index: usize) -> SessionUpdate {

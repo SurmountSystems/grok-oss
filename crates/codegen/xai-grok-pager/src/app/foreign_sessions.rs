@@ -383,7 +383,8 @@ pub(crate) fn scan_effect(
 }
 pub(crate) fn map_summary(summary: ForeignSessionSummary) -> SessionPickerEntry {
     let source = ForeignPickerSource::from_tool(summary.tool);
-    let updated_at = chrono::DateTime::<chrono::Utc>::from(summary.updated_at);
+    let updated_at =
+        jiff::Timestamp::try_from(summary.updated_at).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
     let cwd = summary.cwd.to_string_lossy().into_owned();
     SessionPickerEntry {
         id: summary.native_id,
@@ -405,7 +406,7 @@ pub(crate) fn map_summary(summary: ForeignSessionSummary) -> SessionPickerEntry 
         card_detail: None,
     }
 }
-fn entry_recency(entry: &SessionPickerEntry) -> chrono::DateTime<chrono::Utc> {
+fn entry_recency(entry: &SessionPickerEntry) -> jiff::Timestamp {
     entry.last_active_at.unwrap_or(entry.updated_at)
 }
 fn sort_picker_entries(entries: &mut [SessionPickerEntry]) {
@@ -484,7 +485,7 @@ mod tests {
         }
     }
     fn picker_entry(id: &str, source: &str, timestamp: i64) -> SessionPickerEntry {
-        let timestamp = chrono::DateTime::from_timestamp(timestamp, 0).unwrap();
+        let timestamp = jiff::Timestamp::from_second(timestamp).unwrap();
         SessionPickerEntry {
             id: id.into(),
             summary: id.into(),

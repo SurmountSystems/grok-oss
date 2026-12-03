@@ -109,7 +109,7 @@ fn this_window_opened_at(pid: u32) -> Option<String> {
     let rows = crate::running_sessions::list_running_sessions().ok()?;
     rows.into_iter()
         .find(|row| row.pid == pid)
-        .map(|row| row.opened_at.to_rfc3339())
+        .map(|row| row.opened_at.to_string())
 }
 
 /// Named for tests that want the grok_oss module in scope without opening the operator db.

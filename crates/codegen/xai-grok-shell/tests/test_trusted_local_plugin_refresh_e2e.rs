@@ -58,7 +58,7 @@ fn register_local_install(registry: &mut InstallRegistry, source: &Path) -> Inst
             )
         })
         .collect();
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = jiff::Timestamp::now().to_string();
     let repo = InstalledRepo {
         kind: InstallKind::Local {
             source_path: source.to_path_buf(),

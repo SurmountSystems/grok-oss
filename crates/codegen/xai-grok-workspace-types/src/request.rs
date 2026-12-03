@@ -17,7 +17,7 @@
 //!
 //! Splitting the envelope this way keeps `xai-grok-workspace-types` tokio-free.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::metadata::Metadata;
@@ -37,7 +37,7 @@ pub struct RequestMessage<T> {
     /// Optional absolute deadline for the call, UTC, encoded as ISO-8601.
     /// The runtime layer turns this into a tokio sleep or the gRPC `grpc-timeout` header.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deadline: Option<DateTime<Utc>>,
+    pub deadline: Option<Timestamp>,
 }
 
 impl<T> RequestMessage<T> {
@@ -59,7 +59,7 @@ impl<T> RequestMessage<T> {
 
     /// Builder: set the absolute deadline.
     #[must_use]
-    pub fn with_deadline(mut self, deadline: DateTime<Utc>) -> Self {
+    pub fn with_deadline(mut self, deadline: Timestamp) -> Self {
         self.deadline = Some(deadline);
         self
     }
@@ -87,7 +87,7 @@ mod tests {
 
     #[test]
     fn round_trips_with_deadline() {
-        let when = chrono::Utc::now();
+        let when = Timestamp::now();
         let req = RequestMessage::new(42_u32).with_deadline(when);
         let json = serde_json::to_string(&req).unwrap();
         let back: RequestMessage<u32> = serde_json::from_str(&json).unwrap();
@@ -96,7 +96,7 @@ mod tests {
 
     #[test]
     fn map_preserves_metadata_and_deadline() {
-        let when = chrono::Utc::now();
+        let when = Timestamp::now();
         let mut meta = Metadata::default();
         meta.insert("k", "v");
         let req = RequestMessage::new(1_u32)

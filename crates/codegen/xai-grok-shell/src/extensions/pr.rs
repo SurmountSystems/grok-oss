@@ -1,4 +1,4 @@
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::{Deserialize, Serialize};
 
 use super::{ExtResult, parse_params, to_ext_response};

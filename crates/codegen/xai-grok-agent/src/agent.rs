@@ -185,7 +185,7 @@ impl Agent {
     /// Re-render the system prompt from current ToolBridge state (tool name overrides, disabled tools).
     /// Called by hosts after mid-session tool-override updates.
     pub async fn finalize_prompt(&mut self) {
-        self.prompt_context.build_timestamp_utc = chrono::Utc::now().to_rfc3339();
+        self.prompt_context.build_timestamp_utc = jiff::Timestamp::now().to_string();
 
         self.system_prompt = self
             .prompt_context
@@ -207,7 +207,7 @@ impl Agent {
         ctx.prompt_body = definition.prompt_body.clone();
         ctx.system_prompt = definition.system_prompt.clone();
         ctx.include_browser_verification = definition.include_browser_verification();
-        ctx.build_timestamp_utc = chrono::Utc::now().to_rfc3339();
+        ctx.build_timestamp_utc = jiff::Timestamp::now().to_string();
 
         if !definition.agents_md {
             ctx.agents_md_files.clear();

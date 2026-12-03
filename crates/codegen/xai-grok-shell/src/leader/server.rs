@@ -23,11 +23,12 @@ use crate::cpu_profile::{
 };
 use crate::leader::cursor_worker::{self, CursorWorkerControl};
 use crate::leader::roster_merge::ExternalRoster;
-use agent_client_protocol::AGENT_METHOD_NAMES;
+use agent_client_protocol::v1::schema::AGENT_METHOD_NAMES;
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, trace, warn};
+use xai_acp_lib::SESSION_SET_MODEL_METHOD;
 use xai_computer_hub_sdk::{AuthCredential, AuthIdentity, AuthProvider};
 use xai_grok_login::AuthManager;
 use xai_grok_workspace::WorkspaceHandle;
@@ -963,13 +964,15 @@ fn patch_initialize_response_model(
 /// Extract model ID from a `session/setModel` request (for keeping `default_model` in sync).
 fn extract_model_id_from_set_model(json: &serde_json::Value) -> Option<String> {
     let method = json.get("method")?.as_str()?;
-    if method != AGENT_METHOD_NAMES.session_set_model {
+    if method != SESSION_SET_MODEL_METHOD {
         return None;
     }
     let params = json.get("params")?;
     params
         .get("modelId")
         .or_else(|| params.get("model_id"))
+        .or_else(|| params.get("modeId"))
+        .or_else(|| params.get("mode_id"))
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())

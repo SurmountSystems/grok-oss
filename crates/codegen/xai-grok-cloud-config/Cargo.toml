@@ -12,7 +12,7 @@ default-bazel = ["test-support"]
 
 [dependencies]
 blake3 = { workspace = true }
-chrono = { workspace = true, features = ["serde"] }
+jiff = { workspace = true, features = ["serde"] }
 globset = { workspace = true }
 indexmap = { workspace = true }
 fs2 = { workspace = true }

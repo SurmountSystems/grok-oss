@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use pretty_assertions::assert_eq;
 use xai_grok_tools::computer::types::TaskKind;
 

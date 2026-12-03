@@ -85,7 +85,7 @@ use crate::scrollback::block::RenderBlock;
 use crate::scrollback::blocks::{SessionEvent, ToolCallBlock};
 use crate::scrollback::state::ScrollbackState;
 use crate::views::session_picker_surface::SessionPickerHost;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use indexmap::IndexMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -897,8 +897,8 @@ fn make_picker_entry(id: &str, cwd: &str) -> crate::app::app_view::SessionPicker
     crate::app::app_view::SessionPickerEntry {
         id: id.into(),
         summary: id.into(),
-        updated_at: chrono::Utc::now(),
-        created_at: chrono::Utc::now(),
+        updated_at: jiff::Timestamp::now(),
+        created_at: jiff::Timestamp::now(),
         cwd: cwd.into(),
         hostname: None,
         source: "local".into(),
@@ -984,7 +984,7 @@ fn read_toast(app: &AppView) -> String {
 /// Returns the response receiver for the injected permission.
 fn enqueue_permission_with_enable_always_approve(
     app: &mut AppView,
-) -> tokio::sync::oneshot::Receiver<acp::Result<acp::RequestPermissionResponse>> {
+) -> tokio::sync::oneshot::Receiver<xai_acp_lib::AcpResult<acp::RequestPermissionResponse>> {
     use crate::views::permission_view::{PermissionFocus, PermissionViewState};
     use std::sync::Arc;
     let agent = app.agents.get_mut(&AgentId(0)).unwrap();
@@ -1089,10 +1089,10 @@ fn push_synthetic_permission(
     agent: &mut crate::app::agent_view::AgentView,
     id: usize,
     options: Vec<(&str, &str)>,
-) -> tokio::sync::oneshot::Receiver<Result<acp::RequestPermissionResponse, acp::Error>> {
+) -> tokio::sync::oneshot::Receiver<xai_acp_lib::AcpResult<acp::RequestPermissionResponse>> {
     use crate::views::permission_view::{PermissionFocus, PermissionViewState};
     let (tx, rx) =
-        tokio::sync::oneshot::channel::<Result<acp::RequestPermissionResponse, acp::Error>>();
+        tokio::sync::oneshot::channel::<xai_acp_lib::AcpResult<acp::RequestPermissionResponse>>();
     let request = xai_acp_lib::AcpArgs {
         request: acp::RequestPermissionRequest::new(
             acp::SessionId::new(std::sync::Arc::from("sess-1")),

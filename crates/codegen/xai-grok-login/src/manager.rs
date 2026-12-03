@@ -2,7 +2,7 @@
 //! `with_inner_write` is the only writer of the in-memory bearer.
 //! It publishes every login change to `login_changes` subscribers.
 //! Lock and enrichment helpers live in submodules.
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use parking_lot::RwLock;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -41,8 +41,6 @@ use crate::config::GrokComConfig;
 use crate::error::AuthError;
 use crate::side_call_bearer::non_empty_key;
 use crate::token_type::TokenType;
-#[cfg(test)]
-use chrono::DateTime;
 #[cfg(test)]
 use enrichment::apply_user_info_enrichment;
 use lock::{LockAcquire, try_lock_auth_file_async};
@@ -86,12 +84,12 @@ pub enum DiskTokenDecline {
 /// Timeout for acquiring the advisory `auth.json.lock` file lock.
 /// Used by advisory (non-critical) lock sites: `flow.rs`, `enrichment.rs`, `recovery.rs`.
 pub const AUTH_LOCK_TIMEOUT: StdDuration = StdDuration::from_secs(10);
-/// Lock timeout for `refresh_chain`, held across the IdP call to prevent refresh-token reuse. It is sized against the OIDC exchange that actually holds the flock.
+/// Lock timeout for `refresh_chain`, held across the IdP call to prevent refresh-token reuse. It is sized against the OIDC exchange that actually holds the file lock.
 /// One refresh POST gets a 15s HTTP budget with up to two retries (`refresh_retry_policy` in `auth/oidc/protocol.rs`). Discovery and JWKS fetches add to that on a cold cache.
 /// A healthy single attempt fits with margin; a degraded IdP running the full retry ladder does not. A follower that cannot adopt a sibling's mint retries on its caller's backoff rather than pinning startup-path callers behind a slow leader.
 pub const REFRESH_LOCK_TIMEOUT: StdDuration = StdDuration::from_secs(25);
 /// Budget for [`AuthManager::refresh_chain_bounded`] at RPC-path call sites.
-/// It covers one full healthy OIDC token attempt (15s HTTP budget) plus flock acquisition margin, while staying below `REFRESH_LOCK_TIMEOUT`.
+/// It covers one full healthy OIDC token attempt (15s HTTP budget) plus file lock acquisition margin, while staying below `REFRESH_LOCK_TIMEOUT`.
 pub const BEST_EFFORT_REFRESH_TIMEOUT: StdDuration = StdDuration::from_secs(20);
 const _: () = assert!(
     BEST_EFFORT_REFRESH_TIMEOUT.as_millis() < REFRESH_LOCK_TIMEOUT.as_millis(),
@@ -860,13 +858,13 @@ impl AuthManager {
     /// The export gate ([`Self::has_usable_token`]) uses this instead of [`Self::is_token_expired`].
     /// A token still inside the buffer is sent (and accepted) on the wire via `current_or_expired()`, so it must not count as unusable.
     fn is_token_hard_expired(&self, auth: &GrokAuth) -> bool {
-        self.token_expired_with_buffer(auth, Duration::zero())
+        self.token_expired_with_buffer(auth, SignedDuration::ZERO)
     }
     /// Whether a cached token can be handed out without a refresh when the refresh authority is unavailable.
     /// Stricter than [`Self::is_token_hard_expired`] by [`SEND_HORIZON_SECS`]: the sampler's send-time resolver is wire-valid only.
     /// A token served here with milliseconds left is stripped before the request leaves, which goes out with no credential at all and 401s.
     fn outlives_send_horizon(&self, auth: &GrokAuth) -> bool {
-        !self.token_expired_with_buffer(auth, Duration::seconds(SEND_HORIZON_SECS))
+        !self.token_expired_with_buffer(auth, SignedDuration::from_secs(SEND_HORIZON_SECS))
     }
     /// Whether the cached bearer would still be on the wire after the pre-flight→send gap ([`Self::outlives_send_horizon`]).
     /// The sampler's pre-send hook and the external refresher's cooldown both key off this: with `false` there is nothing left to serve, so a refresh attempt is the only way a request carries a credential.
@@ -895,23 +893,23 @@ impl AuthManager {
             Some(at) => at,
             None => {
                 let ttl = match (auth.auth_mode, self.grok_com_config.auth_token_ttl) {
-                    (AuthMode::External, Some(ttl)) => Duration::seconds(ttl as i64),
+                    (AuthMode::External, Some(ttl)) => SignedDuration::from_secs(ttl as i64),
                     _ => super::model::TOKEN_TTL,
                 };
                 auth.create_time + ttl
             }
         };
-        expires_at.signed_duration_since(Utc::now()).to_std().ok()
+        StdDuration::try_from(expires_at - Timestamp::now()).ok()
     }
-    fn token_expired_with_buffer(&self, auth: &GrokAuth, buffer: Duration) -> bool {
+    fn token_expired_with_buffer(&self, auth: &GrokAuth, buffer: SignedDuration) -> bool {
         if auth.expires_at.is_some() {
             return is_expired_with_buffer(auth, buffer);
         }
         if auth.auth_mode == AuthMode::External
             && let Some(ttl) = self.grok_com_config.auth_token_ttl
         {
-            let age = Utc::now().signed_duration_since(auth.create_time);
-            return age >= Duration::seconds(ttl as i64) - buffer;
+            let age = Timestamp::now() - auth.create_time;
+            return age >= SignedDuration::from_secs(ttl as i64) - buffer;
         }
         is_expired_with_buffer(auth, buffer)
     }
@@ -1128,7 +1126,7 @@ impl AuthManager {
         if self.is_token_expired(disk_auth) {
             return Err(DiskTokenDecline::Expired);
         }
-        const DISK_MINT_SKEW_TOLERANCE: Duration = Duration::seconds(60);
+        const DISK_MINT_SKEW_TOLERANCE: SignedDuration = SignedDuration::from_secs(60);
         if let Some(current) = self.current_or_expired()
             && disk_auth.create_time + DISK_MINT_SKEW_TOLERANCE < current.create_time
         {
@@ -1524,7 +1522,7 @@ impl AuthManager {
                         "auth.refresh.success",
                         None,
                         Some(serde_json::json!({
-                            "expires_at": auth.expires_at.map(|e| e.to_rfc3339()),
+                            "expires_at": auth.expires_at.map(|e| e.to_string()),
                             "old_key_prefix": pre_key_suffix,
                             "new_key_prefix": new_suffix,
                             "key_changed": pre_key_suffix != Some(new_suffix),
@@ -1674,7 +1672,7 @@ impl AuthManager {
                     None,
                     Some(serde_json::json!({
                         "adopted_key_prefix": bearer_suffix(&adopted.key),
-                        "expires_at": adopted.expires_at.map(|e| e.to_rfc3339()),
+                        "expires_at": adopted.expires_at.map(|e| e.to_string()),
                         "rt_prefix": adopted.refresh_token.as_deref().map(bearer_suffix),
                     })),
                 );
@@ -1943,7 +1941,7 @@ impl AuthManager {
                         .inner
                         .read()
                         .as_ref()
-                        .and_then(|a| a.expires_at.map(|e| e.to_rfc3339()));
+                        .and_then(|a| a.expires_at.map(|e| e.to_string()));
                     if adopted_from_sibling {
                         tracing::info!(
                             "auth: proactive refresh skipped, adopted sibling token from disk"
@@ -1986,7 +1984,7 @@ impl AuthManager {
                                 "backoff_ms": proactive_failure_backoff(consecutive_failures)
                                     .as_millis() as u64,
                                 "key_prefix": bearer_suffix(&auth.key),
-                                "expires_at": auth.expires_at.map(|e| e.to_rfc3339()),
+                                "expires_at": auth.expires_at.map(|e| e.to_string()),
                             })),
                         );
                     }
@@ -1999,7 +1997,7 @@ impl AuthManager {
                             Some(serde_json::json!({
                                 "result": "success",
                                 "key_prefix": bearer_suffix(&auth.key),
-                                "expires_at": auth.expires_at.map(|e| e.to_rfc3339()),
+                                "expires_at": auth.expires_at.map(|e| e.to_string()),
                             })),
                         );
                     }
@@ -2069,15 +2067,14 @@ pub fn compute_proactive_sleep(this: &AuthManager) -> StdDuration {
     match this.inner.read().as_ref().and_then(|a| a.expires_at) {
         Some(expires_at) => {
             let buffer = early_invalidation();
-            let jitter = Duration::seconds(rand::random_range(0..JITTER_RANGE_SECS));
+            let jitter = SignedDuration::from_secs(rand::random_range(0..JITTER_RANGE_SECS));
             let target = expires_at - buffer - jitter;
-            let delta = target.signed_duration_since(Utc::now());
-            if delta <= Duration::zero() {
+            let delta = target - Timestamp::now();
+            if delta <= SignedDuration::ZERO {
                 PROACTIVE_MIN_SLEEP
             } else {
-                delta
-                    .to_std()
-                    .expect("delta > 0 above; chrono::Duration -> std::Duration must succeed")
+                StdDuration::try_from(delta)
+                    .expect("delta > 0 above; SignedDuration -> std::Duration must succeed")
                     .max(PROACTIVE_MIN_SLEEP)
             }
         }

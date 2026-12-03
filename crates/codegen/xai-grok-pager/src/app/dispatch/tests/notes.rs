@@ -2016,8 +2016,9 @@ fn trace_offer_sequences_post_then_exactly_one_upload() {
         .session_id
         .clone()
         .expect("the POST session must exist");
-    app.agents.get_mut(&AgentId(0)).unwrap().session.session_id =
-        Some(agent_client_protocol::SessionId::new("replaced-session"));
+    app.agents.get_mut(&AgentId(0)).unwrap().session.session_id = Some(
+        agent_client_protocol::v1::schema::SessionId::new("replaced-session"),
+    );
     let effects = dispatch(
         Action::TaskComplete(TaskResult::FeedbackComplete {
             agent_id: AgentId(0),

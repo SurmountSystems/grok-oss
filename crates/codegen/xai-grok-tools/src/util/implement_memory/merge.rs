@@ -249,13 +249,13 @@ fn merge_recent_run(
     run: &serde_json::Map<String, Value>,
 ) -> Result<u64, MemoryError> {
     let date = match run.get("date") {
-        None | Some(Value::Null) => chrono::Utc::now().format("%Y-%m-%d").to_string(),
+        None | Some(Value::Null) => jiff::Timestamp::now().strftime("%Y-%m-%d").to_string(),
         Some(Value::String(s)) if s.trim().is_empty() => {
-            chrono::Utc::now().format("%Y-%m-%d").to_string()
+            jiff::Timestamp::now().strftime("%Y-%m-%d").to_string()
         }
         Some(v) => {
             let date_str = require_str(v, "run.date")?.trim().to_string();
-            if chrono::NaiveDate::parse_from_str(&date_str, "%Y-%m-%d").is_err() {
+            if jiff::civil::Date::strptime("%Y-%m-%d", &date_str).is_err() {
                 return Err(MemoryError::Spec(format!(
                     "\"run.date\" must be a calendar-valid YYYY-MM-DD date, got {date_str:?}"
                 )));

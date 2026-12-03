@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 use parking_lot::Mutex;
 
 use crate::auth::{AuthCredential, AuthIdentity, AuthProvider};
@@ -18,13 +18,13 @@ pub type OnRefreshCallback = Arc<dyn Fn(&RefreshEvent) + Send + Sync>;
 pub struct RefreshEvent {
     pub access_token: String,
     pub new_refresh_token: Option<String>,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<Timestamp>,
 }
 
 struct TokenState {
     access_token: String,
     refresh_token: String,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<Timestamp>,
     /// When the last refresh was attempted, whether or not it succeeded.
     last_attempt: Option<Instant>,
 }
@@ -33,7 +33,7 @@ impl TokenState {
     /// Start a refresh attempt at `at` unless the token is not yet due at
     /// `now`, or it is still valid and an attempt ran within
     /// [`MIN_REFRESH_INTERVAL`]; `Err` names why it was skipped.
-    fn begin_refresh(&mut self, now: DateTime<Utc>, at: Instant) -> Result<(), OidcRefreshOutcome> {
+    fn begin_refresh(&mut self, now: Timestamp, at: Instant) -> Result<(), OidcRefreshOutcome> {
         if !due_for_refresh(self.expires_at, now) {
             return Err(OidcRefreshOutcome::SkippedNotExpired);
         }
@@ -66,7 +66,7 @@ pub struct OidcAuthProvider {
 /// 30 s in-band `auth.refresh` poll and finished before the hub closes the
 /// socket 60 s after `exp`. The default daemon path uses
 /// `ProactiveOidcAuthProvider`, which has its own margin.
-const REFRESH_MARGIN: chrono::TimeDelta = chrono::TimeDelta::seconds(180);
+const REFRESH_MARGIN: SignedDuration = SignedDuration::from_secs(180);
 
 /// Floor between refresh attempts, success or failure, while the token is
 /// still valid, so a token whose whole lifetime is inside [`REFRESH_MARGIN`],
@@ -78,7 +78,7 @@ const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 /// Whether a token expiring at `expires_at` is due for refresh at `now`; a
 /// token with no expiry never is. Clock skew against the hub is unhandled:
 /// its deadline comes from its own clock.
-fn due_for_refresh(expires_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+fn due_for_refresh(expires_at: Option<Timestamp>, now: Timestamp) -> bool {
     expires_at.is_some_and(|exp| now + REFRESH_MARGIN >= exp)
 }
 
@@ -96,7 +96,7 @@ pub struct OidcAuthProviderBuilder {
     refresh_token: String,
     issuer: String,
     client_id: String,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<Timestamp>,
     user_id: Option<String>,
     principal_type: Option<String>,
     principal_id: Option<String>,
@@ -123,7 +123,7 @@ impl OidcAuthProviderBuilder {
         }
     }
 
-    pub fn expires_at(mut self, expires_at: DateTime<Utc>) -> Self {
+    pub fn expires_at(mut self, expires_at: Timestamp) -> Self {
         self.expires_at = Some(expires_at);
         self
     }
@@ -173,7 +173,7 @@ impl AuthProvider for OidcAuthProvider {
         let started = Instant::now();
         let attempt = {
             let mut state = self.state.lock();
-            state.begin_refresh(Utc::now(), started)
+            state.begin_refresh(Timestamp::now(), started)
         };
         match attempt {
             Err(skipped) => oidc_refresh_observe(skipped, None),
@@ -292,7 +292,7 @@ impl OidcAuthProvider {
 
         let expires_at = tokens
             .expires_in
-            .map(|s| Utc::now() + chrono::Duration::seconds(s as i64));
+            .map(|s| Timestamp::now() + SignedDuration::from_secs(s as i64));
 
         if let Some(ref cb) = self.on_refresh {
             cb(&RefreshEvent {
@@ -320,33 +320,36 @@ mod tests {
     /// `exp` + 60 s close, with room for the 30 s in-band refresh poll.
     #[test]
     fn refresh_is_due_three_minutes_before_expiry() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         assert!(!due_for_refresh(None, now));
         assert!(!due_for_refresh(
-            Some(now + chrono::Duration::seconds(181)),
+            Some(now + SignedDuration::from_secs(181)),
             now
         ));
         assert!(due_for_refresh(
-            Some(now + chrono::Duration::seconds(180)),
+            Some(now + SignedDuration::from_secs(180)),
             now
         ));
         assert!(
-            due_for_refresh(Some(now + chrono::Duration::seconds(90)), now),
+            due_for_refresh(Some(now + SignedDuration::from_secs(90)), now),
             "the old 60 s margin left this token in place"
         );
-        assert!(due_for_refresh(Some(now - chrono::Duration::hours(1)), now));
+        assert!(due_for_refresh(
+            Some(now - SignedDuration::from_hours(1)),
+            now
+        ));
     }
 
     /// A token due for its whole lifetime, or an issuer that keeps failing,
     /// is attempted at most once per [`MIN_REFRESH_INTERVAL`].
     #[test]
     fn a_second_attempt_within_the_floor_is_skipped() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let at = Instant::now();
         let mut state = TokenState {
             access_token: "tok".to_owned(),
             refresh_token: "rt".to_owned(),
-            expires_at: Some(now + chrono::Duration::seconds(60)),
+            expires_at: Some(now + SignedDuration::from_secs(60)),
             last_attempt: None,
         };
         assert_eq!(Ok(()), state.begin_refresh(now, at));
@@ -356,7 +359,7 @@ mod tests {
             "the attempt is recorded whether or not it succeeds"
         );
         assert_eq!(Ok(()), state.begin_refresh(now, at + MIN_REFRESH_INTERVAL));
-        state.expires_at = Some(now + chrono::Duration::hours(1));
+        state.expires_at = Some(now + SignedDuration::from_hours(1));
         assert_eq!(
             Err(OidcRefreshOutcome::SkippedNotExpired),
             state.begin_refresh(now, at + 2 * MIN_REFRESH_INTERVAL),
@@ -368,12 +371,12 @@ mod tests {
     /// holds one back.
     #[test]
     fn an_expired_token_is_exempt_from_the_floor() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let at = Instant::now();
         let mut state = TokenState {
             access_token: "tok".to_owned(),
             refresh_token: "rt".to_owned(),
-            expires_at: Some(now - chrono::Duration::seconds(1)),
+            expires_at: Some(now - SignedDuration::from_secs(1)),
             last_attempt: Some(at),
         };
         assert_eq!(
@@ -401,7 +404,7 @@ mod tests {
             "https://localhost:1",
             "client1",
         )
-        .expires_at(Utc::now() + chrono::Duration::seconds(60))
+        .expires_at(Timestamp::now() + SignedDuration::from_secs(60))
         .build();
 
         let _ = provider.current();
@@ -435,7 +438,7 @@ mod tests {
             "https://auth.example.com",
             "client1",
         )
-        .expires_at(Utc::now() + chrono::Duration::hours(1))
+        .expires_at(Timestamp::now() + SignedDuration::from_hours(1))
         .build();
 
         let cred = provider.current();
@@ -477,7 +480,7 @@ mod tests {
             "https://localhost:1", // unreachable
             "client1",
         )
-        .expires_at(Utc::now() - chrono::Duration::hours(1))
+        .expires_at(Timestamp::now() - SignedDuration::from_hours(1))
         .build();
 
         let cred = provider.current();
@@ -503,7 +506,7 @@ mod tests {
             "https://auth.example.com",
             "client1",
         )
-        .expires_at(Utc::now() + chrono::Duration::hours(1))
+        .expires_at(Timestamp::now() + SignedDuration::from_hours(1))
         .build();
         let _ = fresh.current();
         assert_eq!(
@@ -522,7 +525,7 @@ mod tests {
             "https://localhost:1",
             "client1",
         )
-        .expires_at(Utc::now() - chrono::Duration::hours(1))
+        .expires_at(Timestamp::now() - SignedDuration::from_hours(1))
         .build();
         let _ = stale.current();
         assert_eq!(
@@ -557,7 +560,7 @@ mod tests {
             "client1",
         )
         .user_id("user-9")
-        .expires_at(Utc::now() + chrono::Duration::hours(1))
+        .expires_at(Timestamp::now() + SignedDuration::from_hours(1))
         .build();
 
         let k1 = provider.principal_key();
@@ -622,7 +625,7 @@ mod tests {
         let duration_before = crate::metrics::oidc_refresh_duration_sample_count();
 
         let provider = OidcAuthProviderBuilder::new("stale-access", "refresh-tok", base, "client1")
-            .expires_at(Utc::now() - chrono::Duration::hours(1))
+            .expires_at(Timestamp::now() - SignedDuration::from_hours(1))
             .build();
 
         // try_refresh uses block_in_place; needs multi-thread runtime.

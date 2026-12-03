@@ -5,7 +5,7 @@ use crate::app::agent::AgentId;
 use crate::app::agent_view::AgentView;
 use crate::app::app_view::{ActiveView, AppView, WelcomeAnnouncementState};
 use crate::scrollback::state::ScrollbackState;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 /// Refusal shown when a dispatch path can't proceed without a bound session.
 /// Every path in this module tree that says exactly this uses it; the action-specific variants ("No active session to delete") stay separate.

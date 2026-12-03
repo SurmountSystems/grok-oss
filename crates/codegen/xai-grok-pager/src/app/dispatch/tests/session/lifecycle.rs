@@ -910,7 +910,7 @@ fn switch_model_without_session_sends_nothing_to_server() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
     app.agents.get_mut(&id).unwrap().session.session_id = None;
-    let model_id = acp::ModelId::new(std::sync::Arc::from("grok-4.5"));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("grok-4.5"));
     let effects = dispatch(Action::SwitchModel(ModelChoice::new(model_id)), &mut app);
     assert!(
         !effects
@@ -922,7 +922,7 @@ fn switch_model_without_session_sends_nothing_to_server() {
 #[test]
 fn agent_type_mismatch_start_new_creates_session_with_model_id() {
     let mut app = test_app_with_agent();
-    let model_id = acp::ModelId::new(std::sync::Arc::from("cursor-model"));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("cursor-model"));
     let effects = dispatch(
         Action::AgentTypeMismatchAnswered {
             start_new: true,
@@ -1283,7 +1283,7 @@ fn new_session_starts_with_prompt_focused() {
 fn switch_model_deferred_when_no_session_id() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = acp::ModelId::new(std::sync::Arc::from("grok-4.5"));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("grok-4.5"));
     app.agents.get_mut(&id).unwrap().session.session_id = None;
     let effects = dispatch(
         Action::SwitchModel(ModelChoice::new(model_id.clone())),
@@ -1314,8 +1314,8 @@ fn switch_model_deferred_when_no_session_id() {
 fn deferred_switch_threads_stash_prev_into_effect() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_a = acp::ModelId::new(std::sync::Arc::from("model-a"));
-    let model_b = acp::ModelId::new(std::sync::Arc::from("model-b"));
+    let model_a = acp::SessionModeId::new(std::sync::Arc::from("model-a"));
+    let model_b = acp::SessionModeId::new(std::sync::Arc::from("model-b"));
     let agent = app.agents.get_mut(&id).unwrap();
     agent.session.session_id = None;
     agent.session.models.current = Some(model_a.clone());
@@ -1342,8 +1342,8 @@ fn deferred_switch_threads_stash_prev_into_effect() {
 fn deferred_switch_prefers_authoritative_current_as_prev() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_b = acp::ModelId::new(std::sync::Arc::from("model-b"));
-    let server_model = acp::ModelId::new(std::sync::Arc::from("server-model"));
+    let model_b = acp::SessionModeId::new(std::sync::Arc::from("model-b"));
+    let server_model = acp::SessionModeId::new(std::sync::Arc::from("server-model"));
     let agent = app.agents.get_mut(&id).unwrap();
     agent.session.session_id = None;
     agent.session.deferred_model_switch = Some(crate::app::agent::DeferredModelSwitch {
@@ -1371,7 +1371,7 @@ fn deferred_switch_prefers_authoritative_current_as_prev() {
 fn deferred_model_switch_applied_on_session_created() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = acp::ModelId::new(std::sync::Arc::from("grok-4.5"));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("grok-4.5"));
     let session_id: acp::SessionId = "new-session".into();
     app.agents.get_mut(&id).unwrap().session.session_id = None;
     app.agents
@@ -1411,7 +1411,7 @@ fn deferred_model_switch_applied_on_session_created() {
 #[test]
 fn deferred_model_switch_applied_on_worktree_session_created() {
     let mut app = test_app_git();
-    let model_id = acp::ModelId::new(std::sync::Arc::from("grok-4.5"));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("grok-4.5"));
     dispatch(
         Action::NewWorktreeSession {
             load_session_id: None,
@@ -3771,8 +3771,8 @@ mod welcome_workspace_mode {
         app.session_picker_entries = Some(vec![crate::app::app_view::SessionPickerEntry {
             id: "conv-1".into(),
             summary: "hello".into(),
-            updated_at: chrono::Utc::now(),
-            created_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
+            created_at: jiff::Timestamp::now(),
             cwd: String::new(),
             hostname: None,
             source: "conversation".into(),
@@ -3819,8 +3819,8 @@ mod welcome_workspace_mode {
         app.session_picker_entries = Some(vec![crate::app::app_view::SessionPickerEntry {
             id: "build-1".into(),
             summary: "local work".into(),
-            updated_at: chrono::Utc::now(),
-            created_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
+            created_at: jiff::Timestamp::now(),
             cwd: tmp.path().display().to_string(),
             hostname: None,
             source: "local".into(),
@@ -3881,8 +3881,8 @@ mod welcome_workspace_mode {
         app.session_picker_entries = Some(vec![crate::app::app_view::SessionPickerEntry {
             id: "build-wt".into(),
             summary: "local work".into(),
-            updated_at: chrono::Utc::now(),
-            created_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
+            created_at: jiff::Timestamp::now(),
             cwd: tmp.path().display().to_string(),
             hostname: None,
             source: "local".into(),
@@ -3921,8 +3921,8 @@ mod welcome_workspace_mode {
         app.session_picker_entries = Some(vec![crate::app::app_view::SessionPickerEntry {
             id: "build-wt".into(),
             summary: "local work".into(),
-            updated_at: chrono::Utc::now(),
-            created_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
+            created_at: jiff::Timestamp::now(),
             cwd: tmp.path().display().to_string(),
             hostname: None,
             source: "local".into(),
@@ -3968,8 +3968,8 @@ mod welcome_workspace_mode {
         app.session_picker_entries = Some(vec![crate::app::app_view::SessionPickerEntry {
             id: "build-wt".into(),
             summary: "local work".into(),
-            updated_at: chrono::Utc::now(),
-            created_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
+            created_at: jiff::Timestamp::now(),
             cwd: tmp.path().display().to_string(),
             hostname: None,
             source: "local".into(),
@@ -4014,8 +4014,8 @@ mod welcome_workspace_mode {
         app.session_picker_entries = Some(vec![crate::app::app_view::SessionPickerEntry {
             id: "build-lock".into(),
             summary: "local work".into(),
-            updated_at: chrono::Utc::now(),
-            created_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
+            created_at: jiff::Timestamp::now(),
             cwd: tmp.path().display().to_string(),
             hostname: None,
             source: "local".into(),
@@ -4063,8 +4063,8 @@ mod welcome_workspace_mode {
         app.session_picker_entries = Some(vec![crate::app::app_view::SessionPickerEntry {
             id: "missing-build".into(),
             summary: "gone".into(),
-            updated_at: chrono::Utc::now(),
-            created_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
+            created_at: jiff::Timestamp::now(),
             cwd: String::new(),
             hostname: None,
             source: "local".into(),
@@ -4139,8 +4139,8 @@ mod welcome_workspace_mode {
         app.session_picker_entries = Some(vec![crate::app::app_view::SessionPickerEntry {
             id: "conv-lock".into(),
             summary: "hello".into(),
-            updated_at: chrono::Utc::now(),
-            created_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
+            created_at: jiff::Timestamp::now(),
             cwd: String::new(),
             hostname: None,
             source: "conversation".into(),
@@ -4215,8 +4215,8 @@ mod welcome_workspace_mode {
         app.session_picker_entries = Some(vec![crate::app::app_view::SessionPickerEntry {
             id: "remote-1".into(),
             summary: "remote row".into(),
-            updated_at: chrono::Utc::now(),
-            created_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
+            created_at: jiff::Timestamp::now(),
             cwd: "/other".into(),
             hostname: None,
             source: "remote".into(),
@@ -4687,8 +4687,8 @@ mod welcome_workspace_mode {
         app.session_picker_entries = Some(vec![crate::app::app_view::SessionPickerEntry {
             id: "conv-1".into(),
             summary: "hello".into(),
-            updated_at: chrono::Utc::now(),
-            created_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
+            created_at: jiff::Timestamp::now(),
             cwd: String::new(),
             hostname: None,
             source: "conversation".into(),
@@ -4733,8 +4733,8 @@ mod welcome_workspace_mode {
         app.session_picker_entries = Some(vec![crate::app::app_view::SessionPickerEntry {
             id: "build-1".into(),
             summary: "local work".into(),
-            updated_at: chrono::Utc::now(),
-            created_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
+            created_at: jiff::Timestamp::now(),
             cwd: tmp.path().display().to_string(),
             hostname: None,
             source: "local".into(),
@@ -4793,8 +4793,8 @@ mod welcome_workspace_mode {
         app.session_picker_entries = Some(vec![crate::app::app_view::SessionPickerEntry {
             id: "build-wt".into(),
             summary: "local work".into(),
-            updated_at: chrono::Utc::now(),
-            created_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
+            created_at: jiff::Timestamp::now(),
             cwd: tmp.path().display().to_string(),
             hostname: None,
             source: "local".into(),
@@ -4831,8 +4831,8 @@ mod welcome_workspace_mode {
         app.session_picker_entries = Some(vec![crate::app::app_view::SessionPickerEntry {
             id: "build-wt".into(),
             summary: "local work".into(),
-            updated_at: chrono::Utc::now(),
-            created_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
+            created_at: jiff::Timestamp::now(),
             cwd: tmp.path().display().to_string(),
             hostname: None,
             source: "local".into(),
@@ -4876,8 +4876,8 @@ mod welcome_workspace_mode {
         app.session_picker_entries = Some(vec![crate::app::app_view::SessionPickerEntry {
             id: "build-wt".into(),
             summary: "local work".into(),
-            updated_at: chrono::Utc::now(),
-            created_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
+            created_at: jiff::Timestamp::now(),
             cwd: tmp.path().display().to_string(),
             hostname: None,
             source: "local".into(),
@@ -4920,8 +4920,8 @@ mod welcome_workspace_mode {
         app.session_picker_entries = Some(vec![crate::app::app_view::SessionPickerEntry {
             id: "build-lock".into(),
             summary: "local work".into(),
-            updated_at: chrono::Utc::now(),
-            created_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
+            created_at: jiff::Timestamp::now(),
             cwd: tmp.path().display().to_string(),
             hostname: None,
             source: "local".into(),
@@ -4967,8 +4967,8 @@ mod welcome_workspace_mode {
         app.session_picker_entries = Some(vec![crate::app::app_view::SessionPickerEntry {
             id: "missing-build".into(),
             summary: "gone".into(),
-            updated_at: chrono::Utc::now(),
-            created_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
+            created_at: jiff::Timestamp::now(),
             cwd: String::new(),
             hostname: None,
             source: "local".into(),
@@ -5041,8 +5041,8 @@ mod welcome_workspace_mode {
         app.session_picker_entries = Some(vec![crate::app::app_view::SessionPickerEntry {
             id: "conv-lock".into(),
             summary: "hello".into(),
-            updated_at: chrono::Utc::now(),
-            created_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
+            created_at: jiff::Timestamp::now(),
             cwd: String::new(),
             hostname: None,
             source: "conversation".into(),
@@ -5115,8 +5115,8 @@ mod welcome_workspace_mode {
         app.session_picker_entries = Some(vec![crate::app::app_view::SessionPickerEntry {
             id: "remote-1".into(),
             summary: "remote row".into(),
-            updated_at: chrono::Utc::now(),
-            created_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
+            created_at: jiff::Timestamp::now(),
             cwd: "/other".into(),
             hostname: None,
             source: "remote".into(),
@@ -5284,8 +5284,8 @@ fn session_created_same_model_catalog_high_does_not_clobber_medium() {
     use xai_grok_shell::sampling::types::ReasoningEffort;
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = acp::ModelId::new(std::sync::Arc::from("grok-4.6"));
-    let info = acp::ModelInfo::new(model_id.clone(), "Grok 4.6".to_string()).meta(
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("grok-4.6"));
+    let info = acp::SessionMode::new(model_id.clone(), "Grok 4.6".to_string()).meta(
         serde_json::json!({
             "supportsReasoningEffort": true,
             "reasoningEffort": "high",
@@ -5306,7 +5306,7 @@ fn session_created_same_model_catalog_high_does_not_clobber_medium() {
             .set_current(model_id.clone(), Some(ReasoningEffort::Medium));
         agent.session.session_id = None;
     }
-    let created = acp::SessionModelState::new(model_id, vec![info]);
+    let created = acp::SessionModeState::new(model_id, vec![info]);
     let _ = dispatch(
         Action::TaskComplete(TaskResult::SessionCreated {
             agent_id: id,

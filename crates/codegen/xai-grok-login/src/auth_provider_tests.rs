@@ -374,16 +374,16 @@ async fn provider_expiry_source_precedence() {
     let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
     fn short_jwt() -> String {
         // The exp lands inside the skew window, so the token is immediately stale if the claim is consumed
-        jwt_with_exp(chrono::Utc::now().timestamp() + 30)
+        jwt_with_exp(jiff::Timestamp::now().as_second() + 30)
     }
     fn long_jwt() -> String {
-        jwt_with_exp(chrono::Utc::now().timestamp() + 7200)
+        jwt_with_exp(jiff::Timestamp::now().as_second() + 7200)
     }
     fn jwt_with_exp(exp: i64) -> String {
         jsonwebtoken::encode(
             &jsonwebtoken::Header::default(),
             &serde_json::json!({ "exp": exp }),
-            &jsonwebtoken::EncodingKey::from_secret(b"test"),
+            &jsonwebtoken::EncodingKey::from_secret(b"test").expect("HS256 test secret"),
         )
         .unwrap()
     }

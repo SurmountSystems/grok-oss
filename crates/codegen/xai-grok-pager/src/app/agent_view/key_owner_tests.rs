@@ -5,7 +5,7 @@ use crate::views::modal::{CancelTurnChoice, CancelTurnViewState};
 use crate::views::permission_view::PermissionFocus;
 use crate::views::prompt_widget::StashedPrompt;
 use crate::views::question_view::QuestionViewState;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::sync::Arc;
 use xai_grok_tools::implementations::grok_build::ask_user_question::{Question, QuestionOption};

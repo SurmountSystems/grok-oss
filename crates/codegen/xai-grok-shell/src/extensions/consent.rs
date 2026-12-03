@@ -1,7 +1,7 @@
 //! POSTs an accepted consent notice to the configured proxy.
 //! The client has already accepted it locally, so a failure here loses the server-side record but does not block the user.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::Deserialize;
 
 use super::{ExtResult, parse_params, to_raw_response};

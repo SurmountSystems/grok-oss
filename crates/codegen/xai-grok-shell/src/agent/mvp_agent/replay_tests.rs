@@ -1,6 +1,6 @@
 //! Replays records earlier builds wrote and asserts on what reaches the client.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde_json::Value;
 
 use super::MvpAgent;

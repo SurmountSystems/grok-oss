@@ -8,8 +8,9 @@ use std::sync::Arc;
 use acp_harness::{
     AutoApproveClient, RPC_TIMEOUT, connect_and_auth, ext_method, new_session, run_agent_test,
 };
-use agent_client_protocol::{self as acp, Agent as _};
+use agent_client_protocol::v1::schema as acp;
 use serde_json::json;
+use xai_acp_lib::AcpAgent as _;
 
 fn action_outcome(response: &serde_json::Value) -> xai_hooks_plugins_types::ActionOutcome {
     let inner = response.get("result").unwrap_or(response);
@@ -65,7 +66,7 @@ fn plugins_action_install_and_update_respect_marketplace_lockdown() {
         };
         let blocked_repo_dir = grok_home.join("plugins").join("blocked-repo");
         std::fs::create_dir_all(&blocked_repo_dir).unwrap();
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = jiff::Timestamp::now().to_string();
         let mut registry = InstallRegistry::load();
         registry.insert(
             "github.com-blocked/deadbeef/repo".to_string(),

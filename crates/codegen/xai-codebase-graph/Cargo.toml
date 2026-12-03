@@ -41,7 +41,7 @@ mimalloc = "0.1"
 # Fast hash for better HashMap performance
 ahash = { version = "0.8", features = ["serde"] }
 # Additional hash utilities for StringInterner
-hashbrown = "0.15"
+hashbrown = "0.17.2"
 nohash-hasher = "0.2"
 rustc-hash = { workspace = true }
 smallvec = { workspace = true }
@@ -58,7 +58,7 @@ dashmap = { workspace = true }
 strum = { workspace = true }
 # Parsing, keeping it here to avoid pollution
 tree-sitter = { workspace = true }
-tree-sitter-rust = "0.24.0"
+tree-sitter-rust = "0.24.2"
 tree-sitter-typescript = "0.23.2"
 tree-sitter-python = "0.25.0"
 tree-sitter-go = "0.25.0"

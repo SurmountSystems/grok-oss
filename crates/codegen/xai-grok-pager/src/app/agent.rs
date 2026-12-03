@@ -8,7 +8,7 @@ use crate::acp::tracker::{AcpUpdateTracker, TurnActivity};
 use crate::app::actions::PermissionLabel;
 use crate::scrollback::EntryId;
 use crate::scrollback::state::ScrollbackState;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
@@ -845,10 +845,10 @@ pub struct BlockedPromptContext {
 /// A model switch stashed while no session exists, applied once the session id arrives (`apply_deferred_model_switch`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeferredModelSwitch {
-    pub model_id: acp::ModelId,
+    pub model_id: acp::SessionModeId,
     pub effort: Option<ReasoningEffort>,
     /// Displayed model at stash time, the rollback target (`Effect::SwitchModel.prev_model_id`) if the switch fails.
-    pub prev_model_id: Option<acp::ModelId>,
+    pub prev_model_id: Option<acp::SessionModeId>,
 }
 /// Cap on remembered prompts, shared by every recall list.
 pub const PROMPT_HISTORY_CAP: usize = 200;
@@ -942,7 +942,7 @@ pub struct AgentSession {
     /// Model the user chose this session via `/model` or the model picker, or the last applied live remote `ModelChanged` (leader-mode fan-out).
     /// Survives reconnect (`begin_session_reload` does **not** clear it).
     /// History-replay silent-revert of a prior choice is suppressed on the shell side via `ReconnectState::user_selected_model`.
-    pub user_model_preference: Option<acp::ModelId>,
+    pub user_model_preference: Option<acp::SessionModeId>,
     /// `/model X [effort]` issued before the session was ready, applied on SessionCreated.
     pub deferred_model_switch: Option<DeferredModelSwitch>,
     /// Central bg task state, keyed by task_id.

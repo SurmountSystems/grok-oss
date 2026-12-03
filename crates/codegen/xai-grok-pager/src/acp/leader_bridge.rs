@@ -1,7 +1,8 @@
 //! Bridge a leader IPC connection into an `AcpClientChannel`.
 //!
 //! Adapts the leader's raw JSON string channels into the typed ACP channel interface.
-//! Reuses `ClientSideConnection` from `agent_client_protocol` for JSON-RPC ser/deser.
+//! ACP 5.6.1: crate-root `Client` is a connection builder. ByteStreams plus `Client.v1()`
+//! is the v1 transport.
 
 use std::sync::Arc;
 use std::thread;
@@ -12,14 +13,57 @@ use tokio::sync::{Mutex as TokioMutex, mpsc};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tokio_util::sync::CancellationToken;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema as acp;
+use agent_client_protocol::{ByteStreams, Client};
 use xai_acp_lib::{
-    AcpClientChannel, AcpGatewayReceiver, AcpGatewaySender, LineBufferedRead, acp_channels,
+    AcpClient, AcpClientChannel, AcpGatewayReceiver, AcpGatewaySender, acp_channels,
+    acp_internal_error,
 };
 pub use xai_grok_shell::leader::ConnectionStatus;
 use xai_grok_shell::leader::{LeaderConnection, LeaderReconnector, ReconnectPolicy};
 
 const MAX_BUF: usize = 8 * 1024 * 1024;
+
+/// ACP 5.6.1 / schema 1.22.0: `ProtocolVersion` is a `u16`. `ProtocolVersion::V1` is integer `1`.
+/// A string `"1"` is not valid (`serde` rejects strings). Older leader IPC still emits that string
+/// on initialize; `Client.v1()` then returns `-32602` (`initialize.protocolVersion must be a valid
+/// ACP protocol version`). Coerce a numeric string to the integer before ByteStreams.
+fn map_acp_protocol_version_line(json_line: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(json_line) else {
+        return json_line.to_owned();
+    };
+    let Some(root) = value.as_object_mut() else {
+        return json_line.to_owned();
+    };
+    let mut changed = false;
+    for key in ["params", "result"] {
+        if coerce_numeric_protocol_version(root.get_mut(key)) {
+            changed = true;
+        }
+    }
+    if !changed {
+        return json_line.to_owned();
+    }
+    serde_json::to_string(&value).unwrap_or_else(|_| json_line.to_owned())
+}
+
+fn coerce_numeric_protocol_version(container: Option<&mut serde_json::Value>) -> bool {
+    let Some(obj) = container.and_then(serde_json::Value::as_object_mut) else {
+        return false;
+    };
+    let Some(serde_json::Value::String(raw)) = obj.get("protocolVersion") else {
+        return false;
+    };
+    let Ok(n) = raw.parse::<u16>() else {
+        return false;
+    };
+    obj.insert(
+        "protocolVersion".into(),
+        serde_json::Value::Number(serde_json::Number::from(u64::from(n))),
+    );
+    true
+}
 
 pub struct LeaderBridge {
     pub channel: AcpClientChannel,
@@ -84,7 +128,7 @@ pub fn bridge_leader_connection(
 }
 
 /// Bridge raw IPC channels into an `AcpClientChannel`.
-/// Spawns a dedicated thread with a `LocalSet` because `ClientSideConnection` uses `spawn_local` internally.
+/// Spawns a dedicated thread with a `LocalSet` because `Client.v1()` ByteStreams I/O is local.
 /// On leader disconnect, reconnects via `reconnector` (if provided) or fires the cancel token.
 pub(crate) fn bridge_channels(
     leader_tx: mpsc::UnboundedSender<String>,
@@ -108,7 +152,7 @@ pub(crate) fn bridge_channels(
             local.block_on(&rt, async move {
                 let leader_tx_shared = Arc::new(TokioMutex::new(leader_tx));
 
-                // Reader: forwards leader IPC lines into the incoming simplex pipe read by ClientSideConnection
+                // Reader: forwards leader IPC lines into the incoming simplex pipe read by Client.v1() ByteStreams
                 let cancel_r = bridge_cancel.clone();
                 let leader_tx_for_reader = leader_tx_shared.clone();
                 let reader_task = tokio::task::spawn_local(async move {
@@ -121,6 +165,7 @@ pub(crate) fn bridge_channels(
                             msg = leader_rx.recv() => {
                                 match msg {
                                     Some(json_line) => {
+                                        let json_line = map_acp_protocol_version_line(&json_line);
                                         if incoming_write.write_all(json_line.as_bytes()).await.is_err()
                                             || incoming_write.write_all(b"\n").await.is_err()
                                         {
@@ -158,7 +203,7 @@ pub(crate) fn bridge_channels(
                     }
                 });
 
-                // Writer: forwards ClientSideConnection output from the outgoing simplex pipe to leader IPC
+                // Writer: forwards Client.v1() ByteStreams output from the outgoing simplex pipe to leader IPC
                 let cancel_w = bridge_cancel.clone();
                 let leader_tx_for_writer = leader_tx_shared;
                 let writer_task = tokio::task::spawn_local(async move {
@@ -216,18 +261,108 @@ pub(crate) fn bridge_channels(
                     }
                 });
 
-                // Wire ClientSideConnection for JSON-RPC ser/deser.
+                // ACP 5.6.1: ClientSideConnection is gone. ByteStreams plus Client.v1() is the
+                // v1 transport. Incoming client handlers stay on the gateway sender.
                 let gw_tx = AcpGatewaySender::new(agent_channel.tx).with_tracing(true);
-                let incoming = LineBufferedRead::spawn_local(incoming_read.compat());
-                let (conn, handle_io) = acp::ClientSideConnection::new(
-                    gw_tx,
-                    outgoing_write.compat_write(),
-                    incoming,
-                    |fut| { tokio::task::spawn_local(fut); },
-                );
-                let gw_rx = AcpGatewayReceiver::new(agent_channel.rx, conn).with_tracing(true);
-                tokio::task::spawn_local(handle_io);
-                tokio::task::spawn_local(gw_rx.run());
+                let incoming = incoming_read.compat();
+                let outgoing = outgoing_write.compat_write();
+                let perm = gw_tx.clone();
+                let session_n = gw_tx.clone();
+                let ext_m = gw_tx.clone();
+                let ext_n = gw_tx.clone();
+                tokio::task::spawn_local(async move {
+                    // ACP 5.6.1: ExtRequest / ExtResponse / ExtNotification are payloads,
+                    // not JsonRpcRequest / JsonRpcResponse / JsonRpcNotification. Receive
+                    // wraps them as AgentRequest::ExtMethodRequest / AgentNotification::ExtNotification.
+                    // Handlers are `Pin<Box<dyn Future + Send>>`; AcpClient is `async_trait(?Send)`,
+                    // so await the boxed future on a local task (test-support AgentConnection).
+                    let io = Client
+                        .v1()
+                        .name("pager-leader-bridge")
+                        .on_receive_request(
+                            async move |request: acp::RequestPermissionRequest, responder, _cx| {
+                                let handler = perm.clone();
+                                tokio::task::spawn_local(async move {
+                                    match handler.request_permission(request).await {
+                                        Ok(response) => {
+                                            let _ = responder.respond(response);
+                                        }
+                                        Err(error) => {
+                                            let _ = responder.respond_with_error(error);
+                                        }
+                                    }
+                                });
+                                Ok(())
+                            },
+                            agent_client_protocol::on_receive_request!(),
+                        )
+                        .on_receive_notification(
+                            async move |notification: acp::SessionNotification, _cx| {
+                                let handler = session_n.clone();
+                                tokio::task::spawn_local(async move {
+                                    let _ = handler.session_notification(notification).await;
+                                });
+                                Ok(())
+                            },
+                            agent_client_protocol::on_receive_notification!(),
+                        )
+                        .on_receive_request(
+                            async move |request: acp::AgentRequest, responder, _cx| {
+                                let acp::AgentRequest::ExtMethodRequest(request) = request else {
+                                    let _ = responder
+                                        .respond_with_error(acp::Error::method_not_found().into());
+                                    return Ok(());
+                                };
+                                let handler = ext_m.clone();
+                                tokio::task::spawn_local(async move {
+                                    match handler.ext_method(request).await {
+                                        Ok(response) => match serde_json::from_str(response.0.get())
+                                        {
+                                            Ok(value) => {
+                                                let _ = responder.respond(value);
+                                            }
+                                            Err(error) => {
+                                                let _ = responder.respond_with_error(
+                                                    acp_internal_error(error.to_string()),
+                                                );
+                                            }
+                                        },
+                                        Err(error) => {
+                                            let _ = responder.respond_with_error(error);
+                                        }
+                                    }
+                                });
+                                Ok(())
+                            },
+                            agent_client_protocol::on_receive_request!(),
+                        )
+                        .on_receive_notification(
+                            async move |notification: acp::AgentNotification, _cx| {
+                                let acp::AgentNotification::ExtNotification(notification) =
+                                    notification
+                                else {
+                                    return Ok(());
+                                };
+                                let handler = ext_n.clone();
+                                tokio::task::spawn_local(async move {
+                                    let _ = handler.ext_notification(notification).await;
+                                });
+                                Ok(())
+                            },
+                            agent_client_protocol::on_receive_notification!(),
+                        )
+                        .connect_with(
+                            ByteStreams::new(outgoing, incoming),
+                            async move |cx| {
+                                AcpGatewayReceiver::new(agent_channel.rx, cx)
+                                    .with_tracing(true)
+                                    .run()
+                                    .await;
+                                Ok(())
+                            },
+                        );
+                    let _ = io.await;
+                });
                 tokio::task::yield_now().await;
 
                 bridge_cancel.cancelled().await;
@@ -360,7 +495,7 @@ mod tests {
         });
 
         let _resp: acp::InitializeResponse = acp_send(
-            acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
+            acp::InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
                 acp::ClientCapabilities::new()
                     .fs(acp::FileSystemCapabilities::new())
                     .terminal(false),
@@ -423,7 +558,7 @@ mod tests {
         let tx = bridge.channel.tx.clone();
         tokio::spawn(async move {
             let _ = acp_send(
-                acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
+                acp::InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
                     acp::ClientCapabilities::new()
                         .fs(acp::FileSystemCapabilities::new())
                         .terminal(false),

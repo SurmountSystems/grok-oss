@@ -62,7 +62,7 @@ pub(crate) fn build_laziness_debug_line(
         backing_task_count,
     } = meta;
     let base = LazinessDebugLogLine {
-        timestamp: chrono::Utc::now().to_rfc3339(),
+        timestamp: jiff::Timestamp::now().to_string(),
         session_id,
         model_id: model_id.to_owned(),
         items_sent,
@@ -397,7 +397,7 @@ impl SessionActor {
             .and_then(|m| m.turn_start_ms);
         let turn_elapsed_seconds = turn_elapsed_seconds_from_start_ms(
             turn_start_ms,
-            chrono::Utc::now().timestamp_millis(),
+            jiff::Timestamp::now().as_millisecond(),
         );
         let runtime_state = format_runtime_state_line(backing_task_count, turn_elapsed_seconds);
 

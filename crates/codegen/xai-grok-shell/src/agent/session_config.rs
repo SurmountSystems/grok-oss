@@ -1,4 +1,4 @@
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::Serialize;
 use xai_grok_sampling_types::{ReasoningEffort, ReasoningEffortOption, effort_label};
 
@@ -69,17 +69,17 @@ pub(crate) fn legacy_session_effort_options() -> Vec<ReasoningEffortOption> {
         .collect()
 }
 
-fn model_display_name(model: &acp::ModelInfo) -> String {
+fn model_display_name(model: &acp::SessionMode) -> String {
     if model.name.is_empty() {
-        model.model_id.0.to_string()
+        model.id.0.to_string()
     } else {
         model.name.clone()
     }
 }
 
 pub(crate) fn build_session_config_options(
-    available_models: &[acp::ModelInfo],
-    current_model_id: &acp::ModelId,
+    available_models: &[acp::SessionMode],
+    current_model_id: &acp::SessionModeId,
     effort_options: &[ReasoningEffortOption],
     current_effort: Option<ReasoningEffort>,
 ) -> Vec<SessionConfigOption> {
@@ -87,11 +87,11 @@ pub(crate) fn build_session_config_options(
 
     for model in available_models {
         options.push(SessionConfigOption {
-            id: model.model_id.0.to_string(),
+            id: model.id.0.to_string(),
             category: "model".to_string(),
             label: model_display_name(model),
             description: None,
-            selected: model.model_id == *current_model_id,
+            selected: model.id == *current_model_id,
         });
     }
 
@@ -109,8 +109,8 @@ pub(crate) fn build_session_config_options(
 }
 
 pub(crate) fn build_acp_config_options(
-    available_models: &[acp::ModelInfo],
-    current_model_id: &acp::ModelId,
+    available_models: &[acp::SessionMode],
+    current_model_id: &acp::SessionModeId,
     effort_options: &[ReasoningEffortOption],
     current_effort: Option<ReasoningEffort>,
 ) -> Vec<acp::SessionConfigOption> {
@@ -121,7 +121,7 @@ pub(crate) fn build_acp_config_options(
             .iter()
             .map(|model| {
                 acp::SessionConfigSelectOption::new(
-                    model.model_id.0.to_string(),
+                    model.id.0.to_string(),
                     model_display_name(model),
                 )
             })
@@ -183,8 +183,8 @@ pub(crate) fn build_acp_config_options(
 mod tests {
     use super::*;
 
-    fn model(id: &'static str, name: &str) -> acp::ModelInfo {
-        acp::ModelInfo::new(acp::ModelId::new(id), name.to_string())
+    fn model(id: &'static str, name: &str) -> acp::SessionMode {
+        acp::SessionMode::new(acp::SessionModeId::new(id), name.to_string())
     }
 
     #[test]
@@ -193,7 +193,7 @@ mod tests {
             model("grok-build", "Grok Build"),
             model("grok-4.5", "Grok 4.5"),
         ];
-        let current = acp::ModelId::from("grok-build");
+        let current = acp::SessionModeId::from("grok-build");
         let opts = build_session_config_options(
             &models,
             &current,
@@ -225,7 +225,7 @@ mod tests {
     fn none_effort_is_not_a_user_selectable_mode() {
         assert!(!SELECTABLE_REASONING_EFFORTS.contains(&ReasoningEffort::None));
         let models = [model("grok-build", "Grok Build")];
-        let current = acp::ModelId::from("grok-build");
+        let current = acp::SessionModeId::from("grok-build");
         let opts = build_session_config_options(
             &models,
             &current,
@@ -240,7 +240,7 @@ mod tests {
     #[test]
     fn no_mode_options_when_model_lacks_effort_support() {
         let models = [model("grok-build", "Grok Build")];
-        let current = acp::ModelId::from("grok-build");
+        let current = acp::SessionModeId::from("grok-build");
         let opts = build_session_config_options(&models, &current, &[], None);
         assert_eq!(opts.len(), 1);
         assert!(opts.iter().all(|o| o.category == "model"));
@@ -249,7 +249,7 @@ mod tests {
     #[test]
     fn model_label_falls_back_to_id_when_name_empty() {
         let models = [model("grok-build", "")];
-        let current = acp::ModelId::from("grok-build");
+        let current = acp::SessionModeId::from("grok-build");
         let opts = build_session_config_options(&models, &current, &[], None);
         let Some(first) = opts.first() else {
             panic!("expected one option: {opts:?}");
@@ -309,7 +309,7 @@ mod tests {
 
         let options = build_acp_config_options(
             &models,
-            &acp::ModelId::from("grok-4.5"),
+            &acp::SessionModeId::from("grok-4.5"),
             &efforts,
             Some(ReasoningEffort::High),
         );
@@ -348,7 +348,7 @@ mod tests {
         }];
         let options = build_acp_config_options(
             &models,
-            &acp::ModelId::from("grok-4.5"),
+            &acp::SessionModeId::from("grok-4.5"),
             &efforts,
             Some(ReasoningEffort::Low),
         );
@@ -371,7 +371,7 @@ mod tests {
             model("grok-4.5", "Grok 4.5"),
         ];
         let options =
-            build_acp_config_options(&models, &acp::ModelId::from("stale-model"), &[], None);
+            build_acp_config_options(&models, &acp::SessionModeId::from("stale-model"), &[], None);
         let model = options
             .iter()
             .find(|o| o.id.0.as_ref() == CONFIG_ID_MODEL)

@@ -7,16 +7,41 @@ use tonic::{
     metadata::{MetadataKey, MetadataMap, MetadataValue},
 };
 use tower::{Layer, Service, ServiceBuilder};
-use tower_http::classify::{GrpcErrorsAsFailures, SharedClassifier};
+use tower_http::classify::{
+    ClassifyResponse, GrpcErrorsAsFailures, GrpcFailureClass, MapFailureClass, SharedClassifier,
+};
 use tower_http::trace::{MakeSpan, Trace, TraceLayer};
 use tracing::{Span, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-pub type TracedChannel = Trace<
-    InjectTraceContextService<Channel>,
-    SharedClassifier<GrpcErrorsAsFailures>,
-    MakeClientSpan,
+/// tower-http 0.7 `Display` for a named gRPC status is `Status: Internal`.
+/// 0.6 was `Code: 13`. Map `Status` so `on_failure` still sees a class whose
+/// `Display` contains the numeric code.
+type GrpcClientMakeClassifier = SharedClassifier<
+    MapFailureClass<GrpcErrorsAsFailures, fn(GrpcFailureClass) -> GrpcFailureClass>,
 >;
+
+pub type TracedChannel =
+    Trace<InjectTraceContextService<Channel>, GrpcClientMakeClassifier, MakeClientSpan>;
+
+fn grpc_failure_with_code_display(class: GrpcFailureClass) -> GrpcFailureClass {
+    match class {
+        GrpcFailureClass::Status(status) => {
+            GrpcFailureClass::Error(format!("Code: {}", status.code_raw()))
+        }
+        other => other,
+    }
+}
+
+fn grpc_client_make_classifier() -> GrpcClientMakeClassifier {
+    SharedClassifier::new(GrpcErrorsAsFailures::new().map_failure_class(
+        grpc_failure_with_code_display as fn(GrpcFailureClass) -> GrpcFailureClass,
+    ))
+}
+
+fn grpc_client_trace_layer() -> TraceLayer<GrpcClientMakeClassifier, MakeClientSpan> {
+    TraceLayer::new(grpc_client_make_classifier()).make_span_with(MakeClientSpan)
+}
 
 /// Wraps the input channel with a tracing layer. This function can be used to create a traced gRPC
 /// client as follows:
@@ -31,7 +56,7 @@ pub type TracedChannel = Trace<
 ///```
 pub fn traced_channel(channel: Channel) -> TracedChannel {
     ServiceBuilder::new()
-        .layer(TraceLayer::new_for_grpc().make_span_with(MakeClientSpan))
+        .layer(grpc_client_trace_layer())
         .layer(InjectTraceContextLayer)
         .service(channel)
 }
@@ -315,17 +340,11 @@ mod tests {
 
         let capture = CaptureService::with_grpc_status("13");
         let mut svc = ServiceBuilder::new()
-            .layer(
-                TraceLayer::new_for_grpc()
-                    .make_span_with(MakeClientSpan)
-                    .on_failure(
-                        move |class: GrpcFailureClass,
-                              _latency: Duration,
-                              _span: &tracing::Span| {
-                            failures_cb.lock().unwrap().push(class.to_string());
-                        },
-                    ),
-            )
+            .layer(grpc_client_trace_layer().on_failure(
+                move |class: GrpcFailureClass, _latency: Duration, _span: &tracing::Span| {
+                    failures_cb.lock().unwrap().push(class.to_string());
+                },
+            ))
             .layer(InjectTraceContextLayer)
             .service(capture);
 
@@ -350,17 +369,11 @@ mod tests {
 
         let capture = CaptureService::with_grpc_status("0");
         let mut svc = ServiceBuilder::new()
-            .layer(
-                TraceLayer::new_for_grpc()
-                    .make_span_with(MakeClientSpan)
-                    .on_failure(
-                        move |class: GrpcFailureClass,
-                              _latency: Duration,
-                              _span: &tracing::Span| {
-                            failures_cb.lock().unwrap().push(class.to_string());
-                        },
-                    ),
-            )
+            .layer(grpc_client_trace_layer().on_failure(
+                move |class: GrpcFailureClass, _latency: Duration, _span: &tracing::Span| {
+                    failures_cb.lock().unwrap().push(class.to_string());
+                },
+            ))
             .layer(InjectTraceContextLayer)
             .service(capture);
 

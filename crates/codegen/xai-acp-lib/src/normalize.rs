@@ -17,8 +17,8 @@
 //! runs upstream of it.
 
 /// Foundation (Xcode) escapes `/` as `\/` by default, and the pinned
-/// `agent-client-protocol` 0.6 envelope parses `method` as a borrowed `&str`
-/// ([`RawIncomingMessage`](agent_client_protocol::RawIncomingMessage)), so any
+/// `agent-client-protocol` 5.6.1 envelope parses `method` as an owned string
+/// ([`RawJsonRpcMessage`](agent_client_protocol::RawJsonRpcMessage)), so any
 /// escape inside `method` fails the whole envelope parse and the line is
 /// silently dropped. Re-serializing through `serde_json` — which never emits
 /// `\/` — makes the method borrowable again.
@@ -40,7 +40,7 @@ pub(crate) fn normalize_json_line(line: Vec<u8>) -> Vec<u8> {
     }
     // Same type + bytes the acp crate will parse (trailing terminator is JSON
     // whitespace): if it accepts the line, forward it byte-identical.
-    if serde_json::from_slice::<agent_client_protocol::RawIncomingMessage>(&line).is_ok() {
+    if serde_json::from_slice::<agent_client_protocol::RawJsonRpcMessage>(&line).is_ok() {
         return line;
     }
     let body_len = line
@@ -74,7 +74,7 @@ pub(crate) fn normalize_json_line(line: Vec<u8>) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use agent_client_protocol::RawIncomingMessage;
+    use agent_client_protocol::RawJsonRpcMessage;
 
     use super::*;
 
@@ -86,7 +86,7 @@ mod tests {
             br#"{"jsonrpc":"2.0","id":"5DE7EA60-0B0C-4A43-9650-2B72CDF6A44B","method":"session\/prompt","params":{}}"#;
         let mut line = raw.to_vec();
         line.push(b'\n');
-        assert!(serde_json::from_slice::<RawIncomingMessage>(raw).is_ok());
+        assert!(serde_json::from_slice::<RawJsonRpcMessage>(raw).is_ok());
 
         let normalized = normalize_json_line(line.clone());
         // Early-return path: envelope-acceptable lines pass through byte-identical.
@@ -134,7 +134,7 @@ mod tests {
         let raw =
             br#"{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"text":"s/\\//_/g"}}"#;
         assert!(raw.windows(2).any(|w| w == br"\/"));
-        assert!(serde_json::from_slice::<RawIncomingMessage>(raw).is_ok());
+        assert!(serde_json::from_slice::<RawJsonRpcMessage>(raw).is_ok());
         let expected = raw.to_vec();
         let line = expected.clone();
         let ptr = line.as_ptr();

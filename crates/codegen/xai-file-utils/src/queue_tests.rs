@@ -4464,7 +4464,7 @@ fn cleanup_orphans_uses_sidecar_age_for_pairs() {
     let queue_dir = temp.path().join("upload_queue");
     std::fs::create_dir_all(&queue_dir).unwrap();
 
-    let make_pair = |stem: &str, enqueued_at: chrono::DateTime<chrono::Utc>, old_mtime| {
+    let make_pair = |stem: &str, enqueued_at: jiff::Timestamp, old_mtime| {
         let tmp = queue_dir.join(stem);
         std::fs::write(&tmp, b"bytes").unwrap();
         let sidecar = QueueItemSidecar {
@@ -4474,7 +4474,7 @@ fn cleanup_orphans_uses_sidecar_age_for_pairs() {
             gcs_path: "s/turn_1/a".to_string(),
             content_type: "application/gzip".to_string(),
             artifact_name: "a".to_string(),
-            enqueued_at: enqueued_at.to_rfc3339(),
+            enqueued_at: enqueued_at.to_string(),
             sha256: "0".repeat(64),
         };
         let sc = sidecar_path_for(&tmp);
@@ -4488,11 +4488,11 @@ fn cleanup_orphans_uses_sidecar_age_for_pairs() {
     };
 
     // Old mtime but fresh enqueued_at: recovery would keep it → janitor must too.
-    let (keep_tmp, keep_sc) = make_pair("aa_turn1_keep.tar.gz_1_0", chrono::Utc::now(), true);
+    let (keep_tmp, keep_sc) = make_pair("aa_turn1_keep.tar.gz_1_0", jiff::Timestamp::now(), true);
     // Fresh mtime but expired enqueued_at: recovery would drop it → janitor may too.
     let (drop_tmp, drop_sc) = make_pair(
         "bb_turn1_drop.tar.gz_2_0",
-        chrono::Utc::now() - chrono::Duration::hours(3),
+        jiff::Timestamp::now() - jiff::SignedDuration::from_hours(3),
         false,
     );
 

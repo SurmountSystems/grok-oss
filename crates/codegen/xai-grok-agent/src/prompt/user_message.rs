@@ -10,7 +10,7 @@
 //! The shell layer gathers session-scoped inputs (cwd, VCS root, rule files, skill registry, MCP servers).
 //! It hands them to `UserMessageContext::render`, which dispatches on `template`.
 use crate::prompt::agents_md::AgentConfigFile;
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -220,7 +220,7 @@ pub struct UserMessageContext {
     pub vcs_root: Option<PathBuf>,
     /// Local date captured at session start (or compaction).
     /// Formatted inside the renderer using [`USER_MESSAGE_DATE_FORMAT`] so the producer cannot accidentally drift the model-facing date shape.
-    pub today_local: Option<NaiveDate>,
+    pub today_local: Option<Date>,
     /// Per-workspace terminals folder, surfaced in the `<user_info>` block.
     /// The shell tool persists each background command's output here. `None` omits the line.
     pub terminals_folder: Option<PathBuf>,
@@ -288,7 +288,7 @@ impl UserMessageContext {
                 .map(|p| p.to_string_lossy().into_owned()),
             today_local: self
                 .today_local
-                .map(|d| d.format(USER_MESSAGE_DATE_FORMAT).to_string()),
+                .map(|d| d.strftime(USER_MESSAGE_DATE_FORMAT).to_string()),
             terminals_folder: self
                 .terminals_folder
                 .as_ref()

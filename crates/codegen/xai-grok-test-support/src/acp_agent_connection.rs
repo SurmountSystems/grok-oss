@@ -3,17 +3,23 @@
 //! the connection. Every request shape a test client sends lives here once, untimed; [`timed`],
 //! [`timed_ok`], and [`timed_result`] are the budget each client puts on top.
 
+use std::cell::OnceCell;
 use std::future::Future;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agent_client_protocol::{self as acp, Agent as _};
-use futures_util::future::LocalBoxFuture;
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::ConnectionTo;
+use agent_client_protocol::v1::schema as acp;
+use agent_client_protocol::{Agent, ByteStreams, Client, JsonRpcNotification, JsonRpcRequest};
+use tokio::sync::Notify;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::AbortOnDropHandle;
-use xai_acp_lib::LineBufferedRead;
+
+use xai_acp_lib::{SESSION_SET_MODEL_METHOD, SetSessionModelRequest, acp_internal_error};
 
 use crate::acp_policy::{ClientPolicy, Interactivity};
 
@@ -84,15 +90,48 @@ impl SessionParams {
     }
 }
 
-/// Built inside a `tokio::task::LocalSet`: the connection is not `Send`, so its tasks are spawned locally.
+/// Cheap clone of the 5.6.1 `ConnectionTo` published once `Client.v1()` starts serving.
+struct AgentConnHandle {
+    cell: OnceCell<ConnectionTo<Agent>>,
+    ready: Notify,
+}
+
+impl AgentConnHandle {
+    fn new() -> Rc<Self> {
+        Rc::new(Self {
+            cell: OnceCell::new(),
+            ready: Notify::new(),
+        })
+    }
+
+    fn publish(&self, conn: ConnectionTo<Agent>) {
+        let _ = self.cell.set(conn);
+        self.ready.notify_waiters();
+    }
+
+    async fn get(&self) -> ConnectionTo<Agent> {
+        loop {
+            if let Some(conn) = self.cell.get() {
+                return conn.clone();
+            }
+            let notified = self.ready.notified();
+            if let Some(conn) = self.cell.get() {
+                return conn.clone();
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Built inside a `tokio::task::LocalSet`: ByteStreams plus `Client.v1()` I/O is local.
 pub(crate) struct AgentConnection {
-    conn: acp::ClientSideConnection,
+    conn: Rc<AgentConnHandle>,
     handler: ScriptedClient,
     session_params: SessionParams,
     /// Aborted on drop so the connection loop and the pipe writer stop with the connection.
-    _io_task: AbortOnDropHandle<acp::Result<()>>,
-    /// Cancels, on drop, the line reader and every request handler spawned through the connection's spawn
-    /// callback, so a handler still waiting on a hold stops with the connection.
+    _io_task: AbortOnDropHandle<agent_client_protocol::Result<()>>,
+    /// Cancels, on drop, every request handler spawned through the connection, so a handler still
+    /// waiting on a hold stops with the connection.
     _stop_spawned_tasks: DropGuard,
 }
 
@@ -109,26 +148,133 @@ impl AgentConnection {
             .compat();
 
         let stop = CancellationToken::new();
-        let spawn_until_stopped = {
-            let stop = stop.clone();
-            move |future: LocalBoxFuture<'static, ()>| {
-                tokio::task::spawn_local(stop.clone().run_until_cancelled_owned(future));
-            }
-        };
-        let incoming = LineBufferedRead::new(incoming, &spawn_until_stopped);
-        let (conn, handle_io) = acp::ClientSideConnection::new(
-            handler.clone(),
-            outgoing,
-            incoming,
-            spawn_until_stopped,
-        );
+        let conn = AgentConnHandle::new();
+        let published = conn.clone();
+        let stop_io = stop.clone();
+        let perm = handler.clone();
+        let session_n = handler.clone();
+        let ext_m = handler.clone();
+        let ext_n = handler.clone();
+        let stop_perm = stop.clone();
+        let stop_session = stop.clone();
+        let stop_ext = stop.clone();
+        let stop_ext_n = stop.clone();
+
+        // ACP 5.6.1: ClientSideConnection is gone. ByteStreams plus Client.v1() is the
+        // v1 transport. Incoming client handlers stay on ScriptedClient.
+        let io = Client
+            .v1()
+            .name("test-agent-connection")
+            .on_receive_request(
+                async move |request: acp::RequestPermissionRequest, responder, _cx| {
+                    let handler = perm.clone();
+                    let stop = stop_perm.clone();
+                    tokio::task::spawn_local(stop.run_until_cancelled_owned(async move {
+                        match handler.request_permission(request).await {
+                            Ok(response) => {
+                                let _ = responder.respond(response);
+                            }
+                            Err(error) => {
+                                let _ = responder.respond_with_error(error);
+                            }
+                        }
+                    }));
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_notification(
+                async move |notification: acp::SessionNotification, _cx| {
+                    let handler = session_n.clone();
+                    let stop = stop_session.clone();
+                    tokio::task::spawn_local(stop.run_until_cancelled_owned(async move {
+                        let _ = handler.session_notification(notification).await;
+                    }));
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .on_receive_request(
+                async move |request: acp::AgentRequest, responder, _cx| {
+                    let acp::AgentRequest::ExtMethodRequest(request) = request else {
+                        let _ = responder.respond_with_error(acp::Error::method_not_found().into());
+                        return Ok(());
+                    };
+                    let handler = ext_m.clone();
+                    let stop = stop_ext.clone();
+                    tokio::task::spawn_local(stop.run_until_cancelled_owned(async move {
+                        match handler.ext_method(request).await {
+                            Ok(response) => match serde_json::from_str(response.0.get()) {
+                                Ok(value) => {
+                                    let _ = responder.respond(value);
+                                }
+                                Err(error) => {
+                                    let _ = responder
+                                        .respond_with_error(acp_internal_error(error.to_string()));
+                                }
+                            },
+                            Err(error) => {
+                                let _ = responder.respond_with_error(error);
+                            }
+                        }
+                    }));
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_notification(
+                async move |notification: acp::AgentNotification, _cx| {
+                    let acp::AgentNotification::ExtNotification(notification) = notification else {
+                        return Ok(());
+                    };
+                    let handler = ext_n.clone();
+                    let stop = stop_ext_n.clone();
+                    tokio::task::spawn_local(stop.run_until_cancelled_owned(async move {
+                        let _ = handler.ext_notification(notification).await;
+                    }));
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(ByteStreams::new(outgoing, incoming), async move |cx| {
+                published.publish(cx);
+                stop_io.cancelled().await;
+                Ok(())
+            });
+
         AgentConnection {
             conn,
             handler,
             session_params: SessionParams::default(),
-            _io_task: AbortOnDropHandle::new(tokio::task::spawn_local(handle_io)),
+            _io_task: AbortOnDropHandle::new(tokio::task::spawn_local(io)),
             _stop_spawned_tasks: stop.drop_guard(),
         }
+    }
+
+    async fn agent_conn(&self) -> ConnectionTo<Agent> {
+        self.conn.get().await
+    }
+
+    async fn send<R>(&self, request: R) -> acp::Result<R::Response>
+    where
+        R: JsonRpcRequest,
+    {
+        self.agent_conn()
+            .await
+            .send_request(request)
+            .block_task()
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn notify<N>(&self, notification: N) -> acp::Result<()>
+    where
+        N: JsonRpcNotification,
+    {
+        self.agent_conn()
+            .await
+            .send_notification(notification)
+            .map_err(Into::into)
     }
 
     pub(crate) fn with_session_params(mut self, params: SessionParams) -> Self {
@@ -154,9 +300,8 @@ impl AgentConnection {
         }
         let non_interactive = matches!(self.handler.interactivity(), Interactivity::Headless);
         let response = self
-            .conn
-            .initialize(
-                acp::InitializeRequest::new(acp::ProtocolVersion::V1)
+            .send(
+                acp::InitializeRequest::new(ProtocolVersion::V1)
                     .client_capabilities(capabilities)
                     .meta(
                         serde_json::json!({
@@ -244,7 +389,7 @@ impl AgentConnection {
                 .insert(key, hooks);
         }
         let meta = self.session_params.meta_with(request.meta.take());
-        self.conn.new_session(request.meta(meta)).await
+        self.send(request.meta(meta)).await
     }
 
     pub(crate) async fn new_session_response(
@@ -259,13 +404,12 @@ impl AgentConnection {
         session_id: &acp::SessionId,
         cwd: &Path,
     ) -> acp::Result<acp::LoadSessionResponse> {
-        self.conn
-            .load_session(
-                acp::LoadSessionRequest::new(session_id.clone(), cwd.to_path_buf())
-                    .mcp_servers(self.session_params.mcp_servers.clone())
-                    .meta(self.session_params.meta_with(None)),
-            )
-            .await
+        self.send(
+            acp::LoadSessionRequest::new(session_id.clone(), cwd.to_path_buf())
+                .mcp_servers(self.session_params.mcp_servers.clone())
+                .meta(self.session_params.meta_with(None)),
+        )
+        .await
     }
 
     pub(crate) async fn load_session_with_meta(
@@ -274,13 +418,12 @@ impl AgentConnection {
         cwd: &Path,
         meta: serde_json::Value,
     ) -> acp::Result<acp::LoadSessionResponse> {
-        self.conn
-            .load_session(
-                acp::LoadSessionRequest::new(session_id.clone(), cwd.to_path_buf())
-                    .mcp_servers(self.session_params.mcp_servers.clone())
-                    .meta(self.session_params.meta_with(meta.as_object().cloned())),
-            )
-            .await
+        self.send(
+            acp::LoadSessionRequest::new(session_id.clone(), cwd.to_path_buf())
+                .mcp_servers(self.session_params.mcp_servers.clone())
+                .meta(self.session_params.meta_with(meta.as_object().cloned())),
+        )
+        .await
     }
 
     pub(crate) async fn prompt(
@@ -288,14 +431,13 @@ impl AgentConnection {
         session_id: &acp::SessionId,
         text: &str,
     ) -> acp::Result<acp::PromptResponse> {
-        self.conn
-            .prompt(acp::PromptRequest::new(
-                session_id.clone(),
-                vec![acp::ContentBlock::Text(acp::TextContent::new(
-                    text.to_owned(),
-                ))],
-            ))
-            .await
+        self.send(acp::PromptRequest::new(
+            session_id.clone(),
+            vec![acp::ContentBlock::Text(acp::TextContent::new(
+                text.to_owned(),
+            ))],
+        ))
+        .await
     }
 
     pub(crate) async fn prompt_with_meta(
@@ -304,17 +446,16 @@ impl AgentConnection {
         text: &str,
         meta: serde_json::Value,
     ) -> acp::Result<acp::PromptResponse> {
-        self.conn
-            .prompt(
-                acp::PromptRequest::new(
-                    session_id.clone(),
-                    vec![acp::ContentBlock::Text(acp::TextContent::new(
-                        text.to_owned(),
-                    ))],
-                )
-                .meta(meta.as_object().cloned()),
+        self.send(
+            acp::PromptRequest::new(
+                session_id.clone(),
+                vec![acp::ContentBlock::Text(acp::TextContent::new(
+                    text.to_owned(),
+                ))],
             )
-            .await
+            .meta(meta.as_object().cloned()),
+        )
+        .await
     }
 
     pub(crate) async fn prompt_blocks(
@@ -322,8 +463,7 @@ impl AgentConnection {
         session_id: &acp::SessionId,
         blocks: Vec<acp::ContentBlock>,
     ) -> acp::Result<acp::PromptResponse> {
-        self.conn
-            .prompt(acp::PromptRequest::new(session_id.clone(), blocks))
+        self.send(acp::PromptRequest::new(session_id.clone(), blocks))
             .await
     }
 
@@ -331,7 +471,7 @@ impl AgentConnection {
         &self,
         session_id: &acp::SessionId,
         model_id: &str,
-    ) -> acp::Result<acp::SetSessionModelResponse> {
+    ) -> acp::Result<acp::SetSessionModeResponse> {
         self.set_model_with_effort(session_id, model_id, None).await
     }
 
@@ -342,9 +482,9 @@ impl AgentConnection {
         session_id: &acp::SessionId,
         model_id: &str,
         effort: Option<&str>,
-    ) -> acp::Result<acp::SetSessionModelResponse> {
+    ) -> acp::Result<acp::SetSessionModeResponse> {
         let mut request =
-            acp::SetSessionModelRequest::new(session_id.clone(), acp::ModelId::new(model_id));
+            acp::SetSessionModeRequest::new(session_id.clone(), acp::SessionModeId::new(model_id));
         if let Some(effort) = effort {
             let mut meta = acp::Meta::new();
             meta.insert(
@@ -353,7 +493,7 @@ impl AgentConnection {
             );
             request = request.meta(Some(meta));
         }
-        self.conn.set_session_model(request).await
+        self.send(SetSessionModelRequest(request)).await
     }
 
     pub(crate) async fn set_mode(
@@ -361,12 +501,11 @@ impl AgentConnection {
         session_id: &acp::SessionId,
         mode_id: &str,
     ) -> acp::Result<acp::SetSessionModeResponse> {
-        self.conn
-            .set_session_mode(acp::SetSessionModeRequest::new(
-                session_id.clone(),
-                acp::SessionModeId::new(mode_id),
-            ))
-            .await
+        self.send(acp::SetSessionModeRequest::new(
+            session_id.clone(),
+            acp::SessionModeId::new(mode_id),
+        ))
+        .await
     }
 
     pub(crate) async fn authenticate(
@@ -374,11 +513,10 @@ impl AgentConnection {
         method_id: &str,
         meta: serde_json::Value,
     ) -> acp::Result<acp::AuthenticateResponse> {
-        self.conn
-            .authenticate(
-                acp::AuthenticateRequest::new(method_id.to_owned()).meta(meta.as_object().cloned()),
-            )
-            .await
+        self.send(
+            acp::AuthenticateRequest::new(method_id.to_owned()).meta(meta.as_object().cloned()),
+        )
+        .await
     }
 
     pub(crate) async fn set_config_option(
@@ -387,13 +525,12 @@ impl AgentConnection {
         config_id: &str,
         value: &str,
     ) -> acp::Result<acp::SetSessionConfigOptionResponse> {
-        self.conn
-            .set_session_config_option(acp::SetSessionConfigOptionRequest::new(
-                session_id.clone(),
-                config_id.to_owned(),
-                acp::SessionConfigValueId::new(value),
-            ))
-            .await
+        self.send(acp::SetSessionConfigOptionRequest::new(
+            session_id.clone(),
+            config_id.to_owned(),
+            acp::SessionConfigValueId::new(value),
+        ))
+        .await
     }
 
     pub(crate) async fn ext_method(
@@ -402,9 +539,13 @@ impl AgentConnection {
         params: serde_json::Value,
     ) -> acp::Result<acp::ExtResponse> {
         let raw = serde_json::value::to_raw_value(&params).expect("serialize ext params");
-        self.conn
-            .ext_method(acp::ExtRequest::new(method, Arc::from(raw)))
-            .await
+        let value = self
+            .send(acp::ClientRequest::ExtMethodRequest(acp::ExtRequest::new(
+                method,
+                Arc::from(raw),
+            )))
+            .await?;
+        serde_json::from_value(value).map_err(|err| acp_internal_error(err.to_string()).into())
     }
 
     pub(crate) async fn ext_notification(
@@ -414,9 +555,10 @@ impl AgentConnection {
     ) -> acp::Result<()> {
         let encoded =
             serde_json::value::to_raw_value(&params).expect("serialize ext notification params");
-        self.conn
-            .ext_notification(acp::ExtNotification::new(method, Arc::from(encoded)))
-            .await
+        self.notify(acp::ClientNotification::ExtNotification(
+            acp::ExtNotification::new(method, Arc::from(encoded)),
+        ))
+        .await
     }
 
     /// `session/set_mode` uses `live_session` and the mode it already has; the shell never answers a mode change for a session it does not hold.
@@ -433,43 +575,36 @@ impl AgentConnection {
         let session_id = &acp::SessionId::new(UNOPENED_SESSION_ID);
         match method {
             m if m == names.initialize => self
-                .conn
-                .initialize(acp::InitializeRequest::new(acp::ProtocolVersion::V1))
+                .send(acp::InitializeRequest::new(ProtocolVersion::V1))
                 .await
                 .map(drop),
             m if m == names.authenticate => self
-                .conn
-                .authenticate(acp::AuthenticateRequest::new(API_KEY_AUTH_METHOD))
+                .send(acp::AuthenticateRequest::new(API_KEY_AUTH_METHOD))
                 .await
                 .map(drop),
             m if m == names.session_new => self.new_session(cwd).await.map(drop),
             m if m == names.session_load => self.load_session(session_id, cwd).await.map(drop),
-            m if m == names.session_list => self
-                .conn
-                .list_sessions(acp::ListSessionsRequest::new())
-                .await
-                .map(drop),
+            m if m == names.session_list => {
+                self.send(acp::ListSessionsRequest::new()).await.map(drop)
+            }
             m if m == names.session_resume => self
-                .conn
-                .resume_session(acp::ResumeSessionRequest::new(
+                .send(acp::ResumeSessionRequest::new(
                     session_id.clone(),
                     cwd.to_path_buf(),
                 ))
                 .await
                 .map(drop),
             m if m == names.session_close => self
-                .conn
-                .close_session(acp::CloseSessionRequest::new(session_id.clone()))
+                .send(acp::CloseSessionRequest::new(session_id.clone()))
                 .await
                 .map(drop),
             m if m == names.session_prompt => self.prompt(session_id, "").await.map(drop),
             m if m == names.session_set_mode => {
                 self.set_mode(live_session, DEFAULT_MODE_ID).await.map(drop)
             }
-            m if m == names.session_set_model => self.set_model(session_id, "").await.map(drop),
+            m if m == SESSION_SET_MODEL_METHOD => self.set_model(session_id, "").await.map(drop),
             m if m == names.session_set_config_option => self
-                .conn
-                .set_session_config_option(acp::SetSessionConfigOptionRequest::new(
+                .send(acp::SetSessionConfigOptionRequest::new(
                     session_id.clone(),
                     String::new(),
                     acp::SessionConfigValueId::new(""),
@@ -490,8 +625,7 @@ impl AgentConnection {
         &self,
         session_id: &acp::SessionId,
     ) -> acp::Result<()> {
-        self.conn
-            .cancel(acp::CancelNotification::new(session_id.clone()))
+        self.notify(acp::CancelNotification::new(session_id.clone()))
             .await?;
         self.handler.holds().release_held_requests(session_id).await;
         Ok(())
@@ -554,7 +688,7 @@ mod tests {
     use std::future::ready;
     use std::time::Duration;
 
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
 
     use super::timed_result;
 

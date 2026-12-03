@@ -212,7 +212,7 @@ impl MemoryStorage {
 
         if append && path.exists() {
             use std::io::Write;
-            let timestamp = chrono::Utc::now().format("%H:%M:%S UTC");
+            let timestamp = jiff::Timestamp::now().strftime("%H:%M:%S UTC");
             let mut file = std::fs::OpenOptions::new().append(true).open(&path)?;
             write!(file, "\n\n---\n\n<!-- flush {timestamp} -->\n\n{content}")?;
         } else {

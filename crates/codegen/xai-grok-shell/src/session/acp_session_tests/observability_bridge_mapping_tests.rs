@@ -80,7 +80,7 @@ fn is_remote_image_url_classifies_schemes() {
 }
 #[test]
 fn pick_image_url_persists_file_uri_not_the_data_url_crate() {
-    let img = agent_client_protocol::ImageContent::new("AAAA", "image/png").uri(Some(
+    let img = agent_client_protocol::v1::schema::ImageContent::new("AAAA", "image/png").uri(Some(
         "file:///Users/me/.grok/sessions/s/images/image-1.png".into(),
     ));
     assert_eq!(
@@ -90,19 +90,19 @@ fn pick_image_url_persists_file_uri_not_the_data_url_crate() {
 }
 #[test]
 fn pick_image_url_persists_https_uri_not_inline_bytes() {
-    let img = agent_client_protocol::ImageContent::new("BBBB", "image/jpeg")
+    let img = agent_client_protocol::v1::schema::ImageContent::new("BBBB", "image/jpeg")
         .uri(Some("https://example.com/x.jpg".into()));
     assert_eq!(pick_user_image_url(&img), "https://example.com/x.jpg");
 }
 #[test]
 fn pick_image_url_falls_back_to_https_uri_when_data_empty() {
-    let img = agent_client_protocol::ImageContent::new(String::new(), "image/png")
+    let img = agent_client_protocol::v1::schema::ImageContent::new(String::new(), "image/png")
         .uri(Some("https://example.com/x.png".into()));
     assert_eq!(pick_user_image_url(&img), "https://example.com/x.png");
 }
 #[test]
 fn pick_image_url_keeps_file_uri_when_data_empty() {
-    let img = agent_client_protocol::ImageContent::new(String::new(), "image/png")
+    let img = agent_client_protocol::v1::schema::ImageContent::new(String::new(), "image/png")
         .uri(Some("file:///Users/me/missing.png".into()));
     assert_eq!(pick_user_image_url(&img), "file:///Users/me/missing.png");
 }

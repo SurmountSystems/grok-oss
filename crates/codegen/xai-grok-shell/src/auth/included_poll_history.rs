@@ -25,15 +25,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use chrono::{DateTime, TimeZone, Utc};
 use fs2::FileExt;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// One successful S1 sample for one SuperGrok principal.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IncludedPollSample {
     /// Wall time when the poll completed (UTC).
-    pub ts: DateTime<Utc>,
+    pub ts: Timestamp,
     /// Top-level `creditUsagePercent` from credits config.
     pub credit_usage_percent: f64,
     /// `productUsage` entry for `PRODUCT_GROK_BUILD` when present.
@@ -94,9 +94,13 @@ pub fn recent_flat_candidate_window(
     // min_window. That is the tightest recent window with enough wall time.
     let mut start_idx = None;
     for i in (0..last_idx).rev() {
-        let span = (last.ts - samples.get(i).expect("index out of bounds").ts)
-            .to_std()
-            .unwrap_or(Duration::ZERO);
+        // jiff 1.0 SignedDuration has no to_std. unsigned_abs is the std
+        // Duration; the detector window is whole seconds.
+        let span = Duration::from_secs(
+            (last.ts - samples.get(i).expect("index out of bounds").ts)
+                .unsigned_abs()
+                .as_secs(),
+        );
         if span >= min_window {
             start_idx = Some(i);
             break;
@@ -179,7 +183,7 @@ struct DurableFile {
 
 fn sample_to_durable(s: &IncludedPollSample) -> DurableSample {
     DurableSample {
-        ts_unix_ms: s.ts.timestamp_millis(),
+        ts_unix_ms: s.ts.as_millisecond(),
         credit_usage_percent: s.credit_usage_percent,
         build_usage_percent: s.build_usage_percent,
         prepaid_balance_cents: s.prepaid_balance_cents,
@@ -187,10 +191,7 @@ fn sample_to_durable(s: &IncludedPollSample) -> DurableSample {
 }
 
 fn sample_from_durable(d: &DurableSample) -> IncludedPollSample {
-    let ts = Utc
-        .timestamp_millis_opt(d.ts_unix_ms)
-        .single()
-        .unwrap_or_else(|| Utc.timestamp_opt(0, 0).single().expect("epoch"));
+    let ts = Timestamp::from_millisecond(d.ts_unix_ms).unwrap_or(Timestamp::UNIX_EPOCH);
     IncludedPollSample {
         ts,
         credit_usage_percent: d.credit_usage_percent,
@@ -503,7 +504,7 @@ pub fn record_included_poll_sample(identity_id: &str, sample: IncludedPollSample
     durable_record_and_mirror(id, sample);
 }
 
-/// Record a sample stamped with `Utc::now()` (product S1 success path).
+/// Record a sample stamped with `Timestamp::now()` (product S1 success path).
 pub fn record_included_poll_now(
     identity_id: &str,
     credit_usage_percent: f64,
@@ -513,7 +514,7 @@ pub fn record_included_poll_now(
     record_included_poll_sample(
         identity_id,
         IncludedPollSample {
-            ts: Utc::now(),
+            ts: Timestamp::now(),
             credit_usage_percent,
             build_usage_percent,
             prepaid_balance_cents,
@@ -691,10 +692,9 @@ pub fn with_history_lock<R>(f: impl FnOnce() -> R) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
-    fn ts(secs: i64) -> DateTime<Utc> {
-        Utc.timestamp_opt(secs, 0).single().expect("valid unix ts")
+    fn ts(secs: i64) -> Timestamp {
+        Timestamp::from_second(secs).expect("valid unix ts")
     }
 
     fn sample(

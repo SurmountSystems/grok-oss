@@ -47,9 +47,9 @@ use xai_grok_shell::extensions::billing::{BillingConfig, Cent, UsagePeriod};
 /// The invalid-params server detail survives `attach_prompt_usage` wrapping `error.data` as `{message, promptUsage}`.
 #[test]
 fn format_acp_error_reads_detail_from_wrapped_data() {
-    let bare = acp::Error::invalid_params().data("model does not support tools");
+    let bare = agent_client_protocol::Error::invalid_params().data("model does not support tools");
     assert_eq!(format_acp_error(&bare, false), "model does not support tools");
-    let wrapped = acp::Error::invalid_params()
+    let wrapped = agent_client_protocol::Error::invalid_params()
         .data(
             serde_json::json!({
             "message": "model does not support tools",
@@ -60,7 +60,7 @@ fn format_acp_error_reads_detail_from_wrapped_data() {
 }
 #[test]
 fn format_acp_error_formats_http_500_dump() {
-    let err = acp::Error::internal_error()
+    let err = agent_client_protocol::Error::internal_error()
         .data(
             serde_json::json!({
             "message": "API error (status 500 Internal Server Error): {\"error\":\"upstream exploded\"}",
@@ -76,7 +76,7 @@ fn format_acp_error_formats_http_500_dump() {
 /// The placeholder message proves the typed extraction, not the text fallback, chose it.
 #[test]
 fn format_acp_error_typed_truncation_kind_renders_truncation_copy() {
-    let err = acp::Error::internal_error()
+    let err = agent_client_protocol::Error::internal_error()
         .data(
             serde_json::json!({
             "message": "turn ended early",
@@ -87,7 +87,7 @@ fn format_acp_error_typed_truncation_kind_renders_truncation_copy() {
             format_acp_error(&err, false),
             "Response truncated: turn ended early"
         );
-    let unknown = acp::Error::internal_error()
+    let unknown = agent_client_protocol::Error::internal_error()
         .data(
             serde_json::json!({
             "message": "a future failure quoting: response truncated by max_tokens",
@@ -103,7 +103,7 @@ fn format_acp_error_typed_truncation_kind_renders_truncation_copy() {
 fn format_acp_error_safety_refusal_must_not_paint_request_denied_403() {
     let operator_body = "permission-denied: I can't help with that request.";
     assert!(operator_body.contains("permission-denied: I can't help with that request."));
-    let err = acp::Error::internal_error()
+    let err = agent_client_protocol::Error::internal_error()
         .data(
             serde_json::json!({
             "message": operator_body,
@@ -131,28 +131,28 @@ fn format_acp_error_rate_limit_surfaces_detail_or_fallback() {
         RATE_LIMITED_USER_MESSAGE_API_KEY, RATE_LIMITED_USER_MESSAGE_OAUTH,
     };
     let cap_body = "The service is temporarily at capacity. Please retry your request shortly.";
-    let capacity = acp::Error::new(RATE_LIMITED_ERROR_CODE, "Rate limited")
+    let capacity = agent_client_protocol::Error::new(RATE_LIMITED_ERROR_CODE, "Rate limited")
         .data(format!(
             "API error (status 429 Too Many Requests): {cap_body}"
         ));
     assert_eq!(format_acp_error(&capacity, false), cap_body);
     assert_eq!(format_acp_error(&capacity, true), cap_body);
     let rpm_body = "You are sending requests too quickly. Please slow down, or upgrade to a Grok subscription for higher limits: https://grok.com/supergrok";
-    let rpm = acp::Error::new(RATE_LIMITED_ERROR_CODE, "Rate limited")
+    let rpm = agent_client_protocol::Error::new(RATE_LIMITED_ERROR_CODE, "Rate limited")
         .data(format!("API error (status 429 Too Many Requests): {rpm_body}"));
     assert!(format_acp_error(&rpm, false).contains("grok.com/supergrok"));
     assert_eq!(format_acp_error(&rpm, true), RATE_LIMITED_USER_MESSAGE_API_KEY);
-    let empty = acp::Error::new(RATE_LIMITED_ERROR_CODE, "Rate limited");
+    let empty = agent_client_protocol::Error::new(RATE_LIMITED_ERROR_CODE, "Rate limited");
     assert_eq!(format_acp_error(&empty, false), RATE_LIMITED_USER_MESSAGE_OAUTH);
     assert_eq!(format_acp_error(&empty, true), RATE_LIMITED_USER_MESSAGE_API_KEY);
-    let free = acp::Error::new(RATE_LIMITED_ERROR_CODE, "Rate limited")
+    let free = agent_client_protocol::Error::new(RATE_LIMITED_ERROR_CODE, "Rate limited")
         .data(
             "API error (status 429 Too Many Requests): \
              subscription:free-usage-exhausted: You have used all your free usage.",
         );
     assert_eq!(format_acp_error(&free, false), FREE_USAGE_USER_MESSAGE);
     assert_eq!(format_acp_error(&free, true), FREE_USAGE_USER_MESSAGE);
-    let free_wrapped = acp::Error::new(RATE_LIMITED_ERROR_CODE, "Rate limited")
+    let free_wrapped = agent_client_protocol::Error::new(RATE_LIMITED_ERROR_CODE, "Rate limited")
         .data(
             serde_json::json!({
                 "message": "API error (status 429 Too Many Requests): \
@@ -566,16 +566,17 @@ fn credit_balance_falls_back_to_limit_used_when_percent_absent() {
 }
 /// Match production: RFC 3339 renders as the user's local wall-clock (no zone label).
 fn expected_period_end_display(rfc3339: &str) -> String {
-    chrono::DateTime::parse_from_rfc3339(rfc3339)
+    rfc3339
+        .parse::<jiff::Timestamp>()
         .expect("test fixture is valid RFC 3339")
-        .with_timezone(&chrono::Local)
-        .format("%B %-d, %H:%M")
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
+        .strftime("%B %-d, %H:%M")
         .to_string()
 }
-fn expected_period_end_at(rfc3339: &str) -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::parse_from_rfc3339(rfc3339)
+fn expected_period_end_at(rfc3339: &str) -> jiff::Timestamp {
+    rfc3339
+        .parse::<jiff::Timestamp>()
         .expect("test fixture is valid RFC 3339")
-        .with_timezone(&chrono::Utc)
 }
 #[test]
 fn credit_balance_prefers_current_period_end_over_billing_period_end() {
@@ -1366,7 +1367,7 @@ fn register_session_in(root: &std::path::Path, id: &str) -> acp::SessionId {
                 session_id.clone(),
                 std::process::id(),
                 "/tmp/test",
-                chrono::Utc::now(),
+                jiff::Timestamp::now(),
             ),
         )
         .expect("register");
@@ -1434,7 +1435,7 @@ fn unregister_best_effort_swallows_io_error() {
 /// BestEffort path fires exactly one ACP notification regardless of disk outcome.
 #[tokio::test]
 async fn persist_permission_mode_acp_notification_fires_once_on_best_effort() {
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     let _guard = setup_grok_home_in_tempdir();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let counter = spawn_fake_acp_agent(rx);
@@ -1467,7 +1468,7 @@ async fn persist_permission_mode_acp_notification_fires_once_on_best_effort() {
 /// WithRollback: notification count matches disk outcome (1 on Ok, 0 on Err).
 #[tokio::test]
 async fn persist_permission_mode_acp_notification_gated_on_disk_for_with_rollback() {
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     let _guard = setup_grok_home_in_tempdir();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let counter = spawn_fake_acp_agent(rx);
@@ -1901,7 +1902,7 @@ async fn refused_interjection_shows_the_refusal_sentence() {
             if let xai_acp_lib::AcpAgentMessage::ExtMethod(args) = msg {
                 let refusal = acp::Error::invalid_params()
                     .data("Update Grok on \"desk\" to send images.");
-                let _ = args.response_tx.send(Err(refusal));
+                let _ = args.response_tx.send(Err(refusal.into()));
             }
         }
     });
@@ -3222,14 +3223,14 @@ fn sanitize_user_error_rewrites_shared_service_names() {
 }
 #[test]
 fn compact_error_message_empty_data_renders_terse_and_no_data_uses_display() {
-    let empty = compact_error_message(&acp::Error::internal_error().data(""));
+    let empty = compact_error_message(&agent_client_protocol::Error::internal_error().data(""));
     assert_eq!(empty, "");
     assert_eq!(
             crate::scrollback::blocks::SessionEvent::CompactionFailed { error: empty }.message(),
             "Compaction failed."
         );
     assert_eq!(
-            compact_error_message(&acp::Error::internal_error()),
+            compact_error_message(&agent_client_protocol::Error::internal_error()),
             "Internal error"
         );
 }
@@ -3427,7 +3428,8 @@ async fn hydrate_team_capability_adapter_maps_every_reply_to_the_asking_identity
                             )
                             .unwrap();
                         acp::ExtResponse::new(Arc::from(raw))
-                    });
+                    })
+                    .map_err(Into::into);
                 let _ = args.response_tx.send(response);
             }
         });

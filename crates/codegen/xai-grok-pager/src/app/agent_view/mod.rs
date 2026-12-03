@@ -192,12 +192,20 @@ pub use render::{AppRenderParams, OverlayHeader};
 mod dock_input_tests;
 #[cfg(test)]
 mod header_tests;
+#[cfg(test)]
+mod l2_show_more_click;
 pub(crate) mod l2_token_tracking;
 mod live_prompt_task;
 #[cfg(test)]
 mod model_notice_tests;
 #[cfg(test)]
 mod plan_approval_action_spacing_tests;
+#[cfg(test)]
+mod plan_approve_does_not_carry_prior_revise_comments;
+#[cfg(test)]
+mod planning_box_shows_l1_prompt_text;
+#[cfg(test)]
+mod planning_view_paints_attached_image;
 mod rewind;
 mod role;
 pub(crate) use role::{AgentRole, ChildLink, ComposerRoute, ViewSurface};
@@ -206,6 +214,7 @@ mod session;
 mod session_mode;
 mod shell_completion;
 mod subagent_takeover;
+mod subagents_list_feed;
 #[cfg(test)]
 mod task_icon_mouse_tests;
 #[cfg(test)]
@@ -1382,7 +1391,9 @@ pub struct AgentView {
     pub(crate) elicitation_view: Option<ElicitationViewState>,
     pub(crate) pending_elicitation: Option<(
         xai_grok_tools::mcp_elicitation::McpElicitExtRequest,
-        tokio::sync::oneshot::Sender<xai_acp_lib::AcpResult<agent_client_protocol::ExtResponse>>,
+        tokio::sync::oneshot::Sender<
+            xai_acp_lib::AcpResult<agent_client_protocol::v1::schema::ExtResponse>,
+        >,
     )>,
     pub(crate) elicit_hits: Vec<(
         crate::views::elicitation_view::ElicitHit,
@@ -1416,7 +1427,7 @@ pub struct AgentView {
     /// The cycle logic uses `plan_mode_pending.unwrap_or(plan_mode_active)` so rapid Shift+Tab presses advance correctly without waiting for ACP.
     pub(crate) plan_mode_pending: Option<bool>,
     /// Modes from the session response, in ring order. Empty means Shift+Tab stays on the plan/permission cycle.
-    pub(crate) available_modes: Vec<agent_client_protocol::SessionMode>,
+    pub(crate) available_modes: Vec<agent_client_protocol::v1::schema::SessionMode>,
     /// Last confirmed mode. Plan surfaces still read `plan_mode_active`; this covers the rest.
     pub(crate) session_mode: xai_grok_tools::types::SessionMode,
     /// Optimistic Shift+Tab pick over `available_modes`, cleared like `plan_mode_pending`.
@@ -1457,6 +1468,10 @@ pub struct AgentView {
     /// stores `Update secondary-plan.md` here. Exclusive parked `/plan`
     /// stores `Update plan.md`.
     pub(crate) last_isolated_preview_plan_feedback: Option<String>,
+    /// Operator notes from the last Revise submit. A later Approve on the
+    /// re-present must not wrap that leftover as this decision's review
+    /// comments. Inverse of Issue 260: Approve is Approve.
+    pub(crate) last_sent_plan_revise_notes: Option<String>,
     /// Session mode to apply once this agent's ACP session exists. Set when the agent is spawned from the dashboard with `/plan` active (the session does not exist yet, so the mode can't be sent immediately).
     /// Consumed in the `SessionCreated` / `WorktreeSessionCreated` handlers, mirroring `AgentSession.deferred_model_switch`.
     pub(crate) deferred_session_mode: Option<xai_grok_tools::types::SessionMode>,
@@ -1494,7 +1509,7 @@ pub struct AgentView {
     /// Latest `session/new` setup step from `x.ai/session/setup`; names the stuck step on a timeout. Cleared on bind/fail.
     pub(crate) session_new_phase: Option<xai_grok_shell::agent::SessionSetupPhase>,
     /// The create's `_meta.sessionId`, held until `SessionCreated` binds it, so setup phases route here. Cleared on bind/fail.
-    pub(crate) pending_session_id: Option<agent_client_protocol::SessionId>,
+    pub(crate) pending_session_id: Option<agent_client_protocol::v1::schema::SessionId>,
     /// Last synced ACP command generation. When this differs from `session.available_commands_generation`, `sync_acp_commands()`
     /// is called on the prompt. Starts at 0 so bootstrap (generation 1)
     /// triggers an initial sync.
@@ -1734,7 +1749,7 @@ pub struct AgentView {
     /// stream before the previous turn's PromptResponse applies the adoption.
     pub(crate) pending_adoption_updates: Vec<(
         String,
-        agent_client_protocol::SessionUpdate,
+        agent_client_protocol::v1::schema::SessionUpdate,
         crate::acp::meta::NotificationMeta,
     )>,
     /// Composer `[Copy]` hit rectangle. Rebuilt each frame next to the
@@ -2299,16 +2314,16 @@ pub(crate) mod test_fixtures {
     use crate::app::agent::{AgentId, AgentSession, AgentState};
     use crate::app::prompt_queue::QueueEntryWire;
     use crate::scrollback::state::ScrollbackState;
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     pub(crate) fn make_followup_permission_state()
     -> crate::views::permission_view::PermissionViewState {
         let (response_tx, _rx) = tokio::sync::oneshot::channel();
-        let request = agent_client_protocol::RequestPermissionRequest::new(
-            agent_client_protocol::SessionId::new(std::sync::Arc::from("test")),
-            agent_client_protocol::ToolCallUpdate::new(
-                agent_client_protocol::ToolCallId::new(std::sync::Arc::from("call-1")),
-                agent_client_protocol::ToolCallUpdateFields::default(),
+        let request = agent_client_protocol::v1::schema::RequestPermissionRequest::new(
+            agent_client_protocol::v1::schema::SessionId::new(std::sync::Arc::from("test")),
+            agent_client_protocol::v1::schema::ToolCallUpdate::new(
+                agent_client_protocol::v1::schema::ToolCallId::new(std::sync::Arc::from("call-1")),
+                agent_client_protocol::v1::schema::ToolCallUpdateFields::default(),
             ),
             vec![],
         );
@@ -3532,7 +3547,7 @@ pub(crate) fn test_agent_view(session_id: Option<&str>, cwd: std::path::PathBuf)
         crate::app::agent::AgentSession {
             id: crate::app::agent::AgentId(0),
             acp_tx: tx,
-            session_id: session_id.map(agent_client_protocol::SessionId::new),
+            session_id: session_id.map(agent_client_protocol::v1::schema::SessionId::new),
             models: crate::acp::model_state::ModelState::default(),
             state: crate::app::agent::AgentState::Idle,
             tracker: crate::acp::tracker::AcpUpdateTracker::new(),

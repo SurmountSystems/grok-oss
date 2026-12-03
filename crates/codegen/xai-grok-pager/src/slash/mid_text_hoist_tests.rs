@@ -6,7 +6,7 @@ use crate::slash::SlashController;
 use crate::slash::commands;
 use crate::slash::registry::CommandRegistry;
 use crate::slash::scan_inline_slash_tokens;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 fn builtins() -> CommandRegistry {
     CommandRegistry::new(commands::builtin_commands())

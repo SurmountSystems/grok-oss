@@ -924,6 +924,7 @@ impl AgentView {
             match self.prompt.handle_key(key) {
                 PromptEvent::Edited => {
                     self.snapshot_or_clear_plan_feedback_draft();
+                    self.sync_focused_plan_revision_box_from_l1_prompt();
                     self.persist_unsent_composer_draft();
                     if undo_tip_accepted {
                         xai_grok_telemetry::session_ctx::log_event(
@@ -1860,7 +1861,7 @@ mod shift_tab_cycle_mode_tests {
 mod slash_menu_enter_tests {
     use super::*;
     use crate::app::app_view::InputOutcome;
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     fn enter() -> KeyEvent {
@@ -1926,17 +1927,17 @@ mod slash_menu_enter_tests {
     }
 
     fn seed_grok_models(agent: &mut crate::app::agent_view::AgentView) {
-        use agent_client_protocol as acp;
-        use std::sync::Arc;
+        use agent_client_protocol::v1::schema as acp;
         let insert = |agent: &mut crate::app::agent_view::AgentView, id: &str, name: &str| {
-            let mid = acp::ModelId::new(Arc::from(id));
+            let mid = acp::SessionModeId::new(id);
+            let serde_json::Value::Object(meta_object) =
+                serde_json::json!({ "supportsReasoningEffort": true })
+            else {
+                panic!("model meta fixture must be a JSON object");
+            };
             agent.session.models.available.insert(
                 mid.clone(),
-                acp::ModelInfo::new(mid, name.to_string()).meta(
-                    serde_json::json!({ "supportsReasoningEffort": true })
-                        .as_object()
-                        .cloned(),
-                ),
+                acp::SessionMode::new(mid, name.to_owned()).meta(meta_object),
             );
         };
         insert(agent, "grok-4.6", "Grok 4.6");
@@ -1962,13 +1963,12 @@ mod slash_menu_enter_tests {
         expected_effort: Option<xai_grok_shell::sampling::types::ReasoningEffort>,
         prompt: &str,
     ) {
-        use agent_client_protocol as acp;
-        use std::sync::Arc;
+        use agent_client_protocol::v1::schema as acp;
         match outcome {
             InputOutcome::Action(Action::SwitchModel(choice)) => {
                 assert_eq!(
                     choice.model_id,
-                    acp::ModelId::new(Arc::from(expected_id)),
+                    acp::SessionModeId::new(expected_id),
                     "SwitchModel id; prompt={prompt:?}"
                 );
                 assert_eq!(

@@ -21,7 +21,7 @@ fn test_feedback_jsonl_multi_line_roundtrip() {
     };
     let entries = vec![
         LocalFeedbackEntry::UserFeedback(UserFeedbackEntry {
-            submitted_at: chrono::Utc::now(),
+            submitted_at: jiff::Timestamp::now(),
             session_id: "s1".into(),
             turn_number: Some(7),
             solicited: false,
@@ -30,7 +30,7 @@ fn test_feedback_jsonl_multi_line_roundtrip() {
             submission: Some(submission),
         }),
         LocalFeedbackEntry::UserFeedback(UserFeedbackEntry {
-            submitted_at: chrono::Utc::now(),
+            submitted_at: jiff::Timestamp::now(),
             session_id: "s1".into(),
             turn_number: None,
             solicited: true,

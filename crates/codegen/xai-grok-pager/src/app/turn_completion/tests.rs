@@ -988,7 +988,7 @@ fn driver_missing_prompt_id_arms_against_current_when_idle_in_turn() {
 
 fn stream_agent_text(agent: &mut AgentView, text: &str) {
     use crate::acp::meta::NotificationMeta;
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     let meta = NotificationMeta::default();
     let _ = agent.session.tracker.handle_update(
         acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(acp::ContentBlock::Text(

@@ -1,11 +1,11 @@
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use xai_grok_auth::bearer_suffix;
 
 use super::is_xai_oauth2_issuer;
 
-pub const TOKEN_TTL: Duration = Duration::days(30);
+pub const TOKEN_TTL: SignedDuration = SignedDuration::from_secs(30 * 86_400);
 const DEFAULT_EARLY_INVALIDATION_SECS: u64 = 300; // 5 minutes
 
 /// Legacy auth.json scope key. Fallback for old devbox auth files.
@@ -47,7 +47,7 @@ pub const TEAM_PRINCIPAL_TYPE: &str = "Team";
 pub struct GrokAuth {
     pub key: String,
     pub auth_mode: AuthMode,
-    pub create_time: DateTime<Utc>,
+    pub create_time: Timestamp,
     pub user_id: String,
     pub email: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -94,7 +94,7 @@ pub struct GrokAuth {
     /// Server-provided expiration (from OIDC `expires_in`).
     /// When present, takes precedence over the hardcoded `TOKEN_TTL`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<Timestamp>,
 
     /// Issuer URL that issued this token.
     /// For OIDC credentials it drives refresh via discovery; for external-provider credentials it is the provider's `issuer` claim.
@@ -128,8 +128,8 @@ impl std::fmt::Debug for GrokAuth {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CredentialGeneration {
     key: String,
-    create_time: DateTime<Utc>,
-    expires_at: Option<DateTime<Utc>>,
+    create_time: Timestamp,
+    expires_at: Option<Timestamp>,
 }
 
 impl GrokAuth {
@@ -145,9 +145,7 @@ impl GrokAuth {
     /// Negative when the clock stepped back past `create_time` (NTP correction, VM restore, or a sibling machine's clock via an adopted auth.json).
     /// `create_time` is always stamped from the minting machine's local clock.
     pub fn mint_age_seconds(&self) -> i64 {
-        Utc::now()
-            .signed_duration_since(self.create_time)
-            .num_seconds()
+        (Timestamp::now() - self.create_time).as_secs()
     }
 
     /// `true` when the token comes from a first-party xAI account. That is either an OIDC login against https://auth.x.ai (or the local-dev equivalent), or an external auth provider declaring an xAI issuer.
@@ -219,7 +217,7 @@ impl Default for GrokAuth {
         Self {
             key: String::new(),
             auth_mode: AuthMode::Oidc,
-            create_time: Utc::now(),
+            create_time: Timestamp::now(),
             user_id: String::new(),
             email: None,
             first_name: None,
@@ -332,12 +330,12 @@ fn inherited_lookup(map: &AuthStore, scope: &str) -> Option<GrokAuth> {
 
 /// Early-invalidation buffer.
 /// Override with `GROK_AUTH_EARLY_INVALIDATION_SECS` for testing (e.g. `=5` to shrink the buffer to 5 seconds).
-pub(super) fn early_invalidation() -> Duration {
+pub(super) fn early_invalidation() -> SignedDuration {
     std::env::var("GROK_AUTH_EARLY_INVALIDATION_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
-        .map(|s| Duration::seconds(s as i64))
-        .unwrap_or_else(|| Duration::seconds(DEFAULT_EARLY_INVALIDATION_SECS as i64))
+        .map(|s| SignedDuration::from_secs(s as i64))
+        .unwrap_or_else(|| SignedDuration::from_secs(DEFAULT_EARLY_INVALIDATION_SECS as i64))
 }
 
 /// One stored SuperGrok principal, listed without the raw session token.
@@ -489,12 +487,12 @@ pub fn is_expired(auth: &GrokAuth) -> bool {
 }
 
 /// Like [`is_expired`] but with an explicit pre-expiry buffer.
-/// Pass `Duration::zero()` for actual (hard) expiry: the instant the token would really be rejected on the wire, with no early-invalidation margin.
-pub fn is_expired_with_buffer(auth: &GrokAuth, buffer: Duration) -> bool {
+/// Pass `SignedDuration::ZERO` for actual (hard) expiry: the instant the token would really be rejected on the wire, with no early-invalidation margin.
+pub fn is_expired_with_buffer(auth: &GrokAuth, buffer: SignedDuration) -> bool {
     if let Some(expires_at) = auth.expires_at {
-        Utc::now() >= (expires_at - buffer)
+        Timestamp::now() >= (expires_at - buffer)
     } else {
-        let age = Utc::now().signed_duration_since(auth.create_time);
+        let age = Timestamp::now() - auth.create_time;
         age >= (TOKEN_TTL - buffer)
     }
 }

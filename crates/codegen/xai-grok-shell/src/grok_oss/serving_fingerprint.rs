@@ -14,7 +14,7 @@
 //! (accessed: 2026-09-09).
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use jiff::Timestamp;
 use rusqlite::OptionalExtension;
 use xai_grok_sampling_types::{
     LanguageModelServing, language_models_url_from_models_list_url, parse_language_models_json,
@@ -102,7 +102,7 @@ impl GrokOssStore {
         self.ensure_serving_fingerprint_tables()?;
         let observed = observed_at
             .map(str::to_owned)
-            .unwrap_or_else(|| Utc::now().to_rfc3339());
+            .unwrap_or_else(|| Timestamp::now().to_string());
         let previous: Option<String> = self
             .connection()
             .query_row(
@@ -161,7 +161,7 @@ impl GrokOssStore {
         self.ensure_serving_fingerprint_tables()?;
         let observed = observed_at
             .map(str::to_owned)
-            .unwrap_or_else(|| Utc::now().to_rfc3339());
+            .unwrap_or_else(|| Timestamp::now().to_string());
         let mut flips = 0usize;
         for model in models {
             if model.id.is_empty() {

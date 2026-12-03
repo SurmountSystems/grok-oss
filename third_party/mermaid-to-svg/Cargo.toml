@@ -165,7 +165,7 @@ dagre_rust = { path = "../dagre_rust" }
 graphlib_rust = { path = "../graphlib_rust" }
 unicode-segmentation = "1"
 unicode-width = "0.2"
-serde-saphyr = "1.1.0"
+serde-saphyr = "2.2.0"
 serde_json = "1"
 
 # Clippy lints local/path crates (this vendored crate is one) under the

@@ -12,6 +12,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::agent::session_registry_client::{SessionRecord, SessionRegistryClient};
+use crate::extensions::background_task::timestamp_rfc3339;
 use crate::session::persistence::{Summary, list_summaries};
 use xai_grok_workspace::session::git::normalize_repo_url;
 
@@ -293,14 +294,14 @@ pub fn merge(
                 session_id: id,
                 summary: display_summary,
                 first_prompt: None,
-                updated_at: s.updated_at.to_rfc3339(),
-                created_at: s.created_at.to_rfc3339(),
+                updated_at: timestamp_rfc3339(s.updated_at),
+                created_at: timestamp_rfc3339(s.created_at),
                 cwd: s.info.cwd,
                 hostname: None,
                 source: "local".to_string(),
                 model_id: Some(s.current_model_id.to_string()),
                 num_messages: s.num_messages,
-                last_active_at: s.last_active_at.map(|t| t.to_rfc3339()),
+                last_active_at: s.last_active_at.map(timestamp_rfc3339),
                 branch: s.head_branch,
                 repo_name,
                 worktree_label: s.worktree_label,
@@ -333,8 +334,8 @@ pub fn merge(
         // Prefer whichever last_active_at is more recent (local or remote).
         let merged_last_active = match (local.last_active_at, r.last_active_at.clone()) {
             (Some(l), Some(remote_ts)) => {
-                let l_dt = chrono::DateTime::parse_from_rfc3339(&l).ok();
-                let r_dt = chrono::DateTime::parse_from_rfc3339(&remote_ts).ok();
+                let l_dt = l.parse::<jiff::Timestamp>().ok();
+                let r_dt = remote_ts.parse::<jiff::Timestamp>().ok();
                 match (l_dt, r_dt) {
                     (Some(ld), Some(rd)) => Some(if ld >= rd { l } else { remote_ts }),
                     (Some(_), None) => Some(l),
@@ -386,11 +387,11 @@ pub fn merge(
 /// Mirrors the key the session picker UI displays (`last_active_at`, falling back to `updated_at`) so the "time ago" column matches the sort order.
 /// Like the UI (`session_picker.rs`), an unparseable `last_active_at` counts as absent.
 /// `None` means neither timestamp parses; that entry sorts to the bottom.
-fn effective_sort_time(s: &MergedSession) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+fn effective_sort_time(s: &MergedSession) -> Option<jiff::Timestamp> {
     s.last_active_at
         .as_deref()
-        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-        .or_else(|| chrono::DateTime::parse_from_rfc3339(&s.updated_at).ok())
+        .and_then(|t| t.parse::<jiff::Timestamp>().ok())
+        .or_else(|| s.updated_at.parse::<jiff::Timestamp>().ok())
 }
 
 /// Drop unused optimistic-home husks (TUI open, never sent). Named empties
@@ -441,8 +442,8 @@ impl From<MergedSession> for SessionRecord {
 mod tests {
     use super::*;
     use crate::session::info::Info;
-    use agent_client_protocol as acp;
-    use chrono::{TimeZone, Utc};
+    use agent_client_protocol::v1::schema as acp;
+    use jiff::Timestamp;
 
     fn first<T: std::fmt::Debug>(xs: &[T]) -> &T {
         let Some(x) = xs.first() else {
@@ -471,11 +472,13 @@ mod tests {
             pending_cwd_switch_reminder: None,
             cwd_switch_bookkeeping_generation: 0,
             session_summary: title.into(),
-            created_at: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+            created_at: "2026-01-01T00:00:00Z"
+                .parse::<Timestamp>()
+                .expect("fixed test timestamp"),
             updated_at: updated.parse().unwrap(),
             num_messages: 10,
             num_chat_messages: 5,
-            current_model_id: acp::ModelId::new("test-model"),
+            current_model_id: acp::SessionModeId::new("test-model"),
             parent_session_id: None,
             forked_at: None,
             collection_id: None,

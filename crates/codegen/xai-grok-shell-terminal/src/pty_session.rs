@@ -42,7 +42,7 @@ fn send_routed_notification(
         }
     }
     if let Ok(raw) = serde_json::value::to_raw_value(&params) {
-        gateway.forward_fire_and_forget(agent_client_protocol::ExtNotification::new(
+        gateway.forward_fire_and_forget(agent_client_protocol::v1::schema::ExtNotification::new(
             method,
             raw.into(),
         ));
@@ -990,8 +990,9 @@ mod tests {
     use std::rc::Rc;
     use std::time::Duration;
 
-    use agent_client_protocol as acp;
-    use xai_acp_lib::acp_gateway;
+    use agent_client_protocol::Agent as AgentRole;
+    use agent_client_protocol::v1::schema as acp;
+    use xai_acp_lib::{AcpClient, AcpResult, acp_gateway};
 
     type RecordedNotifications = Rc<RefCell<Vec<(String, serde_json::Value)>>>;
 
@@ -1000,19 +1001,19 @@ mod tests {
     }
 
     #[async_trait::async_trait(?Send)]
-    impl acp::Client for RecordingClient {
+    impl AcpClient for RecordingClient {
         async fn request_permission(
             &self,
             _: acp::RequestPermissionRequest,
-        ) -> acp::Result<acp::RequestPermissionResponse> {
+        ) -> AcpResult<acp::RequestPermissionResponse> {
             unimplemented!()
         }
 
-        async fn session_notification(&self, _: acp::SessionNotification) -> acp::Result<()> {
+        async fn session_notification(&self, _: acp::SessionNotification) -> AcpResult<()> {
             Ok(())
         }
 
-        async fn ext_notification(&self, args: acp::ExtNotification) -> acp::Result<()> {
+        async fn ext_notification(&self, args: acp::ExtNotification) -> AcpResult<()> {
             let params: serde_json::Value =
                 serde_json::from_str(args.params.get()).unwrap_or_default();
             self.notifications
@@ -1024,7 +1025,7 @@ mod tests {
 
     fn recording_gateway() -> (GatewaySender, RecordedNotifications) {
         let notifications: RecordedNotifications = Rc::new(RefCell::new(Vec::new()));
-        let (sender, receiver) = acp_gateway::<acp::AgentSide, _>(RecordingClient {
+        let (sender, receiver) = acp_gateway::<AgentRole, _>(RecordingClient {
             notifications: notifications.clone(),
         });
         tokio::task::spawn_local(receiver.run());

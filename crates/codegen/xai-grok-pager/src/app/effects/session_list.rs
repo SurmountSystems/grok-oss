@@ -7,7 +7,7 @@ use crate::app::foreign_sessions::is_foreign_picker_source;
 use crate::app::roster::{RosterActivity, RosterEntry, RosterOrigin};
 use crate::views::session_picker::repo_name_from_cwd;
 use crate::views::session_picker_surface::SessionPickerHost;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde_json::Value;
 use std::collections::HashSet;
 use xai_grok_shell::session::resolve_local_session_ids_any_cwd;
@@ -104,7 +104,7 @@ fn parse_session_picker_entries_with(
         Some(Value::Array(entries)) => entries,
         _ => Vec::new(),
     };
-    let cutoff = chrono::Utc::now() - chrono::Duration::days(30);
+    let cutoff = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24 * 30);
     let mut parsed: Vec<SessionPickerEntry> = entries
         .into_iter()
         .filter_map(|v| {
@@ -129,17 +129,17 @@ fn parse_session_picker_entries_with(
                 .and_then(|s| s.get("kind"))
                 .and_then(Value::as_str)
                 == Some("chat");
-            let parsed_updated: Option<chrono::DateTime<chrono::Utc>> = v
+            let parsed_updated: Option<jiff::Timestamp> = v
                 .get("updatedAt")
                 .or_else(|| v.get("updated_at"))
                 .and_then(Value::as_str)
                 .and_then(|s| s.parse().ok());
-            let parsed_created: Option<chrono::DateTime<chrono::Utc>> = v
+            let parsed_created: Option<jiff::Timestamp> = v
                 .get("createdAt")
                 .or_else(|| v.get("created_at"))
                 .and_then(Value::as_str)
                 .and_then(|s| s.parse().ok());
-            let updated_at: chrono::DateTime<chrono::Utc> = match parsed_updated {
+            let updated_at: jiff::Timestamp = match parsed_updated {
                 Some(ts) => {
                     if !is_conversation && ts < cutoff {
                         return None;
@@ -150,7 +150,7 @@ fn parse_session_picker_entries_with(
                     if !is_conversation {
                         return None;
                     }
-                    parsed_created.unwrap_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH)
+                    parsed_created.unwrap_or(jiff::Timestamp::UNIX_EPOCH)
                 }
             };
             let display = if let Some(ref fp) = first_prompt {
@@ -175,7 +175,7 @@ fn parse_session_picker_entries_with(
                 };
                 extract_first_user_prompt(&info).unwrap_or_default()
             };
-            let created_at: chrono::DateTime<chrono::Utc> = parsed_created.unwrap_or(updated_at);
+            let created_at: jiff::Timestamp = parsed_created.unwrap_or(updated_at);
             let cwd_str = v
                 .get("cwd")
                 .and_then(Value::as_str)
@@ -200,7 +200,7 @@ fn parse_session_picker_entries_with(
                 .or_else(|| v.get("num_messages"))
                 .and_then(Value::as_u64)
                 .unwrap_or(0) as usize;
-            let last_active_at: Option<chrono::DateTime<chrono::Utc>> = v
+            let last_active_at: Option<jiff::Timestamp> = v
                 .get("lastActiveAt")
                 .or_else(|| v.get("last_active_at"))
                 .and_then(Value::as_str)
@@ -328,7 +328,7 @@ pub(super) fn session_picker_entry_to_roster(e: SessionPickerEntry) -> RosterEnt
         activity: RosterActivity::Dormant,
         last_turn_summary: e.last_turn_summary,
         resident: false,
-        last_change_unix_ms: last_change.timestamp_millis(),
+        last_change_unix_ms: last_change.as_millisecond(),
         origin: RosterOrigin {
             kind: e.source,
             host: e.hostname,

@@ -2514,7 +2514,7 @@
     fn viewer_turn_anchor_backdates_from_turn_start_ms() {
         use std::time::Duration;
         // A turnStartMs ~10s in the past anchors ~10s ago.
-        let ts = chrono::Utc::now().timestamp_millis() - 10_000;
+        let ts = jiff::Timestamp::now().as_millisecond() - 10_000;
         let elapsed = viewer_turn_anchor(Some(ts)).elapsed();
         assert!(
             elapsed >= Duration::from_secs(9) && elapsed <= Duration::from_secs(20),
@@ -2526,7 +2526,7 @@
             "no turnStartMs must anchor at ~now"
         );
         // A future turnStartMs (clock skew) clamps to now rather than panicking.
-        let future = chrono::Utc::now().timestamp_millis() + 60_000;
+        let future = jiff::Timestamp::now().as_millisecond() + 60_000;
         assert!(
             viewer_turn_anchor(Some(future)).elapsed() < Duration::from_secs(1),
             "a future turnStartMs must clamp to now"

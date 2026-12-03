@@ -107,15 +107,24 @@ pub(super) fn find_working_tree_content(
                         });
                         false
                     }
-                    DirEntryStatus::Pruned
-                        if entry.rela_path != ".git"
-                            && pruned_path_holds_something(
-                                &workdir.join(gix::path::from_byte_slice(&entry.rela_path)),
-                            ) =>
-                    {
-                        let holder = entry.rela_path.to_string();
-                        let holder = holder.strip_suffix("/.git").unwrap_or(&holder);
-                        return Some(KeepReason::EmbeddedRepo(holder.to_string()));
+                    DirEntryStatus::Pruned if entry.rela_path != ".git" => {
+                        let relative = match gix::path::from_byte_slice(&entry.rela_path) {
+                            Ok(relative) => relative,
+                            Err(error) => {
+                                tracing::warn!(
+                                    git_dir = %repo.git_dir().display(),
+                                    %error,
+                                    "failed to convert a pruned path"
+                                );
+                                return Some(KeepReason::CheckFailed);
+                            }
+                        };
+                        if pruned_path_holds_something(&workdir.join(relative)) {
+                            let holder = entry.rela_path.to_string();
+                            let holder = holder.strip_suffix("/.git").unwrap_or(&holder);
+                            return Some(KeepReason::EmbeddedRepo(holder.to_string()));
+                        }
+                        false
                     }
                     DirEntryStatus::Pruned | DirEntryStatus::Tracked => false,
                 }
@@ -138,7 +147,17 @@ pub(super) fn find_gitlink_content(repo: &gix::Repository) -> Option<KeepReason>
         }
     };
     for entry in index.entries().iter().filter(|e| e.mode.is_submodule()) {
-        let relative = gix::path::from_bstr(entry.path(&index)).into_owned();
+        let relative = match gix::path::from_bstr(entry.path(&index)) {
+            Ok(relative) => relative.into_owned(),
+            Err(error) => {
+                tracing::warn!(
+                    git_dir = %repo.git_dir().display(),
+                    %error,
+                    "failed to convert a submodule path"
+                );
+                return Some(KeepReason::CheckFailed);
+            }
+        };
         let path = workdir.join(&relative);
         match has_any_file(&path) {
             Ok(false) => {}

@@ -1,6 +1,7 @@
 //! Data APIs for `grok models`. Rendering is the client's job.
 use crate::agent::config::Config as AgentConfig;
-use agent_client_protocol as acp;
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema as acp;
 use anyhow::Result;
 use xai_acp_lib::{AcpAgentTx, acp_send};
 /// Status for the `grok models` banner (the display order is not the sampling priority; see [`AuthStatus::resolve`]).
@@ -50,9 +51,9 @@ pub async fn list_models(
     acp_tx: &AcpAgentTx,
     client_type: &str,
     client_version: &str,
-) -> Result<acp::SessionModelState> {
+) -> Result<acp::SessionModeState> {
     let _init: acp::InitializeResponse = acp_send(
-        acp::InitializeRequest::new(acp::ProtocolVersion::V1)
+        acp::InitializeRequest::new(ProtocolVersion::V1)
             .client_capabilities(
                 acp::ClientCapabilities::new()
                     .fs(acp::FileSystemCapabilities::new())
@@ -72,7 +73,7 @@ pub async fn list_models(
     fetch_model_state(acp_tx).await
 }
 /// Fetch model state via `x.ai/models/list` over an initialized channel.
-pub async fn fetch_model_state(acp_tx: &AcpAgentTx) -> Result<acp::SessionModelState> {
+pub async fn fetch_model_state(acp_tx: &AcpAgentTx) -> Result<acp::SessionModeState> {
     let params = serde_json::value::to_raw_value(&serde_json::json!({}))?;
     let resp: acp::ExtResponse = acp_send(
         acp::ExtRequest::new("x.ai/models/list", params.into()),
@@ -82,9 +83,8 @@ pub async fn fetch_model_state(acp_tx: &AcpAgentTx) -> Result<acp::SessionModelS
     parse_models_list_response(resp.0.get())
 }
 /// Parse an `x.ai/models/list` payload; a handler error wins over a missing result.
-fn parse_models_list_response(raw: &str) -> Result<acp::SessionModelState> {
-    let parsed: crate::session::ExtMethodResult<acp::SessionModelState> =
-        serde_json::from_str(raw)?;
+fn parse_models_list_response(raw: &str) -> Result<acp::SessionModeState> {
+    let parsed: crate::session::ExtMethodResult<acp::SessionModeState> = serde_json::from_str(raw)?;
     if let Some(err) = parsed.error {
         anyhow::bail!("models/list failed: {err}");
     }
@@ -229,17 +229,20 @@ mod tests {
     }
     #[test]
     fn models_list_response_round_trips() {
-        let state = acp::SessionModelState::new(
-            acp::ModelId::new("grok-4"),
-            vec![acp::ModelInfo::new(acp::ModelId::new("grok-4"), "Grok 4")],
+        let state = acp::SessionModeState::new(
+            acp::SessionModeId::new("grok-4"),
+            vec![acp::SessionMode::new(
+                acp::SessionModeId::new("grok-4"),
+                "Grok 4",
+            )],
         );
         let ok = crate::session::ExtMethodResult::success(state)
             .to_ext_response()
             .unwrap();
         let parsed = parse_models_list_response(ok.0.get()).unwrap();
-        assert_eq!(parsed.current_model_id.0.as_ref(), "grok-4");
-        assert_eq!(parsed.available_models.len(), 1);
-        let err = crate::session::ExtMethodResult::<acp::SessionModelState>::failure("boom")
+        assert_eq!(parsed.current_mode_id.0.as_ref(), "grok-4");
+        assert_eq!(parsed.available_modes.len(), 1);
+        let err = crate::session::ExtMethodResult::<acp::SessionModeState>::failure("boom")
             .to_ext_response()
             .unwrap();
         let msg = parse_models_list_response(err.0.get())

@@ -1021,7 +1021,7 @@ mod live_orphan_hook_tests {
             description: "task".into(),
             prompt: "do work".into(),
             status: "running".into(),
-            started_at: chrono::Utc::now(),
+            started_at: jiff::Timestamp::now(),
             completed_at: None,
             duration_ms: None,
             tool_calls: None,

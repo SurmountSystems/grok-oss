@@ -128,7 +128,9 @@ fn child_surface_never_advertises_kill() {
 #[test]
 fn send_blocking_subagent_to_background_is_kept_and_l1_auto_backgrounds() {
     let mut agent = make_agent();
-    agent.session.session_id = Some(agent_client_protocol::SessionId::new("test-session"));
+    agent.session.session_id = Some(agent_client_protocol::v1::schema::SessionId::new(
+        "test-session",
+    ));
     agent.session.state = AgentState::TurnRunning;
     simulate_subagent_wait(&mut agent);
     agent
@@ -168,7 +170,9 @@ fn send_blocking_subagent_to_background_is_kept_and_l1_auto_backgrounds() {
 #[test]
 fn send_blocking_get_command_or_subagent_output_wait_to_background_is_kept() {
     let mut agent = make_agent();
-    agent.session.session_id = Some(agent_client_protocol::SessionId::new("test-session"));
+    agent.session.session_id = Some(agent_client_protocol::v1::schema::SessionId::new(
+        "test-session",
+    ));
     agent.session.state = AgentState::TurnRunning;
     simulate_task_output_wait(&mut agent, "sa-child-sid");
     assert!(

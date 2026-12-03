@@ -3569,7 +3569,7 @@
         }
 
         let follow_start = CLOSED_TURN_START_MS + 30_000;
-        assert!(follow_start < chrono::Utc::now().timestamp_millis());
+        assert!(follow_start < jiff::Timestamp::now().as_millisecond());
         let _ = handle(
             child_chunk(child_sid, Some("parent-message-msg-1"), follow_start),
             &mut app,

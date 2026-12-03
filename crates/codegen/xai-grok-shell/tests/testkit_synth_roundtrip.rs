@@ -6,7 +6,7 @@
 //! (only `Xai` updates are dropped); the redundant-ACU skip is a later
 //! line-based step in the client replay path, not asserted here.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use tempfile::TempDir;
 
 use xai_grok_shell::session::storage::{

@@ -37,7 +37,10 @@ pub fn cursor_root() -> PathBuf {
 }
 
 pub fn cursor_workspace_hash(cwd: &str) -> String {
-    format!("{:x}", md5::compute(cwd.as_bytes()))
+    md5::compute(cwd.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn cursor_desktop_paths() -> Vec<PathBuf> {

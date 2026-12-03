@@ -113,9 +113,9 @@ impl BatchDreamSession {
     pub fn render_notes(&self) -> String {
         let mut rendered = String::new();
         for (index, note) in self.lease.notes.iter().enumerate() {
-            let date = chrono::DateTime::from_timestamp(note.created_at, 0).map_or_else(
-                || "unknown date".to_owned(),
-                |time| time.format("%Y-%m-%d %H:%M UTC").to_string(),
+            let date = jiff::Timestamp::from_second(note.created_at).map_or_else(
+                |_| "unknown date".to_owned(),
+                |time| time.strftime("%Y-%m-%d %H:%M UTC").to_string(),
             );
             rendered.push_str(&format!(
                 "<note label=\"N{}\" date=\"{date}\" source=\"{}\">\n{}\n</note>\n",

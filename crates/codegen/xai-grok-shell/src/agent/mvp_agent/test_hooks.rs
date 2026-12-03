@@ -3,7 +3,7 @@
 //! read at the hook site). `#[cfg(test)]` pause points compile out: a task-local slot parks the
 //! attach future.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 /// Where a cold attach parks for a test: with its actor's init result in hand but not yet installed,
 /// installed and bound, or after a failed stamp drained its actor.

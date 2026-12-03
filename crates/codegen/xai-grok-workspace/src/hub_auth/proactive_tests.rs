@@ -23,13 +23,13 @@ fn identity(user_id: &str) -> AuthIdentity {
     }
 }
 
-fn secs_between(a: DateTime<Utc>, b: DateTime<Utc>) -> i64 {
-    (b - a).num_seconds()
+fn secs_between(a: Timestamp, b: Timestamp) -> i64 {
+    (b - a).as_secs()
 }
 
 #[test]
 fn steady_state_schedule_lands_in_jitter_window() {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let ttl = Duration::from_secs(3600);
     let exp = datetime_plus(now, ttl).unwrap();
     let cfg = test_cfg();
@@ -52,7 +52,7 @@ fn steady_state_schedule_lands_in_jitter_window() {
 
 #[test]
 fn cold_start_schedule_uses_remaining_lifetime() {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let rem = Duration::from_secs(1000);
     let exp = datetime_plus(now, rem).unwrap();
     let cfg = test_cfg();
@@ -73,7 +73,7 @@ fn cold_start_schedule_uses_remaining_lifetime() {
 
 #[test]
 fn cold_start_expired_or_inside_safety_window_refreshes_now() {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let cfg = test_cfg();
 
     let expired = datetime_minus(now, Duration::from_secs(1)).unwrap();
@@ -90,7 +90,7 @@ fn cold_start_expired_or_inside_safety_window_refreshes_now() {
 
 #[test]
 fn short_ttl_success_path_floored_to_min_interval() {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let ttl = Duration::from_secs(30);
     let exp = datetime_plus(now, ttl).unwrap();
     let cfg = test_cfg();
@@ -102,7 +102,7 @@ fn short_ttl_success_path_floored_to_min_interval() {
 
 #[test]
 fn clipped_jitter_reports_effective_displacement() {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let ttl = Duration::from_secs(30);
     let exp = datetime_plus(now, ttl).unwrap();
     let cfg = test_cfg();
@@ -120,7 +120,7 @@ fn clipped_jitter_reports_effective_displacement() {
 
 #[test]
 fn jitter_is_non_degenerate_over_many_draws() {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let ttl = Duration::from_secs(3600);
     let exp = datetime_plus(now, ttl).unwrap();
     let cfg = test_cfg();
@@ -128,7 +128,7 @@ fn jitter_is_non_degenerate_over_many_draws() {
     for i in 0..40 {
         let unit = (i as f64) / 20.0 - 1.0;
         let (at, _) = compute_success_refresh_at(now, Some(exp), Some(ttl), &cfg, unit);
-        seen.insert(at.timestamp_millis());
+        seen.insert(at.as_millisecond());
         assert!(at <= datetime_minus(exp, cfg.safety_margin).unwrap());
         assert!(at >= datetime_plus(now, cfg.min_refresh_interval).unwrap());
     }
@@ -141,7 +141,7 @@ fn jitter_is_non_degenerate_over_many_draws() {
 
 #[test]
 fn retry_delay_not_floored_by_min_interval_and_bounded_by_expiry() {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let exp = datetime_plus(now, Duration::from_secs(5)).unwrap();
     let first = compute_retry_delay(0, now, Some(exp));
     assert_eq!(first, Duration::from_secs(1));
@@ -156,7 +156,7 @@ fn retry_delay_not_floored_by_min_interval_and_bounded_by_expiry() {
 
 #[test]
 fn retry_delay_grows_exponentially_to_cap() {
-    let now = Utc::now();
+    let now = Timestamp::now();
     assert_eq!(compute_retry_delay(0, now, None), Duration::from_secs(1));
     assert_eq!(compute_retry_delay(1, now, None), Duration::from_secs(2));
     assert_eq!(compute_retry_delay(2, now, None), Duration::from_secs(4));
@@ -171,7 +171,11 @@ fn parse_retry_after_zero_or_past_is_absent() {
         parse_retry_after_value("Wed, 21 Oct 2015 07:28:00 GMT"),
         None
     );
-    let future = (Utc::now() + chrono::TimeDelta::seconds(30)).to_rfc2822();
+    let future = jiff::fmt::rfc2822::to_string(
+        &(Timestamp::now() + SignedDuration::from_secs(30))
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC),
+    )
+    .expect("rfc2822");
     let parsed = parse_retry_after_value(&future).expect("future HTTP-date");
     assert!(parsed > Duration::from_secs(20) && parsed <= Duration::from_secs(30));
 }
@@ -202,7 +206,7 @@ fn bound_retry_after_floors_zero_to_retry_base() {
     );
 }
 
-fn provider_params(issuer: String, expires_at: Option<DateTime<Utc>>) -> ProactiveOidcParams {
+fn provider_params(issuer: String, expires_at: Option<Timestamp>) -> ProactiveOidcParams {
     ProactiveOidcParams {
         access_token: "stale-access".into(),
         refresh_token: "refresh-tok".into(),
@@ -225,7 +229,7 @@ fn provider_params(issuer: String, expires_at: Option<DateTime<Utc>>) -> Proacti
 async fn current_never_blocks_or_touches_network() {
     let provider = ProactiveOidcAuthProvider::new(provider_params(
         "http://127.0.0.1:1".into(),
-        Some(Utc::now() - chrono::TimeDelta::hours(1)),
+        Some(Timestamp::now() - SignedDuration::from_hours(1)),
     ));
     let start = Instant::now();
     let cred = provider.current();
@@ -244,7 +248,7 @@ async fn current_never_blocks_or_touches_network() {
 async fn principal_key_is_stable_across_rotation() {
     let provider = ProactiveOidcAuthProvider::new(provider_params(
         "https://auth.example.com".into(),
-        Some(Utc::now() + chrono::TimeDelta::hours(1)),
+        Some(Timestamp::now() + SignedDuration::from_hours(1)),
     ));
     let k1 = provider.principal_key();
     provider.swap_access_token("rotated-access");
@@ -290,7 +294,7 @@ async fn disabled_flag_does_not_refresh_or_spawn() {
     )
     .await;
 
-    let mut params = provider_params(base, Some(Utc::now() + chrono::TimeDelta::seconds(2)));
+    let mut params = provider_params(base, Some(Timestamp::now() + SignedDuration::from_secs(2)));
     params.refresh.enabled = false;
     params.refresh.min_refresh_interval = Duration::ZERO;
     let provider = ProactiveOidcAuthProvider::new(params);
@@ -455,7 +459,7 @@ async fn background_refresh_updates_snapshot_against_mock_idp() {
     let dir = tempfile::tempdir().unwrap();
     let auth_path = write_auth_json(dir.path());
     let persist_path = auth_path.clone();
-    let mut params = provider_params(base, Some(Utc::now() + chrono::TimeDelta::seconds(5)));
+    let mut params = provider_params(base, Some(Timestamp::now() + SignedDuration::from_secs(5)));
     params.on_refresh = Some(Arc::new(move |event: &RefreshEvent| {
         crate::hub_auth::write_refreshed_token(&persist_path, "oidc", "", event).unwrap();
     }));
@@ -596,7 +600,7 @@ async fn failed_refresh_retries_faster_than_min_interval_then_exhausts() {
 
     let provider = ProactiveOidcAuthProvider::new(provider_params(
         base,
-        Some(Utc::now() + chrono::TimeDelta::seconds(3)),
+        Some(Timestamp::now() + SignedDuration::from_secs(3)),
     ));
 
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -660,7 +664,7 @@ async fn huge_expires_in_is_a_refresh_failure() {
 
     let provider = ProactiveOidcAuthProvider::new(provider_params(
         base,
-        Some(Utc::now() + chrono::TimeDelta::seconds(4)),
+        Some(Timestamp::now() + SignedDuration::from_secs(4)),
     ));
 
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -772,7 +776,7 @@ async fn invalid_expires_in_keeps_rotated_refresh_token() {
     let dir = tempfile::tempdir().unwrap();
     let auth_path = write_auth_json(dir.path());
     let persist_path = auth_path.clone();
-    let mut params = provider_params(base, Some(Utc::now() + chrono::TimeDelta::seconds(3)));
+    let mut params = provider_params(base, Some(Timestamp::now() + SignedDuration::from_secs(3)));
     params.on_refresh = Some(Arc::new(move |event: &RefreshEvent| {
         crate::hub_auth::write_refreshed_token(&persist_path, "oidc", "", event).unwrap();
     }));
@@ -821,7 +825,7 @@ async fn drop_aborts_background_task() {
         hits.clone(),
     )
     .await;
-    let params = provider_params(base, Some(Utc::now() + chrono::TimeDelta::seconds(2)));
+    let params = provider_params(base, Some(Timestamp::now() + SignedDuration::from_secs(2)));
     let provider = ProactiveOidcAuthProvider::new(params);
 
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -864,7 +868,7 @@ async fn expired_seed_refreshes_without_min_interval_delay() {
     )
     .await;
 
-    let mut params = provider_params(base, Some(Utc::now() - chrono::TimeDelta::seconds(1)));
+    let mut params = provider_params(base, Some(Timestamp::now() - SignedDuration::from_secs(1)));
     params.refresh = ProactiveRefreshConfig {
         enabled: true,
         ..ProactiveRefreshConfig::default()
@@ -914,7 +918,7 @@ async fn invalid_grant_stops_the_loop() {
     )
     .await;
 
-    let mut params = provider_params(base, Some(Utc::now() - chrono::TimeDelta::seconds(1)));
+    let mut params = provider_params(base, Some(Timestamp::now() - SignedDuration::from_secs(1)));
     params.refresh = ProactiveRefreshConfig {
         enabled: true,
         ..ProactiveRefreshConfig::default()
@@ -996,7 +1000,7 @@ async fn a_rejected_discovery_document_keeps_retrying() {
 
     let provider = ProactiveOidcAuthProvider::new(provider_params(
         base,
-        Some(Utc::now() + chrono::TimeDelta::seconds(3)),
+        Some(Timestamp::now() + SignedDuration::from_secs(3)),
     ));
     let ended = provider.refresh_ended();
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -1031,7 +1035,7 @@ async fn refresh_ended_stays_pending_unless_the_rejection_is_terminal() {
     // retries themselves, not their pace.
     let provider = ProactiveOidcAuthProvider::new(provider_params(
         retrying,
-        Some(Utc::now() + chrono::TimeDelta::seconds(3)),
+        Some(Timestamp::now() + SignedDuration::from_secs(3)),
     ));
     let deadline = Instant::now() + Duration::from_secs(8);
     while hits.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
@@ -1067,7 +1071,7 @@ async fn rate_limit_429_retries_and_honors_retry_after() {
     let hits = Arc::new(AtomicU32::new(0));
     let base = spawn_rate_limited_idp(hits.clone(), "1").await;
 
-    let mut params = provider_params(base, Some(Utc::now() + chrono::TimeDelta::seconds(30)));
+    let mut params = provider_params(base, Some(Timestamp::now() + SignedDuration::from_secs(30)));
     params.refresh = ProactiveRefreshConfig {
         enabled: true,
         min_refresh_interval: Duration::from_secs(60),
@@ -1099,7 +1103,7 @@ async fn rate_limit_429_zero_retry_after_uses_backoff() {
     let hits = Arc::new(AtomicU32::new(0));
     let base = spawn_rate_limited_idp(hits.clone(), "0").await;
 
-    let mut params = provider_params(base, Some(Utc::now() + chrono::TimeDelta::seconds(30)));
+    let mut params = provider_params(base, Some(Timestamp::now() + SignedDuration::from_secs(30)));
     params.refresh = ProactiveRefreshConfig {
         enabled: true,
         min_refresh_interval: Duration::from_secs(60),

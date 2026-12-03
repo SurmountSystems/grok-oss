@@ -233,7 +233,7 @@ pub struct ServerRecord {
     pub server_id: ServerId,
     pub description: String,
     pub metadata: serde_json::Value,
-    pub registered_at: chrono::DateTime<chrono::Utc>,
+    pub registered_at: jiff::Timestamp,
     /// Monotonic registration stamp ([`next_registration_seq`]) — the
     /// stale-vs-revived discriminator for newest-wins (`registered_at` is display-only).
     pub registration_seq: u64,

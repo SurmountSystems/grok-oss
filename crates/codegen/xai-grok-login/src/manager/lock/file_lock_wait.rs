@@ -1,4 +1,4 @@
-//! Process-local single-flight for the blocking flock wait: at most one OS thread parks in the kernel per lock file, shared by all callers.
+//! Process-local single-flight for the blocking file lock wait: at most one OS thread parks in the kernel per lock file, shared by all callers.
 //! Without the dedupe, every timed-out caller leaves its own thread parked against tokio's bounded blocking pool.
 //! Liveness is ownership: the parked thread's deposit guard and the tickets hold the only strong references.
 //! An unclaimed deposit is freed when the last one drops, and the registry's `Weak` entries can neither outlive nor poison a wait.
@@ -7,11 +7,11 @@
 compile_error!("the `loom` feature is test-only: it swaps this module's mutexes for loom models");
 
 #[cfg(all(test, feature = "loom"))]
-#[path = "flock_wait_loom_tests.rs"]
+#[path = "file_lock_wait_loom_tests.rs"]
 mod loom_tests;
 
 #[cfg(all(test, not(feature = "loom")))]
-#[path = "flock_wait_tests.rs"]
+#[path = "file_lock_wait_tests.rs"]
 mod tests;
 
 use std::collections::HashMap;
@@ -105,18 +105,24 @@ impl Drop for DepositOnDrop {
         let result = self
             .result
             .take()
-            .unwrap_or_else(|| Err(io::Error::other("flock wait panicked")));
+            .unwrap_or_else(|| Err(io::Error::other("file lock wait panicked")));
         *self.wait.lock_round() = Round::Deposited(result);
         self.wait.notify.notify_waiters();
     }
 }
 
-/// Subscribes to `entry` only if it is a live wait still parked on the flock.
+/// Subscribes to `entry` only if it is a live wait still parked on the file lock.
 fn subscribe_if_waiting(entry: &Weak<Wait>) -> Option<Ticket> {
     entry
         .upgrade()
         .filter(|wait| matches!(*wait.lock_round(), Round::Waiting))
         .map(|wait| Ticket { wait })
+}
+
+/// Subscribes to a live wait already parked on `lock_path`. Does not start a wait thread.
+pub(super) fn join_if_waiting(lock_path: &Path) -> Option<Ticket> {
+    let waits = WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    waits.get(lock_path).and_then(subscribe_if_waiting)
 }
 
 /// Subscribes to the live wait for `lock_path`, starting one only if none is waiting.

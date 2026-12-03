@@ -230,11 +230,11 @@ mod integration {
 
         let (tx, _rx) = mpsc::unbounded_channel::<RawFsEvent>();
         let mut debouncer = new_debouncer_opt::<_, notify::RecommendedWatcher, _>(
-            Duration::from_millis(TEST_DEBOUNCE_MS),
-            None,
+            DebouncerConfig::default()
+                .with_timeout(Duration::from_millis(TEST_DEBOUNCE_MS))
+                .with_notify_config(notify::Config::default().with_follow_symlinks(false)),
             |_: DebounceEventResult| {},
             NoCache,
-            notify::Config::default().with_follow_symlinks(false),
         )
         .unwrap();
         let mut watched = HashSet::new();

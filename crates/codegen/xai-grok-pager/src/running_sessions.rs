@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 use xai_grok_active_sessions::{ActiveSession, SessionActivity};
 
@@ -18,8 +18,8 @@ pub struct RunningSessionRow {
     pub pid: u32,
     pub session_id: String,
     pub cwd: String,
-    pub opened_at: DateTime<Utc>,
-    pub updated_at: Option<DateTime<Utc>>,
+    pub opened_at: Timestamp,
+    pub updated_at: Option<Timestamp>,
     pub activity: SessionActivity,
     pub title: Option<String>,
     pub activity_line: Option<String>,
@@ -164,7 +164,7 @@ fn format_row(row: &RunningSessionRow, this_pid: Option<u32>) -> String {
         format!("  {}", row.pid),
         short_session_id(&row.session_id),
         row.cwd.clone(),
-        row.opened_at.to_rfc3339(),
+        row.opened_at.to_string(),
         activity_label(row.activity).to_string(),
     ];
     if let Some(title) = nonempty_opt(row.title.as_deref()) {

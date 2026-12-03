@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use tokio_util::task::AbortOnDropHandle;
 use xai_grok_hooks::trust::Trust;
 use xai_grok_workspace::plugins::SessionPluginDirs;

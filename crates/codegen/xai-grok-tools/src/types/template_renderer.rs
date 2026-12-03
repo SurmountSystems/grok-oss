@@ -33,7 +33,7 @@ use std::collections::HashMap;
 
 use crate::types::context::WholeReadPolicy;
 use crate::types::definition::ToolDefinition;
-use crate::types::description::make_desc_env;
+use crate::types::description::{json_to_minijinja, make_desc_env};
 use crate::types::tool::ToolKind;
 use crate::util::truncate_str;
 
@@ -80,7 +80,9 @@ fn render_with_env(
         return Ok(template.to_string());
     }
     let env = make_desc_env();
-    env.render_str(template, ctx)
+    // MiniJinja 3.1.0 `render_str` takes `Into<Value>`, not `Serialize`.
+    let value = json_to_minijinja(&serde_json::to_value(ctx).unwrap_or_default());
+    env.render_str(template, value)
         .map_err(|source| TemplateRenderError {
             template: template.to_string(),
             source,
@@ -382,7 +384,7 @@ impl TemplateRenderer {
             }
         }
         let env = make_desc_env();
-        env.render_str(template, base)
+        env.render_str(template, json_to_minijinja(&base))
             .map_err(|source| TemplateRenderError {
                 template: template.to_string(),
                 source,

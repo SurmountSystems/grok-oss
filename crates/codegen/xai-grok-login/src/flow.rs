@@ -1022,7 +1022,7 @@ mod tests {
     use super::*;
     use crate::AuthMode;
     use crate::config::XAI_OAUTH2_ISSUER;
-    use chrono::Utc;
+    use jiff::{SignedDuration, Timestamp};
     use std::path::Path;
     use xai_grok_shell_base::env::EnvVarGuard;
     /// `os_error` and the reqwest classification are covered in `xai-grok-http`.
@@ -1088,7 +1088,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mgr = AuthManager::new(dir.path(), GrokComConfig::default());
         mgr.hot_swap(GrokAuth {
-            expires_at: Some(Utc::now() - chrono::Duration::hours(1)),
+            expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             ..oidc_session("expired-but-refreshable", Some("rt"))
         });
         assert!(
@@ -1103,7 +1103,7 @@ mod tests {
         assert!(expired_refreshable_session(&mgr).is_none());
         mgr.hot_swap(GrokAuth {
             auth_mode: AuthMode::External,
-            expires_at: Some(Utc::now() - chrono::Duration::hours(1)),
+            expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             ..oidc_session("expired-external", Some("rt"))
         });
         assert_eq!(
@@ -1113,7 +1113,7 @@ mod tests {
         mgr.hot_swap(GrokAuth {
             oidc_issuer: None,
             auth_mode: AuthMode::External,
-            expires_at: Some(Utc::now() - chrono::Duration::hours(1)),
+            expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             ..oidc_session("expired-external-3p", Some("rt"))
         });
         assert!(expired_refreshable_session(&mgr).is_none());
@@ -1170,7 +1170,7 @@ mod tests {
                 .with_proxy_base_url(&dead_proxy_url()),
         );
         mgr.hot_swap(GrokAuth {
-            expires_at: Some(Utc::now() - chrono::Duration::hours(1)),
+            expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             ..oidc_session("stale-token", None)
         });
         let (auth, _) = run_external_auth_provider(echo_env, &mgr, true, None)
@@ -1192,7 +1192,7 @@ mod tests {
                 .with_proxy_base_url(&dead_proxy_url()),
         );
         mgr.hot_swap(GrokAuth {
-            expires_at: Some(Utc::now() - chrono::Duration::hours(1)),
+            expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             ..oidc_session("stale-token", None)
         });
         let (auth, _) = run_external_auth_provider(conforming, &mgr, true, None)
@@ -1595,7 +1595,7 @@ mod tests {
                 "principal_id": principal_id,
                 "exp": 9999999999u64,
             }),
-            &jsonwebtoken::EncodingKey::from_secret(b"test-secret"),
+            &jsonwebtoken::EncodingKey::from_secret(b"test-secret").expect("HS256 test secret"),
         )
         .unwrap()
     }
@@ -1640,7 +1640,7 @@ mod tests {
         let valid_disk = GrokAuth {
             key: "fresh-token-from-disk".into(),
             auth_mode: AuthMode::Oidc,
-            expires_at: Some(Utc::now() + chrono::Duration::hours(1)),
+            expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
             refresh_token: Some("new-rt".into()),
             oidc_issuer: Some(XAI_OAUTH2_ISSUER.into()),
             oidc_client_id: Some("client-1".into()),
@@ -1651,7 +1651,7 @@ mod tests {
         let expired = GrokAuth {
             key: "expired-access-token".into(),
             auth_mode: AuthMode::Oidc,
-            expires_at: Some(Utc::now() - chrono::Duration::hours(1)),
+            expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             refresh_token: Some("old-rt".into()),
             oidc_issuer: Some(XAI_OAUTH2_ISSUER.into()),
             oidc_client_id: Some("client-1".into()),
@@ -1684,7 +1684,7 @@ mod tests {
         let valid = GrokAuth {
             key: "still-valid".into(),
             auth_mode: AuthMode::Oidc,
-            expires_at: Some(Utc::now() + chrono::Duration::hours(1)),
+            expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
             oidc_issuer: Some(XAI_OAUTH2_ISSUER.into()),
             oidc_client_id: Some("client-1".into()),
             ..GrokAuth::test_default()
@@ -1715,7 +1715,7 @@ mod tests {
         let expired_with_rt = GrokAuth {
             key: "expired-access-token".into(),
             auth_mode: AuthMode::Oidc,
-            expires_at: Some(Utc::now() - chrono::Duration::hours(1)),
+            expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             refresh_token: Some("valid-refresh-token".into()),
             oidc_issuer: Some(XAI_OAUTH2_ISSUER.into()),
             oidc_client_id: Some("client-1".into()),
@@ -1753,7 +1753,7 @@ mod tests {
         let expired_no_rt = GrokAuth {
             key: "expired-legacy".into(),
             auth_mode: AuthMode::WebLogin,
-            expires_at: Some(Utc::now() - chrono::Duration::hours(1)),
+            expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             refresh_token: None,
             ..GrokAuth::test_default()
         };
@@ -1851,7 +1851,7 @@ mod tests {
                 key: REPRO_JWT.into(),
                 auth_mode: AuthMode::Oidc,
                 team_id: Some("team-wrong".into()),
-                expires_at: chrono::DateTime::from_timestamp(9_999_999_999, 0),
+                expires_at: Timestamp::from_second(9_999_999_999).ok(),
                 ..GrokAuth::test_default()
             },
         );
@@ -1910,7 +1910,7 @@ mod tests {
             oidc_issuer: Some(issuer.into()),
             oidc_client_id: Some("test-client".into()),
             refresh_token: Some("rt".into()),
-            expires_at: Some(Utc::now() - chrono::Duration::hours(1)),
+            expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         });
         am
@@ -1975,7 +1975,7 @@ mod tests {
             .unwrap();
         assert!(
             fs2::FileExt::try_lock_exclusive(&probe).is_err(),
-            "the flock must still be held exclusively after the bounded refresh"
+            "the file lock must still be held exclusively after the bounded refresh"
         );
     }
     mod login_config {

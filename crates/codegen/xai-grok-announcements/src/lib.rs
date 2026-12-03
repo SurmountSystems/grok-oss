@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 pub use xai_grok_config::{AnnouncementCta, RemoteAnnouncement};
 
@@ -126,14 +126,14 @@ pub fn visible_announcements(announcements: &[RemoteAnnouncement]) -> Vec<&Remot
 pub fn filter_expired(
     announcements: impl IntoIterator<Item = RemoteAnnouncement>,
 ) -> Vec<RemoteAnnouncement> {
-    filter_expired_at(announcements, Utc::now())
+    filter_expired_at(announcements, Timestamp::now())
 }
 
 /// [`filter_expired`] with an injectable clock.
 /// The clock lets a unit test cross an expiry (an item live at the last check has since passed `expires_at`).
 pub fn filter_expired_at(
     announcements: impl IntoIterator<Item = RemoteAnnouncement>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Vec<RemoteAnnouncement> {
     announcements
         .into_iter()
@@ -144,9 +144,9 @@ pub fn filter_expired_at(
 /// Whether `expires_at` parses and is at/behind `now`; missing/unparseable never expires.
 /// Strict `dt > now` keeps an item live only before its expiry.
 /// Each call is allocation-free, so draw-time consumers can check every frame.
-pub fn is_expired_at(a: &RemoteAnnouncement, now: DateTime<Utc>) -> bool {
+pub fn is_expired_at(a: &RemoteAnnouncement, now: Timestamp) -> bool {
     if let Some(exp) = &a.expires_at
-        && let Ok(dt) = DateTime::parse_from_rfc3339(exp)
+        && let Ok(dt) = exp.parse::<Timestamp>()
     {
         return dt <= now;
     }
@@ -197,6 +197,7 @@ mod bindings_export {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jiff::SignedDuration;
 
     #[test]
     fn filter_expired_removes_past() {
@@ -224,14 +225,14 @@ mod tests {
             expires_at: Some("2030-01-01T00:00:00Z".to_string()),
             ..Default::default()
         };
-        let expiry = DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let expiry: Timestamp = "2030-01-01T00:00:00Z"
+            .parse()
+            .expect("named-test expiry is RFC3339");
 
-        let before = expiry - chrono::Duration::seconds(1);
+        let before = expiry - SignedDuration::from_secs(1);
         assert_eq!(filter_expired_at(vec![item.clone()], before).len(), 1);
         assert!(filter_expired_at(vec![item.clone()], expiry).is_empty());
-        let after = expiry + chrono::Duration::seconds(1);
+        let after = expiry + SignedDuration::from_secs(1);
         assert!(filter_expired_at(vec![item], after).is_empty());
     }
 

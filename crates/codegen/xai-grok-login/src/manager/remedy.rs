@@ -208,7 +208,7 @@ mod tests {
     use crate::model::AuthMode;
     use crate::refresh::{RefreshOutcome, TokenRefresher};
     use crate::{GrokComConfig, error::RefreshTokenFailedReason};
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     fn external_provider_config() -> GrokComConfig {
         GrokComConfig {
             auth_provider_command: Some("acme-auth".to_owned()),
@@ -216,7 +216,7 @@ mod tests {
             ..GrokComConfig::default()
         }
     }
-    fn external_credential(expires_at: chrono::DateTime<Utc>) -> GrokAuth {
+    fn external_credential(expires_at: Timestamp) -> GrokAuth {
         GrokAuth {
             key: "external".into(),
             auth_mode: AuthMode::External,
@@ -239,7 +239,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manager = provider_manager(
             dir.path(),
-            external_credential(Utc::now() - Duration::hours(1)),
+            external_credential(Timestamp::now() - SignedDuration::from_hours(1)),
         );
         assert!(!manager.has_permanent_failure());
         assert_eq!(
@@ -255,7 +255,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manager = provider_manager(
             dir.path(),
-            external_credential(Utc::now() + Duration::hours(1)),
+            external_credential(Timestamp::now() + SignedDuration::from_hours(1)),
         );
         assert_eq!(manager.auth_remedy(), AuthRemedy::SelfHealing);
         manager.record_permanent_failure(
@@ -275,7 +275,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manager = provider_manager(
             dir.path(),
-            external_credential(Utc::now() + Duration::minutes(1)),
+            external_credential(Timestamp::now() + SignedDuration::from_mins(1)),
         );
         assert!(manager.current().is_none(), "buffer window hides the token");
         assert_eq!(manager.auth_remedy(), AuthRemedy::SelfHealing);
@@ -290,7 +290,7 @@ mod tests {
                 key: "expired-oidc".into(),
                 auth_mode: AuthMode::Oidc,
                 refresh_token: Some("rt-live".into()),
-                expires_at: Some(Utc::now() - Duration::hours(1)),
+                expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
                 ..GrokAuth::test_default()
             },
         );
@@ -301,7 +301,9 @@ mod tests {
     fn expired_credential_without_a_provider_command_needs_a_manual_login() {
         let dir = tempfile::tempdir().unwrap();
         let manager = Arc::new(AuthManager::new(dir.path(), GrokComConfig::default()));
-        manager.hot_swap(external_credential(Utc::now() - Duration::hours(1)));
+        manager.hot_swap(external_credential(
+            Timestamp::now() - SignedDuration::from_hours(1),
+        ));
         manager.configure_refresher(None, None);
         assert_eq!(manager.auth_remedy(), AuthRemedy::SelfHealing);
         manager.record_permanent_failure(
@@ -328,7 +330,7 @@ mod tests {
             key: "wire-valid".into(),
             auth_mode: AuthMode::Oidc,
             refresh_token: Some("rt-live".into()),
-            expires_at: Some(Utc::now() + Duration::minutes(1)),
+            expires_at: Some(Timestamp::now() + SignedDuration::from_mins(1)),
             ..GrokAuth::test_default()
         });
         manager.set_refresher(Arc::new(OfflineRefresher));
@@ -357,7 +359,7 @@ mod tests {
                     key: "prewarmed".into(),
                     auth_mode: AuthMode::Oidc,
                     refresh_token: Some("rt-new".into()),
-                    expires_at: Some(Utc::now() + Duration::hours(1)),
+                    expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
                     ..GrokAuth::test_default()
                 }))
             }
@@ -368,7 +370,7 @@ mod tests {
             key: "expired-oidc".into(),
             auth_mode: AuthMode::Oidc,
             refresh_token: Some("rt-live".into()),
-            expires_at: Some(Utc::now() - Duration::hours(1)),
+            expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         });
         manager.set_refresher(Arc::new(RenewingRefresher));
@@ -405,7 +407,7 @@ mod tests {
             key: "expired-oidc".into(),
             auth_mode: AuthMode::Oidc,
             refresh_token: Some("rt-live".into()),
-            expires_at: Some(Utc::now() - Duration::hours(1)),
+            expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         });
         let attempts = Arc::new(AtomicU32::new(0));
@@ -443,7 +445,7 @@ mod tests {
             key: "expired-oidc".into(),
             auth_mode: AuthMode::Oidc,
             refresh_token: Some("rt-live".into()),
-            expires_at: Some(Utc::now() - Duration::hours(1)),
+            expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         });
         manager.set_refresher(Arc::new(PanickingRefresher));

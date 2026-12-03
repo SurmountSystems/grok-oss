@@ -6,7 +6,7 @@
 //!
 //! The tests exercise:
 //! - **Smoke** (`grok --version`): binary loads without crashing
-//! - **ACP stdio** (`grok agent stdio`): full protocol lifecycle via ClientSideConnection
+//! - **ACP stdio** (`grok agent stdio`): full protocol lifecycle via ByteStreams plus Client.v1()
 //!
 //! Tests are `#[ignore]`d by default — they require a pre-built binary.
 //!

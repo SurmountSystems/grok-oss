@@ -8,8 +8,8 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use agent_client_protocol as acp;
-use chrono::{DateTime, Utc};
+use agent_client_protocol::v1::schema as acp;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// What the TUI was doing when it last wrote a heartbeat. Unknown is the
@@ -50,9 +50,9 @@ pub struct ActiveSession {
     pub session_id: acp::SessionId,
     pub pid: u32,
     pub cwd: String,
-    pub opened_at: DateTime<Utc>,
+    pub opened_at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "SessionActivity::is_unknown")]
     pub activity: SessionActivity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,7 +66,7 @@ impl ActiveSession {
         session_id: acp::SessionId,
         pid: u32,
         cwd: impl Into<String>,
-        opened_at: DateTime<Utc>,
+        opened_at: Timestamp,
     ) -> Self {
         Self {
             session_id,
@@ -180,7 +180,7 @@ fn apply_heartbeat(
         session.activity = update.activity;
         session.title = update.title.clone();
         session.activity_line = update.activity_line.clone();
-        session.updated_at = Some(Utc::now());
+        session.updated_at = Some(Timestamp::now());
     }
     found
 }
@@ -389,7 +389,7 @@ mod tests {
     use tempfile::TempDir;
 
     fn make_session(id: &str, pid: u32) -> ActiveSession {
-        ActiveSession::new(acp::SessionId::new(id), pid, "/tmp/test", Utc::now())
+        ActiveSession::new(acp::SessionId::new(id), pid, "/tmp/test", Timestamp::now())
     }
 
     /// Contract: stock process named `grok` is not grok-oss. Rebuild SIGUSR1

@@ -28,7 +28,7 @@ use crate::scrollback::block::RenderBlock;
 use crate::scrollback::blocks::{MemoryCommandKind, SessionEvent};
 use crate::slash::command::DoctorRequest;
 use crate::views::plan_approval_view::PlanFeedbackInFlight;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_grok_telemetry::session_ctx::log_event;
 
 /// Shared by every submit guard that refuses while the session reconnects.
@@ -2950,7 +2950,7 @@ pub(super) fn handle_prompt_response(
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
             {
-                let now = chrono::Utc::now().to_rfc3339();
+                let now = jiff::Timestamp::now().to_string();
                 if let Some(marker) =
                     xai_grok_shell::session::canceled_turn_resume::build_user_cancel_marker(
                         text,

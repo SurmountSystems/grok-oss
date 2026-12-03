@@ -923,7 +923,7 @@ mod link_click_tests {
     #[test]
     fn open_prompt_dropdown_suppresses_bg_button_click_target() {
         use crate::acp::meta::NotificationMeta;
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
         let reg = ActionRegistry::defaults();
         let mut agent = make_agent();
         agent.last_terminal_size = (80, 30);
@@ -1036,7 +1036,7 @@ mod link_click_tests {
     #[test]
     fn frame_occluder_over_stop_and_bg_buttons_swallows_clicks() {
         use crate::acp::meta::NotificationMeta;
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
         let reg = ActionRegistry::defaults();
         let mut agent = make_agent();
         agent.last_terminal_size = (80, 30);

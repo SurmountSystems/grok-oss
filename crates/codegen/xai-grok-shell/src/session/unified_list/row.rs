@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::Serialize;
 
 use super::envelope::{FacetMap, SessionKind, SessionMetaEnvelope};
@@ -56,10 +56,10 @@ impl UnifiedRow {
         }
     }
 
-    pub(super) fn sort_timestamp(&self) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    pub(super) fn sort_timestamp(&self) -> Option<jiff::Timestamp> {
         self.updated_at
             .as_deref()
-            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .and_then(|t| t.parse::<jiff::Timestamp>().ok())
     }
 }
 
@@ -119,9 +119,9 @@ pub fn conversation_to_row(c: Conversation, reg: &FacetRegistry) -> UnifiedRow {
 fn effective_local_ts(m: &MergedSession) -> Option<String> {
     m.last_active_at
         .as_deref()
-        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-        .or_else(|| chrono::DateTime::parse_from_rfc3339(&m.updated_at).ok())
-        .map(|dt| dt.to_rfc3339())
+        .and_then(|t| t.parse::<jiff::Timestamp>().ok())
+        .or_else(|| m.updated_at.parse::<jiff::Timestamp>().ok())
+        .map(|dt| dt.to_string())
 }
 
 #[derive(Debug, Clone, Serialize)]

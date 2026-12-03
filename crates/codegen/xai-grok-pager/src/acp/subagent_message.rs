@@ -6,7 +6,7 @@
 //! `delivery` value this pager predates still renders the destination and text.
 //! The id is resolved to a display label through the tracker's registry; an unknown id falls back to the raw id.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::Deserialize;
 use xai_grok_tools::implementations::grok_build::send_subagent_message::{
     SEND_SUBAGENT_MESSAGE_TOOL_NAME, SendSubagentMessageDisposition, SendSubagentMessageOutput,

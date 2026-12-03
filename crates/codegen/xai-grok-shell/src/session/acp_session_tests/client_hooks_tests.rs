@@ -905,7 +905,7 @@ async fn post_tool_use_client_gate_records_failure_and_orders_contributions() {
                                             serde_json::value::to_raw_value(&value).unwrap().into();
                                         Ok(acp::ExtResponse::new(response_params))
                                     };
-                                    let _ = args.response_tx.send(reply);
+                                    let _ = args.response_tx.send(reply.map_err(Into::into));
                                 }
                             }
                         }

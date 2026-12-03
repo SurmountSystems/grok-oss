@@ -239,6 +239,8 @@ fn test_responses_api_response_to_conversation_item() {
         prompt_cache_options: None,
         prompt_cache_diagnostics: None,
         moderation: None,
+        access_programs: None,
+        tool_usage: None,
     };
 
     let items = response_to_conversation_items(response);
@@ -302,6 +304,8 @@ fn test_responses_api_response_to_conversation_item() {
         prompt_cache_options: None,
         prompt_cache_diagnostics: None,
         moderation: None,
+        access_programs: None,
+        tool_usage: None,
     };
 
     let items = response_to_conversation_items(response_with_fc);
@@ -363,6 +367,8 @@ fn test_response_reasoning_effort_stamped_on_assistant() {
         prompt_cache_options: None,
         prompt_cache_diagnostics: None,
         moderation: None,
+        access_programs: None,
+        tool_usage: None,
     };
 
     let items = response_to_conversation_items(response);
@@ -556,6 +562,8 @@ fn test_responses_api_with_encrypted_reasoning() {
         prompt_cache_options: None,
         prompt_cache_diagnostics: None,
         moderation: None,
+        access_programs: None,
+        tool_usage: None,
     };
 
     // Exercise the flat-list path: reasoning lives as a sibling
@@ -648,6 +656,8 @@ fn test_responses_api_with_only_encrypted_reasoning() {
         prompt_cache_options: None,
         prompt_cache_diagnostics: None,
         moderation: None,
+        access_programs: None,
+        tool_usage: None,
     };
 
     // Flat-list path: reasoning sibling carries the encrypted blob, empty summary maps to an empty `Vec<SummaryPart>`
@@ -1246,6 +1256,8 @@ fn responses_api_conversion_preserves_model_fingerprint() {
         prompt_cache_options: None,
         prompt_cache_diagnostics: None,
         moderation: None,
+        access_programs: None,
+        tool_usage: None,
     };
 
     let items = response_to_conversation_items(response);

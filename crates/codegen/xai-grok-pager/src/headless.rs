@@ -18,13 +18,14 @@ use crate::client_identity::{HEADLESS_CLIENT_TYPE, PAGER_CLIENT_VERSION};
 use crate::headless::reducer::{
     Lifecycle, Reducer, SessionContext, StreamEvent, TurnEnd, map_session_update, reducer_for,
 };
-use agent_client_protocol as acp;
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema as acp;
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
-use xai_acp_lib::{AcpAgentTx, AcpClientMessageBox, AcpClientRx, acp_send};
+use xai_acp_lib::{AcpAgentTx, AcpClientMessageBox, AcpClientRx, SetSessionModelRequest, acp_send};
 use xai_grok_shell::agent::auth_method::AuthMethodKind;
 use xai_grok_shell::agent::config::Config as AgentConfig;
 use xai_grok_shell::extensions::memory::MemoryFlushResponse;
@@ -488,7 +489,7 @@ fn build_headless_init_request(
             }),
         );
     }
-    acp::InitializeRequest::new(acp::ProtocolVersion::V1)
+    acp::InitializeRequest::new(ProtocolVersion::V1)
         .client_capabilities(
             acp::ClientCapabilities::new()
                 .fs(acp::FileSystemCapabilities::new())
@@ -529,7 +530,7 @@ async fn open_session(
         if let Ok(resp) = try_load {
             return Ok(OpenedSession {
                 session_id: acp::SessionId::new(sid.to_string()),
-                models: ModelState::from(resp.models),
+                models: ModelState::from(resp.modes),
                 cwd: cwd.to_path_buf(),
             });
         }
@@ -548,7 +549,7 @@ async fn open_session(
     .await?;
     Ok(OpenedSession {
         session_id: new_resp.session_id,
-        models: ModelState::from(new_resp.models),
+        models: ModelState::from(new_resp.modes),
         cwd: cwd.to_path_buf(),
     })
 }
@@ -574,7 +575,7 @@ async fn open_session_with_id(
     .await?;
     Ok(OpenedSession {
         session_id: new_resp.session_id,
-        models: ModelState::from(new_resp.models),
+        models: ModelState::from(new_resp.modes),
         cwd: cwd.to_path_buf(),
     })
 }
@@ -705,7 +706,7 @@ async fn apply_headless_model_and_effort(
     let model_id = if let Some(name) = model_name {
         models
             .resolve_by_name_or_id(name)
-            .unwrap_or_else(|| acp::ModelId::new(name))
+            .unwrap_or_else(|| acp::SessionModeId::new(name))
     } else {
         match models.current.clone() {
             Some(id) => id,
@@ -757,7 +758,13 @@ async fn apply_headless_model_and_effort(
         m
     });
     acp_send(
-        acp::SetSessionModelRequest::new(session_id.clone(), model_id.clone()).meta(meta),
+        SetSessionModelRequest(
+            acp::SetSessionModeRequest::new(
+                session_id.clone(),
+                acp::SessionModeId::new(model_id.0.clone()),
+            )
+            .meta(meta),
+        ),
         acp_tx,
     )
     .await
@@ -1084,7 +1091,7 @@ pub async fn run_single_turn(
             session_id.clone(),
             std::process::id(),
             cwd.display().to_string(),
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         ));
     }
     {
@@ -1331,7 +1338,7 @@ pub async fn run_single_turn(
                             &ack_deadlines,
                         )
                         .await;
-                        prompt_result = Some(Err(err));
+                        prompt_result = Some(Err(err.into()));
                         prompt_unacknowledged = true;
                         break;
                     }
@@ -1418,6 +1425,7 @@ pub async fn run_single_turn(
             }
         }
         Some(Err(err)) => {
+            let err: acp::Error = err.into();
             let msg = if i32::from(err.code) == RATE_LIMITED_ERROR_CODE {
                 let detail = err.data.as_ref().and_then(error_detail_from_data);
                 crate::app::sanitize_user_error(&format_rate_limited_user_message(
@@ -1845,7 +1853,8 @@ fn handle_headless_acp_message(
             args.response_tx
                 .send(Err(crate::acp::wait_for_exit_not_supported(
                     "headless mode",
-                )))
+                )
+                .into()))
                 .ok();
         }
         AcpClientMessageBox::ExtMethod(args) => reply_headless_ext_method(args),

@@ -7,7 +7,7 @@ description = "MCP integration crate. Quarantines rmcp + reqwest 0.13 (rmcp 3.x 
 authors = ["xAI"]
 
 [dependencies]
-rmcp = { version = "3.4", features = [
+rmcp = { version = "3.12", features = [
     "auth",
     "client",
     "transport-async-rw",
@@ -20,7 +20,7 @@ xai-grok-version = { workspace = true }
 # - `blocking` is for build-script style use (not actually used here today, but
 #   kept for future MCP transports that may need it).
 # - `query`/`form` opt-in features stay off; rmcp transports don't use them.
-reqwest = { version = "0.13", default-features = false, features = [
+reqwest = { version = "0.13.5", default-features = false, features = [
     "blocking",
     "json",
     "rustls",
@@ -28,7 +28,7 @@ reqwest = { version = "0.13", default-features = false, features = [
 ] }
 # Mozilla CA DERs. reqwest 0.13 `rustls` uses rustls-platform-verifier, which
 # fails Client::build when the OS trust store is empty.
-webpki-root-certs = "1.0.10"
+webpki-root-certs = "1.0.12"
 
 # Deps for credentials.rs + oauth.rs.
 async-trait = { workspace = true }
@@ -46,9 +46,11 @@ webbrowser = { workspace = true }
 xai-grok-config = { workspace = true }
 
 # For mcp_http_client.rs (rmcp trait signatures). Must match rmcp 3.x's own
-# versions or the trait types won't unify.
+# versions or the trait types won't unify. crates.io rmcp 3.12.1 uses
+# sse-stream ^0.2.4. This crate pins 0.2.6 so `Sse` unifies. There is no
+# rmcp path overlay in this tree.
 http = { workspace = true }
-sse-stream = "0.2"
+sse-stream = "0.2.6"
 
 # Deps for servers.rs.
 agent-client-protocol = { workspace = true }

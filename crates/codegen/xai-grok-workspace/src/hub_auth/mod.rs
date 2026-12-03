@@ -77,7 +77,7 @@ struct AuthEntry {
     #[serde(default)]
     principal_id: Option<String>,
     #[serde(default)]
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    expires_at: Option<jiff::Timestamp>,
 }
 
 pub fn default_auth_path() -> anyhow::Result<PathBuf> {
@@ -399,8 +399,8 @@ pub(crate) fn write_refreshed_token(
         && let Some(disk_expiry) = obj
             .get("expires_at")
             .and_then(serde_json::Value::as_str)
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        && disk_expiry.with_timezone(&chrono::Utc) >= new_expiry
+            .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+        && disk_expiry >= new_expiry
     {
         tracing::debug!("auth.json already holds a same-or-newer token; skipping persist");
         return Ok(());
@@ -419,7 +419,7 @@ pub(crate) fn write_refreshed_token(
     if let Some(exp) = event.expires_at {
         obj.insert(
             "expires_at".to_owned(),
-            serde_json::Value::String(exp.to_rfc3339()),
+            serde_json::Value::String(exp.to_string()),
         );
     }
 
@@ -736,7 +736,7 @@ mod tests {
             oidc_client_id: Some("c1".into()),
             principal_type: Some("Team".into()),
             principal_id: Some("t1".into()),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
         };
         let (provider, kind, _ended) = build_oidc_provider(
             "oidc".into(),
@@ -1048,7 +1048,7 @@ mod tests {
             oidc_client_id: Some("c1".into()),
             principal_type: Some("Team".into()),
             principal_id: Some("t1".into()),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
         }
     }
 

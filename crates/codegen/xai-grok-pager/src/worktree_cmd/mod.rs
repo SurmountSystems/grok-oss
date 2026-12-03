@@ -1,6 +1,7 @@
 mod display;
 use crate::app::worktree_session::{WorktreeSpec, create_worktree, new_worktree_id};
-use agent_client_protocol as acp;
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema as acp;
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use std::io::Write;
@@ -87,7 +88,7 @@ pub async fn run(args: WorktreeArgs, agent_config: &AgentConfig) -> Result<()> {
     let _agent_guard =
         crate::acp::spawn::AgentShutdownGuard::new(cancel.clone(), Some(spawned.thread_handle));
     let _init: acp::InitializeResponse = acp_send(
-        acp::InitializeRequest::new(acp::ProtocolVersion::V1)
+        acp::InitializeRequest::new(ProtocolVersion::V1)
             .client_capabilities(
                 acp::ClientCapabilities::new()
                     .fs(acp::FileSystemCapabilities::new())

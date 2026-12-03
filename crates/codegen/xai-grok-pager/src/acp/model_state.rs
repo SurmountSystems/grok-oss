@@ -1,4 +1,4 @@
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use indexmap::IndexMap;
 use xai_grok_shell::sampling::types::{
     ModelNotice, ReasoningEffort, ReasoningEffortOption, parse_canonical_effort_token,
@@ -53,8 +53,8 @@ impl EffortTokenError {
 /// Per-agent model state.
 #[derive(Debug, Clone, Default)]
 pub struct ModelState {
-    pub available: IndexMap<acp::ModelId, acp::ModelInfo>,
-    pub current: Option<acp::ModelId>,
+    pub available: IndexMap<acp::SessionModeId, acp::SessionMode>,
+    pub current: Option<acp::SessionModeId>,
     pub reasoning_effort: Option<ReasoningEffort>,
     /// External override for the context window size (tokens).
     /// When set, `get_context_window()` returns this instead of reading from the current model's metadata.
@@ -157,14 +157,14 @@ impl ModelState {
     }
 
     /// The window a switch to `id` uses without a pick: the selection if `id` lists it, else its default.
-    pub(crate) fn window_after_switch_to(&self, id: &acp::ModelId) -> Option<u64> {
+    pub(crate) fn window_after_switch_to(&self, id: &acp::SessionModeId) -> Option<u64> {
         self.context_window_selection
             .filter(|selection| self.context_window_options_for(id).contains(selection))
             .or_else(|| self.model_default_window(id))
     }
 
     /// The model's catalog default (`totalContextTokens`).
-    pub(crate) fn model_default_window(&self, id: &acp::ModelId) -> Option<u64> {
+    pub(crate) fn model_default_window(&self, id: &acp::SessionModeId) -> Option<u64> {
         self.available
             .get(id)
             .and_then(|info| info.meta.as_ref())
@@ -180,7 +180,7 @@ impl ModelState {
         }
     }
 
-    pub(crate) fn context_window_options_for(&self, id: &acp::ModelId) -> Vec<u64> {
+    pub(crate) fn context_window_options_for(&self, id: &acp::SessionModeId) -> Vec<u64> {
         self.available
             .get(id)
             .and_then(|info| parse_context_windows_meta(info.meta.as_ref()))
@@ -195,7 +195,10 @@ impl ModelState {
 
     /// Replace the available-model list.
     /// Leaves `current` and `reasoning_effort` alone; those change only via `/model`, create, or load.
-    pub fn update_catalog(&mut self, new_available: IndexMap<acp::ModelId, acp::ModelInfo>) {
+    pub fn update_catalog(
+        &mut self,
+        new_available: IndexMap<acp::SessionModeId, acp::SessionMode>,
+    ) {
         self.available = new_available;
     }
 
@@ -204,7 +207,7 @@ impl ModelState {
     /// clobber medium). A model change with no override takes catalog meta.
     pub fn set_current(
         &mut self,
-        model_id: acp::ModelId,
+        model_id: acp::SessionModeId,
         effort_override: Option<ReasoningEffort>,
     ) {
         let same_model = self.current.as_ref() == Some(&model_id);
@@ -226,7 +229,7 @@ impl ModelState {
     /// operator's chosen effort when the current model id did not change.
     pub fn restore_chosen_effort_if_same_model(
         &mut self,
-        previous_current: Option<&acp::ModelId>,
+        previous_current: Option<&acp::SessionModeId>,
         previous_effort: Option<ReasoningEffort>,
     ) {
         let Some(effort) = previous_effort else {
@@ -255,7 +258,7 @@ impl ModelState {
     /// All of those fall back to the built-in menu, exactly as the shell's session picker does.
     pub(crate) fn reasoning_effort_options_for(
         &self,
-        id: &acp::ModelId,
+        id: &acp::SessionModeId,
     ) -> Vec<ReasoningEffortOption> {
         let Some(info) = self.available.get(id) else {
             return Vec::new();
@@ -271,7 +274,7 @@ impl ModelState {
     /// else the option flagged `default`. A candidate counts only if the menu offers its value.
     pub(crate) fn preselected_effort_option_for(
         &self,
-        id: &acp::ModelId,
+        id: &acp::SessionModeId,
     ) -> Option<ReasoningEffortOption> {
         let options = self.reasoning_effort_options_for(id);
         let offered = |effort: ReasoningEffort| options.iter().find(|opt| opt.value == effort);
@@ -299,7 +302,7 @@ impl ModelState {
     /// Menu id, menu label, or a canonical level that menu offers.
     pub(crate) fn resolve_effort_token_for(
         &self,
-        id: &acp::ModelId,
+        id: &acp::SessionModeId,
         token: &str,
     ) -> Option<ReasoningEffort> {
         let options = self.reasoning_effort_options_for(id);
@@ -313,7 +316,7 @@ impl ModelState {
     /// Menu id or a canonical level that menu offers.
     fn resolve_cli_effort_token_for(
         &self,
-        id: &acp::ModelId,
+        id: &acp::SessionModeId,
         token: &str,
     ) -> Option<ReasoningEffort> {
         let options = self.reasoning_effort_options_for(id);
@@ -326,7 +329,7 @@ impl ModelState {
 
     fn reject_unknown_effort(
         &self,
-        id: &acp::ModelId,
+        id: &acp::SessionModeId,
         token: &str,
         resolved: Option<ReasoningEffort>,
     ) -> Result<ReasoningEffort, EffortTokenError> {
@@ -350,7 +353,7 @@ impl ModelState {
 
     pub(crate) fn resolve_effort_for_model(
         &self,
-        id: &acp::ModelId,
+        id: &acp::SessionModeId,
         token: &str,
     ) -> Result<ReasoningEffort, EffortTokenError> {
         self.reject_unknown_effort(id, token, self.resolve_effort_token_for(id, token))
@@ -358,14 +361,14 @@ impl ModelState {
 
     pub(crate) fn resolve_cli_effort_for_model(
         &self,
-        id: &acp::ModelId,
+        id: &acp::SessionModeId,
         token: &str,
     ) -> Result<ReasoningEffort, EffortTokenError> {
         self.reject_unknown_effort(id, token, self.resolve_cli_effort_token_for(id, token))
     }
 
-    /// Resolve a user-supplied name to a `ModelId` via case-insensitive ASCII match against the catalog.
-    pub fn resolve_by_name_or_id(&self, query: &str) -> Option<acp::ModelId> {
+    /// Resolve a user-supplied name to a `SessionModeId` via case-insensitive ASCII match against the catalog.
+    pub fn resolve_by_name_or_id(&self, query: &str) -> Option<acp::SessionModeId> {
         self.available.iter().find_map(|(id, info)| {
             if info.name.eq_ignore_ascii_case(query) || id.0.as_ref().eq_ignore_ascii_case(query) {
                 Some(id.clone())
@@ -375,7 +378,7 @@ impl ModelState {
         })
     }
 
-    pub fn display_name_for(&self, id: &acp::ModelId) -> String {
+    pub fn display_name_for(&self, id: &acp::SessionModeId) -> String {
         self.available
             .get(id)
             .map(|info| info.name.clone())
@@ -383,7 +386,7 @@ impl ModelState {
     }
 
     /// Cycle to the next model.
-    pub fn next_model(&self) -> Option<acp::ModelId> {
+    pub fn next_model(&self) -> Option<acp::SessionModeId> {
         if self.available.is_empty() {
             None
         } else if let Some(ref current) = self.current {
@@ -396,17 +399,17 @@ impl ModelState {
     }
 }
 
-impl From<Option<acp::SessionModelState>> for ModelState {
-    fn from(state: Option<acp::SessionModelState>) -> Self {
+impl From<Option<acp::SessionModeState>> for ModelState {
+    fn from(state: Option<acp::SessionModeState>) -> Self {
         state
             .map(|state| {
                 let mut models = IndexMap::new();
-                for model in state.available_models {
-                    models.insert(model.model_id.clone(), model);
+                for model in state.available_modes {
+                    models.insert(model.id.clone(), model);
                 }
                 let current_model = models
-                    .contains_key(&state.current_model_id)
-                    .then_some(state.current_model_id);
+                    .contains_key(&state.current_mode_id)
+                    .then_some(state.current_mode_id);
                 let reasoning_effort = current_model
                     .as_ref()
                     .and_then(|id| models.get(id))
@@ -437,15 +440,15 @@ mod tests {
 
     fn sample_models() -> ModelState {
         let mut state = ModelState::default();
-        let id_a = acp::ModelId::new(Arc::from("model-a"));
-        let id_b = acp::ModelId::new(Arc::from("model-b"));
+        let id_a = acp::SessionModeId::new(Arc::from("model-a"));
+        let id_b = acp::SessionModeId::new(Arc::from("model-b"));
         state.available.insert(
             id_a.clone(),
-            acp::ModelInfo::new(id_a.clone(), "Model A".to_string()),
+            acp::SessionMode::new(id_a.clone(), "Model A".to_string()),
         );
         state.available.insert(
             id_b.clone(),
-            acp::ModelInfo::new(id_b.clone(), "Model B".to_string()),
+            acp::SessionMode::new(id_b.clone(), "Model B".to_string()),
         );
         state.current = Some(id_a);
         state
@@ -467,7 +470,7 @@ mod tests {
     #[test]
     fn test_next_model_wraps() {
         let mut state = sample_models();
-        state.current = Some(acp::ModelId::new(Arc::from("model-b")));
+        state.current = Some(acp::SessionModeId::new(Arc::from("model-b")));
         let next = state.next_model().unwrap();
         assert_eq!(next.0.as_ref(), "model-a");
     }
@@ -497,7 +500,7 @@ mod tests {
             "the selection is unchanged"
         );
 
-        state.set_current(acp::ModelId::new(Arc::from("model-b")), None);
+        state.set_current(acp::SessionModeId::new(Arc::from("model-b")), None);
         assert_eq!(
             Some("Model B".to_string()),
             state.footer_model_name(),
@@ -705,7 +708,7 @@ mod tests {
         ]);
         let preselected_id = |state: &ModelState| {
             state
-                .preselected_effort_option_for(&acp::ModelId::new(Arc::from("m")))
+                .preselected_effort_option_for(&acp::SessionModeId::new(Arc::from("m")))
                 .map(|option| option.id)
         };
 
@@ -757,12 +760,12 @@ mod tests {
         );
     }
 
-    fn reasoning_catalog_state(catalog_effort: &str) -> (ModelState, acp::ModelId) {
-        let id = acp::ModelId::new(Arc::from("grok-4.6"));
+    fn reasoning_catalog_state(catalog_effort: &str) -> (ModelState, acp::SessionModeId) {
+        let id = acp::SessionModeId::new(Arc::from("grok-4.6"));
         let mut state = ModelState::default();
         state.available.insert(
             id.clone(),
-            acp::ModelInfo::new(id.clone(), "Grok 4.6".to_string()).meta(
+            acp::SessionMode::new(id.clone(), "Grok 4.6".to_string()).meta(
                 serde_json::json!({
                     "supportsReasoningEffort": true,
                     "reasoningEffort": catalog_effort,
@@ -793,10 +796,10 @@ mod tests {
     #[test]
     fn set_current_new_model_without_effort_takes_catalog() {
         let (mut state, id) = reasoning_catalog_state("high");
-        let other = acp::ModelId::new(Arc::from("grok-4.5"));
+        let other = acp::SessionModeId::new(Arc::from("grok-4.5"));
         state.available.insert(
             other.clone(),
-            acp::ModelInfo::new(other.clone(), "Grok 4.5".to_string()).meta(
+            acp::SessionMode::new(other.clone(), "Grok 4.5".to_string()).meta(
                 serde_json::json!({
                     "supportsReasoningEffort": true,
                     "reasoningEffort": "low",
@@ -867,11 +870,11 @@ mod tests {
     }
 
     fn state_with_meta(meta: Option<serde_json::Value>) -> ModelState {
-        let id = acp::ModelId::new(Arc::from("m"));
+        let id = acp::SessionModeId::new(Arc::from("m"));
         let mut state = ModelState::default();
         state.available.insert(
             id.clone(),
-            acp::ModelInfo::new(id.clone(), "M".to_string())
+            acp::SessionMode::new(id.clone(), "M".to_string())
                 .meta(meta.and_then(|v| v.as_object().cloned())),
         );
         state.current = Some(id);

@@ -790,7 +790,7 @@ mod bind_config_tests {
 }
 #[derive(Clone)]
 pub struct BindMcpConfig {
-    servers: Arc<[agent_client_protocol::McpServer]>,
+    servers: Arc<[agent_client_protocol::v1::schema::McpServer]>,
     discovery_timeout: Duration,
     /// Server names designated first-party app endpoints — see
     /// [`Self::with_first_party_servers`].
@@ -808,7 +808,9 @@ impl BindMcpConfig {
     pub const BIND_ACK_SAFETY_MARGIN: Duration = Duration::from_secs(1);
     /// Hard bound on configured servers. The config is externally influenced (a user-authored file on the desktop path), so its fan-out — child processes, connections, discovery work — carries an explicit cap; entries past it are dropped deterministically, in config order.
     pub const MAX_SERVERS: usize = 64;
-    pub fn new(servers: impl IntoIterator<Item = agent_client_protocol::McpServer>) -> Self {
+    pub fn new(
+        servers: impl IntoIterator<Item = agent_client_protocol::v1::schema::McpServer>,
+    ) -> Self {
         let mut servers: Vec<_> = servers.into_iter().collect();
         crate::mcp::dedupe_servers_last_wins(&mut servers);
         crate::mcp::cap_servers(&mut servers);
@@ -846,7 +848,7 @@ impl BindMcpConfig {
     pub fn call_gates(&self) -> &crate::mcp::McpCallGates {
         &self.call_gates
     }
-    pub fn servers(&self) -> &[agent_client_protocol::McpServer] {
+    pub fn servers(&self) -> &[agent_client_protocol::v1::schema::McpServer] {
         &self.servers
     }
     pub fn discovery_timeout(&self) -> Duration {
@@ -1072,8 +1074,8 @@ mod bind_mcp_config_tests {
     #[test]
     fn duplicate_server_names_dedupe_last_wins() {
         let http = |name: &str, url: &str| {
-            agent_client_protocol::McpServer::Http(
-                agent_client_protocol::McpServerHttp::new(name, url).headers(vec![]),
+            agent_client_protocol::v1::schema::McpServer::Http(
+                agent_client_protocol::v1::schema::McpServerHttp::new(name, url).headers(vec![]),
             )
         };
         let config = BindMcpConfig::new([
@@ -1094,7 +1096,7 @@ mod bind_mcp_config_tests {
         let Some(server) = config.servers().get(1) else {
             panic!("expected second server: {:?}", config.servers());
         };
-        let agent_client_protocol::McpServer::Http(kept) = server else {
+        let agent_client_protocol::v1::schema::McpServer::Http(kept) = server else {
             panic!("expected http server");
         };
         assert_eq!(
@@ -1109,10 +1111,12 @@ mod bind_mcp_config_tests {
     fn server_list_is_capped_deterministically() {
         let over = BindMcpConfig::MAX_SERVERS + 5;
         let config = BindMcpConfig::new((0..over).map(|index| {
-            agent_client_protocol::McpServer::Stdio(agent_client_protocol::McpServerStdio::new(
-                format!("server-{index:03}"),
-                "/usr/bin/true",
-            ))
+            agent_client_protocol::v1::schema::McpServer::Stdio(
+                agent_client_protocol::v1::schema::McpServerStdio::new(
+                    format!("server-{index:03}"),
+                    "/usr/bin/true",
+                ),
+            )
         }));
         assert_eq!(config.servers().len(), BindMcpConfig::MAX_SERVERS);
         let Some(first_server) = config.servers().first() else {

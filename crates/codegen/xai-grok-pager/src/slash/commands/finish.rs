@@ -1,6 +1,6 @@
 //! `/finish`: structured session post-mortem. Not `/dream`, not `/recap`.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 use crate::slash::command::{CommandExecCtx, CommandResult, SlashCommand};
 use crate::slash::queue_schedule::{queue_later_skill, split_schedule_token};

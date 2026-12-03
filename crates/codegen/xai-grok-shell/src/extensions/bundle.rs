@@ -6,7 +6,7 @@ use super::{ExtResult, parse_params, to_ext_response};
 use crate::agent::MvpAgent;
 use crate::bundle::{self, BundleManifest};
 use crate::remote::{FetchedBundle, fetch_bundle};
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -402,7 +402,7 @@ mod tests {
             user_id: "user-1".to_string(),
             email: Some("test@example.com".to_string()),
             coding_data_retention_opt_out: false,
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
             ..xai_grok_login::GrokAuth::default()
         }
     }

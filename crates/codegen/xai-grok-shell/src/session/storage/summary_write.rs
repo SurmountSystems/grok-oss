@@ -13,9 +13,9 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 
-use agent_client_protocol as acp;
-use chrono::{DateTime, Utc};
+use agent_client_protocol::v1::schema as acp;
 use fs2::FileExt;
+use jiff::Timestamp;
 use xai_grok_sampling_types::ReasoningEffort;
 
 use crate::session::persistence::{PersistedAgent, Summary};
@@ -41,7 +41,7 @@ impl CounterOp {
 /// Each `None` leaves the existing value unchanged (matches the legacy `update_current_model` behavior).
 #[derive(Debug, Clone)]
 pub(crate) struct ModelPatch {
-    pub model_id: acp::ModelId,
+    pub model_id: acp::SessionModeId,
     pub reasoning_effort: Option<Option<ReasoningEffort>>,
     pub context_window: Option<Option<std::num::NonZeroU64>>,
 }
@@ -110,7 +110,7 @@ impl Summary {
     /// Apply `patch` in place using the per-field merge rules.
     /// `now` is the single timestamp used for both `last_active_at` (when activity is recorded) and `updated_at`.
     /// Returns `true` iff an auto title was adopted (`generated_title_if_absent` or `generated_title_regenerate`).
-    pub(crate) fn apply_patch(&mut self, patch: &SummaryPatch, now: DateTime<Utc>) -> bool {
+    pub(crate) fn apply_patch(&mut self, patch: &SummaryPatch, now: Timestamp) -> bool {
         if patch.record_activity {
             // Monotonic: a stale concurrent writer can never move it backwards.
             self.last_active_at = Some(
@@ -354,7 +354,7 @@ pub(crate) fn stamp_session_identity_if_absent(
         }
         summary.agent_id = Some(identity.agent_id.clone());
         summary.attempt_id = Some(identity.attempt_id.clone());
-        summary.updated_at = chrono::Utc::now();
+        summary.updated_at = Timestamp::now();
         write_summary_atomic(summary_path, &summary)?;
         Ok(identity)
     })();
@@ -403,7 +403,7 @@ pub(crate) fn update_wake_start_locked(
         if let Some(reasoning_effort) = reasoning_effort {
             summary.reasoning_effort = reasoning_effort;
         }
-        summary.updated_at = Utc::now();
+        summary.updated_at = Timestamp::now();
         write_summary_atomic(summary_path, &summary)
     })();
     let _ = lock.unlock();
@@ -436,7 +436,7 @@ pub(crate) fn apply_patch_locked(
 
 fn read_modify_write(summary_path: &Path, patch: &SummaryPatch) -> io::Result<bool> {
     let mut summary = read_summary(summary_path)?;
-    let absent_title_applied = summary.apply_patch(patch, Utc::now());
+    let absent_title_applied = summary.apply_patch(patch, Timestamp::now());
     write_summary_atomic(summary_path, &summary)?;
     Ok(absent_title_applied)
 }
@@ -517,7 +517,7 @@ mod tests {
         let info = test_info();
 
         let init = JsonlStorageAdapter::with_explicit_session_dir(session_dir.clone());
-        init.init_session(&info, acp::ModelId::new("test-model"))
+        init.init_session(&info, acp::SessionModeId::new("test-model"))
             .await
             .unwrap();
 
@@ -590,7 +590,7 @@ mod tests {
         let info = test_info();
         let adapter = JsonlStorageAdapter::with_explicit_session_dir(session_dir.clone());
         adapter
-            .init_session(&info, acp::ModelId::new("test-model"))
+            .init_session(&info, acp::SessionModeId::new("test-model"))
             .await
             .unwrap();
         (adapter, info, session_dir.join("summary.json"))

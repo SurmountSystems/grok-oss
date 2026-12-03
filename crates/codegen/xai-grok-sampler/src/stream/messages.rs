@@ -77,7 +77,7 @@ pub fn stream_messages<'a>(
 
         yield SamplingEvent::StreamStarted {
             request_id: request_id.clone(),
-            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+            timestamp_ms: jiff::Timestamp::now().as_millisecond(),
         };
 
         if let Some(metadata) = model_metadata {

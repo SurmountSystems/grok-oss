@@ -14,7 +14,7 @@ pub fn parse_output(output: &std::process::Output) -> anyhow::Result<GrokAuth> {
     Ok(GrokAuth {
         key: parsed.access_token,
         auth_mode: AuthMode::External,
-        create_time: chrono::Utc::now(),
+        create_time: jiff::Timestamp::now(),
         user_id: String::new(),
         email: None,
         first_name: None,

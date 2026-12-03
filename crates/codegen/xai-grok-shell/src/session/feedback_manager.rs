@@ -158,7 +158,7 @@ pub(crate) async fn submit_feedback_workflow(
             .collect();
         submission.images = images;
         let entry = LocalFeedbackEntry::UserFeedback(UserFeedbackEntry {
-            submitted_at: chrono::Utc::now(),
+            submitted_at: jiff::Timestamp::now(),
             session_id: submission.session_id.clone(),
             turn_number: submission.turn_number,
             solicited,
@@ -1615,7 +1615,7 @@ mod tests {
                     Json(serde_json::json!({
                         "sessionId": "test-fifo",
                         "turnNumber": 0,
-                        "recordedAt": chrono::Utc::now(),
+                        "recordedAt": jiff::Timestamp::now().to_string(),
                     }))
                 }
             }),
@@ -2030,7 +2030,7 @@ mod author_identity_tests {
                     *captured.lock() = Some(body.0);
                     axum::Json(serde_json::json!({
                         "feedbackId": "fb-1",
-                        "createdAt": chrono::Utc::now(),
+                        "createdAt": jiff::Timestamp::now().to_string(),
                     }))
                 }
             }),

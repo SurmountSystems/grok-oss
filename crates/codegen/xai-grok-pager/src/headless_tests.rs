@@ -308,7 +308,7 @@ fn spawn_fake_agent(
                         Ok(sid) => Ok(acp::NewSessionResponse::new(
                             forced.unwrap_or_else(|| sid.to_owned()),
                         )),
-                        Err(msg) => Err(acp::Error::internal_error().data(msg)),
+                        Err(msg) => Err(acp::Error::internal_error().data(msg).into()),
                     });
                 }
                 AcpAgentMessage::LoadSession(args) => {
@@ -319,7 +319,7 @@ fn spawn_fake_agent(
                     ));
                     let _ = args.response_tx.send(match session_open {
                         Ok(_) => Ok(acp::LoadSessionResponse::new()),
-                        Err(msg) => Err(acp::Error::internal_error().data(msg)),
+                        Err(msg) => Err(acp::Error::internal_error().data(msg).into()),
                     });
                 }
                 _ => {}
@@ -795,7 +795,7 @@ fn parse_json_schema_rejects_non_objects_and_invalid_json() {
 
 #[test]
 fn handler_answers_ext_method_instead_of_dropping() {
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use xai_grok_tools::implementations::grok_build::ask_user_question::AskUserQuestionExtResponse;
     let raw = serde_json::value::to_raw_value(&serde_json::json!({})).unwrap();
     let (tx, mut rx) = tokio::sync::oneshot::channel();

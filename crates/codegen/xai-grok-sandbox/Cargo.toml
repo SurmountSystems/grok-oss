@@ -7,7 +7,7 @@ description = "OS-level sandboxing for Grok Build using kernel primitives (Landl
 
 [dependencies]
 anyhow = { workspace = true }
-chrono = { workspace = true, features = ["serde"] }
+jiff = { workspace = true, features = ["serde"] }
 xai-dirs = { workspace = true }
 dunce = { workspace = true }
 # The advisory lock every writer of a grants file takes around its read-modify-write.
@@ -41,7 +41,7 @@ libc = { workspace = true }
 # break feature resolution on non-unix targets (e.g. Windows builds). nono is
 # unix-only here, so it only compiles on unix anyway; the enforce *code*
 # stays gated on `cfg(all(feature = "enforce", unix))`.
-nono = { version = "=0.53.0", default-features = false }
+nono = { version = "=0.82.0", default-features = false }
 
 # Linux additionally walks the tree to expand globs to existing paths (enforce+
 # linux only). cfg(linux)-gated rather than enforce-gated: the cross-platform

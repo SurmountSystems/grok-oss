@@ -7,6 +7,8 @@ use crate::agent::config::TraceUploadEndpoints;
 use crate::agent::config::{EndpointsConfig, ModelEntry};
 use crate::agent::handlers::model_switch::SwitchContextWindow;
 use crate::extensions::code_nav::CodeNavEligibility;
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema as acp;
 use std::num::NonZeroU64;
 /// Build an unsigned JWT with a `tier` claim (header.payload.sig base64url).
 fn jwt_with_tier(tier: u64) -> String {
@@ -1264,7 +1266,7 @@ pub(super) fn make_test_handle(
             )),
             std::sync::Arc::new(crate::terminal::LocalTerminalRunner),
         ),
-        model_id: acp::ModelId::new(model),
+        model_id: acp::SessionModeId::new(model),
         scheduler_background_loops: true,
         reasoning_effort: None,
         yolo_mode: yolo,
@@ -1296,15 +1298,15 @@ pub(super) fn make_test_handle(
 }
 #[tokio::test]
 async fn lookup_session_model_returns_per_session_model() {
-    let default_model = acp::ModelId::new("default-model");
+    let default_model = acp::SessionModeId::new("default-model");
     assert_eq!(
-        lookup_session_model(Some(acp::ModelId::new("grok-3-fast")), &default_model)
+        lookup_session_model(Some(acp::SessionModeId::new("grok-3-fast")), &default_model)
             .0
             .as_ref(),
         "grok-3-fast"
     );
     assert_eq!(
-        lookup_session_model(Some(acp::ModelId::new("codex-mini")), &default_model)
+        lookup_session_model(Some(acp::SessionModeId::new("codex-mini")), &default_model)
             .0
             .as_ref(),
         "codex-mini"
@@ -1312,7 +1314,7 @@ async fn lookup_session_model_returns_per_session_model() {
 }
 #[tokio::test]
 async fn lookup_session_model_fallback_no_session() {
-    let default_model = acp::ModelId::new("grok-3");
+    let default_model = acp::SessionModeId::new("grok-3");
     assert_eq!(
         lookup_session_model(None, &default_model).0.as_ref(),
         "grok-3"
@@ -1323,13 +1325,13 @@ async fn lookup_session_model_fallback_no_session() {
 async fn set_session_model_does_not_cross_contaminate() {
     let sid_a = acp::SessionId::new("sess-a");
     let sid_b = acp::SessionId::new("sess-b");
-    let default_model = acp::ModelId::new("default");
+    let default_model = acp::SessionModeId::new("default");
     let mut sessions: HashMap<acp::SessionId, crate::session::SessionHandle> = [
         (sid_a.clone(), make_test_handle("grok-3", false, None)),
         (sid_b.clone(), make_test_handle("grok-3", false, None)),
     ]
     .into();
-    sessions.get_mut(&sid_a).unwrap().model_id = acp::ModelId::new("codex-mini");
+    sessions.get_mut(&sid_a).unwrap().model_id = acp::SessionModeId::new("codex-mini");
     assert_eq!(
         lookup_session_model(
             sessions.get(&sid_a).map(|h| h.model_id.clone()),
@@ -1355,7 +1357,7 @@ async fn set_session_model_does_not_cross_contaminate() {
 #[tokio::test]
 async fn seeded_test_model_keeps_chat_completions_backend() {
     let agent = build_minimal_agent_for_tests();
-    let seeded = acp::ModelId::new("test-model");
+    let seeded = acp::SessionModeId::new("test-model");
     let sampling = agent.resolve_sampling_config_for_model(&seeded, None);
     assert_eq!(sampling.model, "test-model");
     assert_eq!(
@@ -1370,13 +1372,13 @@ async fn seeded_test_model_keeps_chat_completions_backend() {
         entry.info.api_backend,
         crate::sampling::ApiBackend::ChatCompletions
     );
-    let vanished_grok = acp::ModelId::new("grok-4.3-not-in-this-catalog");
+    let vanished_grok = acp::SessionModeId::new("grok-4.3-not-in-this-catalog");
     assert!(
         crate::agent::handlers::model_switch::model_entry_for_apply(&agent, &vanished_grok)
             .is_err(),
         "vanished grok-* slugs must not take the seeded-model fallback"
     );
-    let grok_47 = acp::ModelId::new("grok-4.7");
+    let grok_47 = acp::SessionModeId::new("grok-4.7");
     let entry = crate::agent::handlers::model_switch::model_entry_for_apply(&agent, &grok_47)
         .expect("grok-4.7 must apply even when this catalog omits it");
     assert_eq!(entry.info.model, "grok-4.7");
@@ -1394,11 +1396,11 @@ async fn model_state_prefers_session_reasoning_effort_over_global() {
     agent
         .models_manager
         .set_current_reasoning_effort(Some(ReasoningEffort::Low));
-    let read_effort = |state: &acp::SessionModelState| -> Option<String> {
+    let read_effort = |state: &acp::SessionModeState| -> Option<String> {
         state
-            .available_models
+            .available_modes
             .iter()
-            .find(|m| m.model_id.0.as_ref() == "effort-model")
+            .find(|m| m.id.0.as_ref() == "effort-model")
             .and_then(|m| m.meta.as_ref())
             .and_then(|m| m.get(REASONING_EFFORT_META_KEY))
             .and_then(|v| v.as_str())
@@ -1719,7 +1721,7 @@ async fn restore_effort_via_load(
                 ..
             } = cmd
             {
-                let _ = responds_to.send(Ok(acp::ModelId::new(sampling_config.model)));
+                let _ = responds_to.send(Ok(acp::SessionModeId::new(sampling_config.model)));
             }
         }
     });
@@ -1729,7 +1731,7 @@ async fn restore_effort_via_load(
         cwd: "/tmp".to_string(),
     };
     let mut summary =
-        crate::session::persistence::Summary::new(&info, acp::ModelId::new("effort-model"))
+        crate::session::persistence::Summary::new(&info, acp::SessionModeId::new("effort-model"))
             .unwrap();
     summary.reasoning_effort = persisted;
     agent.restore_persisted_model(&sid, &summary, initial).await;
@@ -1780,7 +1782,7 @@ async fn restore_applies_the_saved_context_window_selection() {
                     },
                     NonZeroU64::new(sampling_config.context_window) == saved,
                 ));
-                let _ = responds_to.send(Ok(acp::ModelId::new(sampling_config.model)));
+                let _ = responds_to.send(Ok(acp::SessionModeId::new(sampling_config.model)));
                 break;
             }
         }
@@ -1791,7 +1793,7 @@ async fn restore_applies_the_saved_context_window_selection() {
         cwd: "/tmp".to_string(),
     };
     let mut summary =
-        crate::session::persistence::Summary::new(&info, acp::ModelId::new("window-model"))
+        crate::session::persistence::Summary::new(&info, acp::SessionModeId::new("window-model"))
             .unwrap();
     summary.context_window = NonZeroU64::new(500_000);
     agent.restore_persisted_model(&sid, &summary, None).await;
@@ -1829,7 +1831,7 @@ async fn restore_keeps_the_saved_context_window_selection_without_a_catalog() {
                     },
                     sampling_config.context_window,
                 ));
-                let _ = responds_to.send(Ok(acp::ModelId::new(sampling_config.model)));
+                let _ = responds_to.send(Ok(acp::SessionModeId::new(sampling_config.model)));
                 break;
             }
         }
@@ -1840,7 +1842,7 @@ async fn restore_keeps_the_saved_context_window_selection_without_a_catalog() {
         cwd: "/tmp".to_string(),
     };
     let mut summary =
-        crate::session::persistence::Summary::new(&info, acp::ModelId::new("bundled-model"))
+        crate::session::persistence::Summary::new(&info, acp::SessionModeId::new("bundled-model"))
             .unwrap();
     summary.context_window = NonZeroU64::new(500_000);
     agent.restore_persisted_model(&sid, &summary, None).await;
@@ -1870,7 +1872,7 @@ async fn session_config_options_resolves_routing_slug_to_catalog_model() {
     let sid = acp::SessionId::new("sess-slug");
     agent.insert_resident(&sid, make_test_handle("routing-slug", false, None));
     let state = agent.model_state(Some(&sid));
-    assert_eq!(state.current_model_id.0.as_ref(), "routing-slug");
+    assert_eq!(state.current_mode_id.0.as_ref(), "routing-slug");
     let opts = agent.session_config_options(Some(&sid), &state);
     let modes: Vec<_> = opts.iter().filter(|o| o.category == "mode").collect();
     assert!(
@@ -2024,7 +2026,7 @@ fn parse_code_nav_capability_present_and_true() {
         "x.ai/codeNavigation".to_string(),
         serde_json::json!({ "enabled": true }),
     );
-    let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
+    let init = acp::InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
         acp::ClientCapabilities::new()
             .fs(acp::FileSystemCapabilities::new())
             .terminal(false)
@@ -2034,7 +2036,7 @@ fn parse_code_nav_capability_present_and_true() {
 }
 #[test]
 fn parse_code_nav_capability_absent_returns_false() {
-    let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
+    let init = acp::InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
         acp::ClientCapabilities::new()
             .fs(acp::FileSystemCapabilities::new())
             .terminal(false),
@@ -2048,7 +2050,7 @@ fn parse_code_nav_capability_false_returns_false() {
         "x.ai/codeNavigation".to_string(),
         serde_json::json!({ "enabled": false }),
     );
-    let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
+    let init = acp::InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
         acp::ClientCapabilities::new()
             .fs(acp::FileSystemCapabilities::new())
             .terminal(false)
@@ -2112,7 +2114,7 @@ async fn ext_method_routes_auth_cleared_and_refreshes_resident_sessions() {
                 auth_mode: xai_grok_login::AuthMode::WebLogin,
                 ..xai_grok_login::GrokAuth::test_default()
             });
-            use acp::Agent as _;
+            use xai_acp_lib::AcpAgent as _;
             agent.managed_mcp_cache.lock().await.enable_gateway_tools();
             let sid = acp::SessionId::new("sess-auth-cleared");
             let (handle, _tx, mut cmd_rx) = make_live_session_handle(&sid, None);
@@ -2909,7 +2911,7 @@ async fn one_shot_fails_closed_when_the_auth_fetch_fails() {
     let _env = trace_gate_env(tmp.path());
     let agent = build_agent_with_auth(xai_grok_login::GrokAuth {
         auth_mode: xai_grok_login::AuthMode::ApiKey,
-        expires_at: Some(chrono::Utc::now() - chrono::Duration::days(1)),
+        expires_at: Some(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24)),
         ..xai_grok_login::GrokAuth::test_default()
     });
     make_trace_card_eligible(&agent);
@@ -3020,7 +3022,7 @@ async fn one_shot_rejects_non_proxy_upload_methods() {
     let _env = trace_gate_env(tmp.path());
     let agent = build_agent_with_auth(xai_grok_login::GrokAuth {
         auth_mode: xai_grok_login::AuthMode::ApiKey,
-        expires_at: Some(chrono::Utc::now() - chrono::Duration::days(1)),
+        expires_at: Some(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24)),
         ..xai_grok_login::GrokAuth::test_default()
     });
     make_trace_card_eligible(&agent);
@@ -3175,7 +3177,9 @@ struct ReloadHarness {
     _env: Vec<xai_grok_test_support::EnvGuard>,
     _home: tempfile::TempDir,
     _auth_home: tempfile::TempDir,
-    _rx: tokio::sync::mpsc::UnboundedReceiver<<acp::AgentSide as xai_acp_lib::AcpSide>::OutMessage>,
+    _rx: tokio::sync::mpsc::UnboundedReceiver<
+        <agent_client_protocol::Agent as xai_acp_lib::AcpSide>::OutMessage,
+    >,
     agent: MvpAgent,
 }
 impl ReloadHarness {
@@ -4172,7 +4176,7 @@ async fn auth_info_returns_profile_when_token_expired() {
         email: Some("user@example.com".into()),
         first_name: Some("Test".into()),
         refresh_token: Some("rt".into()),
-        expires_at: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+        expires_at: Some(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1)),
         ..xai_grok_login::GrokAuth::test_default()
     });
     let resp = crate::extensions::auth::handle(
@@ -4759,18 +4763,21 @@ fn chat_initial_model_matrix() {
 }
 #[test]
 fn chat_new_session_model_state_matrix() {
-    fn state_with(current: &str, available: &[&str]) -> acp::SessionModelState {
-        acp::SessionModelState::new(
-            acp::ModelId::new(current.to_owned()),
+    fn state_with(current: &str, available: &[&str]) -> acp::SessionModeState {
+        acp::SessionModeState::new(
+            acp::SessionModeId::new(current.to_owned()),
             available
                 .iter()
                 .map(|id| {
-                    acp::ModelInfo::new(acp::ModelId::new((*id).to_owned()), (*id).to_owned())
+                    acp::SessionMode::new(
+                        acp::SessionModeId::new((*id).to_owned()),
+                        (*id).to_owned(),
+                    )
                 })
                 .collect(),
         )
     }
-    let cases: &[(&str, acp::SessionModelState, Option<&str>, &str)] = &[
+    let cases: &[(&str, acp::SessionModeState, Option<&str>, &str)] = &[
         (
             "requested_in_catalog",
             state_with("auto", &["auto", "grok-4"]),
@@ -4798,10 +4805,10 @@ fn chat_new_session_model_state_matrix() {
     ];
     for (label, state, requested, expected) in cases {
         let out = chat_new_session_model_state(state.clone(), requested.map(str::to_owned));
-        assert_eq!(out.current_model_id.0.as_ref(), *expected, "[{label}]");
+        assert_eq!(out.current_mode_id.0.as_ref(), *expected, "[{label}]");
         assert_eq!(
-            out.available_models.len(),
-            state.available_models.len(),
+            out.available_modes.len(),
+            state.available_modes.len(),
             "[{label}] override must not mutate the catalog"
         );
     }
@@ -5115,7 +5122,7 @@ fn chat_session_spawn_options_matches_thin_profile() {
         cwd,
         None,
         None,
-        acp::ModelId::new(std::sync::Arc::from("test-model")),
+        acp::SessionModeId::new(std::sync::Arc::from("test-model")),
         false,
     );
     assert!(opts.mcp_servers.is_empty());
@@ -5135,7 +5142,7 @@ fn chat_session_spawn_options_matches_thin_profile() {
 /// Drives the real `session/new` path so a later `load_session_inner` is a genuine attach.
 async fn new_root_session(agent: &MvpAgent, cwd: &std::path::Path) -> acp::SessionId {
     agent.set_auth_method(acp::AuthMethodId::new("cached_token"));
-    let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
+    let init = acp::InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
         acp::ClientCapabilities::new()
             .fs(acp::FileSystemCapabilities::new())
             .terminal(false),
@@ -5984,7 +5991,7 @@ async fn spawn_seeds_root_conversation_group_in_turn_config() {
             let mut options =
                 chat_session_spawn_options(session_info, cwd, None, None, model_id, false);
             options.is_chat_kind = false;
-            let init = acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
+            let init = acp::InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
                 acp::ClientCapabilities::new()
                     .fs(acp::FileSystemCapabilities::new())
                     .terminal(false),
@@ -6031,9 +6038,10 @@ async fn remove_session_releases_workspace_binding_and_side_maps() {
     .expect("bind_local_session must succeed");
     assert!(toolset_weak.upgrade().is_some());
     *agent.workspace_ops.borrow_mut() = Some(ops);
-    agent
-        .session_registry
-        .set_unavailable_model(&sid, acp::ModelId::new(std::sync::Arc::from("gone-model")));
+    agent.session_registry.set_unavailable_model(
+        &sid,
+        acp::SessionModeId::new(std::sync::Arc::from("gone-model")),
+    );
     agent.set_turn_number(&sid, 3);
     let (_permission_tx, permission_rx) =
         tokio::sync::mpsc::unbounded_channel::<xai_grok_workspace::permission::PermissionEvent>();
@@ -6071,7 +6079,7 @@ async fn remove_session_releases_workspace_binding_and_side_maps() {
 /// That proves the routing hook is skipped in local mode.
 #[test]
 fn ext_method_rewind_uses_local_dispatch_without_bridge() {
-    use acp::Agent as _;
+    use xai_acp_lib::AcpAgent as _;
     let _env = crate::env::EnvVarGuard::remove(crate::env::GROK_DISABLE_CUSTOM_BRIDGE_ENV);
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
@@ -6089,7 +6097,7 @@ fn ext_method_rewind_uses_local_dispatch_without_bridge() {
 #[test]
 fn cancel_does_not_forward_to_bridge_in_local_mode() {
     use crate::session::SessionCommand;
-    use acp::Agent as _;
+    use xai_acp_lib::AcpAgent as _;
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
         let sid = acp::SessionId::new("sess-cancel-local");
@@ -6116,7 +6124,7 @@ fn cancel_does_not_forward_to_bridge_in_local_mode() {
 #[test]
 fn cancel_never_overtakes_in_flight_prompt_intake() {
     use crate::session::SessionCommand;
-    use acp::Agent as _;
+    use xai_acp_lib::AcpAgent as _;
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
         let sid = acp::SessionId::new("sess-cancel-intake-race");
@@ -6164,7 +6172,7 @@ fn cancel_never_overtakes_in_flight_prompt_intake() {
 }
 #[test]
 fn prompt_routes_only_non_send_now_through_human_delivery_handle() {
-    use acp::Agent as _;
+    use xai_acp_lib::AcpAgent as _;
     run_local_for_bridge_test(|| async {
         for (send_now, expected_handle_sends) in [(false, 1), (true, 0)] {
             let agent = build_minimal_agent_for_tests();
@@ -6321,7 +6329,7 @@ async fn drive_disconnect(agent: &MvpAgent, sid: &acp::SessionId) {
 /// That is the realistic shape of a real client disconnect.
 /// It is also the path that exercises `handle_evict_sessions`' concurrent `join_all` check pass followed by the sequential act pass.
 async fn drive_disconnect_many(agent: &MvpAgent, sids: &[&acp::SessionId]) {
-    use acp::Agent as _;
+    use xai_acp_lib::AcpAgent as _;
     let ids: Vec<&str> = sids.iter().map(|s| s.0.as_ref()).collect();
     let params = serde_json::json!({ "sessionIds": ids });
     let params_json = serde_json::value::to_raw_value(&params).unwrap();
@@ -6335,8 +6343,11 @@ async fn drive_disconnect_many(agent: &MvpAgent, sids: &[&acp::SessionId]) {
 }
 /// Drive `x.ai/session/close` through the real `ext_method` dispatch (`ext_method`, then `handlers::session::handle`, then `handle_session_close`).
 /// This exercises the exact production path that finalizes the replica.
-async fn drive_close(agent: &MvpAgent, session_id: &str) -> Result<acp::ExtResponse, acp::Error> {
-    use acp::Agent as _;
+async fn drive_close(
+    agent: &MvpAgent,
+    session_id: &str,
+) -> Result<acp::ExtResponse, agent_client_protocol::Error> {
+    use xai_acp_lib::AcpAgent as _;
     let params = serde_json::json!({ "sessionId": session_id });
     let params_json = serde_json::value::to_raw_value(&params).unwrap();
     agent
@@ -6350,7 +6361,7 @@ async fn drive_close(agent: &MvpAgent, session_id: &str) -> Result<acp::ExtRespo
 /// Parser-only coverage misses a dispatch drop.
 #[tokio::test(flavor = "current_thread")]
 async fn ext_notification_forwards_each_queue_method_to_session_actor() {
-    use acp::Agent as _;
+    use xai_acp_lib::AcpAgent as _;
     let agent = build_minimal_agent_for_tests();
     let sid = acp::SessionId::new("sess-queue-rt");
     let (handle, _tx, mut cmd_rx) = make_live_session_handle(&sid, None);
@@ -6490,7 +6501,7 @@ async fn ext_notification_forwards_each_queue_method_to_session_actor() {
 /// Methods the parser rejects (unknown, outbound `changed`, missing id / newText) and a missing session must not send a command or panic.
 #[tokio::test(flavor = "current_thread")]
 async fn ext_notification_queue_rejects_unknown_method_missing_id_and_unknown_session() {
-    use acp::Agent as _;
+    use xai_acp_lib::AcpAgent as _;
     let agent = build_minimal_agent_for_tests();
     let sid = acp::SessionId::new("sess-queue-neg");
     let (handle, _tx, mut cmd_rx) = make_live_session_handle(&sid, None);
@@ -6575,7 +6586,7 @@ async fn ext_notification_queue_rejects_unknown_method_missing_id_and_unknown_se
 /// into an error or panic.
 #[tokio::test(flavor = "current_thread")]
 async fn ext_notification_queue_edit_survives_dropped_actor_mailbox() {
-    use acp::Agent as _;
+    use xai_acp_lib::AcpAgent as _;
     let agent = build_minimal_agent_for_tests();
     let sid = acp::SessionId::new("sess-queue-dead");
     let (handle, _tx, cmd_rx) = make_live_session_handle(&sid, None);
@@ -6791,7 +6802,7 @@ fn disconnect_unloads_idle_session_without_finalize() {
 }
 #[test]
 fn evict_sessions_refuses_the_next_prompt() {
-    use acp::Agent as _;
+    use xai_acp_lib::AcpAgent as _;
     run_local_for_bridge_test(|| async {
         let agent = build_minimal_agent_for_tests();
         let sid = acp::SessionId::new("sess-evict-prompt");
@@ -7236,7 +7247,7 @@ fn gated_reconnect_tier_recheck_is_single_flight() {
             user_id: "user-gated".into(),
             auth_mode: xai_grok_login::AuthMode::Oidc,
             oidc_issuer: Some(xai_grok_login::XAI_OAUTH2_ISSUER.to_owned()),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
             ..xai_grok_login::GrokAuth::test_default()
         };
         agent.auth_manager.hot_swap(auth.clone());
@@ -7282,7 +7293,7 @@ fn tier_recheck_identity_guard_accepts_enrichment_canonical_user_id() {
         let auth = xai_grok_login::GrokAuth {
             key: "seeded-key".into(),
             user_id: "canonical-user".into(),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
             ..xai_grok_login::GrokAuth::test_default()
         };
         agent.auth_manager.hot_swap(auth);
@@ -7361,7 +7372,7 @@ fn gated_reconnect_recheck_lifts_gate_clearing_paywall_flash() {
             user_id: "user-flash".into(),
             auth_mode: xai_grok_login::AuthMode::Oidc,
             oidc_issuer: Some(xai_grok_login::XAI_OAUTH2_ISSUER.to_owned()),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
             ..xai_grok_login::GrokAuth::test_default()
         };
         agent.auth_manager.hot_swap(auth);
@@ -7858,7 +7869,7 @@ async fn settings_self_heal_refetches_after_token_rotation() {
                 key: "rotated-key".into(),
                 oidc_issuer: Some(XAI_OAUTH2_ISSUER.to_string()),
                 refresh_token: Some("rt".into()),
-                expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
                 ..GrokAuth::test_default()
             }))
         }
@@ -7867,7 +7878,7 @@ async fn settings_self_heal_refetches_after_token_rotation() {
         key: "stale-key".into(),
         oidc_issuer: Some(XAI_OAUTH2_ISSUER.to_string()),
         refresh_token: Some("rt".into()),
-        expires_at: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+        expires_at: Some(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1)),
         ..GrokAuth::test_default()
     };
     let (agent, _rx) =
@@ -8569,10 +8580,10 @@ fn settings_with(
         ..Default::default()
     }
 }
-fn test_now() -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc)
+fn test_now() -> jiff::Timestamp {
+    "2026-01-01T00:00:00Z"
+        .parse()
+        .expect("named-test now is RFC3339")
 }
 /// Pushes must carry strictly increasing generations, seeded from unix-epoch seconds.
 /// A restarted leader then still beats pager watermarks that survived re-election (`AppView.announcements_last_gen` is never reset).
@@ -8713,9 +8724,9 @@ fn announcements_push_gate_emits_on_expiry_crossing() {
         ..ann("soon")
     };
     let stored = vec![expiring.clone()];
-    let before = chrono::DateTime::parse_from_rfc3339("2026-05-31T23:59:00Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
+    let before: jiff::Timestamp = "2026-05-31T23:59:00Z"
+        .parse()
+        .expect("named-test before is RFC3339");
     let emitted = announcements_push_payload(
         Some(stored.as_slice()),
         &[],
@@ -8724,9 +8735,9 @@ fn announcements_push_gate_emits_on_expiry_crossing() {
     )
     .expect("live item must emit");
     assert_eq!(emitted, stored);
-    let after = chrono::DateTime::parse_from_rfc3339("2026-06-01T00:01:00Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
+    let after: jiff::Timestamp = "2026-06-01T00:01:00Z"
+        .parse()
+        .expect("named-test after is RFC3339");
     assert_eq!(
         announcements_push_payload(
             Some(stored.as_slice()),
@@ -9002,7 +9013,8 @@ async fn emit_announcements_gate_keeps_baseline_on_failed_send_and_retries() {
 mod direct_hub_cloud_removed {
     use super::super::{DIRECT_HUB_CLOUD_REMOVED_MSG, reject_direct_hub_cloud_meta};
     use crate::agent::config::HubConfig;
-    fn assert_direct_hub_error(err: agent_client_protocol::Error) {
+    use agent_client_protocol::v1::schema as acp;
+    fn assert_direct_hub_error(err: acp::Error) {
         assert_eq!(
             err.data.as_ref(),
             Some(&serde_json::Value::String(
@@ -9012,7 +9024,7 @@ mod direct_hub_cloud_removed {
         );
         assert_eq!(
             err.code,
-            agent_client_protocol::ErrorCode::InvalidParams,
+            acp::ErrorCode::InvalidParams,
             "must be invalid_params, got: {err:?}"
         );
     }
@@ -9202,7 +9214,7 @@ mod dhat_soak;
 #[test]
 fn session_meta_outranks_the_client_that_started_the_process() {
     let says_nothing = || {
-        acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
+        acp::InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
             acp::ClientCapabilities::new()
                 .fs(acp::FileSystemCapabilities::new())
                 .terminal(false),
@@ -9312,7 +9324,7 @@ fn init_advertising_status_line(enabled: bool) -> acp::InitializeRequest {
         xai_grok_status_line::STATUS_LINE_CAPABILITY.to_string(),
         serde_json::json!(enabled),
     );
-    acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
+    acp::InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
         acp::ClientCapabilities::new()
             .fs(acp::FileSystemCapabilities::new())
             .terminal(false)
@@ -9333,7 +9345,7 @@ fn init_advertising_user_message_echo(enabled: bool) -> acp::InitializeRequest {
         crate::session::USER_MESSAGE_ECHO_CAPABILITY.to_string(),
         serde_json::json!(enabled),
     );
-    acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
+    acp::InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
         acp::ClientCapabilities::new()
             .fs(acp::FileSystemCapabilities::new())
             .terminal(false)
@@ -9343,7 +9355,7 @@ fn init_advertising_user_message_echo(enabled: bool) -> acp::InitializeRequest {
 #[test]
 fn user_message_echo_session_meta_outranks_the_client_that_started_the_process() {
     let says_nothing = || {
-        acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(
+        acp::InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
             acp::ClientCapabilities::new()
                 .fs(acp::FileSystemCapabilities::new())
                 .terminal(false),

@@ -4199,7 +4199,7 @@ fn click_on_empty_area_is_no_op() {
 /// sits under the same screen coordinates (click-through bug).
 #[test]
 fn slash_model_dropdown_click_selects_model_not_session_row() {
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
     use indexmap::IndexMap;
     use ratatui::layout::Rect;
@@ -4234,15 +4234,15 @@ fn slash_model_dropdown_click_selects_model_not_session_row() {
     };
 
     // Seed a model catalog and open `/model ` so arg suggestions exist.
-    let model_id = acp::ModelId::new("beta-model");
+    let model_id = acp::SessionModeId::new("beta-model");
     let mut available = IndexMap::new();
     available.insert(
         model_id.clone(),
-        acp::ModelInfo::new(model_id.clone(), "Beta Model"),
+        acp::SessionMode::new(model_id.clone(), "Beta Model"),
     );
     available.insert(
-        acp::ModelId::new("alpha-model"),
-        acp::ModelInfo::new(acp::ModelId::new("alpha-model"), "Alpha Model"),
+        acp::SessionModeId::new("alpha-model"),
+        acp::SessionMode::new(acp::SessionModeId::new("alpha-model"), "Alpha Model"),
     );
     state.models.update_catalog(available);
     state.models.set_current(model_id, None);
@@ -4291,7 +4291,7 @@ fn slash_model_dropdown_click_selects_model_not_session_row() {
 /// list tracks the pointer (agent-view parity).
 #[test]
 fn slash_dropdown_mouse_move_sets_hover() {
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use crossterm::event::{MouseEvent, MouseEventKind};
     use indexmap::IndexMap;
     use ratatui::layout::Rect;
@@ -4307,11 +4307,11 @@ fn slash_dropdown_mouse_move_sets_hover() {
         row_items: vec![0, 1, 2, 3],
         has_scrollbar: false,
     };
-    let model_id = acp::ModelId::new("hover-model");
+    let model_id = acp::SessionModeId::new("hover-model");
     let mut available = IndexMap::new();
     available.insert(
         model_id.clone(),
-        acp::ModelInfo::new(model_id.clone(), "Hover Model"),
+        acp::SessionMode::new(model_id.clone(), "Hover Model"),
     );
     state.models.update_catalog(available);
     state.models.set_current(model_id, None);
@@ -6913,7 +6913,7 @@ fn workspace_identity_rebinds_selection_between_unloaded_and_loaded_rows() {
 
     let id = AgentId(7);
     let mut agent = crate::test_util::make_agent_view(Some("saved"), "/tmp");
-    agent.session.session_id = Some(agent_client_protocol::SessionId::new("saved"));
+    agent.session.session_id = Some(agent_client_protocol::v1::schema::SessionId::new("saved"));
     agents.insert(id, agent);
     let loaded = SessionIdResolver::from_agents_and_workspace(&agents, Some(&workspace));
     dashboard.rebind_workspace_identities(&unloaded, &loaded, &mut agents);

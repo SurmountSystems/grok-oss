@@ -29,7 +29,7 @@ pub fn init_sqlite_vec() {
     SQLITE_VEC_INIT.call_once(|| {
         // SAFETY: sqlite_vec::sqlite3_vec_init has the C ABI signature expected by sqlite3_auto_extension The explicit type
         // annotation on transmute makes this compiler-verified If sqlite-vec changes its init signature, the annotation will cause
-        // a compile error instead of silent UB We pin sqlite-vec to exact version =0.1.7-alpha.2; any bump must re-verify.
+        // a compile error instead of silent UB We pin sqlite-vec to exact version =0.1.9; any bump must re-verify.
         unsafe {
             rusqlite::ffi::sqlite3_auto_extension(Some(std::mem::transmute::<
                 *const (),

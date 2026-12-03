@@ -7,6 +7,7 @@ use crate::error::WorkspaceError;
 use crate::mcp::tests::RecordingGate;
 use crate::session::tool_config::resolve_session_toolset;
 use crate::session::tool_config::test_support::{TestSessionContextFactory, baseline_config, tc};
+use agent_client_protocol::v1::schema as acp;
 use axum::response::IntoResponse;
 use std::sync::Arc;
 use xai_grok_tools::registry::types::ToolServerConfig;
@@ -4204,10 +4205,8 @@ async fn spawn_bind_mcp_server(state: BindMcpTestState) -> (String, tokio::task:
     });
     (format!("http://{address}/mcp"), task)
 }
-fn configured_test_mcp(name: &str, url: String) -> agent_client_protocol::McpServer {
-    agent_client_protocol::McpServer::Http(
-        agent_client_protocol::McpServerHttp::new(name, url).headers(vec![]),
-    )
+fn configured_test_mcp(name: &str, url: String) -> acp::McpServer {
+    acp::McpServer::Http(acp::McpServerHttp::new(name, url).headers(vec![]))
 }
 /// A missing `tools/list` fails here. This is not the discovery deadline.
 const TOOLS_LIST_GATE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -6956,7 +6955,7 @@ async fn a_rebind_reopens_for_the_client_driven_configure_path() {
         handle: &WorkspaceHandle,
         hub: &FakeHubRegistry,
         sid: &xai_tool_protocol::SessionId,
-        server: agent_client_protocol::McpServer,
+        server: acp::McpServer,
     ) -> crate::error::WorkspaceResult<()> {
         let session = handle.session("legacy").expect("session");
         let (started, life) = crate::mcp::connect_servers(

@@ -402,7 +402,7 @@ mod rss {
     use std::path::PathBuf;
     use std::rc::Rc;
 
-    use agent_client_protocol::{self as acp};
+    use agent_client_protocol::v1::schema as acp;
 
     use xai_grok_test_support::resources::{RssOutcome, RssSampler};
 
@@ -493,16 +493,17 @@ mod rss {
         assert_bounds(None, on_disk_bytes, &outcome);
     }
 
+    #[derive(Clone)]
     struct CountingClient {
         count: Rc<RefCell<u64>>,
     }
 
     #[async_trait::async_trait(?Send)]
-    impl acp::Client for CountingClient {
+    impl xai_acp_lib::AcpClient for CountingClient {
         async fn request_permission(
             &self,
             args: acp::RequestPermissionRequest,
-        ) -> acp::Result<acp::RequestPermissionResponse> {
+        ) -> xai_acp_lib::AcpResult<acp::RequestPermissionResponse> {
             let outcome = args
                 .options
                 .first()
@@ -515,7 +516,10 @@ mod rss {
             Ok(acp::RequestPermissionResponse::new(outcome))
         }
 
-        async fn session_notification(&self, _args: acp::SessionNotification) -> acp::Result<()> {
+        async fn session_notification(
+            &self,
+            _args: acp::SessionNotification,
+        ) -> xai_acp_lib::AcpResult<()> {
             *self.count.borrow_mut() += 1;
             Ok(())
         }

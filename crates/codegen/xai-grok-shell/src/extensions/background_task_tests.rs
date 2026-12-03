@@ -37,8 +37,8 @@ fn snapshot(completed: bool, exit_code: Option<i32>, signal: Option<&str>) -> Ta
     }
 }
 
-fn sess() -> agent_client_protocol::SessionId {
-    agent_client_protocol::SessionId::new("sess-a")
+fn sess() -> agent_client_protocol::v1::schema::SessionId {
+    agent_client_protocol::v1::schema::SessionId::new("sess-a")
 }
 
 fn meta() -> Option<serde_json::Value> {

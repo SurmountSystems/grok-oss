@@ -86,6 +86,7 @@ impl AgentView {
                     self.pending_effects.push(eff);
                 }
                 self.snapshot_or_clear_plan_feedback_draft();
+                self.sync_focused_plan_revision_box_from_l1_prompt();
                 self.persist_unsent_composer_draft();
                 (InputOutcome::Changed, ClipboardTextInsertion::Inserted)
             }
@@ -1834,11 +1835,13 @@ pub(super) mod paste_key_tests {
         let child_sid = "l2-coord";
         let mut parent = make_agent();
         parent.session.id = AgentId(7);
-        parent.session.session_id = Some(agent_client_protocol::SessionId::new("l1-sess"));
+        parent.session.session_id =
+            Some(agent_client_protocol::v1::schema::SessionId::new("l1-sess"));
         parent.set_active_pane(ActivePane::Prompt, true);
         let mut child = make_agent();
         child.session.id = AgentId(99);
-        child.session.session_id = Some(agent_client_protocol::SessionId::new(child_sid));
+        child.session.session_id =
+            Some(agent_client_protocol::v1::schema::SessionId::new(child_sid));
         child.set_active_pane(ActivePane::Prompt, true);
         child.prompt.textarea.insert_str("ask the coordinator");
         let now = std::time::Instant::now();

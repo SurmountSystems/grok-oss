@@ -2,7 +2,7 @@
 //! (`AskUserQuestionExtRequest`) lives in `xai-grok-tools`, which this crate does not depend on, so its wire
 //! shape is mirrored here; a shell wire change touches only this module.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 

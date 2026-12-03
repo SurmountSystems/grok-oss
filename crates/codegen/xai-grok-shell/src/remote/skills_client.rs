@@ -804,10 +804,10 @@ mod tests {
         mgr.hot_swap(GrokAuth {
             key: "token".into(),
             auth_mode: AuthMode::Oidc,
-            create_time: chrono::Utc::now(),
+            create_time: jiff::Timestamp::now(),
             user_id: "user-1".into(),
             email: Some("test@example.com".into()),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
             oidc_issuer: Some(XAI_OAUTH2_ISSUER.to_string()),
             ..Default::default()
         });
@@ -944,7 +944,7 @@ mod tests {
             team_id: Some("team-a".into()),
             organization_id: None,
             auth_mode: AuthMode::Oidc,
-            create_time: chrono::Utc::now(),
+            create_time: jiff::Timestamp::now(),
             ..Default::default()
         };
         let same_team = GrokAuth {
@@ -952,7 +952,7 @@ mod tests {
             user_id: "u1".into(),
             team_id: Some("team-a".into()),
             auth_mode: AuthMode::WebLogin,
-            create_time: chrono::Utc::now(),
+            create_time: jiff::Timestamp::now(),
             ..Default::default()
         };
         let untagged = GrokAuth {
@@ -961,7 +961,7 @@ mod tests {
             team_id: None,
             organization_id: None,
             auth_mode: AuthMode::WebLogin,
-            create_time: chrono::Utc::now(),
+            create_time: jiff::Timestamp::now(),
             ..Default::default()
         };
         let other_team = GrokAuth {
@@ -969,7 +969,7 @@ mod tests {
             user_id: "u1".into(),
             team_id: Some("team-b".into()),
             auth_mode: AuthMode::WebLogin,
-            create_time: chrono::Utc::now(),
+            create_time: jiff::Timestamp::now(),
             ..Default::default()
         };
         // Extra org tag must not match team-only primary (symmetric equality).
@@ -979,7 +979,7 @@ mod tests {
             team_id: Some("team-a".into()),
             organization_id: Some("org-x".into()),
             auth_mode: AuthMode::WebLogin,
-            create_time: chrono::Utc::now(),
+            create_time: jiff::Timestamp::now(),
             ..Default::default()
         };
         let alts = skills_auth_alt_candidates(
@@ -1004,7 +1004,7 @@ mod tests {
             team_id: None,
             organization_id: None,
             auth_mode: AuthMode::Oidc,
-            create_time: chrono::Utc::now(),
+            create_time: jiff::Timestamp::now(),
             ..Default::default()
         };
         let untagged = GrokAuth {
@@ -1012,7 +1012,7 @@ mod tests {
             user_id: "u1".into(),
             team_id: None,
             auth_mode: AuthMode::WebLogin,
-            create_time: chrono::Utc::now(),
+            create_time: jiff::Timestamp::now(),
             ..Default::default()
         };
         let team = GrokAuth {
@@ -1020,7 +1020,7 @@ mod tests {
             user_id: "u1".into(),
             team_id: Some("team-a".into()),
             auth_mode: AuthMode::WebLogin,
-            create_time: chrono::Utc::now(),
+            create_time: jiff::Timestamp::now(),
             ..Default::default()
         };
         let alts = skills_auth_alt_candidates(&primary, [&untagged, &team]);
@@ -1040,7 +1040,7 @@ mod tests {
             team_id: Some("team-a".into()),
             organization_id: None,
             auth_mode: AuthMode::Oidc,
-            create_time: chrono::Utc::now(),
+            create_time: jiff::Timestamp::now(),
             ..Default::default()
         };
         let same = GrokAuth {
@@ -1049,7 +1049,7 @@ mod tests {
             team_id: Some("team-a".into()),
             organization_id: None,
             auth_mode: AuthMode::WebLogin,
-            create_time: chrono::Utc::now(),
+            create_time: jiff::Timestamp::now(),
             ..Default::default()
         };
         assert!(entry_matches_primary_tenant(&primary, &same));

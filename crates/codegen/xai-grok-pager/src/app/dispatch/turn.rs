@@ -548,7 +548,7 @@ pub(super) fn rewind_in_flight_prompt(
 /// Build `Effect::CancelTurn`, consuming the gesture hint and arming the resend reconcile (skipped for a rewind, which leaves no cancelling state).
 pub(super) fn emit_cancel_turn(
     agent: &mut crate::app::agent_view::AgentView,
-    session_id: agent_client_protocol::SessionId,
+    session_id: agent_client_protocol::v1::schema::SessionId,
     cancel_subagents: bool,
     rewind_prompt_id: Option<String>,
 ) -> Effect {
@@ -908,7 +908,7 @@ pub(crate) fn reconcile_overdue_turn_ends(app: &mut AppView) -> Option<Vec<Effec
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
             {
-                let now = chrono::Utc::now().to_rfc3339();
+                let now = jiff::Timestamp::now().to_string();
                 if let Some(marker) =
                     xai_grok_shell::session::canceled_turn_resume::build_user_cancel_marker(
                         text,

@@ -1,4 +1,4 @@
-use rand::{Rng as _, SeedableRng as _};
+use rand::{RngExt as _, SeedableRng as _};
 
 use super::super::*;
 use super::is_extended_grapheme_boundary;

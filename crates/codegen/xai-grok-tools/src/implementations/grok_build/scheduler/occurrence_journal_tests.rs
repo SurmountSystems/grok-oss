@@ -1,7 +1,7 @@
 use super::*;
 use crate::persistence::ResourcesPersistence;
 use crate::types::resources::{Resources, State};
-use chrono::{TimeZone, Utc};
+use jiff::Timestamp;
 
 const GENERATION: &str = "01890f42-7d5c-7c00-8000-000000000001";
 
@@ -17,7 +17,7 @@ fn task(id: &str, recurring: bool, durable: bool) -> ScheduledTask {
         recurring,
         durable,
         foreground: false,
-        created_at: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+        created_at: Timestamp::from_second(1_700_000_000).expect("fixture unix seconds"),
         last_fired_at: None,
         expires_at: None,
         last_subagent_id: None,

@@ -94,7 +94,7 @@ impl ManagedSettings {
     /// server lacking an ownership-satisfying grant (the session merge applies it first).
     pub fn mcp_project_pin_block(
         &self,
-        server: &agent_client_protocol::McpServer,
+        server: &agent_client_protocol::v1::schema::McpServer,
         subject: McpSubject,
     ) -> Option<McpBlockReason> {
         let super::PolicyPin::Disabled { source, ownership } = &self.project_mcp else {
@@ -112,7 +112,7 @@ impl ManagedSettings {
     /// Session merge applies the pin first; this order is for surfaces, which name the most specific rule.
     pub fn mcp_verdict(
         &self,
-        server: &agent_client_protocol::McpServer,
+        server: &agent_client_protocol::v1::schema::McpServer,
         subject: McpSubject,
     ) -> McpVerdict {
         let policy = &self.mcp_allowlist;

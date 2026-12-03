@@ -307,7 +307,7 @@ pub(crate) async fn spawn_session_actor(
     feedback_flags: crate::session::feedback_manager::FeedbackFlags,
     managed_mcp_handle: crate::session::managed_mcp::ManagedMcpStateHandle,
     managed_mcp_proxy_base_url: String,
-    session_model_id: acp::ModelId,
+    session_model_id: acp::SessionModeId,
     session_yolo_mode: bool,
     session_auto_mode: bool,
     session_context_only: bool,
@@ -2097,7 +2097,7 @@ pub(crate) async fn spawn_session_actor(
         extension_registry: session_extension_registry(weak.clone()),
         weak_self: weak.clone(),
         startup_tasks: Default::default(),
-        last_announced_local_date: std::cell::Cell::new(chrono::Local::now().date_naive()),
+        last_announced_local_date: std::cell::Cell::new(jiff::ZonedDateTime::now().date()),
         prefix_carries_fallback_date: std::cell::Cell::new(initial_prefix_carries_fallback_date),
         last_search_prompt_index: std::sync::atomic::AtomicI64::new(-1),
         last_api_request_at: std::sync::atomic::AtomicI64::new(0),
@@ -2347,7 +2347,7 @@ pub(crate) async fn spawn_session_actor(
         );
     }
     {
-        use agent_client_protocol::Client as _;
+        use xai_acp_lib::AcpClient as _;
         use xai_grok_tools::implementations::grok_build::ask_user_question::{
             AskUserQuestionExtRequest, AskUserQuestionExtResponse, UserQuestionError,
             UserQuestionResponse,
@@ -2375,7 +2375,7 @@ pub(crate) async fn spawn_session_actor(
                     !ext_req.session_id.is_empty(),
                     "ask_user_question reverse-request must carry a non-empty sessionId (design §5.4)"
                 );
-                let ext_request = agent_client_protocol::ExtRequest::new(
+                let ext_request = acp::ExtRequest::new(
                     "x.ai/ask_user_question",
                     serde_json::value::to_raw_value(&ext_req)
                         .expect("AskUserQuestionExtRequest serialization should not fail")
@@ -2659,7 +2659,7 @@ pub(crate) async fn spawn_session_on_thread(
     feedback_flags: crate::session::feedback_manager::FeedbackFlags,
     managed_mcp_handle: crate::session::managed_mcp::ManagedMcpStateHandle,
     managed_mcp_proxy_base_url: String,
-    session_model_id: acp::ModelId,
+    session_model_id: acp::SessionModeId,
     session_yolo_mode: bool,
     session_auto_mode: bool,
     session_context_only: bool,

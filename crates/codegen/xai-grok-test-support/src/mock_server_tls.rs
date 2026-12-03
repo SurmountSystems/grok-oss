@@ -8,7 +8,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use axum::Router;
 use axum_server::tls_rustls::RustlsConfig;
-use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use tempfile::TempDir;
 use tokio::sync::oneshot;
@@ -69,11 +69,12 @@ fn generate_tls_material() -> anyhow::Result<(rustls::ServerConfig, String)> {
     let mut ca_params = CertificateParams::new(vec![]).context("ca params")?;
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca_cert = ca_params.self_signed(&ca_key).context("ca cert")?;
+    let ca_issuer = Issuer::new(ca_params, ca_key);
 
     let leaf_key = KeyPair::generate().context("leaf key")?;
     let leaf_cert = CertificateParams::new(vec!["127.0.0.1".to_owned(), "localhost".to_owned()])
         .context("leaf params")?
-        .signed_by(&leaf_key, &ca_cert, &ca_key)
+        .signed_by(&leaf_key, &ca_issuer)
         .context("leaf cert")?;
 
     // Both rustls providers are linked, so pick explicitly. Mirror xai-grok-extra-ca:

@@ -7,7 +7,7 @@ use crate::app::agent::{AgentId, AgentSession, AgentState};
 use crate::app::agent_view::AgentView;
 use crate::scrollback::block::RenderBlock;
 use crate::scrollback::state::ScrollbackState;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -372,7 +372,6 @@ fn a_child_replay_releases_retained_memory_only_once() {
 }
 #[test]
 fn rebuilt_child_transcript_keeps_persisted_timestamps_not_the_rebuild_time() {
-    use chrono::TimeZone;
     let child_sid = "child-timestamps";
     let prompt_ms: i64 = 1_700_000_000_000;
     let msg_ms: i64 = 1_700_000_060_000;
@@ -405,11 +404,9 @@ fn rebuilt_child_transcript_keeps_persisted_timestamps_not_the_rebuild_time() {
     parent.subagent_sessions.insert(child_sid.to_string(), info);
     let _ = ensure_subagent_child_replayed(&mut parent, child_sid);
     let expected = |ms: i64| {
-        chrono::Utc
-            .timestamp_millis_opt(ms)
-            .single()
-            .unwrap()
-            .with_timezone(&chrono::Local)
+        jiff::Timestamp::from_millisecond(ms)
+            .expect("fixture millisecond timestamp")
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
     };
     let child = parent.subagent_views.get(child_sid).unwrap();
     let mut prompts_seen = 0;

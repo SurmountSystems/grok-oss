@@ -5,7 +5,7 @@ use crate::agent::remote_config::{ModelFetchAuth, prefetch_models_blocking};
 use crate::leader::CursorWorkerStartArgs;
 use crate::leader::protocol::InternalMethod;
 use crate::util::grok_home;
-use agent_client_protocol as acp;
+use agent_client_protocol::ByteStreams;
 use parking_lot::Mutex;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -18,7 +18,7 @@ use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt 
 use tracing::{debug, info, warn};
 use xai_acp_lib::{
     AcpAgentGatewayReceiver as GatewayReceiver, AcpAgentGatewaySender as GatewaySender,
-    LineBufferedRead,
+    LineBufferedRead, agent_inbound_table, agent_v1, run_agent_inbound,
 };
 #[cfg(test)]
 use xai_grok_login::AuthMode;
@@ -123,10 +123,10 @@ fn spawn_agent_local(
     prefetched_models: Option<IndexMap<String, ModelEntry>>,
     boot: Option<crate::agent::init::BootstrapPrefetch>,
     memory_config: Option<crate::config::MemoryConfig>,
-    outgoing: impl futures::AsyncWrite + Unpin + 'static,
+    outgoing: impl futures::AsyncWrite + Unpin + Send + 'static,
     incoming: impl futures::AsyncRead + Unpin + 'static,
     keepalive: &AgentKeepalive,
-) -> impl std::future::Future<Output = Result<(), acp::Error>> {
+) -> impl std::future::Future<Output = agent_client_protocol::Result<()>> {
     let (gw_tx, gw_rx) = tokio::sync::mpsc::unbounded_channel();
     let gateway = GatewaySender::new(gw_tx);
     let mut agent = MvpAgent::new(
@@ -144,15 +144,25 @@ fn spawn_agent_local(
     let agent = Rc::new(agent);
     *keepalive.borrow_mut() = Some(Rc::clone(&agent));
     let incoming = LineBufferedRead::spawn_local(incoming);
-    let (conn, handle_io) = acp::AgentSideConnection::new(agent, outgoing, incoming, |fut| {
-        tokio::task::spawn_local(fut);
-    });
-    tokio::task::spawn_local(
-        GatewayReceiver::new(gw_rx, conn)
-            .with_on_meta(xai_grok_otel::span_from_meta_traceparent)
-            .run(),
-    );
-    handle_io
+    // ACP 5.6.1: AgentSideConnection is gone. ByteStreams plus agent_v1 registers
+    // JSON-RPC initialize on the agent method table.
+    let (inbound, inbound_rx) = agent_inbound_table();
+    tokio::task::spawn_local(run_agent_inbound(
+        inbound_rx,
+        Rc::clone(&agent),
+        xai_grok_otel::span_from_meta_traceparent,
+    ));
+    let _keepalive = agent;
+    agent_v1("grok-oss", inbound).connect_with(
+        ByteStreams::new(outgoing, incoming),
+        async move |cx| {
+            GatewayReceiver::new(gw_rx, cx)
+                .with_on_meta(xai_grok_otel::span_from_meta_traceparent)
+                .run()
+                .await;
+            Ok(())
+        },
+    )
 }
 fn internal_reload_request_line(
     id: &str,
@@ -476,18 +486,24 @@ pub async fn run_headless(
                 let agent = Rc::new(agent);
                 *keepalive_for_spawn.borrow_mut() = Some(Rc::clone(&agent));
                 let incoming = LineBufferedRead::spawn_local(incoming);
-                let (conn, handle_io) = acp::AgentSideConnection::new(
-                    agent,
-                    outgoing,
-                    incoming,
-                    |fut| {
-                        tokio::task::spawn_local(fut);
+                // ACP 5.6.1: AgentSideConnection is gone. ByteStreams plus agent_v1 registers
+                // JSON-RPC initialize on the agent method table.
+                let (inbound, inbound_rx) = agent_inbound_table();
+                tokio::task::spawn_local(run_agent_inbound(
+                    inbound_rx,
+                    Rc::clone(&agent),
+                    xai_grok_otel::span_from_meta_traceparent,
+                ));
+                let _keepalive = agent;
+                let handle_io = agent_v1("grok-oss", inbound).connect_with(
+                    ByteStreams::new(outgoing, incoming),
+                    async move |cx| {
+                        GatewayReceiver::new(gw_rx, cx)
+                            .with_on_meta(xai_grok_otel::span_from_meta_traceparent)
+                            .run()
+                            .await;
+                        Ok(())
                     },
-                );
-                tokio::task::spawn_local(
-                    GatewayReceiver::new(gw_rx, conn)
-                        .with_on_meta(xai_grok_otel::span_from_meta_traceparent)
-                        .run(),
                 );
                 if let Err(e) = handle_io.await {
                     warn!(error = ?e, "Agent I/O handler error");
@@ -969,18 +985,24 @@ pub async fn run_leader(
                 let agent = Rc::new(agent);
                 *keepalive_for_spawn.borrow_mut() = Some(Rc::clone(&agent));
                 let incoming = LineBufferedRead::spawn_local(incoming);
-                let (conn, handle_io) = acp::AgentSideConnection::new(
-                    agent,
-                    outgoing,
-                    incoming,
-                    |fut| {
-                        tokio::task::spawn_local(fut);
+                // ACP 5.6.1: AgentSideConnection is gone. ByteStreams plus agent_v1 registers
+                // JSON-RPC initialize on the agent method table.
+                let (inbound, inbound_rx) = agent_inbound_table();
+                tokio::task::spawn_local(run_agent_inbound(
+                    inbound_rx,
+                    Rc::clone(&agent),
+                    xai_grok_otel::span_from_meta_traceparent,
+                ));
+                let _keepalive = agent;
+                let handle_io = agent_v1("grok-oss", inbound).connect_with(
+                    ByteStreams::new(outgoing, incoming),
+                    async move |cx| {
+                        GatewayReceiver::new(gw_rx, cx)
+                            .with_on_meta(xai_grok_otel::span_from_meta_traceparent)
+                            .run()
+                            .await;
+                        Ok(())
                     },
-                );
-                tokio::task::spawn_local(
-                    GatewayReceiver::new(gw_rx, conn)
-                        .with_on_meta(xai_grok_otel::span_from_meta_traceparent)
-                        .run(),
                 );
                 if let Err(e) = handle_io.await {
                     warn!(error = ?e, "Agent I/O handler error");
@@ -1214,7 +1236,7 @@ pub async fn run_leader(
                                 Some(
                                     serde_json::json!({
                                     "key_len": auth.key.len(),
-                                    "expires_at": auth.expires_at.map(|e| e.to_rfc3339()),
+                                    "expires_at": auth.expires_at.map(|e| e.to_string()),
                                 }),
                                 ),
                             );
@@ -1403,40 +1425,43 @@ mod tests {
             }),
         }
     }
-    fn oidc_session(key: &str, create_time: chrono::DateTime<chrono::Utc>) -> GrokAuth {
+    fn oidc_session(key: &str, create_time: jiff::Timestamp) -> GrokAuth {
         GrokAuth {
             key: key.into(),
             auth_mode: AuthMode::Oidc,
             oidc_issuer: Some(xai_grok_login::XAI_OAUTH2_ISSUER.to_string()),
             refresh_token: Some(format!("rt-{key}")),
             create_time,
-            expires_at: Some(create_time + chrono::Duration::minutes(15)),
+            expires_at: Some(create_time + jiff::SignedDuration::from_mins(15)),
             ..GrokAuth::test_default()
         }
     }
     #[test]
     fn seed_when_manager_empty() {
-        let session = oidc_session("resolved", chrono::Utc::now());
+        let session = oidc_session("resolved", jiff::Timestamp::now());
         assert!(should_seed_shared_session(None, &session));
     }
     #[test]
     fn skip_when_same_token_already_held() {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let session = oidc_session("same", now);
         let existing = oidc_session("same", now);
         assert!(!should_seed_shared_session(Some(&existing), &session));
     }
     #[test]
     fn seed_over_staler_disk_entry() {
-        let now = chrono::Utc::now();
-        let stale = oidc_session("stale-from-disk", now - chrono::Duration::hours(13));
+        let now = jiff::Timestamp::now();
+        let stale = oidc_session(
+            "stale-from-disk",
+            now - jiff::SignedDuration::from_hours(13),
+        );
         let session = oidc_session("resolved-at-startup", now);
         assert!(should_seed_shared_session(Some(&stale), &session));
     }
     #[test]
     fn keep_fresher_sibling_refreshed_token() {
-        let now = chrono::Utc::now();
-        let session = oidc_session("startup", now - chrono::Duration::minutes(5));
+        let now = jiff::Timestamp::now();
+        let session = oidc_session("startup", now - jiff::SignedDuration::from_mins(5));
         let sibling_fresher = oidc_session("sibling-refreshed", now);
         assert!(!should_seed_shared_session(
             Some(&sibling_fresher),
@@ -1527,7 +1552,7 @@ mod tests {
             std::env::remove_var(PROXY_ENV_VAR);
         }
         let session = GrokAuth {
-            expires_at: chrono::DateTime::from_timestamp(9_999_999_999, 0),
+            expires_at: jiff::Timestamp::from_second(9_999_999_999).ok(),
             auth_mode: AuthMode::Oidc,
             oidc_issuer: Some(xai_grok_login::XAI_OAUTH2_ISSUER.to_string()),
             ..GrokAuth::test_default()

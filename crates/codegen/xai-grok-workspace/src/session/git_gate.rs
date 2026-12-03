@@ -566,14 +566,23 @@ fn bound_flight_op(op: FlightOp) -> FlightOp {
     }
 }
 
+/// SHA-256 digest bytes as lowercase hex. sha2 0.11 `Array<u8, _>` does not implement `LowerHex`.
+fn digest_to_hex(digest: impl AsRef<[u8]>) -> String {
+    digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 fn bound_key_str(value: String) -> String {
     if value.len() <= MAX_KEY_STR {
         return value;
     }
     format!(
-        "sha256:{}:{:x}",
+        "sha256:{}:{}",
         value.len(),
-        Sha256::digest(value.as_bytes())
+        digest_to_hex(Sha256::digest(value.as_bytes()))
     )
 }
 
@@ -592,10 +601,10 @@ fn bound_key_paths(paths: Vec<String>) -> Vec<String> {
         hasher.update(path.as_bytes());
     }
     vec![format!(
-        "sha256:{}:{}:{:x}",
+        "sha256:{}:{}:{}",
         paths.len(),
         total,
-        hasher.finalize()
+        digest_to_hex(hasher.finalize())
     )]
 }
 

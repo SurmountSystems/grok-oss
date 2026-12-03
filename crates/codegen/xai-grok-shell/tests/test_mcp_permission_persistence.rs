@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serial_test::serial;
 use tokio::sync::{mpsc, oneshot};
 use xai_acp_lib::{AcpAgentGatewaySender, AcpClientMessage};

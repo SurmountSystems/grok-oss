@@ -1,12 +1,12 @@
 use crate::acp::model_state::{EffortTokenError, ModelState};
 use crate::app::agent::DeferredModelSwitch;
 use crate::app::dispatch::session::lifecycle::{DeferredSwitchOutcome, take_deferred_model_switch};
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use std::sync::Arc;
 use xai_grok_shell::sampling::types::ReasoningEffort;
 
-fn model_with_support(id: &str, supports: bool) -> (acp::ModelId, acp::ModelInfo) {
-    let id = acp::ModelId::new(Arc::from(id));
+fn model_with_support(id: &str, supports: bool) -> (acp::SessionModeId, acp::SessionMode) {
+    let id = acp::SessionModeId::new(Arc::from(id));
     let meta = if supports {
         Some(serde_json::json!({
             "supportsReasoningEffort": true,
@@ -19,7 +19,7 @@ fn model_with_support(id: &str, supports: bool) -> (acp::ModelId, acp::ModelInfo
     } else {
         Some(serde_json::json!({ "reasoningEffort": "medium" }))
     };
-    let info = acp::ModelInfo::new(id.clone(), id.0.to_string())
+    let info = acp::SessionMode::new(id.clone(), id.0.to_string())
         .meta(meta.and_then(|v| v.as_object().cloned()));
     (id, info)
 }
@@ -122,7 +122,7 @@ fn effort_only_errors_on_unknown_token() {
 #[test]
 fn stashed_model_switch_prefers_explicit_stash() {
     let models = models_with_current(true);
-    let other = acp::ModelId::new(Arc::from("other-model"));
+    let other = acp::SessionModeId::new(Arc::from("other-model"));
     let out = take_deferred_model_switch(
         Some(switch(other.clone(), Some(ReasoningEffort::Low))),
         &models,
@@ -215,7 +215,7 @@ fn effort_only_errors_without_active_model() {
 }
 
 /// Stash/outcome with no rollback target (carrying `prev_model_id` through is covered by the router/lifecycle tests).
-fn switch(model_id: acp::ModelId, effort: Option<ReasoningEffort>) -> DeferredModelSwitch {
+fn switch(model_id: acp::SessionModeId, effort: Option<ReasoningEffort>) -> DeferredModelSwitch {
     DeferredModelSwitch {
         model_id,
         effort,

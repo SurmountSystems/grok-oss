@@ -2158,78 +2158,101 @@ impl LocalTerminalActor {
 
     /// Waits (≤5s each) for killed children to exit so the kernel reclaims RSS;
     /// otherwise a rapid OOM → recover → OOM cycle can hit memory.max.
+    ///
+    /// The actor `select!` is biased toward commands, so a
+    /// `KillForegroundCommands` can run before SIGCHLD/ticker poll. Reap first:
+    /// a shell that already exited (leftover `cmd &` still holding the pipe)
+    /// keeps its natural status and the detached drain, instead of being
+    /// reported as cancelled.
     async fn kill_foreground_commands(&mut self) {
-        let fg_ids: Vec<String> = self
-            .processes
-            .iter()
-            .filter(|(_, p)| !p.bg_status.is_backgrounded() && p.is_running())
-            .map(|(id, _)| id.clone())
-            .collect();
-
-        for id in &fg_ids {
-            if let Some(process) = self.processes.get_mut(id) {
-                send_sigkill_to_group(process);
-
-                let _ =
-                    tokio::time::timeout(std::time::Duration::from_secs(5), process.child.wait())
-                        .await;
-
-                // Abort the dump reader: a grandchild that inherited fd 4 and escaped
-                // the group keeps the pipe open, hanging the blocking read forever.
-                if let Some(handle) = process.state_dump_handle.take() {
-                    handle.abort();
-                }
-
-                process.mark_exited(ExitStatus {
-                    exit_code: None,
-                    signal: Some("cancelled".to_owned()),
-                });
-                process.end_wall_time = Some(std::time::SystemTime::now());
-                process.flush_and_truncate_output_file().await;
-
-                let result = Ok(process.to_result());
-                process.notify_waiters(result);
-            }
-        }
-
-        for id in &fg_ids {
-            self.processes.remove(id);
-        }
+        self.kill_matching_foreground(|_| true).await;
     }
 
     async fn kill_foreground_commands_by_owner(&mut self, owner_session_id: &str) {
+        self.kill_matching_foreground(|p| p.owner_session_id.as_deref() == Some(owner_session_id))
+            .await;
+    }
+
+    async fn kill_matching_foreground(&mut self, matches: impl Fn(&ProcessState) -> bool) {
         let fg_ids: Vec<String> = self
             .processes
             .iter()
-            .filter(|(_, p)| {
-                p.owner_session_id.as_deref() == Some(owner_session_id)
-                    && !p.bg_status.is_backgrounded()
-                    && p.is_running()
-            })
+            .filter(|(_, p)| matches(p) && !p.bg_status.is_backgrounded() && p.is_running())
             .map(|(id, _)| id.clone())
             .collect();
 
+        let mut cancelled = Vec::new();
         for id in &fg_ids {
-            if let Some(process) = self.processes.get_mut(id) {
-                send_sigkill_to_group(process);
-                let _ =
-                    tokio::time::timeout(std::time::Duration::from_secs(5), process.child.wait())
-                        .await;
-                if let Some(handle) = process.state_dump_handle.take() {
-                    handle.abort();
-                }
-                process.mark_exited(ExitStatus {
-                    exit_code: None,
-                    signal: Some("cancelled".to_owned()),
-                });
-                process.end_wall_time = Some(std::time::SystemTime::now());
-                process.flush_and_truncate_output_file().await;
-                let result = Ok(process.to_result());
-                process.notify_waiters(result);
+            self.poll_process(id).await;
+            if self.processes.get(id).is_some_and(|p| p.is_running()) {
+                // SIGCHLD can lag the command-biased select. One yield lets
+                // tokio reap so a shell that already exited is not cancelled.
+                tokio::task::yield_now().await;
+                self.poll_process(id).await;
             }
+            let Some(process) = self.processes.get_mut(id) else {
+                continue;
+            };
+            if !process.is_running() {
+                // Natural exit or drain in flight: kill leftover group members
+                // so an inherited pipe can EOF. Do not replace the status.
+                if let Some(pg) = process.process_group.as_ref() {
+                    let _ = pg.kill();
+                }
+                continue;
+            }
+
+            send_sigkill_to_group(process);
+
+            let waited =
+                tokio::time::timeout(std::time::Duration::from_secs(5), process.child.wait()).await;
+            // A shell that already exited (leftover `cmd &` still holding the
+            // pipe) can lose the first try_wait. wait() then returns that
+            // natural code; keep it instead of reporting cancelled.
+            #[cfg(unix)]
+            let natural_exit = match waited {
+                Ok(Ok(status)) => {
+                    let extracted = extract_exit_status(status);
+                    (extracted.exit_code.is_some() && extracted.signal.is_none())
+                        .then_some(extracted)
+                }
+                _ => None,
+            };
+            #[cfg(not(unix))]
+            let natural_exit: Option<ExitStatus> = None;
+            #[cfg(not(unix))]
+            let _ = waited;
+            if let Some(status) = natural_exit {
+                process.draining = true;
+                spawn_detached_drain(
+                    self.self_tx.clone(),
+                    id.clone(),
+                    process.child.stdout.take(),
+                    process.child.stderr.take(),
+                    status,
+                );
+                continue;
+            }
+
+            // Abort the dump reader: a grandchild that inherited fd 4 and escaped
+            // the group keeps the pipe open, hanging the blocking read forever.
+            if let Some(handle) = process.state_dump_handle.take() {
+                handle.abort();
+            }
+
+            process.mark_exited(ExitStatus {
+                exit_code: None,
+                signal: Some("cancelled".to_owned()),
+            });
+            process.end_wall_time = Some(std::time::SystemTime::now());
+            process.flush_and_truncate_output_file().await;
+
+            let result = Ok(process.to_result());
+            process.notify_waiters(result);
+            cancelled.push(id.clone());
         }
 
-        for id in &fg_ids {
+        for id in &cancelled {
             self.processes.remove(id);
         }
     }
@@ -4634,12 +4657,32 @@ mod tests {
         let backend = std::sync::Arc::new(LocalTerminalBackend::new_with_tick_interval(
             Duration::from_millis(20),
         ));
+        // Login/static-shell capture runs on the first command. Pay it before
+        // the drain window so GHA low-mem nextest is not still initializing
+        // when kill_foreground_commands runs.
+        let _ = backend.run(make_request("true")).await;
+
+        let request = make_request("sleep 5 &\necho done");
+        let output_file = request.output_file.clone();
         let run = tokio::spawn({
             let backend = backend.clone();
-            async move { backend.run(make_request("sleep 5 &\necho done")).await }
+            async move { backend.run(request).await }
         });
 
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let text = tokio::fs::read_to_string(&output_file)
+                .await
+                .unwrap_or_default();
+            if text.contains("done") {
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
         backend.kill_foreground_commands().await;
 
         let result = run.await.unwrap().expect("run returns a result");

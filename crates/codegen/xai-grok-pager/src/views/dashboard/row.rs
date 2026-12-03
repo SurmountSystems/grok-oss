@@ -308,7 +308,7 @@ pub(crate) fn l0_roster_from_active_sessions(
                 activity: l0_roster_activity(session.activity),
                 last_turn_summary: None,
                 resident: true,
-                last_change_unix_ms: session.opened_at.timestamp_millis(),
+                last_change_unix_ms: session.opened_at.as_millisecond(),
                 origin: RosterOrigin {
                     kind: kind.to_string(),
                     host: host.clone(),
@@ -775,7 +775,7 @@ mod tests {
     use super::*;
     use crate::app::agent_test_fixtures::{running_bg_task, scheduled_loop};
     use crate::app::workspace_test_fixtures::snapshot as workspace_snapshot;
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use std::time::{Duration, UNIX_EPOCH};
 
     #[test]
@@ -1641,11 +1641,11 @@ mod tests {
         use crate::acp::model_state::ModelState;
         use crate::app::agent::{AgentSession, AgentState};
         use crate::scrollback::state::ScrollbackState;
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut models = ModelState::default();
         if let Some(m) = model {
-            models.set_current(acp::ModelId::new(std::sync::Arc::from(m)), None);
+            models.set_current(acp::SessionModeId::new(std::sync::Arc::from(m)), None);
         }
         let session = AgentSession {
             id: AgentId(0),

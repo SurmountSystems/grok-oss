@@ -9,7 +9,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use jiff::Timestamp;
 use rusqlite::OptionalExtension;
 
 use crate::grok_oss::{GrokOssStore, SESSION_PLAN_IDENTITY};
@@ -85,10 +85,12 @@ fn disk_rewritten_after_sql(disk_plan_md: &Path, sql_updated_at: &str) -> bool {
     let Ok(mtime) = std::fs::metadata(disk_plan_md).and_then(|m| m.modified()) else {
         return false;
     };
-    let Ok(sql) = chrono::DateTime::parse_from_rfc3339(sql_updated_at) else {
+    let Ok(sql) = sql_updated_at.parse::<Timestamp>() else {
         return true;
     };
-    let sql_mtime: std::time::SystemTime = sql.with_timezone(&chrono::Utc).into();
+    let Ok(sql_mtime) = std::time::SystemTime::try_from(sql) else {
+        return true;
+    };
     mtime > sql_mtime
 }
 
@@ -128,7 +130,7 @@ impl GrokOssStore {
         comments: &str,
     ) -> Result<()> {
         self.ensure_session_plans_table()?;
-        let now = Utc::now().to_rfc3339();
+        let now = Timestamp::now().to_string();
         let dock = i64::from(dock_open);
         let store_id = self.grok_oss_store_session_key(session_id);
         self.connection()
@@ -280,7 +282,7 @@ impl GrokOssStore {
         dock_open: bool,
     ) -> Result<bool> {
         self.ensure_session_plans_table()?;
-        let now = Utc::now().to_rfc3339();
+        let now = Timestamp::now().to_string();
         let dock = i64::from(dock_open);
         let store_id = self.grok_oss_store_session_key(session_id);
         self.connection()

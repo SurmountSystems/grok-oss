@@ -75,21 +75,21 @@ pub enum SearchDateBoundError {
 fn validate_bound_date(
     field: &'static str,
     s: &str,
-) -> Result<chrono::NaiveDate, SearchDateBoundError> {
-    let parsed = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| {
+) -> Result<jiff::civil::Date, SearchDateBoundError> {
+    let parsed = jiff::civil::Date::strptime("%Y-%m-%d", s).map_err(|_| {
         SearchDateBoundError::InvalidDate {
             field,
             value: s.to_owned(),
         }
     })?;
-    // chrono's proleptic calendar admits year 0; reject it so the minimum year is 1.
-    if chrono::Datelike::year(&parsed) < 1 {
+    // jiff's proleptic calendar admits year 0 (Date::ZERO is 0000-01-01); reject it so the minimum year is 1.
+    if parsed.year() < 1 {
         return Err(SearchDateBoundError::InvalidDate {
             field,
             value: s.to_owned(),
         });
     }
-    if s.len() != 10 || parsed.format("%Y-%m-%d").to_string() != s {
+    if s.len() != 10 || parsed.strftime("%Y-%m-%d").to_string() != s {
         return Err(SearchDateBoundError::NotZeroPadded {
             field,
             value: s.to_owned(),

@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use chrono::Utc;
 use tokio::sync::mpsc;
 
 use crate::events::HunkEvent;
@@ -23,7 +22,7 @@ fn sample_agent_hunk() -> Hunk {
         old_text: Some("old\nlines\nhere".into()),
         new_text: "new\nlines\nhere\nplus\nmore".into(),
         patch: None,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         selected: false,
     }
 }
@@ -42,7 +41,7 @@ fn sample_external_hunk() -> Hunk {
         old_text: None,
         new_text: "line1\nline2\nline3\nline4".into(),
         patch: None,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         selected: false,
     }
 }
@@ -61,7 +60,7 @@ fn sample_deletion_hunk() -> Hunk {
         old_text: Some("deleted\nlines\nhere".into()),
         new_text: String::new(),
         patch: None,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         selected: false,
     }
 }

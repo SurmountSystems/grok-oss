@@ -597,7 +597,7 @@ impl DashboardDispatchMode {
 /// `display` is the human-readable model name, stored so the renderer can show the indicator without a live `ModelState`.
 #[derive(Debug, Clone)]
 pub struct PendingDispatchModel {
-    pub id: agent_client_protocol::ModelId,
+    pub id: agent_client_protocol::v1::schema::SessionModeId,
     pub effort: Option<xai_grok_shell::sampling::types::ReasoningEffort>,
     pub display: String,
 }

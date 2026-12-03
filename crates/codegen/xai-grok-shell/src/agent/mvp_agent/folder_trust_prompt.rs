@@ -146,7 +146,7 @@ impl MvpAgent {
             };
             let ext_request = acp::ExtRequest::new("x.ai/folder_trust/request", raw_params.into());
 
-            use agent_client_protocol::Client as _;
+            use xai_acp_lib::AcpClient as _;
             let outcome = match tokio::time::timeout(
                 TRUST_PROMPT_TIMEOUT,
                 gateway.ext_method(ext_request),
@@ -333,6 +333,7 @@ async fn reload_project_servers_after_grant(ctx: ReloadAfterGrant<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_client_protocol::schema::ProtocolVersion;
 
     fn init_with_meta(meta: Option<serde_json::Value>) -> acp::InitializeRequest {
         // Production reads `client_capabilities.meta`, not top-level request meta.
@@ -344,7 +345,7 @@ mod tests {
         {
             caps = caps.meta(map);
         }
-        acp::InitializeRequest::new(acp::ProtocolVersion::V1).client_capabilities(caps)
+        acp::InitializeRequest::new(ProtocolVersion::V1).client_capabilities(caps)
     }
 
     #[test]

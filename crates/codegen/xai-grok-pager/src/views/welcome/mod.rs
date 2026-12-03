@@ -2870,8 +2870,8 @@ mod tests {
         SessionPickerEntry {
             id: id.into(),
             summary: summary.into(),
-            updated_at: chrono::Utc::now(),
-            created_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
+            created_at: jiff::Timestamp::now(),
             cwd: format!("/home/user/{repo_name}"),
             hostname: None,
             source: "local".into(),

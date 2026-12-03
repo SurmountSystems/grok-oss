@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Datelike, Days, Local, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp, ToSpan, civil::Date, tz::TimeZone};
 use serde_json::Value;
 
 use super::super::{
@@ -118,7 +118,7 @@ fn collect_recent_candidates(
     let mut candidates = Vec::with_capacity(MAX_RECENT_METADATA_READS);
     let mut remaining_entries = MAX_RECENT_DIRECTORY_ENTRIES;
     let mut qualifying = 0;
-    let local_offset = DateTime::<Local>::from(now).offset().local_minus_utc();
+    let local_offset = local_offset_seconds(now);
     for date_dir in recent_date_dirs(root.path(), now, local_offset) {
         let Some(date_root) = root.subroot(&date_dir) else {
             continue;
@@ -164,7 +164,7 @@ fn collect_candidates(
     limit: usize,
 ) -> Vec<Candidate> {
     let mut candidates = Vec::with_capacity(limit);
-    let local_offset = DateTime::<Local>::from(now).offset().local_minus_utc();
+    let local_offset = local_offset_seconds(now);
     for date_dir in recent_date_dirs(root.path(), now, local_offset) {
         let Some(date_root) = root.subroot(&date_dir) else {
             continue;
@@ -213,18 +213,31 @@ fn candidate_order(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
         .then_with(|| a.path.cmp(&b.path))
 }
 
+fn local_offset_seconds(now: SystemTime) -> i32 {
+    Timestamp::try_from(now)
+        .map(|ts| ts.to_zoned_datetime(TimeZone::system()).offset().seconds())
+        .unwrap_or(0)
+}
+
+fn utc_civil_date(ts: Timestamp) -> Date {
+    ts.to_zoned_datetime(TimeZone::UTC).date()
+}
+
 pub(super) fn recent_date_dirs(
     root: &Path,
     now: SystemTime,
     local_offset_seconds: i32,
 ) -> Vec<PathBuf> {
-    let utc = DateTime::<Utc>::from(now);
-    let local = utc + TimeDelta::seconds(i64::from(local_offset_seconds));
-    let mut dates = [utc.date_naive(), local.date_naive()]
+    let utc = Timestamp::try_from(now).unwrap_or(Timestamp::UNIX_EPOCH);
+    let utc_date = utc_civil_date(utc);
+    let local_date = utc
+        .checked_add(SignedDuration::from_secs(i64::from(local_offset_seconds)))
+        .map(utc_civil_date)
+        .unwrap_or(utc_date);
+    let mut dates = [utc_date, local_date]
         .into_iter()
         .flat_map(|today| {
-            (0..DAYS_IN_WINDOW)
-                .filter_map(move |days| today.checked_sub_days(Days::new(days as u64)))
+            (0..DAYS_IN_WINDOW).filter_map(move |days| today.checked_sub((days as i64).days()).ok())
         })
         .collect::<HashSet<_>>()
         .into_iter()

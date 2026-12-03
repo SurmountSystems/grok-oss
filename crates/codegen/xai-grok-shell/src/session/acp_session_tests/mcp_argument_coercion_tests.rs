@@ -1,6 +1,6 @@
 use super::support::*;
 use super::*;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use pretty_assertions::assert_eq;
 use std::time::Duration;
 use xai_grok_tools::types::output::{MCPOutput, ToolOutput, ToolRunResult};

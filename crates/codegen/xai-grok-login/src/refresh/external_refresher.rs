@@ -540,8 +540,8 @@ mod tests {
         // Same key, later expiry and mint time: a different issuance.
         let reissued = GrokAuth {
             key: "same-bearer".into(),
-            create_time: chrono::Utc::now(),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::minutes(15)),
+            create_time: jiff::Timestamp::now(),
+            expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_mins(15)),
             ..GrokAuth::test_default()
         };
         snapshot.set_cached(Some(reissued.clone()));

@@ -10,7 +10,7 @@ fn succeeding_am() -> Arc<AuthManager> {
         key: "expired".into(),
         auth_mode: AuthMode::Oidc,
         refresh_token: Some("rt".into()),
-        expires_at: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+        expires_at: Some(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1)),
         ..GrokAuth::test_default()
     });
     struct Ok;
@@ -22,7 +22,7 @@ fn succeeding_am() -> Arc<AuthManager> {
         ) -> xai_grok_login::refresh::RefreshOutcome {
             xai_grok_login::refresh::RefreshOutcome::Success(Box::new(GrokAuth {
                 key: "fresh".into(),
-                expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
                 refresh_token: Some("rt-new".into()),
                 ..GrokAuth::test_default()
             }))
@@ -41,7 +41,7 @@ fn failing_am() -> Arc<AuthManager> {
         key: "expired".into(),
         auth_mode: AuthMode::Oidc,
         refresh_token: Some("rt".into()),
-        expires_at: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+        expires_at: Some(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1)),
         ..GrokAuth::test_default()
     });
     struct Fail;

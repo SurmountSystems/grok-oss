@@ -1,7 +1,7 @@
 use super::*;
 use crate::acp::model_state::ModelState;
 use crate::slash::commands::tests::make_ctx;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_grok_test_support::acp_fixtures;
 
 #[test]

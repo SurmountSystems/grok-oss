@@ -13,7 +13,7 @@ fn prompt_turn_ok(
     structured_output: Option<Result<serde_json::Value, String>>,
 ) -> crate::session::commands::PromptTurnOk {
     crate::session::commands::PromptTurnOk {
-        stop_reason: agent_client_protocol::StopReason::EndTurn,
+        stop_reason: agent_client_protocol::v1::schema::StopReason::EndTurn,
         total_tokens: 0,
         turn_snapshot: None,
         completion_kind,
@@ -53,7 +53,7 @@ fn reduce(
 fn max_tokens_turn_marks_every_non_ok_surface() {
     let truncated_turn = |completion, structured| {
         let mut ok = prompt_turn_ok(completion, structured);
-        ok.stop_reason = agent_client_protocol::StopReason::MaxTokens;
+        ok.stop_reason = agent_client_protocol::v1::schema::StopReason::MaxTokens;
         ok
     };
 
@@ -318,12 +318,13 @@ fn every_completion_kind_maps_to_the_terminal_contract() {
 
 #[tokio::test]
 async fn session_error_and_cancelled_channel_drop_preserve_partial_text() {
-    let error = serde_json::from_value::<agent_client_protocol::Error>(serde_json::json!({
-        "code": -32603,
-        "message": "receipt failed",
-        "data": null,
-    }))
-    .expect("valid ACP error");
+    let error =
+        serde_json::from_value::<agent_client_protocol::v1::schema::Error>(serde_json::json!({
+            "code": -32603,
+            "message": "receipt failed",
+            "data": null,
+        }))
+        .expect("valid ACP error");
     let session_error = reduce(
         Ok(Err(error)),
         PromptTurnResultMode::ParentFollowup,

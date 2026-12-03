@@ -109,7 +109,7 @@ mod tests {
                 call_id: ToolCallId::new("c1"),
                 stream: "stdout".into(),
                 bytes: b"hello".to_vec(),
-                at: chrono::Utc::now(),
+                at: jiff::Timestamp::now(),
             }),
             ToolChunk::Progress(ToolProgress::Started {
                 call_id: ToolCallId::new("c1"),

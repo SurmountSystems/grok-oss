@@ -398,12 +398,12 @@ fn every_dynamic_enum_setting_has_action_for_string_arm() {
     let reg = SettingsRegistry::defaults();
     // Seed a synthetic catalog so the resolver path can produce a non-empty SetX action
     // With an empty catalog only the empty-canonical arm runs, masking a missing SetX arm
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use std::sync::Arc;
     let snapshot = PagerLocalSnapshot {
         available_models: vec![(
             "Test Model".to_string(),
-            acp::ModelId::new(Arc::from("test-model")),
+            acp::SessionModeId::new(Arc::from("test-model")),
         )],
         ..PagerLocalSnapshot::default()
     };
@@ -1592,7 +1592,7 @@ fn render_setting_row_hides_restart_pill_when_at_default_and_collapsed() {
 /// Build an editor state pre-positioned at the start of a known buffer for `default_model`.
 /// Catalog populated so the `KnownModel` validator has data to validate against.
 fn editor_render_fixture(buffer: &str, cursor_byte: usize) -> SettingsModalState {
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use std::sync::Arc;
     // `default_model` is a `SettingKind::DynamicEnum`, so no production setting registers a String editor
     // A synthetic registry with one `KnownModel`-validated String entry keeps the editor-render code path exercised
@@ -1616,7 +1616,7 @@ fn editor_render_fixture(buffer: &str, cursor_byte: usize) -> SettingsModalState
     let snapshot = PagerLocalSnapshot {
         available_models: vec![(
             "Grok Test".to_string(),
-            acp::ModelId::new(Arc::from("grok-test")),
+            acp::SessionModeId::new(Arc::from("grok-test")),
         )],
         ..PagerLocalSnapshot::default()
     };
@@ -3037,16 +3037,19 @@ fn try_enter_picking_enum_returns_false_for_non_enum_row() {
 /// The catalog carries two models so a fallback seed and a genuine match land on different indices.
 #[test]
 fn fork_secondary_model_picker_opens_on_persisted_model() {
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     // Must differ from the baseline slug or the empty-fold arm hides the lookup.
     let slug = "grok-4.5-fast";
     assert_ne!(slug, xai_grok_shell::models::default_model());
     let snapshot = PagerLocalSnapshot {
         available_models: vec![
-            ("Grok 3".to_string(), acp::ModelId::new(Arc::from("grok-3"))),
+            (
+                "Grok 3".to_string(),
+                acp::SessionModeId::new(Arc::from("grok-3")),
+            ),
             (
                 "Grok 4.5 Fast".to_string(),
-                acp::ModelId::new(Arc::from(slug)),
+                acp::SessionModeId::new(Arc::from(slug)),
             ),
         ],
         ..PagerLocalSnapshot::default()

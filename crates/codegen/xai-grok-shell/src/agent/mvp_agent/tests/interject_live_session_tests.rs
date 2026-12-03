@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use xai_grok_tools::implementations::grok_build::task::backend::{ChannelBackend, SubagentBackend};

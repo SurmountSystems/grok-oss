@@ -7,7 +7,7 @@ use xai_grok_workspace::permission::PermissionEvent;
 /// The notification bridge sends it for bash task completions; the subagent coordinator sends it for subagent completions.
 /// The `MvpAgent`'s synthetic trace handler receives it, allocates a turn number, and drives the before/after artifact uploads.
 pub(crate) struct SyntheticTurnTraceRequest {
-    pub session_id: agent_client_protocol::SessionId,
+    pub session_id: agent_client_protocol::v1::schema::SessionId,
     pub prompt_id: String,
     pub completion_rx: oneshot::Receiver<crate::session::commands::PromptTurnResult>,
     pub before_session_copy_rx:
@@ -196,10 +196,13 @@ where
 }
 /// A turn with this stop reason committed its assistant content: `EndTurn` naturally, `MaxTokens` via Length salvage.
 /// The result drives `turn_result.json`'s `completed` and [`take_streaming_partial`]'s `committed`.
-pub(crate) fn stop_reason_commits_turn(stop_reason: agent_client_protocol::StopReason) -> bool {
+pub(crate) fn stop_reason_commits_turn(
+    stop_reason: agent_client_protocol::v1::schema::StopReason,
+) -> bool {
     matches!(
         stop_reason,
-        agent_client_protocol::StopReason::EndTurn | agent_client_protocol::StopReason::MaxTokens
+        agent_client_protocol::v1::schema::StopReason::EndTurn
+            | agent_client_protocol::v1::schema::StopReason::MaxTokens
     )
 }
 /// Take the out-of-band streaming capture for `prompt_id`, returning it only when the turn did NOT commit its assistant message. The live slot is always drained (even when committed) so a later turn cannot inherit it.
@@ -402,7 +405,7 @@ fn record_missing_turn_messages(
 /// Parse `_meta.agentProfile` as a JSON object or string name.
 /// Returns `None` if absent or invalid.
 pub(crate) fn parse_agent_profile_from_meta(
-    meta: Option<&agent_client_protocol::Meta>,
+    meta: Option<&agent_client_protocol::v1::schema::Meta>,
 ) -> Option<xai_grok_agent::AgentDefinition> {
     let value = meta?.get("agentProfile")?;
     if value.is_object() {
@@ -440,7 +443,7 @@ pub(crate) fn parse_agent_profile_from_meta(
 /// The shell passes it to `AgentBuilder::with_ask_user_question_enabled(false)` so the tool is stripped from the model's advertised tool list. `Some(true)` explicitly enables the tool for this session.
 /// `None` means the field is absent; the caller falls back to the `ask_user_question` feature (default ON).
 pub(crate) fn parse_ask_user_question_from_meta(
-    meta: Option<&agent_client_protocol::Meta>,
+    meta: Option<&agent_client_protocol::v1::schema::Meta>,
 ) -> Option<bool> {
     let value = meta?.get("askUserQuestion")?;
     match value.as_bool() {
@@ -455,9 +458,9 @@ pub(crate) fn parse_ask_user_question_from_meta(
     }
 }
 pub(crate) fn lookup_session_model(
-    session_model: Option<agent_client_protocol::ModelId>,
-    default_model_id: &agent_client_protocol::ModelId,
-) -> agent_client_protocol::ModelId {
+    session_model: Option<agent_client_protocol::v1::schema::SessionModeId>,
+    default_model_id: &agent_client_protocol::v1::schema::SessionModeId,
+) -> agent_client_protocol::v1::schema::SessionModeId {
     session_model.unwrap_or_else(|| default_model_id.clone())
 }
 pub(crate) fn apply_yolo_mode_to_matching_sessions<'a>(
@@ -485,7 +488,7 @@ mod tests {
     use super::*;
     #[test]
     fn stop_reason_commits_turn_matches_contract() {
-        use agent_client_protocol::StopReason;
+        use agent_client_protocol::v1::schema::StopReason;
         assert!(stop_reason_commits_turn(StopReason::EndTurn));
         assert!(stop_reason_commits_turn(StopReason::MaxTokens));
         assert!(!stop_reason_commits_turn(StopReason::Cancelled));

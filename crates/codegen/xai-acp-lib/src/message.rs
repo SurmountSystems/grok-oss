@@ -1,11 +1,65 @@
+use std::rc::Rc;
 use std::{borrow::Borrow, fmt, ops::Deref};
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
+use agent_client_protocol::{
+    Agent as AgentRole, Client as ClientRole, JsonRpcMessage, JsonRpcRequest, UntypedMessage,
+};
 use derive_more::From;
 use serde::{Deserialize, Serialize, ser::SerializeStruct};
 use tokio::sync::oneshot;
 
 use crate::common::AcpResult;
+
+/// Product `session/set_model` still exists. Schema 1.22.0 dropped
+/// `acp::SetSessionModelRequest`; the payload is [`acp::SetSessionModeRequest`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SetSessionModelRequest(pub acp::SetSessionModeRequest);
+
+/// Wire method the product still uses. `AgentMethodNames` in schema 1.22.0
+/// has `session_set_mode` only.
+pub const SESSION_SET_MODEL_METHOD: &str = "session/set_model";
+
+impl From<acp::SetSessionModeRequest> for SetSessionModelRequest {
+    fn from(request: acp::SetSessionModeRequest) -> Self {
+        Self(request)
+    }
+}
+
+impl JsonRpcMessage for SetSessionModelRequest {
+    fn matches_method(method: &str) -> bool {
+        method == SESSION_SET_MODEL_METHOD
+    }
+
+    fn method(&self) -> &str {
+        SESSION_SET_MODEL_METHOD
+    }
+
+    fn to_untyped_message(&self) -> Result<UntypedMessage, agent_client_protocol::Error> {
+        UntypedMessage::new(SESSION_SET_MODEL_METHOD, &self.0)
+    }
+
+    fn parse_message(
+        method: &str,
+        params: &serde_json::Value,
+    ) -> Result<Self, agent_client_protocol::Error> {
+        if method != SESSION_SET_MODEL_METHOD {
+            return Err(agent_client_protocol::Error::method_not_found());
+        }
+        serde_json::from_value(params.clone())
+            .map(Self)
+            .map_err(|err| {
+                agent_client_protocol::Error::invalid_params().data(serde_json::json!({
+                    "error": err.to_string(),
+                }))
+            })
+    }
+}
+
+impl JsonRpcRequest for SetSessionModelRequest {
+    type Response = acp::SetSessionModeResponse;
+}
 
 pub use self::{
     agent::{AcpAgentMessage, AcpAgentMessageBox, AcpAgentMessageGeneric},
@@ -25,19 +79,262 @@ pub trait AcpSide {
 }
 
 /// Marker type representing the agent's view of the ACP connection (as one side of that connection).
-impl AcpSide for acp::AgentSide {
+impl AcpSide for AgentRole {
     type InMessage = AcpAgentMessage; // inbound messages = messages meant *for* the agent
     type OutMessage = AcpClientMessage; // outbound messages = messages meant *for* the client
-    type OtherSide = acp::ClientSide;
+    type OtherSide = ClientRole;
     const NAME: &'static str = "agent";
 }
 
-/// Marker type representing the agent's view of the ACP connection (as one side of that connection).
-impl AcpSide for acp::ClientSide {
+/// Marker type representing the client's view of the ACP connection (as one side of that connection).
+impl AcpSide for ClientRole {
     type InMessage = AcpClientMessage; // inbound messages = messages meant *for* the client
     type OutMessage = AcpAgentMessage; // outbound messages = messages meant *for* the agent
-    type OtherSide = acp::AgentSide;
+    type OtherSide = AgentRole;
     const NAME: &'static str = "client";
+}
+
+/// 0.10.4-shaped client handler. 5.6.1 crate-root [`ClientRole`] is a connection builder, not this trait.
+#[async_trait::async_trait(?Send)]
+pub trait AcpClient {
+    async fn request_permission(
+        &self,
+        args: acp::RequestPermissionRequest,
+    ) -> AcpResult<acp::RequestPermissionResponse> {
+        let _ = args;
+        unimplemented!()
+    }
+
+    async fn write_text_file(
+        &self,
+        args: acp::WriteTextFileRequest,
+    ) -> AcpResult<acp::WriteTextFileResponse> {
+        let _ = args;
+        unimplemented!()
+    }
+
+    async fn read_text_file(
+        &self,
+        args: acp::ReadTextFileRequest,
+    ) -> AcpResult<acp::ReadTextFileResponse> {
+        let _ = args;
+        unimplemented!()
+    }
+
+    async fn create_terminal(
+        &self,
+        args: acp::CreateTerminalRequest,
+    ) -> AcpResult<acp::CreateTerminalResponse> {
+        let _ = args;
+        unimplemented!()
+    }
+
+    async fn terminal_output(
+        &self,
+        args: acp::TerminalOutputRequest,
+    ) -> AcpResult<acp::TerminalOutputResponse> {
+        let _ = args;
+        unimplemented!()
+    }
+
+    async fn release_terminal(
+        &self,
+        args: acp::ReleaseTerminalRequest,
+    ) -> AcpResult<acp::ReleaseTerminalResponse> {
+        let _ = args;
+        unimplemented!()
+    }
+
+    async fn wait_for_terminal_exit(
+        &self,
+        args: acp::WaitForTerminalExitRequest,
+    ) -> AcpResult<acp::WaitForTerminalExitResponse> {
+        let _ = args;
+        unimplemented!()
+    }
+
+    async fn kill_terminal(
+        &self,
+        args: acp::KillTerminalRequest,
+    ) -> AcpResult<acp::KillTerminalResponse> {
+        let _ = args;
+        unimplemented!()
+    }
+
+    async fn session_notification(&self, args: acp::SessionNotification) -> AcpResult<()> {
+        let _ = args;
+        unimplemented!()
+    }
+
+    async fn ext_method(&self, args: acp::ExtRequest) -> AcpResult<acp::ExtResponse> {
+        let _ = args;
+        unimplemented!()
+    }
+
+    async fn ext_notification(&self, args: acp::ExtNotification) -> AcpResult<()> {
+        let _ = args;
+        unimplemented!()
+    }
+}
+
+/// 0.10.4-shaped agent handler. 5.6.1 crate-root [`AgentRole`] is a connection builder, not this trait.
+#[async_trait::async_trait(?Send)]
+pub trait AcpAgent {
+    async fn initialize(&self, args: acp::InitializeRequest) -> AcpResult<acp::InitializeResponse> {
+        let _ = args;
+        unimplemented!()
+    }
+
+    async fn authenticate(
+        &self,
+        args: acp::AuthenticateRequest,
+    ) -> AcpResult<acp::AuthenticateResponse> {
+        let _ = args;
+        unimplemented!()
+    }
+
+    async fn new_session(
+        &self,
+        args: acp::NewSessionRequest,
+    ) -> AcpResult<acp::NewSessionResponse> {
+        let _ = args;
+        unimplemented!()
+    }
+
+    async fn load_session(
+        &self,
+        args: acp::LoadSessionRequest,
+    ) -> AcpResult<acp::LoadSessionResponse> {
+        let _ = args;
+        unimplemented!()
+    }
+
+    async fn resume_session(
+        &self,
+        args: acp::ResumeSessionRequest,
+    ) -> AcpResult<acp::ResumeSessionResponse> {
+        let _ = args;
+        unimplemented!()
+    }
+
+    async fn close_session(
+        &self,
+        args: acp::CloseSessionRequest,
+    ) -> AcpResult<acp::CloseSessionResponse> {
+        let _ = args;
+        unimplemented!()
+    }
+
+    async fn set_session_mode(
+        &self,
+        args: acp::SetSessionModeRequest,
+    ) -> AcpResult<acp::SetSessionModeResponse> {
+        let _ = args;
+        unimplemented!()
+    }
+
+    async fn set_session_model(
+        &self,
+        args: acp::SetSessionModeRequest,
+    ) -> AcpResult<acp::SetSessionModeResponse> {
+        let _ = args;
+        unimplemented!()
+    }
+
+    async fn prompt(&self, args: acp::PromptRequest) -> AcpResult<acp::PromptResponse> {
+        let _ = args;
+        unimplemented!()
+    }
+
+    async fn cancel(&self, args: acp::CancelNotification) -> AcpResult<()> {
+        let _ = args;
+        unimplemented!()
+    }
+
+    async fn ext_method(&self, args: acp::ExtRequest) -> AcpResult<acp::ExtResponse> {
+        let _ = args;
+        unimplemented!()
+    }
+
+    async fn ext_notification(&self, args: acp::ExtNotification) -> AcpResult<()> {
+        let _ = args;
+        unimplemented!()
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl<T> AcpAgent for Rc<T>
+where
+    T: AcpAgent + 'static,
+{
+    async fn initialize(&self, args: acp::InitializeRequest) -> AcpResult<acp::InitializeResponse> {
+        (**self).initialize(args).await
+    }
+
+    async fn authenticate(
+        &self,
+        args: acp::AuthenticateRequest,
+    ) -> AcpResult<acp::AuthenticateResponse> {
+        (**self).authenticate(args).await
+    }
+
+    async fn new_session(
+        &self,
+        args: acp::NewSessionRequest,
+    ) -> AcpResult<acp::NewSessionResponse> {
+        (**self).new_session(args).await
+    }
+
+    async fn load_session(
+        &self,
+        args: acp::LoadSessionRequest,
+    ) -> AcpResult<acp::LoadSessionResponse> {
+        (**self).load_session(args).await
+    }
+
+    async fn resume_session(
+        &self,
+        args: acp::ResumeSessionRequest,
+    ) -> AcpResult<acp::ResumeSessionResponse> {
+        (**self).resume_session(args).await
+    }
+
+    async fn close_session(
+        &self,
+        args: acp::CloseSessionRequest,
+    ) -> AcpResult<acp::CloseSessionResponse> {
+        (**self).close_session(args).await
+    }
+
+    async fn set_session_mode(
+        &self,
+        args: acp::SetSessionModeRequest,
+    ) -> AcpResult<acp::SetSessionModeResponse> {
+        (**self).set_session_mode(args).await
+    }
+
+    async fn set_session_model(
+        &self,
+        args: acp::SetSessionModeRequest,
+    ) -> AcpResult<acp::SetSessionModeResponse> {
+        (**self).set_session_model(args).await
+    }
+
+    async fn prompt(&self, args: acp::PromptRequest) -> AcpResult<acp::PromptResponse> {
+        (**self).prompt(args).await
+    }
+
+    async fn cancel(&self, args: acp::CancelNotification) -> AcpResult<()> {
+        (**self).cancel(args).await
+    }
+
+    async fn ext_method(&self, args: acp::ExtRequest) -> AcpResult<acp::ExtResponse> {
+        (**self).ext_method(args).await
+    }
+
+    async fn ext_notification(&self, args: acp::ExtNotification) -> AcpResult<()> {
+        (**self).ext_notification(args).await
+    }
 }
 
 /// Extends each request/response type pair with the side marker type and schema method name.
@@ -106,6 +403,11 @@ macro_rules! acp_define_request_response {
 
 acp_define_request_response!(acp::ExtRequest, acp::ExtResponse, "ext_method");
 acp_define_request_response!(acp::ExtNotification, (), "ext_notification");
+acp_define_request_response!(
+    SetSessionModelRequest,
+    acp::SetSessionModeResponse,
+    SESSION_SET_MODEL_METHOD,
+);
 
 pub trait StorageMarker: fmt::Debug + Clone + Copy {
     type Type<T>: Borrow<T> + From<T>;
@@ -241,7 +543,7 @@ mod client {
 
         pub fn route_to_client(
             self,
-            client: impl acp::Client + 'static, // note: acp::Client is auto-implemented for Rc/Arc
+            client: impl AcpClient + 'static,
             spawn: impl Fn(LocalBoxFuture<'static, ()>) + 'static,
         ) {
             match self {
@@ -375,6 +677,16 @@ mod agent {
         acp::AGENT_METHOD_NAMES.session_load,
     );
     acp_define_request_response!(
+        acp::ResumeSessionRequest,
+        acp::ResumeSessionResponse,
+        acp::AGENT_METHOD_NAMES.session_resume,
+    );
+    acp_define_request_response!(
+        acp::CloseSessionRequest,
+        acp::CloseSessionResponse,
+        acp::AGENT_METHOD_NAMES.session_close,
+    );
+    acp_define_request_response!(
         acp::SetSessionModeRequest,
         acp::SetSessionModeResponse,
         acp::AGENT_METHOD_NAMES.session_set_mode,
@@ -389,11 +701,6 @@ mod agent {
         (),
         acp::AGENT_METHOD_NAMES.session_cancel,
     );
-    acp_define_request_response!(
-        acp::SetSessionModelRequest,
-        acp::SetSessionModelResponse,
-        acp::AGENT_METHOD_NAMES.session_set_model,
-    );
 
     /// ACP messages meant *for* the agent.
     #[derive(Debug, From)]
@@ -402,12 +709,14 @@ mod agent {
         Authenticate(AcpArgsGeneric<acp::AuthenticateRequest, S>),
         NewSession(AcpArgsGeneric<acp::NewSessionRequest, S>),
         LoadSession(AcpArgsGeneric<acp::LoadSessionRequest, S>),
+        ResumeSession(AcpArgsGeneric<acp::ResumeSessionRequest, S>),
+        CloseSession(AcpArgsGeneric<acp::CloseSessionRequest, S>),
         SetSessionMode(AcpArgsGeneric<acp::SetSessionModeRequest, S>),
         Prompt(AcpArgsGeneric<acp::PromptRequest, S>),
         Cancel(AcpArgsGeneric<acp::CancelNotification, S>),
         ExtMethod(AcpArgsGeneric<acp::ExtRequest, S>),
         ExtNotification(AcpArgsGeneric<acp::ExtNotification, S>),
-        SetSessionModel(AcpArgsGeneric<acp::SetSessionModelRequest, S>),
+        SetSessionModel(AcpArgsGeneric<SetSessionModelRequest, S>),
     }
 
     #[allow(type_alias_bounds)]
@@ -422,6 +731,8 @@ mod agent {
                 Self::Authenticate(a) => a.method_name(),
                 Self::NewSession(a) => a.method_name(),
                 Self::LoadSession(a) => a.method_name(),
+                Self::ResumeSession(a) => a.method_name(),
+                Self::CloseSession(a) => a.method_name(),
                 Self::SetSessionMode(a) => a.method_name(),
                 Self::Prompt(a) => a.method_name(),
                 Self::Cancel(a) => a.method_name(),
@@ -450,6 +761,12 @@ mod agent {
                     state.serialize_field("request", args.request.borrow())?
                 }
                 Self::LoadSession(args) => {
+                    state.serialize_field("request", args.request.borrow())?
+                }
+                Self::ResumeSession(args) => {
+                    state.serialize_field("request", args.request.borrow())?
+                }
+                Self::CloseSession(args) => {
                     state.serialize_field("request", args.request.borrow())?
                 }
                 Self::SetSessionMode(args) => {
@@ -502,13 +819,17 @@ mod agent {
                 parse!(NewSession)
             } else if method == acp::AGENT_METHOD_NAMES.session_load {
                 parse!(LoadSession)
+            } else if method == acp::AGENT_METHOD_NAMES.session_resume {
+                parse!(ResumeSession)
+            } else if method == acp::AGENT_METHOD_NAMES.session_close {
+                parse!(CloseSession)
             } else if method == acp::AGENT_METHOD_NAMES.session_set_mode {
                 parse!(SetSessionMode)
             } else if method == acp::AGENT_METHOD_NAMES.session_prompt {
                 parse!(Prompt)
             } else if method == acp::AGENT_METHOD_NAMES.session_cancel {
                 parse!(Cancel)
-            } else if method == acp::AGENT_METHOD_NAMES.session_set_model {
+            } else if method == SESSION_SET_MODEL_METHOD {
                 parse!(SetSessionModel)
             } else if method == "ext_method" {
                 parse!(ExtMethod)
@@ -529,6 +850,8 @@ mod agent {
                 Self::Authenticate(args) => AcpAgentMessageBox::Authenticate(args.boxed()),
                 Self::NewSession(args) => AcpAgentMessageBox::NewSession(args.boxed()),
                 Self::LoadSession(args) => AcpAgentMessageBox::LoadSession(args.boxed()),
+                Self::ResumeSession(args) => AcpAgentMessageBox::ResumeSession(args.boxed()),
+                Self::CloseSession(args) => AcpAgentMessageBox::CloseSession(args.boxed()),
                 Self::SetSessionMode(args) => AcpAgentMessageBox::SetSessionMode(args.boxed()),
                 Self::Prompt(args) => AcpAgentMessageBox::Prompt(args.boxed()),
                 Self::Cancel(args) => AcpAgentMessageBox::Cancel(args.boxed()),
@@ -540,7 +863,7 @@ mod agent {
 
         pub fn route_to_agent(
             self,
-            agent: impl acp::Agent + 'static, // note: acp::Agent is auto-implemented for Rc/Arc
+            agent: impl AcpAgent + 'static,
             spawn: impl Fn(LocalBoxFuture<'static, ()>) + 'static,
         ) {
             match self {
@@ -576,6 +899,24 @@ mod agent {
                         _ = args
                             .response_tx
                             .send(agent.load_session(args.request).await)
+                            .ok();
+                    }
+                    .boxed_local(),
+                ),
+                AcpAgentMessage::ResumeSession(args) => spawn(
+                    async move {
+                        _ = args
+                            .response_tx
+                            .send(agent.resume_session(args.request).await)
+                            .ok();
+                    }
+                    .boxed_local(),
+                ),
+                AcpAgentMessage::CloseSession(args) => spawn(
+                    async move {
+                        _ = args
+                            .response_tx
+                            .send(agent.close_session(args.request).await)
                             .ok();
                     }
                     .boxed_local(),
@@ -623,7 +964,7 @@ mod agent {
                     async move {
                         _ = args
                             .response_tx
-                            .send(agent.set_session_model(args.request).await)
+                            .send(agent.set_session_model(args.request.0).await)
                             .ok();
                     }
                     .boxed_local(),

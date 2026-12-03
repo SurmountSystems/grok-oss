@@ -9,7 +9,7 @@
 //! Session lifecycle, prompt boundaries, tool-call lifecycle, plan mode, and subagent state are all caused by the sampler.
 //! They flow back to the sampler via direct call returns or stream chunks and never belonged on the EventBus.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::identity::SessionId;
@@ -29,9 +29,9 @@ pub struct AgentSessionInfo {
     #[serde(default)]
     pub isolation: IsolationMode,
     /// Wall-clock creation time.
-    /// Default is Unix epoch, not `Utc::now()`, so a missing field does not impersonate the receiver's clock.
+    /// Default is Unix epoch, not `Timestamp::now()`, so a missing field does not impersonate the receiver's clock.
     #[serde(default)]
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 /// Result of a `SessionLifecycleRequest::Rewind`.
@@ -53,9 +53,9 @@ pub struct RewindPoint {
     /// Prompt index (monotonically increasing per session).
     pub prompt_index: u64,
     /// Wall-clock time the prompt was started.
-    /// Default is Unix epoch, not `Utc::now()`, so a missing field does not impersonate the receiver's clock.
+    /// Default is Unix epoch, not `Timestamp::now()`, so a missing field does not impersonate the receiver's clock.
     #[serde(default)]
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     /// Optional summary of the prompt that occurred at this index.
     #[serde(default)]
     pub summary: String,

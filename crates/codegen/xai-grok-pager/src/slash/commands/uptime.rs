@@ -19,7 +19,7 @@ pub fn render_uptime_slash(windows: Option<&WindowPair>) -> String {
 fn live_uptime_slash_text() -> String {
     let home = xai_grok_config::grok_home();
     let dir = crate::uptime::uptime_dir(&home);
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = jiff::Timestamp::now().as_millisecond();
     crate::uptime::uptime_slash_text(&dir, now_ms)
 }
 

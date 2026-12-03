@@ -329,12 +329,15 @@ mod tests {
             "response growth must consume the padding"
         );
         state.scroll_down(u16::MAX);
-        assert!(!state.is_follow_mode(), "first event reaches the new tail");
+        assert!(
+            state.is_follow_mode(),
+            "reaching the unpadded tail must re-engage follow so the last rows stay in view"
+        );
         state.note_pin_reserve_turn_finished();
         state.scroll_down(1);
         assert!(
             state.is_follow_mode(),
-            "overscroll must re-engage follow after streaming consumes the padding"
+            "a further clamped scroll-down must keep follow"
         );
         assert!(
             !state.is_follow_preserve_scroll(),

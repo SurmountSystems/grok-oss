@@ -8,6 +8,18 @@ description = "Grok tools library"
 # also autodiscovered as grok_oss_skill_cli.
 autobins = false
 
+[[bin]]
+name = "cgroup_memory_alloc"
+path = "src/bin/cgroup_memory_alloc.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "lsp_mock_server"
+path = "src/bin/lsp_mock_server.rs"
+test = false
+doc = false
+
 [dependencies]
 anyhow = { workspace = true }
 arc-swap = { workspace = true }
@@ -53,11 +65,11 @@ office_oxide = { workspace = true }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 quick-xml = { workspace = true }
 indexmap = { workspace = true, features = ["serde"] }
-minijinja = { version = "2", features = ["custom_syntax"] }
+minijinja = { version = "3.1.0" }
 parking_lot = { workspace = true }
 htmd = { workspace = true }
 scraper = { workspace = true }
-reqwest = { workspace = true, features = ["rustls-tls", "json", "gzip", "brotli", "deflate"] }
+reqwest = { workspace = true, features = ["rustls", "json", "gzip", "brotli", "deflate"] }
 pulldown-cmark = { workspace = true }
 regex = { workspace = true }
 schemars = { workspace = true }
@@ -72,7 +84,7 @@ xai-computer-hub-sdk = { workspace = true }
 
 futures = { workspace = true }
 similar = { workspace = true }
-strum = { version = "0.26", features = ["derive"] }
+strum = { version = "0.28", features = ["derive"] }
 strip-ansi-escapes = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = [
@@ -101,7 +113,7 @@ tempfile = { workspace = true }
 tar = { workspace = true }
 # Official TOON Rust port (SPEC-ish goldens). default-features off avoids the
 # CLI binary deps (clap/ratatui/tiktoken/…) — library encode/decode only.
-toon-format = { version = "0.5.0", default-features = false }
+toon-format = { version = "0.7.0", default-features = false }
 which = { workspace = true }
 # session_reader Codex/Cursor SQLite discovery + read (readonly, fail closed).
 # rusqlite 0.43. libsqlite3-sys `bundled` keeps SQLite self-contained.
@@ -110,7 +122,7 @@ rusqlite = { version = "0.43" }
 libsqlite3-sys = { version = "0.40", features = ["bundled"] }
 md5 = { workspace = true }
 
-chrono = { workspace = true }
+jiff = { workspace = true }
 futures-util = { workspace = true }
 xai-grok-sandbox = { path = "../xai-grok-sandbox", default-features = false }
 xai-file-utils = { path = "../xai-file-utils" }

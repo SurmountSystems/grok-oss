@@ -8,7 +8,7 @@ use xai_grok_config::BearerTokenPath;
 use xai_grok_telemetry::region;
 use xai_grok_telemetry::region::Parent;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     process::{ChildStderr, Command},

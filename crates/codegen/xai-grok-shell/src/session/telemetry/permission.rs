@@ -236,7 +236,7 @@ pub(crate) fn permission_decision_payload(
 #[cfg(test)]
 mod permission_analytics_tests {
     use super::*;
-    use chrono::Utc;
+    use jiff::Timestamp;
     use xai_grok_telemetry::events::{
         self, AutoDenialKpi, PermissionClassifierSource, PermissionClassifierVerdict,
         PermissionDecisionPayload, PermissionDecisionReason, PermissionPromptOutcome,
@@ -262,7 +262,7 @@ mod permission_analytics_tests {
             decision: decision.into(),
             prompt_outcome: Some(prompt_outcome.into()),
             reject_reason: None,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             subagent_session_id: None,
             subagent_type: None,
             subagent_description: None,
@@ -327,7 +327,7 @@ mod permission_analytics_tests {
             decision: "allow".into(),
             prompt_outcome: Some("allow_once".into()),
             reject_reason: None,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             subagent_session_id: None,
             subagent_type: None,
             subagent_description: None,
@@ -374,7 +374,7 @@ mod permission_analytics_tests {
             decision: "allow".into(),
             prompt_outcome: Some("allow_once".into()),
             reject_reason: None,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             subagent_session_id: None,
             subagent_type: None,
             subagent_description: None,

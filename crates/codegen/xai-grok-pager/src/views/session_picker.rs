@@ -687,9 +687,9 @@ pub(crate) fn build_session_entry_data(
                 if let Some(ref model) = entry.model_id {
                     field_data.push(("Model".into(), model.clone()));
                 }
-                let fmt_time = |dt: chrono::DateTime<chrono::Utc>| {
-                    dt.with_timezone(&chrono::Local)
-                        .format("%b %d, %l:%M%P")
+                let fmt_time = |dt: jiff::Timestamp| {
+                    dt.to_zoned_datetime(jiff::tz::TimeZone::system())
+                        .strftime("%b %d, %l:%M%P")
                         .to_string()
                 };
                 field_data.push(("Created".into(), fmt_time(entry.created_at)));
@@ -825,7 +825,7 @@ pub(crate) fn build_content_entry_data(
             } else {
                 h.summary.clone()
             };
-            let right_text = if let Ok(dt) = h.updated_at.parse::<chrono::DateTime<chrono::Utc>>() {
+            let right_text = if let Ok(dt) = h.updated_at.parse::<jiff::Timestamp>() {
                 format_time_ago(dt)
             } else {
                 String::new()
@@ -902,19 +902,22 @@ pub(crate) fn hidden_external_hint(
     }
 }
 /// Format a timestamp as a human-readable relative time.
-pub(crate) fn format_time_ago(dt: chrono::DateTime<chrono::Utc>) -> String {
-    let now = chrono::Utc::now();
-    let duration = now.signed_duration_since(dt);
-    let raw = if duration.num_minutes() < 1 {
+pub(crate) fn format_time_ago(dt: jiff::Timestamp) -> String {
+    let now = jiff::Timestamp::now();
+    let secs = (now - dt).as_secs();
+    let minutes = secs / 60;
+    let hours = secs / 3_600;
+    let days = secs / 86_400;
+    let raw = if minutes < 1 {
         "just now".to_string()
-    } else if duration.num_minutes() < 60 {
-        format!("{}m ago", duration.num_minutes())
-    } else if duration.num_hours() < 24 {
-        format!("{}h ago", duration.num_hours())
-    } else if duration.num_days() < 30 {
-        format!("{}d ago", duration.num_days())
+    } else if minutes < 60 {
+        format!("{minutes}m ago")
+    } else if hours < 24 {
+        format!("{hours}h ago")
+    } else if days < 30 {
+        format!("{days}d ago")
     } else {
-        format!("{}mo ago", duration.num_days() / 30)
+        format!("{}mo ago", days / 30)
     };
     format!("{:>8}", raw)
 }
@@ -1006,8 +1009,8 @@ mod tests {
         SessionPickerEntry {
             id: id.into(),
             summary: id.into(),
-            updated_at: chrono::Utc::now(),
-            created_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
+            created_at: jiff::Timestamp::now(),
             cwd: format!("/{repo}"),
             hostname: None,
             source: String::new(),
@@ -1030,7 +1033,7 @@ mod tests {
             session_id: session_id.into(),
             summary: session_id.into(),
             cwd: "/r".into(),
-            updated_at: chrono::Utc::now().to_rfc3339(),
+            updated_at: jiff::Timestamp::now().to_string(),
             snippet: None,
             score: 1.0,
             matched_fields: vec![],

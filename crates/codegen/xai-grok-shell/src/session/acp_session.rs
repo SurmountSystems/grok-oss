@@ -52,8 +52,8 @@ use crate::session::storage::SessionUpdate;
 use crate::session::user_message::construct_user_message_minimal;
 use crate::terminal::TerminalRunRequest;
 use crate::tools::ToolContext;
-use agent_client_protocol as acp;
-use agent_client_protocol::ContentBlock;
+use agent_client_protocol::v1::schema as acp;
+use agent_client_protocol::v1::schema::ContentBlock;
 use parking_lot::Mutex;
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
@@ -1053,7 +1053,7 @@ pub(crate) struct SessionActor {
     /// Local date last shown to the model.
     /// Shown via the `<user_info>` prefix (session start, compaction, model switch) or a date-rollover `<system-reminder>`.
     /// Drives [`SessionActor::maybe_inject_date_rollover_reminder`].
-    pub(crate) last_announced_local_date: std::cell::Cell<chrono::NaiveDate>,
+    pub(crate) last_announced_local_date: std::cell::Cell<jiff::civil::Date>,
     /// True when the render-failure fallback stamped a date into a date-free template's prefix.
     /// [`SessionActor::maybe_inject_date_rollover_reminder`] then still rolls it over.
     pub(crate) prefix_carries_fallback_date: std::cell::Cell<bool>,

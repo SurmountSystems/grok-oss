@@ -2,11 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use xai_file_utils::workspace_classifier::is_project_dir;
 use xai_grok_shell::session::persistence::list_recent_summaries;
 
-pub async fn collect_recent_dirs(limit: usize) -> Vec<(PathBuf, DateTime<Utc>)> {
+pub async fn collect_recent_dirs(limit: usize) -> Vec<(PathBuf, Timestamp)> {
     let summaries = match list_recent_summaries(500).await {
         Ok(s) => s,
         Err(e) => {
@@ -14,7 +14,7 @@ pub async fn collect_recent_dirs(limit: usize) -> Vec<(PathBuf, DateTime<Utc>)> 
             return vec![];
         }
     };
-    let mut latest: std::collections::HashMap<String, DateTime<Utc>> = Default::default();
+    let mut latest: std::collections::HashMap<String, Timestamp> = Default::default();
     for s in &summaries {
         if s.is_hidden() {
             continue;
@@ -24,7 +24,7 @@ pub async fn collect_recent_dirs(limit: usize) -> Vec<(PathBuf, DateTime<Utc>)> 
             *entry = s.updated_at;
         }
     }
-    let mut projects: Vec<(PathBuf, DateTime<Utc>)> = latest
+    let mut projects: Vec<(PathBuf, Timestamp)> = latest
         .into_iter()
         .filter_map(|(cwd, ts)| {
             let p = PathBuf::from(&cwd);

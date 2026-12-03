@@ -350,7 +350,7 @@ async fn tasks_snapshot_rpc_lists_outstanding_background_tasks() {
         task.description
     );
     assert!(
-        DateTime::parse_from_rfc3339(&task.started_at).is_ok(),
+        task.started_at.parse::<jiff::Timestamp>().is_ok(),
         "started_at must be RFC3339: {}",
         task.started_at
     );
@@ -403,7 +403,7 @@ async fn tasks_snapshot_rpc_lists_outstanding_background_tasks() {
     assert_eq!(loop_task.human_schedule, "every 5 minutes");
     assert!(loop_task.recurring);
     assert!(
-        DateTime::parse_from_rfc3339(&loop_task.next_fire_at).is_ok(),
+        loop_task.next_fire_at.parse::<jiff::Timestamp>().is_ok(),
         "next_fire_at must be RFC3339: {}",
         loop_task.next_fire_at
     );
@@ -1535,7 +1535,10 @@ async fn handle_hook_session_ended_clears_turn_active() {
 use crate::workspace_ops::{GetFilesRes, PutFilesRes};
 fn test_sha256(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(data))
+    Sha256::digest(data)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 async fn session_image_handler() -> (WorkspaceRpcHandler, tempfile::TempDir) {
     use xai_grok_tools::types::resources::SessionFolder;

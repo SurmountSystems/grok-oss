@@ -10,9 +10,9 @@ default = []
 
 [dependencies]
 # Rollout-filename date windows for the Codex file scanner.
-chrono = { workspace = true }
+jiff = { workspace = true }
 # Home/config discovery for the per-tool session stores.
-dirs = "6"
+dirs = { workspace = true }
 # Non-UNC canonicalization so Windows path comparisons stay comparable.
 dunce = { workspace = true }
 # Branch lookup for session summaries.

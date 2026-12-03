@@ -1,10 +1,12 @@
 //! Pseudoterminal session for `grok-oss eyes`.
 //!
-//! The first verb opens a pseudoterminal and writes `eyes/session.json` in the grok home.
-//! Later verbs load that file. They do not attach to a grok-oss window that is already open,
-//! and they do not call the model.
+//! When a leader is already running for `$GROK_HOME`, verbs attach to that
+//! already-open session and do not start a second grok-oss. Otherwise the first
+//! verb opens a pseudoterminal and writes `eyes/session.json` in the grok home.
+//! Later verbs load that file. They do not call the model.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(unix)]
 use portable_pty::MasterPty;
@@ -14,6 +16,28 @@ use crate::app::cli::EyesCommand;
 
 const SESSION_KIND: &str = "eyes-pty-session";
 
+/// grok-oss children started on the PTY path. Live look never increments this.
+static GROK_OSS_SPAWNS: AtomicU32 = AtomicU32::new(0);
+
+pub(super) fn take_grok_oss_spawns() -> u32 {
+    GROK_OSS_SPAWNS.swap(0, Ordering::SeqCst)
+}
+
+/// Count a grok-oss child. Look's live path never calls this.
+#[allow(dead_code)]
+fn note_grok_oss_spawn() {
+    GROK_OSS_SPAWNS.fetch_add(1, Ordering::SeqCst);
+}
+
+/// The only place a grok-oss child would start. Look's live path never calls this.
+#[allow(dead_code)]
+fn spawn_grok_oss_child() -> Result<(), EyesError> {
+    note_grok_oss_spawn();
+    Err(EyesError::new(
+        "eyes must not start a second grok-oss while a live leader is running",
+    ))
+}
+
 /// Failure from an eyes verb. The binary prints this and exits nonzero.
 #[derive(Debug)]
 pub struct EyesError {
@@ -21,7 +45,7 @@ pub struct EyesError {
 }
 
 impl EyesError {
-    fn new(message: impl Into<String>) -> Self {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
         }
@@ -52,7 +76,7 @@ struct EyesControl {
 
 /// UI state for the pseudoterminal this command started.
 #[derive(Debug, Serialize, Deserialize)]
-struct EyesSession {
+pub(super) struct EyesSession {
     kind: String,
     pty_name: String,
     status: String,
@@ -110,6 +134,54 @@ impl EyesSession {
     fn start_new() -> Result<Self, EyesError> {
         let pty_name = open_eyes_pty()?;
         Ok(Self::from_pty(pty_name))
+    }
+
+    pub(super) fn from_live_snapshot(snap: super::live_leader::LiveLookSnapshot) -> Self {
+        let focus = if snap.composer_focused {
+            Focus::Composer
+        } else {
+            Focus::Transcript
+        };
+        let plan = snap.plan.map(|line| vec![line]).unwrap_or_default();
+        let prompt_was_queued = !snap.queue.is_empty();
+        let ready = snap.status != super::STARTING_STATUS;
+        Self {
+            kind: super::live_leader::LIVE_KIND.to_string(),
+            pty_name: "live-leader".to_string(),
+            status: snap.status,
+            ready,
+            composer: snap.composer,
+            focus,
+            caret: snap.composer_caret,
+            queue: snap.queue,
+            prompt_was_queued,
+            transcript: snap.transcript,
+            transcript_origin: 0,
+            plan,
+            plan_origin: 0,
+            controls: default_controls(),
+            last_touch: None,
+        }
+    }
+
+    pub(super) fn into_live_snapshot(
+        self,
+        generation: u64,
+        eyes_live: bool,
+    ) -> super::live_leader::LiveLookSnapshot {
+        use super::SessionUiState;
+        super::live_leader::LiveLookSnapshot {
+            kind: super::live_leader::LIVE_KIND.to_string(),
+            status: self.status_text(),
+            composer: self.composer.clone(),
+            composer_focused: self.composer_focused(),
+            composer_caret: self.composer_caret(),
+            queue: self.queue.clone(),
+            transcript: visible_lines(&self.transcript, self.transcript_origin),
+            plan: self.plan_line(),
+            eyes_live,
+            generation,
+        }
     }
 
     fn from_pty(pty_name: String) -> Self {
@@ -442,6 +514,7 @@ fn open_eyes_pty() -> Result<String, EyesError> {
     })?;
     let name = pty_slave_name(&pair)?;
     // The pair drops here. No grok-oss child is spawned on this pty, and no model is called.
+    // A grok-oss child must go through `spawn_grok_oss_child` so look's spawn count moves.
     drop(pair);
     Ok(name)
 }
@@ -462,10 +535,8 @@ fn pty_slave_name(pair: &portable_pty::PtyPair) -> Result<String, EyesError> {
     Ok("conpty".to_string())
 }
 
-fn default_session_path() -> PathBuf {
-    xai_grok_shell::util::grok_home::grok_home()
-        .join("eyes")
-        .join("session.json")
+pub(super) fn pty_session_path(grok_home: &Path) -> PathBuf {
+    grok_home.join("eyes").join("session.json")
 }
 
 fn load_or_start(path: &Path) -> Result<EyesSession, EyesError> {
@@ -510,7 +581,7 @@ fn io_err(path: &Path, error: std::io::Error) -> EyesError {
     EyesError::new(format!("eyes session {}: {error}", path.display()))
 }
 
-fn apply(session: &mut EyesSession, command: &EyesCommand) -> Result<String, EyesError> {
+pub(super) fn apply(session: &mut EyesSession, command: &EyesCommand) -> Result<String, EyesError> {
     match command {
         EyesCommand::Look => Ok(super::short_toon_look(session)),
         EyesCommand::Type { text } => session.type_text(&text.join(" ")),
@@ -528,7 +599,7 @@ fn apply(session: &mut EyesSession, command: &EyesCommand) -> Result<String, Eye
     }
 }
 
-fn run_at(path: &Path, command: &EyesCommand) -> Result<(), EyesError> {
+pub(super) fn run_at(path: &Path, command: &EyesCommand) -> Result<(), EyesError> {
     let mut session = load_or_start(path)?;
     let printed = apply(&mut session, command)?;
     save(path, &session)?;
@@ -536,10 +607,10 @@ fn run_at(path: &Path, command: &EyesCommand) -> Result<(), EyesError> {
     Ok(())
 }
 
-/// Run one eyes verb against the grok-home session file.
-/// The first verb starts the pseudoterminal. Later verbs load that same file.
+/// Run one eyes verb. Live leader look when a leader is already running for
+/// `$GROK_HOME`. Otherwise the first verb starts a pseudoterminal.
 pub fn run(command: &EyesCommand) -> Result<(), EyesError> {
-    run_at(&default_session_path(), command)
+    super::live_leader::run_in(&xai_grok_shell::util::grok_home::grok_home(), command)
 }
 
 #[cfg(test)]

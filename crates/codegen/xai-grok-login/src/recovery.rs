@@ -318,7 +318,7 @@ impl UnauthorizedRecovery {
                 None,
                 Some(serde_json::json!({
                     "disk_key_prefix": xai_grok_auth::bearer_suffix(&disk_auth.key),
-                    "expires_at": disk_auth.expires_at.map(|e| e.to_rfc3339()),
+                    "expires_at": disk_auth.expires_at.map(|e| e.to_string()),
                 })),
             );
             return None;
@@ -330,7 +330,7 @@ impl UnauthorizedRecovery {
                 None,
                 Some(serde_json::json!({
                     "adopted_key_prefix": xai_grok_auth::bearer_suffix(&disk_auth.key),
-                    "expires_at": disk_auth.expires_at.map(|e| e.to_rfc3339()),
+                    "expires_at": disk_auth.expires_at.map(|e| e.to_string()),
                 })),
             );
             self.auth_manager.hot_swap(disk_auth.clone());
@@ -365,7 +365,7 @@ impl UnauthorizedRecovery {
                 "key_prefix": xai_grok_auth::bearer_suffix(&auth.key),
                 "mint_age_seconds": mint_age_seconds,
                 "guard_seconds": FRESH_MINT_GUARD_SECS,
-                "expires_at": auth.expires_at.map(|e| e.to_rfc3339()),
+                "expires_at": auth.expires_at.map(|e| e.to_string()),
             })),
         );
         Some(auth)
@@ -396,7 +396,7 @@ impl UnauthorizedRecovery {
                             Some(serde_json::json!({
                                 "token_type": format!("{tt:?}"),
                                 "new_key_prefix": xai_grok_auth::bearer_suffix(&auth.key),
-                                "expires_at": auth.expires_at.map(|e| e.to_rfc3339()),
+                                "expires_at": auth.expires_at.map(|e| e.to_string()),
                             })),
                         );
                     }
@@ -440,7 +440,7 @@ mod tests {
     use crate::model::{AuthMode, GrokAuth};
     use crate::refresh::{RefreshOutcome, TokenRefresher};
     use crate::storage::{read_auth_json, write_auth_json};
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use std::sync::atomic::{AtomicU32, Ordering};
     /// The rejected wire bearer these tests seed into the manager.
     fn rejected_cred() -> Option<GrokAuth> {
@@ -461,7 +461,7 @@ mod tests {
                 key: "fresh-from-authority".into(),
                 auth_mode: AuthMode::Oidc,
                 refresh_token: Some("rt-new".into()),
-                expires_at: Some(Utc::now() + Duration::hours(1)),
+                expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
                 ..GrokAuth::test_default()
             }))
         }
@@ -487,7 +487,7 @@ mod tests {
             key: "rejected-tok".into(),
             auth_mode: mode,
             refresh_token: refresh_token.map(str::to_string),
-            expires_at: Some(Utc::now() - Duration::hours(1)),
+            expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         };
         mgr.hot_swap(auth);
@@ -519,13 +519,13 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
     /// Seed a *valid* (unexpired) in-memory token whose `create_time` lies `mint_age` in the past (negative means the clock stepped back since mint).
-    fn seed_valid(mgr: &AuthManager, mode: AuthMode, mint_age: Duration) {
+    fn seed_valid(mgr: &AuthManager, mode: AuthMode, mint_age: SignedDuration) {
         mgr.hot_swap(GrokAuth {
             key: "rejected-tok".into(),
             auth_mode: mode,
             refresh_token: Some("rt".into()),
-            create_time: Utc::now() - mint_age,
-            expires_at: Some(Utc::now() + Duration::hours(1)),
+            create_time: Timestamp::now() - mint_age,
+            expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         });
     }
@@ -542,7 +542,7 @@ mod tests {
     #[tokio::test]
     async fn fresh_mint_guard_skips_idp_for_freshly_minted_token() {
         let (_d, m) = mgr();
-        seed_valid(&m, AuthMode::Oidc, Duration::seconds(10));
+        seed_valid(&m, AuthMode::Oidc, SignedDuration::from_secs(10));
         let (result, calls) = recover_with_ok_refresher(&m).await;
         assert_eq!(
             result.expect("guard returns the live token").key,
@@ -553,7 +553,7 @@ mod tests {
     #[tokio::test]
     async fn fresh_mint_guard_applies_to_external_binary_tokens() {
         let (_d, m) = mgr();
-        seed_valid(&m, AuthMode::External, Duration::seconds(10));
+        seed_valid(&m, AuthMode::External, SignedDuration::from_secs(10));
         let (result, calls) = recover_with_ok_refresher(&m).await;
         assert_eq!(
             result.expect("guard returns the live token").key,
@@ -564,7 +564,7 @@ mod tests {
     #[tokio::test]
     async fn fresh_mint_guard_treats_small_negative_age_as_fresh() {
         let (_d, m) = mgr();
-        seed_valid(&m, AuthMode::Oidc, Duration::seconds(-60));
+        seed_valid(&m, AuthMode::Oidc, SignedDuration::from_secs(-60));
         let (result, calls) = recover_with_ok_refresher(&m).await;
         assert_eq!(
             result.expect("guard returns the live token").key,
@@ -575,7 +575,7 @@ mod tests {
     #[tokio::test]
     async fn fresh_mint_guard_refreshes_when_clock_stepped_far_back() {
         let (_d, m) = mgr();
-        seed_valid(&m, AuthMode::Oidc, Duration::hours(-1));
+        seed_valid(&m, AuthMode::Oidc, SignedDuration::from_hours(-1));
         let (result, calls) = recover_with_ok_refresher(&m).await;
         assert_eq!(
             result.expect("recovery should succeed").key,
@@ -586,7 +586,7 @@ mod tests {
     #[tokio::test]
     async fn fresh_mint_guard_lets_old_token_refresh() {
         let (_d, m) = mgr();
-        seed_valid(&m, AuthMode::Oidc, Duration::minutes(10));
+        seed_valid(&m, AuthMode::Oidc, SignedDuration::from_mins(10));
         let (result, calls) = recover_with_ok_refresher(&m).await;
         assert_eq!(
             result.expect("recovery should succeed").key,
@@ -600,7 +600,7 @@ mod tests {
     #[tokio::test]
     async fn fresh_mint_guard_wins_over_cached_permanent_failure() {
         let (_d, m) = mgr();
-        seed_valid(&m, AuthMode::Oidc, Duration::seconds(10));
+        seed_valid(&m, AuthMode::Oidc, SignedDuration::from_secs(10));
         m.record_permanent_failure(
             "rejected-tok".into(),
             RefreshTokenFailedReason::RefreshTokenRejected.into(),
@@ -626,8 +626,8 @@ mod tests {
             key: team_jwt("team-wrong"),
             auth_mode: AuthMode::Oidc,
             refresh_token: Some("rt".into()),
-            create_time: Utc::now(),
-            expires_at: Some(Utc::now() + Duration::hours(1)),
+            create_time: Timestamp::now(),
+            expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         });
         let calls = Arc::new(AtomicU32::new(0));
@@ -699,7 +699,7 @@ mod tests {
             key: "fresh-from-disk".into(),
             auth_mode: AuthMode::Oidc,
             refresh_token: Some("rt-new".into()),
-            expires_at: Some(Utc::now() + Duration::hours(1)),
+            expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         };
         let mut store = read_auth_json(&dir.path().join("auth.json")).unwrap_or_default();
@@ -721,7 +721,7 @@ mod tests {
             key: "rejected-tok".into(),
             auth_mode: AuthMode::Oidc,
             refresh_token: Some("rt".into()),
-            expires_at: Some(Utc::now() + Duration::hours(1)),
+            expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         };
         let mut store = read_auth_json(&dir.path().join("auth.json")).unwrap_or_default();
@@ -893,7 +893,7 @@ mod tests {
             key: "different-but-expired".into(),
             auth_mode: AuthMode::Oidc,
             refresh_token: Some("rt-new".into()),
-            expires_at: Some(Utc::now() - Duration::hours(1)),
+            expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         };
         let mut store = read_auth_json(&dir.path().join("auth.json")).unwrap_or_default();
@@ -956,7 +956,7 @@ mod tests {
                 "principal_id": principal_id,
                 "exp": 9999999999u64,
             }),
-            &jsonwebtoken::EncodingKey::from_secret(b"test-secret"),
+            &jsonwebtoken::EncodingKey::from_secret(b"test-secret").expect("HS256 test secret"),
         )
         .unwrap()
     }
@@ -978,7 +978,7 @@ mod tests {
                 key: team_jwt("team-wrong"),
                 auth_mode: AuthMode::Oidc,
                 refresh_token: Some("rt-sibling".into()),
-                expires_at: Some(Utc::now() + Duration::hours(1)),
+                expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
                 ..GrokAuth::test_default()
             },
         );

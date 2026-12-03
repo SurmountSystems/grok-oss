@@ -123,10 +123,10 @@ pub async fn run(args: SessionsArgs, agent_config: &AgentConfig) -> Result<()> {
 
             for hit in &resp.results {
                 let title = summary_or_untitled(&hit.title);
-                let time = chrono::DateTime::from_timestamp(hit.updated_at_unix, 0)
+                let time = jiff::Timestamp::from_second(hit.updated_at_unix)
                     .map(|dt| {
-                        dt.with_timezone(&chrono::Local)
-                            .format("%b %d, %l:%M%P")
+                        dt.to_zoned_datetime(jiff::tz::TimeZone::system())
+                            .strftime("%b %d, %l:%M%P")
                             .to_string()
                     })
                     .unwrap_or_default();
@@ -150,10 +150,12 @@ pub async fn run(args: SessionsArgs, agent_config: &AgentConfig) -> Result<()> {
                     continue;
                 }
                 let title = summary_or_untitled(&r.summary);
-                let time = chrono::DateTime::parse_from_rfc3339(&r.updated_at)
+                let time = r
+                    .updated_at
+                    .parse::<jiff::Timestamp>()
                     .map(|dt| {
-                        dt.with_timezone(&chrono::Local)
-                            .format("%b %d, %l:%M%P")
+                        dt.to_zoned_datetime(jiff::tz::TimeZone::system())
+                            .strftime("%b %d, %l:%M%P")
                             .to_string()
                     })
                     .unwrap_or_default();

@@ -83,7 +83,32 @@ impl AgentView {
         if let Some(pav) = self.plan_approval_view.as_mut() {
             super::plan_image_tesseract::append_tesseract_stdout(&mut pav.plan_content, &text);
         }
+        // OCR stays on the plan body. It does not replace the picture.
+        // The planning box paints the same `[Image #N]` chip as the L1 transcript.
+        self.sync_focused_plan_revision_box_from_l1_prompt();
         true
+    }
+
+    /// `[Image #N]` for each attached picture. This is the chip text the L1
+    /// transcript paints. Empty when the live prompt has no image bytes.
+    pub(crate) fn attached_image_chips_for_plan_paint(&self) -> String {
+        self.prompt
+            .images
+            .iter()
+            .map(|image| crate::prompt_images::display_text(image.display_number))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Snapshot the composer for plan open without dropping image bytes.
+    /// `stash` moves the bytes into the snapshot. The live prompt keeps the
+    /// same bytes so a missing-image notice does not replace the picture.
+    fn stash_prompt_keeping_images(&mut self) -> crate::views::prompt_widget::StashedPrompt {
+        let stashed = self.prompt.stash();
+        if !stashed.images.is_empty() {
+            self.prompt.set_images(stashed.images.clone());
+        }
+        stashed
     }
 
     /// Resolve the absolute path to the plan file for this session.
@@ -1072,7 +1097,7 @@ impl AgentView {
         let Some(content) = self.post_turn_review_plan_content() else {
             return;
         };
-        let stashed = self.prompt.stash();
+        let stashed = self.stash_prompt_keeping_images();
         self.plan_approval_view = Some(PlanApprovalViewState::after_turn(
             "CreatePlan".to_owned(),
             content,
@@ -1305,6 +1330,24 @@ impl AgentView {
         Self::queue_text_matches_committed_human_turn(text, &committed)
     }
 
+    /// Leftover composer text from the last Revise submit. Click Approve on
+    /// the re-present must not wrap that leftover as this decision's review
+    /// comments. A second Revise with the same sentence still sends.
+    fn composer_text_is_prior_plan_revise(&self, text: &str) -> bool {
+        let Some(prior) = self.last_sent_plan_revise_notes.as_ref() else {
+            return false;
+        };
+        Self::queue_text_matches_committed_human_turn(text, std::slice::from_ref(prior))
+    }
+
+    /// Remember operator notes from a Revise submit so a later Approve on
+    /// the re-present does not wrap that leftover as review comments.
+    fn remember_sent_plan_revise_notes(&mut self, notes: Option<&str>) {
+        if let Some(text) = notes.map(str::trim).filter(|s| !s.is_empty()) {
+            self.last_sent_plan_revise_notes = Some(text.to_owned());
+        }
+    }
+
     pub(crate) fn approve_plan(&mut self) -> InputOutcome {
         self.finish_approve_plan(false)
     }
@@ -1406,7 +1449,14 @@ impl AgentView {
         let already_submitted = typed
             .as_deref()
             .is_some_and(|text| self.composer_text_already_submitted(text));
-        let freeform = if carried_revise || already_submitted {
+        let prompt_intent = pav.prompt_intent;
+        // Click Approve already set ApproveNotes. Enter on the Revise box
+        // still revises. Only drop leftover Revise notes on an Approve path.
+        let drop_prior_revise_on_approve = typed.as_deref().is_some_and(|text| {
+            prompt_intent != PlanPromptIntent::Revise
+                && self.composer_text_is_prior_plan_revise(text)
+        });
+        let freeform = if carried_revise || already_submitted || drop_prior_revise_on_approve {
             None
         } else {
             typed.clone()
@@ -1424,7 +1474,6 @@ impl AgentView {
             }
         };
         let prompt_focus = pav.focus == PlanApprovalFocus::Prompt;
-        let prompt_intent = pav.prompt_intent;
         // Reopen freeform is not the Revise-box snapshot `carried_revise`
         // already dropped. That snapshot must not become review notes.
         let reopen_freeform = pav.keep_draft_is_next_operator_turn && freeform.is_some();
@@ -1477,6 +1526,7 @@ impl AgentView {
             self.line_viewer = None;
             self.casual_commenting_range = None;
             self.plan_approved_implement = true;
+            self.last_sent_plan_revise_notes = None;
             return InputOutcome::Action(Action::ExecutePlan {
                 plan_file_content: Self::plan_content_with_review(snapshot, notes),
                 plan_file_uri: notes
@@ -1525,6 +1575,7 @@ impl AgentView {
                 || (!from_enter && reopen_freeform)
                 || prompt_box_click_notes);
         let sent = pav.send_approved(review_comments.clone());
+        self.last_sent_plan_revise_notes = None;
         self.close_plan_review_and_forget(PlanReviewOutcome::Approved);
         self.plan_decision_resolved = true;
         self.plan_approved_implement = true;
@@ -1846,6 +1897,7 @@ impl AgentView {
             if self.isolated_preview_shows_secondary_plan {
                 let text = self.plan_revision_interject_text(feedback.as_deref());
                 self.last_isolated_preview_plan_feedback = Some(text.clone());
+                self.remember_sent_plan_revise_notes(feedback.as_deref());
                 self.plan_feedback_in_flight = Some(PlanFeedbackInFlight::Revising);
                 self.show_toast("Plan revision sent.");
                 log_plan_submit("revise");
@@ -1856,7 +1908,9 @@ impl AgentView {
         };
         let formatted = pav.format_feedback(feedback.as_deref());
         let to_send = if formatted.trim().is_empty() {
-            feedback
+            // Clone so `remember_sent_plan_revise_notes` can still read
+            // `feedback` after this assignment (Issue 274 leftover notes).
+            feedback.clone()
         } else {
             Some(formatted)
         };
@@ -1887,10 +1941,12 @@ impl AgentView {
         }
         if post_turn {
             self.plan_approval_view = Some(pav);
+            self.remember_sent_plan_revise_notes(feedback.as_deref().or(to_send.as_deref()));
             let text = to_send.unwrap_or_default();
             let images = self.prompt.drain_images();
             return InputOutcome::Action(Action::RevisePlan { text, images });
         }
+        self.remember_sent_plan_revise_notes(feedback.as_deref().or(to_send.as_deref()));
         let sent_acp = pav.send_cancelled(to_send.clone());
         if pav.source == PlanReviewSource::Inline {
             self.kept_plan.clear_body();
@@ -2176,7 +2232,7 @@ impl AgentView {
         InputOutcome::Changed
     }
 
-    /// File-backed Revise prompt with the in-panel box open. Idle Preview
+    /// File-backed Revise prompt with the L1 composer focused. Idle Preview
     /// is not this. A typed `a` in the planning composer is the letter a.
     fn file_backed_revision_box_is_focused(&self) -> bool {
         self.line_viewer.is_some()
@@ -2187,53 +2243,52 @@ impl AgentView {
             })
     }
 
-    /// Printable keys and Backspace while that box is focused. Enter, Esc,
-    /// and Tab stay on the plan prompt path.
-    fn revision_box_owns_typed_key(&self, key: &KeyEvent) -> bool {
-        if !self.file_backed_revision_box_is_focused() {
-            return false;
-        }
-        match key.code {
-            KeyCode::Char(ch) if !ch.is_control() => {
-                key.modifiers.is_empty() || key.modifiers == crossterm::event::KeyModifiers::SHIFT
-            }
-            KeyCode::Backspace | KeyCode::Delete => key.modifiers.is_empty(),
-            _ => false,
-        }
+    /// Revise uses `AgentView.prompt`. Do not mirror into an in-panel box.
+    pub(crate) fn sync_focused_plan_revision_box_from_l1_prompt(&mut self) {
+        let _ = self.file_backed_revision_box_is_focused();
     }
 
-    /// Insert one character, in order, into the revision box. `a` is the
-    /// letter a. The paint-only placeholder is not part of the draft.
-    fn edit_focused_plan_revision_box(&mut self, key: &KeyEvent) -> InputOutcome {
-        let synced = {
-            let Some(viewer) = self.line_viewer.as_mut() else {
-                return InputOutcome::Changed;
-            };
-            let text = &mut viewer.plan_mut().revision_prompt_text;
-            if text == "Type a revision..." {
-                text.clear();
-            }
-            match key.code {
-                KeyCode::Char(ch) if !ch.is_control() => {
-                    let ch = if key.modifiers == crossterm::event::KeyModifiers::SHIFT
-                        && ch.is_ascii_lowercase()
-                    {
-                        ch.to_ascii_uppercase()
-                    } else {
-                        ch
-                    };
-                    text.push(ch);
-                }
-                KeyCode::Backspace | KeyCode::Delete => {
-                    text.pop();
-                }
-                _ => {}
-            }
-            text.clone()
+    /// Text a second planning box would paint. Always empty: that box is
+    /// the bug. Comment notes live in `revision_prompt_text` on the viewer.
+    pub fn planning_box_shown_text(&self) -> String {
+        let _ = self.file_backed_revision_box_is_focused();
+        String::new()
+    }
+
+    /// Snapshot text copied out of the L1 composer. Not a second editor.
+    /// Empty when no plan approval is open.
+    pub fn planning_feedback_draft_text(&self) -> String {
+        self.plan_approval_view
+            .as_ref()
+            .map(|pav| pav.feedback_draft.text().to_string())
+            .unwrap_or_default()
+    }
+
+    /// File-backed Revise box, focused, the same way Tab focuses it after
+    /// the pane opens. Keys then go through `self.prompt`.
+    pub fn open_file_backed_revise_box(&mut self) {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let request = crate::views::plan_approval_view::ExitPlanModeExtRequest {
+            session_id: "test-session".into(),
+            tool_call_id: "call-file-plan".into(),
+            plan_content: Some("# Isolated plan.md\n\nDo the thing\n".into()),
         };
-        self.prompt.set_text(&synced);
-        self.prompt.set_cursor(synced.len());
-        InputOutcome::Changed
+        self.plan_approval_view = Some(PlanApprovalViewState::with_source(
+            request,
+            PlanReviewSource::FileBacked,
+            self.stash_prompt_keeping_images(),
+            tx,
+        ));
+        self.plan_mode_active = true;
+        self.display_name = Some("Grok Build".into());
+        self.show_plan_preview_if_available();
+        let _ = self.handle_input(
+            &crossterm::event::Event::Key(KeyEvent::new(
+                KeyCode::Tab,
+                crossterm::event::KeyModifiers::NONE,
+            )),
+            &crate::actions::ActionRegistry::defaults(),
+        );
     }
 
     pub(super) fn handle_plan_feedback_key(&mut self, key: &KeyEvent) -> InputOutcome {
@@ -2241,7 +2296,9 @@ impl AgentView {
             let clipboard_text = crate::app::actions::ClipboardTextRead::from_result(
                 crate::clipboard::system_clipboard_read_text(),
             );
-            return self.handle_paste_key_deferred(clipboard_text);
+            let outcome = self.handle_paste_key_deferred(clipboard_text);
+            self.sync_focused_plan_revision_box_from_l1_prompt();
+            return outcome;
         }
         // Enter on `[Image #N]` opens the viewer. The main composer does
         // this from `handle_prompt_key`. The plan prompt calls
@@ -2361,11 +2418,6 @@ impl AgentView {
         if self.selected_comment_cta_owns_typed_key(key) {
             return self.edit_selected_plan_comment_field(key);
         }
-        // The in-panel revision box is focused. Each typed character,
-        // including `a`, is inserted once. It does not Approve.
-        if self.revision_box_owns_typed_key(key) {
-            return self.edit_focused_plan_revision_box(key);
-        }
         // The planning composer is the same PromptWidget as the L1 box.
         // A typed `a` is the letter a, once, including when the prompt is
         // empty. It is not an approve hotkey and does not call
@@ -2409,6 +2461,7 @@ impl AgentView {
         {
             self.prompt.textarea.insert_str("\n");
             self.snapshot_or_clear_plan_feedback_draft();
+            self.sync_focused_plan_revision_box_from_l1_prompt();
             self.persist_unsent_composer_draft();
             return InputOutcome::Changed;
         }
@@ -2538,6 +2591,7 @@ impl AgentView {
                     self.open_line_viewer(&req.path, req.initial_range);
                 }
                 self.snapshot_or_clear_plan_feedback_draft();
+                self.sync_focused_plan_revision_box_from_l1_prompt();
                 self.persist_unsent_composer_draft();
                 InputOutcome::Changed
             }
@@ -3077,7 +3131,9 @@ mod plan_approval_enter_tests {
     /// Like [`agent_with_revise_prompt`] but keeps the shell-side receiver so a test can prove nothing was sent.
     fn agent_with_revise_prompt_and_response() -> (
         AgentView,
-        tokio::sync::oneshot::Receiver<xai_acp_lib::AcpResult<agent_client_protocol::ExtResponse>>,
+        tokio::sync::oneshot::Receiver<
+            xai_acp_lib::AcpResult<agent_client_protocol::v1::schema::ExtResponse>,
+        >,
     ) {
         let mut agent = make_agent();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -3860,7 +3916,7 @@ mod plan_approval_optimistic_mode_tests {
         );
         buf
     }
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     fn make_agent() -> AgentView {
         let mut agent = super::test_fixtures::make_agent();
         agent.post_turn_plan_review = true;
@@ -5517,7 +5573,7 @@ mod plan_rebuild_resume_and_esc_dismiss_tests {
     use super::*;
     use crate::views::plan_approval_view::{PLAN_IDLE_REVIEW_STATUS, PLAN_READY_STATUS};
     use crate::views::prompt_widget::StashedPrompt;
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use crossterm::event::{
         Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };

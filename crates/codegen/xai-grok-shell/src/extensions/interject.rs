@@ -3,7 +3,7 @@
 //! Queues a mid-turn interjection into the active session's pending interjection buffer.
 //! The session actor drains it at the next safe point in `process_conversation_turn`.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_grok_tools::implementations::grok_build::task::backend::{ChannelBackend, SubagentBackend};
 use xai_grok_tools::implementations::grok_build::task::types::SubagentFollowUpOutcome;
 

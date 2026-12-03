@@ -31,7 +31,7 @@ use crate::app::dispatch::modes::{set_yolo_mode_inner, sync_active_auto_flag};
 use crate::app::dispatch::router::dispatch;
 use crate::app::dispatch::turn::apply_cancel_subagents_preference_global;
 use crate::scrollback::block::RenderBlock;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 /// Format a "✓ Label: value" success toast.
 pub(in crate::app::dispatch) fn save_success_toast(label: &str, on: bool) -> String {
@@ -671,7 +671,7 @@ fn agent_current_model_name(app: &AppView) -> Option<String> {
 /// Clone the `(display_name, ModelId)` pairs from the active agent's catalog.
 /// Returns an empty `Vec` when no agent is active or the catalog is empty.
 /// The `KnownModel` validator and the "resolve user input to ModelId" path use it.
-fn agent_available_models(app: &AppView) -> Vec<(String, acp::ModelId)> {
+fn agent_available_models(app: &AppView) -> Vec<(String, acp::SessionModeId)> {
     if let ActiveView::Agent(id) = app.active_view
         && let Some(agent) = app.agents.get(&id)
     {

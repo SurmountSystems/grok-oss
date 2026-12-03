@@ -916,7 +916,7 @@ pub fn load_supergrok_session_candidates(
     use super::supergrok_identity_rank::{
         SupergrokIdentityHeadroom, SupergrokSessionCandidate, role_from_session_fields,
     };
-    use chrono::Duration;
+    use jiff::SignedDuration;
 
     let path = grok_home.join("auth.json");
     let Ok(map) = read_auth_json(&path) else {
@@ -965,7 +965,7 @@ pub fn load_supergrok_session_candidates(
             let token = auth.key.trim();
             // Hard wall-clock expiry (no early-invalidation buffer): a JWT that
             // the wire would reject must not count as included headroom.
-            let hard_expired = is_expired_with_buffer(&auth, Duration::zero());
+            let hard_expired = is_expired_with_buffer(&auth, SignedDuration::ZERO);
             if hard_expired {
                 hard_expired_tokens.insert(token.to_owned());
             }
@@ -1308,7 +1308,7 @@ mod tests {
     /// has refresh_token + issuer + client_id.
     #[test]
     fn session_needs_oidc_refresh_when_expired_with_refresh_credentials() {
-        use chrono::{Duration, Utc};
+        use jiff::{SignedDuration, Timestamp};
 
         let fresh = GrokAuth {
             key: "fresh-at".into(),
@@ -1317,8 +1317,8 @@ mod tests {
             refresh_token: Some("rt".into()),
             oidc_issuer: Some("https://auth.x.ai".into()),
             oidc_client_id: Some("client".into()),
-            expires_at: Some(Utc::now() + Duration::hours(2)),
-            create_time: Utc::now(),
+            expires_at: Some(Timestamp::now() + SignedDuration::from_hours(2)),
+            create_time: Timestamp::now(),
             ..Default::default()
         };
         assert!(
@@ -1327,7 +1327,7 @@ mod tests {
         );
 
         let expired = GrokAuth {
-            expires_at: Some(Utc::now() - Duration::hours(1)),
+            expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             ..fresh.clone()
         };
         assert!(
@@ -1337,7 +1337,7 @@ mod tests {
 
         let no_rt = GrokAuth {
             refresh_token: None,
-            expires_at: Some(Utc::now() - Duration::hours(1)),
+            expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             ..fresh.clone()
         };
         assert!(
@@ -1347,7 +1347,7 @@ mod tests {
 
         let external = GrokAuth {
             auth_mode: AuthMode::External,
-            expires_at: Some(Utc::now() - Duration::hours(1)),
+            expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             refresh_token: Some("rt".into()),
             oidc_issuer: Some("https://auth.x.ai".into()),
             oidc_client_id: Some("client".into()),
@@ -1366,7 +1366,7 @@ mod tests {
     #[serial_test::serial]
     fn find_and_persist_refreshed_multi_slot_for_billing_without_clobbering_base() {
         use crate::auth::model::upsert_supergrok_session;
-        use chrono::{Duration, Utc};
+        use jiff::{SignedDuration, Timestamp};
 
         clear_included_billing_cache();
         let dir = TempDir::new().unwrap();
@@ -1382,8 +1382,8 @@ mod tests {
                 refresh_token: Some("rt-p".into()),
                 oidc_issuer: Some("https://auth.x.ai".into()),
                 oidc_client_id: Some("cli".into()),
-                expires_at: Some(Utc::now() - Duration::hours(2)),
-                create_time: Utc::now() - Duration::hours(3),
+                expires_at: Some(Timestamp::now() - SignedDuration::from_hours(2)),
+                create_time: Timestamp::now() - SignedDuration::from_hours(3),
                 ..Default::default()
             },
         );
@@ -1399,8 +1399,8 @@ mod tests {
                 refresh_token: Some("rt-b".into()),
                 oidc_issuer: Some("https://auth.x.ai".into()),
                 oidc_client_id: Some("cli".into()),
-                expires_at: Some(Utc::now() + Duration::hours(2)),
-                create_time: Utc::now(),
+                expires_at: Some(Timestamp::now() + SignedDuration::from_hours(2)),
+                create_time: Timestamp::now(),
                 ..Default::default()
             },
         );
@@ -1426,8 +1426,8 @@ mod tests {
 
         let refreshed = GrokAuth {
             key: "tok-personal-fresh".into(),
-            expires_at: Some(Utc::now() + Duration::hours(1)),
-            create_time: Utc::now(),
+            expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
+            create_time: Timestamp::now(),
             ..auth
         };
         persist_refreshed_supergrok_billing_auth(dir.path(), &scope, refreshed).unwrap();
@@ -1457,7 +1457,7 @@ mod tests {
     #[serial_test::serial]
     async fn ensure_fresh_refreshes_expired_multi_slot_via_oidc_before_billing() {
         use crate::auth::model::upsert_supergrok_session;
-        use chrono::{Duration, Utc};
+        use jiff::{SignedDuration, Timestamp};
 
         clear_included_billing_cache();
         let (issuer, _handle) = start_mock_oidc_for_billing_refresh().await;
@@ -1475,8 +1475,8 @@ mod tests {
                 refresh_token: Some("rt-sib".into()),
                 oidc_issuer: Some(issuer.clone()),
                 oidc_client_id: Some("billing-refresh-client".into()),
-                expires_at: Some(Utc::now() - Duration::minutes(30)),
-                create_time: Utc::now() - Duration::hours(2),
+                expires_at: Some(Timestamp::now() - SignedDuration::from_mins(30)),
+                create_time: Timestamp::now() - SignedDuration::from_hours(2),
                 ..Default::default()
             },
         );
@@ -1492,8 +1492,8 @@ mod tests {
                 refresh_token: Some("rt-act".into()),
                 oidc_issuer: Some(issuer),
                 oidc_client_id: Some("billing-refresh-client".into()),
-                expires_at: Some(Utc::now() + Duration::hours(2)),
-                create_time: Utc::now(),
+                expires_at: Some(Timestamp::now() + SignedDuration::from_hours(2)),
+                create_time: Timestamp::now(),
                 ..Default::default()
             },
         );
@@ -1528,7 +1528,7 @@ mod tests {
     #[tokio::test]
     async fn network_refresh_failure_keeps_the_stored_token_and_is_not_a_rejected_grant() {
         use crate::auth::model::upsert_supergrok_session;
-        use chrono::{Duration, Utc};
+        use jiff::{SignedDuration, Timestamp};
 
         const STORED: &str = "stored-personal-access-for-later-retry";
         const USER: &str = "personal-network-refresh-user";
@@ -1554,8 +1554,8 @@ mod tests {
                 refresh_token: Some("rt-network".into()),
                 oidc_issuer: Some(issuer),
                 oidc_client_id: Some("personal-limits-client".into()),
-                expires_at: Some(Utc::now() - Duration::minutes(30)),
-                create_time: Utc::now() - Duration::hours(2),
+                expires_at: Some(Timestamp::now() - SignedDuration::from_mins(30)),
+                create_time: Timestamp::now() - SignedDuration::from_hours(2),
                 ..Default::default()
             },
         );
@@ -2289,7 +2289,7 @@ mod tests {
     fn load_candidates_prefers_live_base_over_stale_exhausted_multi_slot() {
         use crate::auth::model::{SUPERGROK_PERSONAL_MULTI_SLOT, multi_slot_scope_for_auth};
         use crate::auth::supergrok_identity_rank::order_credentials_for_preferred_auto;
-        use chrono::{Duration, Utc};
+        use jiff::{SignedDuration, Timestamp};
         use xai_grok_sampler::clear_all_including_durable;
 
         clear_all_including_durable();
@@ -2302,7 +2302,7 @@ mod tests {
         // Prior HTTP 402 mark on the stale SuperGrok fingerprint.
         xai_grok_sampler::mark_exhausted(&grok_rate_limit::fingerprint_secret(stale));
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut map = AuthStore::default();
         // Stale multi-slot (older expiry, exhausted memo) + fresher base active.
         // Manual inserts on purpose: upsert would keep them in lockstep.
@@ -2315,8 +2315,8 @@ mod tests {
                 user_id: "user-heavy".into(),
                 principal_type: Some("User".into()),
                 team_id: Some("team-workplace".into()),
-                create_time: now - Duration::hours(6),
-                expires_at: Some(now - Duration::minutes(5)),
+                create_time: now - SignedDuration::from_hours(6),
+                expires_at: Some(now - SignedDuration::from_mins(5)),
                 ..Default::default()
             },
         );
@@ -2329,7 +2329,7 @@ mod tests {
                 principal_type: Some("User".into()),
                 team_id: Some("team-workplace".into()),
                 create_time: now,
-                expires_at: Some(now + Duration::hours(6)),
+                expires_at: Some(now + SignedDuration::from_hours(6)),
                 ..Default::default()
             },
         );
@@ -2381,7 +2381,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn load_candidates_prefers_live_business_base_over_exhausted_team_multi_slot() {
-        use chrono::{Duration, Utc};
+        use jiff::{SignedDuration, Timestamp};
         use xai_grok_sampler::clear_all_including_durable;
 
         clear_all_including_durable();
@@ -2392,7 +2392,7 @@ mod tests {
         let stale = "tok-biz-stale-exhausted";
         let live = "tok-biz-live-heavy";
         xai_grok_sampler::mark_exhausted(&grok_rate_limit::fingerprint_secret(stale));
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut map = AuthStore::default();
         let team_id = "team-surmount-biz";
         map.insert(
@@ -2403,8 +2403,8 @@ mod tests {
                 user_id: "user-b".into(),
                 principal_type: Some("Team".into()),
                 team_id: Some(team_id.into()),
-                create_time: now - Duration::hours(3),
-                expires_at: Some(now - Duration::minutes(1)),
+                create_time: now - SignedDuration::from_hours(3),
+                expires_at: Some(now - SignedDuration::from_mins(1)),
                 ..Default::default()
             },
         );
@@ -2417,7 +2417,7 @@ mod tests {
                 principal_type: Some("Team".into()),
                 team_id: Some(team_id.into()),
                 create_time: now,
-                expires_at: Some(now + Duration::hours(5)),
+                expires_at: Some(now + SignedDuration::from_hours(5)),
                 ..Default::default()
             },
         );
@@ -2447,14 +2447,14 @@ mod tests {
     #[serial_test::serial]
     fn load_candidates_expired_personal_does_not_push_live_team_to_console() {
         use crate::auth::supergrok_identity_rank::order_credentials_for_preferred_auto;
-        use chrono::{Duration, Utc};
+        use jiff::{SignedDuration, Timestamp};
         use xai_grok_sampler::clear_all_including_durable;
 
         clear_all_including_durable();
         clear_included_billing_cache();
 
         let dir = TempDir::new().unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let team_id = "team-surmount-live";
         let personal_teamish = "personal-default-team";
         let live_team = "tok-live-team-supergrok";
@@ -2473,7 +2473,7 @@ mod tests {
                 team_id: Some(team_id.into()),
                 team_name: Some("Surmount".into()),
                 create_time: now,
-                expires_at: Some(now + Duration::hours(6)),
+                expires_at: Some(now + SignedDuration::from_hours(6)),
                 ..Default::default()
             },
         );
@@ -2487,7 +2487,7 @@ mod tests {
                 team_id: Some(team_id.into()),
                 team_name: Some("Surmount".into()),
                 create_time: now,
-                expires_at: Some(now + Duration::hours(6)),
+                expires_at: Some(now + SignedDuration::from_hours(6)),
                 ..Default::default()
             },
         );
@@ -2500,8 +2500,8 @@ mod tests {
                 user_id: "user-dogfood".into(),
                 principal_type: Some("User".into()),
                 team_id: Some(personal_teamish.into()),
-                create_time: now - Duration::hours(20),
-                expires_at: Some(now - Duration::hours(12)),
+                create_time: now - SignedDuration::from_hours(20),
+                expires_at: Some(now - SignedDuration::from_hours(12)),
                 ..Default::default()
             },
         );
@@ -2575,7 +2575,7 @@ mod tests {
     #[serial_test::serial]
     fn load_supergrok_candidates_skips_legacy_scope_when_oauth_base_present() {
         use crate::auth::model::LEGACY_SCOPE;
-        use chrono::Utc;
+        use jiff::{SignedDuration, Timestamp};
 
         clear_included_billing_cache();
         let dir = TempDir::new().unwrap();
@@ -2587,7 +2587,7 @@ mod tests {
                 key: "legacy-key".into(),
                 auth_mode: AuthMode::External,
                 user_id: String::new(),
-                expires_at: Some(Utc::now() + chrono::Duration::hours(1)),
+                expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
                 ..Default::default()
             },
         );
@@ -2597,7 +2597,7 @@ mod tests {
                 key: "new-key".into(),
                 auth_mode: AuthMode::External,
                 user_id: String::new(),
-                expires_at: Some(Utc::now() + chrono::Duration::hours(1)),
+                expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
                 ..Default::default()
             },
         );

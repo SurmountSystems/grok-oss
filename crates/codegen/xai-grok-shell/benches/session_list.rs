@@ -22,11 +22,11 @@ use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use agent_client_protocol as acp;
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use agent_client_protocol::v1::schema as acp;
 use criterion::{
     BenchmarkId, Criterion, SamplingMode, Throughput, criterion_group, criterion_main,
 };
+use jiff::{SignedDuration, Timestamp};
 use tempfile::TempDir;
 use xai_fast_worktree::{ListFilter, WorktreeDb, WorktreeKind, WorktreeRecord, WorktreeStatus};
 use xai_grok_shell::session::info::Info;
@@ -65,7 +65,7 @@ enum CandidateSource {
 
 #[derive(Clone)]
 struct ExpectedSession {
-    active_at: DateTime<Utc>,
+    active_at: Timestamp,
     id: String,
     workspace_index: usize,
 }
@@ -90,9 +90,9 @@ impl Fixture {
         fs::create_dir(&sessions_root).expect("create sessions root");
         let topology = create_same_repo_cwds(home.path());
 
-        let base = DateTime::parse_from_rfc3339("2100-01-01T00:00:00Z")
-            .expect("valid fixture timestamp")
-            .with_timezone(&Utc);
+        let base: Timestamp = "2100-01-01T00:00:00Z"
+            .parse()
+            .expect("valid fixture timestamp");
         let picker_cwd = topology.cwds[0].clone();
         let mut all_sessions = Vec::with_capacity(TOTAL_SUMMARY_COUNT);
         let mut picker_sessions = Vec::with_capacity(SESSIONS_PER_SAME_REPO_CWD);
@@ -125,7 +125,7 @@ impl Fixture {
                             * SESSIONS_PER_UNRELATED_WORKSPACE
                         + session_index
                 };
-                let active_at = base + ChronoDuration::seconds(activity_offset as i64);
+                let active_at = base + SignedDuration::from_secs(activity_offset as i64);
                 let worktree_label = topology
                     .labels
                     .get(workspace_index)
@@ -475,18 +475,18 @@ fn write_summary(
     cwd_dir: &Path,
     cwd: &str,
     session_id: &str,
-    active_at: DateTime<Utc>,
+    active_at: Timestamp,
     ordinal: usize,
     worktree_label: Option<&str>,
 ) {
     let session_dir = cwd_dir.join(session_id);
     fs::create_dir(&session_dir).expect("create session directory");
-    let created_at = active_at - ChronoDuration::minutes(5);
+    let created_at = active_at - SignedDuration::from_mins(5);
     let summary: Summary = serde_json::from_value(serde_json::json!({
         "info": { "id": session_id, "cwd": cwd },
         "session_summary": format!("Deterministic benchmark session {ordinal}"),
-        "created_at": created_at.to_rfc3339(),
-        "updated_at": active_at.to_rfc3339(),
+        "created_at": created_at.to_string(),
+        "updated_at": active_at.to_string(),
         "num_messages": 8 + ordinal % 24,
         "num_chat_messages": 8 + ordinal % 24,
         "current_model_id": "benchmark-model",
@@ -495,7 +495,7 @@ fn write_summary(
         "git_remotes": ["git@github.com:xai-org/benchmark.git"],
         "head_commit": format!("{ordinal:040x}"),
         "head_branch": "main",
-        "last_active_at": active_at.to_rfc3339(),
+        "last_active_at": active_at.to_string(),
         "generated_title": format!("Benchmark session {ordinal}"),
         "worktree_label": worktree_label,
         "agent_name": "benchmark-agent",
@@ -507,7 +507,7 @@ fn write_summary(
     fs::write(&summary_path, bytes).expect("write summary");
     let mtime = std::time::UNIX_EPOCH
         + std::time::Duration::from_secs(
-            u64::try_from(active_at.timestamp()).expect("summary mtime after epoch"),
+            u64::try_from(active_at.as_second()).expect("summary mtime after epoch"),
         );
     std::fs::set_times(&summary_path, std::fs::FileTimes::new().set_modified(mtime))
         .expect("set summary mtime");

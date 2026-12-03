@@ -1401,7 +1401,7 @@ mod tests {
     fn handle_rebuild_done_mid_turn_writes_cancel_resume_and_session_load_continues_the_turn() {
         use crate::app::actions::{Action, Effect, TaskResult};
         use crate::app::agent::{AgentId, AgentState};
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
 
         let grok_home = tempfile::tempdir().unwrap();
         let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", grok_home.path());
@@ -1539,7 +1539,7 @@ mod tests {
         use crate::app::actions::{Action, Effect, TaskResult};
         use crate::app::agent::{AgentId, AgentState};
         use crate::app::subagent::live_subagent_list;
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
 
         let grok_home = tempfile::tempdir().unwrap();
         let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", grok_home.path());
@@ -1700,7 +1700,7 @@ mod tests {
         use crate::app::actions::{Action, TaskResult};
         use crate::app::agent::{AgentId, AgentState};
         use crate::views::plan_approval_view::PLAN_IDLE_REVIEW_STATUS;
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
 
         let proj = tempfile::tempdir().unwrap();
         let cwd = proj.path().to_path_buf();
@@ -1800,7 +1800,7 @@ mod tests {
         use crate::app::actions::{Action, Effect, TaskResult};
         use crate::app::agent::{AgentId, AgentState};
         use crate::scrollback::blocks::SessionEvent;
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
 
         let proj = tempfile::tempdir().unwrap();
         let cwd = proj.path().to_path_buf();
@@ -2459,7 +2459,7 @@ mod tests {
         running_prompt_id: Option<String>,
     ) -> crate::app::app_view::AppView {
         use crate::app::actions::{Action, TaskResult};
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
 
         let mut reopened = crate::app::app_view::tests::test_app_with_agent();
         {
@@ -2550,7 +2550,7 @@ mod tests {
     fn handle_rebuild_done_persists_unsent_composer_draft_and_session_load_restores_it() {
         use crate::app::actions::{Action, TaskResult};
         use crate::app::agent::AgentId;
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
 
         let grok_home = tempfile::tempdir().unwrap();
         let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", grok_home.path());
@@ -2637,7 +2637,7 @@ mod tests {
      {
         use crate::app::actions::{Action, TaskResult};
         use crate::app::agent::{AgentId, AgentState};
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
 
         let grok_home = tempfile::tempdir().unwrap();
         let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", grok_home.path());
@@ -2735,7 +2735,7 @@ mod tests {
         use crate::app::actions::{Action, TaskResult};
         use crate::app::agent::AgentId;
         use crate::views::plan_approval_view::PlanApprovalViewState;
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
 
         let grok_home = tempfile::tempdir().unwrap();
         let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", grok_home.path());
@@ -2844,7 +2844,7 @@ mod tests {
         use crate::app::actions::{Action, Effect, TaskResult};
         use crate::app::agent::{AgentId, AgentState};
         use crate::scrollback::blocks::SessionEvent;
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
 
         let _grok_home = crate::test_util::GrokHomeFixture::new();
         let proj = tempfile::tempdir().unwrap();
@@ -2997,7 +2997,7 @@ mod tests {
         use crate::signal_streams::{
             PEER_REBUILD_SIGNAL_CODE, claimed_lifecycle_signal_names, peer_rebuild_code_arms_reexec,
         };
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
 
         const TASK: &str = "Fix the plan mode screen";
         const RESUME_LINE: &str = "Session resumed • context restored";

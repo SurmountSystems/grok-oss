@@ -1320,25 +1320,90 @@ fn y_copies_the_plan_while_the_comment_overlay_is_open() {
 }
 
 /// Operator: clickable copy control copies the plan.
+/// Click the painted upper-right title-bar `[⧉]`. Do not plant a fake Rect.
 #[test]
 fn plan_approval_copy_button_click_copies_the_plan() {
     let mut agent = agent_with_scrollable_plan();
-    {
-        let viewer = agent.line_viewer.as_mut().expect("plan pane");
-        viewer.plan_mut().copy_button_area = Some(Rect::new(2, 11, 6, 1));
-    }
+    let buf = render_isolated_preview_title_bar(&mut agent);
+    let copy = agent
+        .line_viewer
+        .as_ref()
+        .and_then(|v| v.plan_ref())
+        .and_then(|p| p.copy_button_area)
+        .expect("copy must be the painted upper-right title-bar control");
+    let enlarge = agent
+        .line_viewer
+        .as_ref()
+        .and_then(|v| v.fullscreen_button_area)
+        .expect("fullscreen stays on the title bar");
+    let close = agent
+        .line_viewer
+        .as_ref()
+        .and_then(|v| v.close_button_area)
+        .expect("close stays on the title bar");
+    assert_eq!(
+        copy.width, 3,
+        "copy is the painted 3-column title-bar control"
+    );
+    assert_eq!(copy.height, 1, "copy stays one row on the title bar");
+    assert_eq!(
+        buf[(copy.x, copy.y)].symbol(),
+        "[",
+        "click must hit the painted copy control, not a planted Rect::new(2, 11, 6, 1)"
+    );
+    assert_eq!(
+        buf[(copy.x.saturating_add(1), copy.y)].symbol(),
+        crate::glyphs::copy_icon(),
+        "copy_button_area must cover the title-bar copy glyph"
+    );
+    assert_eq!(
+        copy.y, enlarge.y,
+        "copy shares the title-bar row with fullscreen"
+    );
+    assert_eq!(copy.y, close.y, "copy shares the title-bar row with close");
+    let modal = agent
+        .line_viewer
+        .as_ref()
+        .and_then(|v| v.last_modal_area)
+        .expect("plan pane has a modal");
+    assert!(
+        copy.y < modal.y,
+        "the painted copy control sits on the title-bar border, above inner last_modal_area {modal:?}; planted Rect::new(2, 11, 6, 1) was the footer"
+    );
+    // Live layout paints the transcript under the title bar. A title-bar
+    // click must still reach the pane, not scrollback.
+    agent.pane_areas.scrollback = Rect::new(0, 0, 80, 24);
     agent.toast = None;
     let _ = agent.handle_input(
-        &mouse(MouseEventKind::Down(MouseButton::Left), 3, 11),
+        &mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            copy.x.saturating_add(1),
+            copy.y,
+        ),
         &ActionRegistry::defaults(),
     );
     assert!(
         agent.toast.is_some(),
-        "clicking copy must copy the plan (clipboard toast)"
+        "clicking the painted upper-right copy control must copy the plan (clipboard toast)"
     );
     assert!(
         agent.plan_approval_view.is_some() && !agent.plan_decision_resolved,
         "copy click must not Approve or Exit"
+    );
+
+    let was_fullscreen = agent.line_viewer.as_ref().is_some_and(|v| v.fullscreen);
+    let _ = agent.handle_input(
+        &mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            enlarge.x.saturating_add(1),
+            enlarge.y,
+        ),
+        &ActionRegistry::defaults(),
+    );
+    let now_fullscreen = agent.line_viewer.as_ref().is_some_and(|v| v.fullscreen);
+    assert_ne!(
+        now_fullscreen, was_fullscreen,
+        "clicking the painted title-bar fullscreen control must toggle fullscreen"
     );
 }
 
@@ -2625,17 +2690,17 @@ fn ctrl_c() -> Event {
 }
 
 fn seed_grok_models(agent: &mut AgentView) {
-    use agent_client_protocol as acp;
-    use std::sync::Arc;
+    use agent_client_protocol::v1::schema as acp;
     let insert = |agent: &mut AgentView, id: &str, name: &str| {
-        let mid = acp::ModelId::new(Arc::from(id));
+        let mid = acp::SessionModeId::new(id);
+        let serde_json::Value::Object(meta_object) =
+            serde_json::json!({ "supportsReasoningEffort": true })
+        else {
+            panic!("model meta fixture must be a JSON object");
+        };
         agent.session.models.available.insert(
             mid.clone(),
-            acp::ModelInfo::new(mid, name.to_string()).meta(
-                serde_json::json!({ "supportsReasoningEffort": true })
-                    .as_object()
-                    .cloned(),
-            ),
+            acp::SessionMode::new(mid, name.to_owned()).meta(meta_object),
         );
     };
     insert(agent, "grok-4.6", "Grok 4.6");
@@ -2804,9 +2869,8 @@ fn isolated_preview_unique_model_tab_switches_now_does_not_rowwalk() {
     );
     match outcome {
         InputOutcome::Action(Action::SwitchModel(choice)) => {
-            use agent_client_protocol as acp;
-            use std::sync::Arc;
-            assert_eq!(choice.model_id, acp::ModelId::new(Arc::from("grok-4.6")));
+            use agent_client_protocol::v1::schema as acp;
+            assert_eq!(choice.model_id, acp::SessionModeId::new("grok-4.6"));
             assert_eq!(choice.effort, None);
         }
         other => panic!(

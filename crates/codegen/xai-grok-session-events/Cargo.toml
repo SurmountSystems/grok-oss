@@ -7,7 +7,7 @@ description = "Typed per-session event log written as JSON lines"
 
 [dependencies]
 # RFC 3339 timestamps stamped on every event line at write time.
-chrono = { workspace = true }
+jiff = { workspace = true }
 # Derives the tagged wire form of the event enum.
 serde = { workspace = true }
 # JSON-line encoding, plus the free-form cancellation-context payload.

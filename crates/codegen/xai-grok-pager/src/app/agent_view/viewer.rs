@@ -1022,8 +1022,37 @@ impl AgentView {
         if self.plan_approval_view.is_some() {
             // Keep Revise / Comment box text. `cancel_undo_group` reverts the
             // open group and drops Undo, which is why revision notes vanished.
+            // Snapshot first. A non-empty stash is the L1 text from before
+            // the pane opened. A blank stash is not that sentence: the saved
+            // revise draft is the live planning text and stays in this prompt.
+            // `feedback_draft` keeps the notes. It is not the editor.
             self.snapshot_or_clear_plan_feedback_draft();
             self.prompt.textarea.end_undo_group();
+            let restore_prior = self.plan_approval_view.as_ref().is_some_and(|pav| {
+                pav.focus == PlanApprovalFocus::Prompt
+                    && pav.prompt_intent == PlanPromptIntent::Revise
+                    && pav.stashed_prompt.text != self.prompt.text()
+            });
+            if restore_prior {
+                let (prior, cursor, saved_revise) = self
+                    .plan_approval_view
+                    .as_ref()
+                    .map(|pav| {
+                        (
+                            pav.stashed_prompt.text.clone(),
+                            pav.stashed_prompt.cursor,
+                            pav.feedback_draft.text().to_string(),
+                        )
+                    })
+                    .unwrap_or_default();
+                if prior.trim().is_empty() && !saved_revise.trim().is_empty() {
+                    self.prompt.set_text(&saved_revise);
+                    self.prompt.set_cursor(saved_revise.len());
+                } else {
+                    self.prompt.set_text(&prior);
+                    self.prompt.set_cursor(cursor.min(prior.len()));
+                }
+            }
         } else {
             self.prompt.textarea.cancel_undo_group();
         }
@@ -1121,6 +1150,17 @@ impl AgentView {
 
         let close_area = viewer.close_button_area;
         let fs_area = viewer.fullscreen_button_area;
+        // Painted right border is inner.x + inner.width. Grab zone is the
+        // track plus that one border column. A press past either is outside.
+        let beyond_modal_right = modal_area.is_some_and(|inner| {
+            mouse.column >= inner.x.saturating_add(inner.width).saturating_add(1)
+        });
+        let beyond_scrollbar_grab = viewer.list_state.scrollbar_area().is_some_and(|track| {
+            mouse.column >= track.x.saturating_add(track.width).saturating_add(1)
+        });
+        let title_bar_frame = viewer.frame_contains_point(mouse.column, mouse.row)
+            && !beyond_modal_right
+            && !beyond_scrollbar_grab;
         let send_area = viewer.plan_ref().and_then(|p| p.send_button_area);
         let abandon_area = viewer.plan_ref().and_then(|p| p.abandon_button_area);
         let approve_area = viewer.plan_ref().and_then(|p| p.approve_button_area);
@@ -1269,7 +1309,10 @@ impl AgentView {
                         .handle_inline_media_click(mouse.column, mouse.row)
                         .unwrap_or(InputOutcome::Changed);
                 }
-                if modal_area.is_none_or(|a| !a.contains((mouse.column, mouse.row).into())) {
+                // Title-bar copy/fullscreen/close sit on the top border, one
+                // row above `last_modal_area` (inner). Those clicks belong
+                // to the pane.
+                if !title_bar_frame {
                     if self.plan_approval_view.is_some()
                         && self
                             .pane_areas

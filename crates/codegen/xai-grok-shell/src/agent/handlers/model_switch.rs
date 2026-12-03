@@ -9,7 +9,7 @@ use crate::agent::remote_config::keep_unverified_persisted_model;
 use crate::sampling::EffortTarget;
 use crate::session::SessionCommand;
 pub(crate) use crate::session::SwitchContextWindow;
-use agent_client_protocol::{self as acp};
+use agent_client_protocol::v1::schema as acp;
 use std::num::NonZeroU64;
 use tokio::sync::oneshot;
 use xai_grok_sampling_types::ReasoningEffort;
@@ -23,7 +23,7 @@ pub(crate) enum ConfigNotice {
 /// Other missing `grok-*` slugs do not take that seeded fallback.
 pub(crate) fn model_entry_for_apply(
     agent: &MvpAgent,
-    model_id: &acp::ModelId,
+    model_id: &acp::SessionModeId,
 ) -> Result<crate::agent::config::ModelEntry, acp::Error> {
     if let Ok(entry) = agent.resolve_model_id(model_id) {
         return Ok(entry);
@@ -55,23 +55,24 @@ pub(crate) enum SwitchEffort {
 /// Apply a model switch to a session (no gate; `set_session_model` gates first).
 pub(crate) async fn apply(
     agent: &MvpAgent,
-    args: acp::SetSessionModelRequest,
+    args: acp::SetSessionModeRequest,
     effort: SwitchEffort,
     context_window: SwitchContextWindow,
     config_notice: ConfigNotice,
-) -> Result<acp::SetSessionModelResponse, acp::Error> {
+) -> Result<acp::SetSessionModeResponse, acp::Error> {
     tracing::info!("Received set session model request {args:?}");
     xai_grok_telemetry::unified_log::info(
         "model changed",
         Some(args.session_id.0.as_ref()),
-        Some(serde_json::json!({"model": args.model_id.0.as_ref()})),
+        Some(serde_json::json!({"model": args.mode_id.0.as_ref()})),
     );
     tracing::debug!("session_session_model::mvp_agent: {:?}", &args);
-    let acp::SetSessionModelRequest {
+    let acp::SetSessionModeRequest {
         session_id,
-        model_id,
+        mode_id,
         ..
     } = args;
+    let model_id = mode_id;
     let handle = agent
         .session_handle_waiting_for_load(&session_id)
         .await
@@ -317,7 +318,7 @@ pub(crate) async fn apply(
             .set_current_reasoning_effort(applied_effort);
     }
     agent.sync_process_static_api_key(Some(model_id.0.as_ref()));
-    Ok(acp::SetSessionModelResponse::new().meta(
+    Ok(acp::SetSessionModeResponse::new().meta(
         serde_json::json!({
             "model": updated_model,
         })
@@ -332,7 +333,7 @@ pub(crate) async fn apply_reasoning_effort(
     session_id: acp::SessionId,
     value_id: &str,
     config_notice: ConfigNotice,
-) -> Result<acp::SetSessionModelResponse, acp::Error> {
+) -> Result<acp::SetSessionModeResponse, acp::Error> {
     let handle = agent
         .session_handle_waiting_for_load(&session_id)
         .await
@@ -369,7 +370,7 @@ pub(crate) async fn apply_reasoning_effort(
             .models_manager
             .set_current_reasoning_effort(Some(effort));
     }
-    Ok(acp::SetSessionModelResponse::new().meta(
+    Ok(acp::SetSessionModeResponse::new().meta(
         serde_json::json!({ "model" : model_id.0.as_ref() })
             .as_object()
             .cloned(),

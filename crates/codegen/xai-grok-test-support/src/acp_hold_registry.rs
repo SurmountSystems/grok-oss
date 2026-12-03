@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use tokio::sync::watch;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

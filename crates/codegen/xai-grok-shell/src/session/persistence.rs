@@ -13,7 +13,7 @@
 //!   So a first-time create (a session's first `summary.json`, and the session directory holding it) is durable once the write returns.
 //!   Windows has no directory fsync; there NTFS metadata journaling can roll a very recent create back to absent, never to garbage.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::borrow::Cow;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -34,7 +34,7 @@ use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
 use crate::session::visibility::ClassifiedSessionKind;
 use crate::tools::todo::TodoState;
 use crate::util::grok_home::grok_home;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;
 use xai_grok_sampling_types::ReasoningEffort;
 
@@ -165,7 +165,7 @@ use serde::{Deserialize, Serialize};
 pub struct BtwEntry {
     pub btw_session_id: String,
     pub parent_session_id: String,
-    pub asked_at: DateTime<Utc>,
+    pub asked_at: Timestamp,
     pub question: String,
     /// The model's response (empty if failed).
     pub answer: String,
@@ -200,7 +200,7 @@ pub enum LocalFeedbackEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserFeedbackEntry {
-    pub submitted_at: DateTime<Utc>,
+    pub submitted_at: Timestamp,
     pub session_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_number: Option<i64>,
@@ -270,7 +270,7 @@ pub enum PersistenceMsg {
     /// Push a just-minted logical agent into the writeback cache.
     SetRemoteAgentId(String),
     CurrentModel {
-        model_id: acp::ModelId,
+        model_id: acp::SessionModeId,
         /// The active agent, persisted so session resume doesn't depend on the mutable model catalog.
         agent: PersistedAgent,
         reasoning_effort: Option<Option<ReasoningEffort>>,
@@ -707,7 +707,7 @@ pub struct WakeStart {
     pub prior: WakeSummaryState,
     pub attempt_id: String,
     pub next_trace_turn: u64,
-    pub model_id: acp::ModelId,
+    pub model_id: acp::SessionModeId,
     pub agent_name: Option<String>,
     pub reasoning_effort: Option<Option<ReasoningEffort>>,
 }
@@ -716,7 +716,7 @@ pub struct WakeStart {
 pub struct WakeSummaryState {
     pub(crate) attempt_id: Option<String>,
     pub(crate) next_trace_turn: u64,
-    pub(crate) current_model_id: acp::ModelId,
+    pub(crate) current_model_id: acp::SessionModeId,
     pub(crate) agent_name: Option<String>,
     pub(crate) reasoning_effort: Option<ReasoningEffort>,
     pub(crate) summary_bytes: Vec<u8>,
@@ -1167,17 +1167,17 @@ pub struct Summary {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cwd_switch_bookkeeping_generation: u64,
     pub session_summary: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
     pub num_messages: usize,
     #[serde(default)]
     pub num_chat_messages: usize,
-    pub current_model_id: acp::ModelId,
+    pub current_model_id: acp::SessionModeId,
     /// Parent session ID if this session was forked from another session
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forked_at: Option<DateTime<Utc>>,
+    pub forked_at: Option<Timestamp>,
     /// Collection ID for telemetry trace uploads (one per session)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collection_id: Option<String>,
@@ -1234,7 +1234,7 @@ pub struct Summary {
     /// Only advanced locally by `append_update` / `append_chat_message`; never touched by remote registry operations or metadata-only writes.
     /// `None` for sessions created before this field was added.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_active_at: Option<DateTime<Utc>>,
+    pub last_active_at: Option<Timestamp>,
     /// LLM-generated session title persisted separately from `session_summary`.
     /// When present, this is preferred for display over `session_summary`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1283,8 +1283,8 @@ pub(crate) fn grok_home_string() -> Option<String> {
         .map(String::from)
 }
 
-pub fn default_model_id() -> acp::ModelId {
-    acp::ModelId::new(crate::models::default_model())
+pub fn default_model_id() -> acp::SessionModeId {
+    acp::SessionModeId::new(crate::models::default_model())
 }
 
 impl Summary {
@@ -1314,7 +1314,7 @@ impl Summary {
         self.agent.selected.as_ref()
     }
 
-    pub(crate) fn new(info: &Info, model_id: acp::ModelId) -> std::io::Result<Self> {
+    pub(crate) fn new(info: &Info, model_id: acp::SessionModeId) -> std::io::Result<Self> {
         let git_metadata =
             xai_grok_workspace::session::git::resolve_persisted_session_git_metadata_sync(
                 std::path::Path::new(&info.cwd),
@@ -1328,8 +1328,8 @@ impl Summary {
             pending_cwd_switch_reminder: None,
             cwd_switch_bookkeeping_generation: 0,
             session_summary: String::new(),
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
             num_messages: 0,
             num_chat_messages: 0,
             current_model_id: model_id,
@@ -1442,7 +1442,7 @@ impl Summary {
     pub fn last_change_unix_ms(&self) -> i64 {
         self.last_active_at
             .unwrap_or(self.updated_at)
-            .timestamp_millis()
+            .as_millisecond()
     }
 }
 
@@ -2610,7 +2610,7 @@ impl SessionPersistence {
         file.restore_apply_cursor(self.last_incoming_turn, self.last_usage_turn);
         file.apply_turn(
             turn_number,
-            Utc::now().to_rfc3339(),
+            Timestamp::now().to_string(),
             live,
             self.last_usage_live.as_ref(),
         );
@@ -2900,7 +2900,7 @@ pub(crate) struct SessionDeps {
 
 pub(crate) async fn new(
     info: &Info,
-    model_id: acp::ModelId,
+    model_id: acp::SessionModeId,
     deps: SessionDeps,
 ) -> io::Result<(PersistenceHandle, SessionIdentity)> {
     let SessionDeps {
@@ -2992,7 +2992,7 @@ pub(crate) enum ExplicitSessionOpen {
 pub(crate) async fn new_with_explicit_dir(
     info: &Info,
     target_dir: PathBuf,
-    model_id: acp::ModelId,
+    model_id: acp::SessionModeId,
     sampling_client: OaiCompatClient,
     session_summary_model: String,
     open: ExplicitSessionOpen,

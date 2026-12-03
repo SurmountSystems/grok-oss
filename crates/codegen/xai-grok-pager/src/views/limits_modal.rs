@@ -5,8 +5,8 @@
 //! When the countdown hits zero, the modal arms a silent billing refresh so
 //! meters re-sample after period reset.
 
-use chrono::{DateTime, Utc};
 use crossterm::event::{KeyCode, KeyEvent};
+use jiff::{SignedDuration, Timestamp};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -38,7 +38,7 @@ pub struct LimitsModalState {
     /// this zero period (avoid spamming FetchBilling every tick).
     pub zero_refresh_sent: bool,
     /// Wall-clock of last snapshot apply (for tests / dogfood).
-    pub last_updated_at: DateTime<Utc>,
+    pub last_updated_at: Timestamp,
     /// Painted `Use limits` control from the last render. Absent when that
     /// button is not on screen.
     pub use_limits_hit: Option<Rect>,
@@ -56,7 +56,7 @@ impl LimitsModalState {
             snapshot,
             scroll: 0,
             zero_refresh_sent: false,
-            last_updated_at: Utc::now(),
+            last_updated_at: Timestamp::now(),
             use_limits_hit: None,
             supergrok_meter_cell_hits: [None; 4],
         }
@@ -65,10 +65,10 @@ impl LimitsModalState {
     /// Replace meters after a billing re-fetch (keeps window scroll chrome).
     pub fn apply_snapshot(&mut self, snapshot: LimitsSnapshot) {
         self.snapshot = snapshot;
-        self.last_updated_at = Utc::now();
+        self.last_updated_at = Timestamp::now();
         // New period may have a future reset — allow another zero-refresh later.
         if let Some(reset) = earliest_reset_at(&self.snapshot) {
-            if !countdown_is_zero(Utc::now(), reset) {
+            if !countdown_is_zero(Timestamp::now(), reset) {
                 self.zero_refresh_sent = false;
             }
         } else {
@@ -80,7 +80,7 @@ impl LimitsModalState {
     ///
     /// True once when countdown reaches zero and we have not yet armed a
     /// refresh for this zero period.
-    pub fn should_request_zero_refresh(&self, now: DateTime<Utc>) -> bool {
+    pub fn should_request_zero_refresh(&self, now: Timestamp) -> bool {
         if self.zero_refresh_sent {
             return false;
         }
@@ -96,14 +96,14 @@ impl LimitsModalState {
     }
 
     /// Content lines for render / tests (includes live countdown when known).
-    pub fn content_lines(&self, now: DateTime<Utc>) -> Vec<String> {
+    pub fn content_lines(&self, now: Timestamp) -> Vec<String> {
         self.content_lines_emphasizing_meter_source(now, None)
     }
 
     /// Content lines with a `/limits meter` pin on the **Active:** line.
     pub fn content_lines_emphasizing_meter_source(
         &self,
-        now: DateTime<Utc>,
+        now: Timestamp,
         meter_source: Option<xai_grok_shell::auth::limits_pins::MeterSource>,
     ) -> Vec<String> {
         let mut body = format_limits_detail_with_meter_source(&self.snapshot, meter_source);
@@ -247,7 +247,7 @@ fn live_team_jwt_team_id() -> Option<String> {
         if auth.key.trim().is_empty() || !auth.is_team_principal() {
             continue;
         }
-        if auth.expires_at.is_some_and(|end| chrono::Utc::now() >= end) {
+        if auth.expires_at.is_some_and(|end| Timestamp::now() >= end) {
             continue;
         }
         if let Some(id) = auth
@@ -288,14 +288,12 @@ fn format_heavy_row_prepaid_dollars(cents: i64) -> String {
 }
 
 /// RFC 3339 `current_period.end` / identity `period_end`. Empty is unread.
-fn parse_period_end_stamp(raw: &str) -> Option<DateTime<Utc>> {
+fn parse_period_end_stamp(raw: &str) -> Option<Timestamp> {
     let raw = raw.trim();
     if raw.is_empty() {
         return None;
     }
-    DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|stamp| stamp.with_timezone(&Utc))
+    raw.parse().ok()
 }
 
 /// On-disk team postpaid Billing Credits remaining.
@@ -356,12 +354,12 @@ struct AccountBillingFields {
     usage_pct: Option<f64>,
     prepaid_cents: Option<i64>,
     unified: Option<bool>,
-    period_end: Option<DateTime<Utc>>,
+    period_end: Option<Timestamp>,
 }
 
 fn period_end_from_billing_config(
     config: &xai_grok_shell::extensions::billing::BillingConfig,
-) -> Option<DateTime<Utc>> {
+) -> Option<Timestamp> {
     let (_, end) = xai_grok_shell::extensions::billing::included_usage_and_period_end(config);
     end.as_deref().and_then(parse_period_end_stamp)
 }
@@ -370,7 +368,7 @@ fn period_end_from_billing_config(
 /// is not copied.
 fn snapshot_period_end_for_role(
     role: xai_grok_shell::auth::SupergrokAccountRole,
-) -> Option<DateTime<Utc>> {
+) -> Option<Timestamp> {
     let target = poll_target_for_role(role)?;
     let home = limits_reading_grok_home();
     let doc = xai_grok_shell::auth::read_limits_snapshot_file(&home)?;
@@ -765,7 +763,7 @@ fn heavy_row_line(
 
 fn account_section_lines(
     role: xai_grok_shell::auth::SupergrokAccountRole,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Vec<String> {
     let fields = account_billing_fields(role);
     let mut lines = vec!["Limits".to_string()];
@@ -1373,7 +1371,7 @@ pub fn render_limits_modal(
     state: &mut LimitsModalState,
     theme: &Theme,
     compact: bool,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) {
     state.supergrok_meter_cell_hits = [None; 4];
     let shortcuts = painted_shortcuts(state);
@@ -1690,14 +1688,14 @@ mod tests {
     use crate::views::credit_bar::{ConsoleTeamPrepaidGap, CreditBalance, SamplingIdentityKind};
     use crate::views::limits_snapshot::LimitsSnapshot;
 
-    fn weekly_bal(pct: f64, reset_at: DateTime<Utc>) -> CreditBalance {
+    fn weekly_bal(pct: f64, reset_at: Timestamp) -> CreditBalance {
         CreditBalance {
             usage_pct: pct,
             effective_usage_pct: pct,
             period_end_display: Some(
                 reset_at
-                    .with_timezone(&chrono::Local)
-                    .format("%B %-d, %H:%M")
+                    .to_zoned_datetime(jiff::tz::TimeZone::system())
+                    .strftime("%B %-d, %H:%M")
                     .to_string(),
             ),
             period_end_at: Some(reset_at),
@@ -1714,12 +1712,8 @@ mod tests {
 
     #[test]
     fn modal_content_includes_countdown_d_h_m_s() {
-        let reset = DateTime::parse_from_rfc3339("2026-08-03T19:25:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let now = DateTime::parse_from_rfc3339("2026-08-01T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let reset = str::parse::<Timestamp>("2026-08-03T19:25:00Z").unwrap();
+        let now = str::parse::<Timestamp>("2026-08-01T12:00:00Z").unwrap();
         let bal = weekly_bal(24.0, reset);
         let snap =
             LimitsSnapshot::from_billing(Some(&bal), None, SamplingIdentityKind::SuperGrokSession);
@@ -1756,9 +1750,7 @@ mod tests {
 
     #[test]
     fn zero_refresh_triggers_once_then_arms_down() {
-        let reset = DateTime::parse_from_rfc3339("2026-08-01T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let reset = str::parse::<Timestamp>("2026-08-01T12:00:00Z").unwrap();
         let now = reset; // exactly zero
         let bal = weekly_bal(99.0, reset);
         let snap =
@@ -1771,12 +1763,8 @@ mod tests {
 
     #[test]
     fn zero_refresh_not_before_deadline() {
-        let reset = DateTime::parse_from_rfc3339("2026-08-03T19:25:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let now = DateTime::parse_from_rfc3339("2026-08-01T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let reset = str::parse::<Timestamp>("2026-08-03T19:25:00Z").unwrap();
+        let now = str::parse::<Timestamp>("2026-08-01T12:00:00Z").unwrap();
         let bal = weekly_bal(50.0, reset);
         let snap =
             LimitsSnapshot::from_billing(Some(&bal), None, SamplingIdentityKind::SuperGrokSession);
@@ -1790,7 +1778,7 @@ mod tests {
             .with_console_key_available(true)
             .with_console_prepaid_gap(ConsoleTeamPrepaidGap::MissingManagementKey);
         let state = LimitsModalState::new(snap);
-        let joined = state.content_lines(Utc::now()).join("\n");
+        let joined = state.content_lines(Timestamp::now()).join("\n");
         assert!(
             joined.contains("Requests: SuperGrok"),
             "key on file must not read as missing: {joined}"
@@ -1856,12 +1844,8 @@ mod tests {
 
     #[test]
     fn remaining_bar_at_60_percent_fills_60_percent_of_the_track() {
-        let reset = DateTime::parse_from_rfc3339("2026-08-08T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let now = DateTime::parse_from_rfc3339("2026-08-04T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let reset = str::parse::<Timestamp>("2026-08-08T00:00:00Z").unwrap();
+        let now = str::parse::<Timestamp>("2026-08-04T12:00:00Z").unwrap();
         let bal = weekly_bal(40.0, reset);
         let snap =
             LimitsSnapshot::from_billing(Some(&bal), None, SamplingIdentityKind::SuperGrokSession);
@@ -1924,12 +1908,8 @@ mod tests {
     fn limits_tab_shows_the_allowance_and_the_bar_and_credits_tab_shows_only_the_two_balances() {
         let home = tempfile::TempDir::new().expect("temp GROK_HOME");
         let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
-        let reset = DateTime::parse_from_rfc3339("2026-08-08T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let now = DateTime::parse_from_rfc3339("2026-08-04T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let reset = str::parse::<Timestamp>("2026-08-08T00:00:00Z").unwrap();
+        let now = str::parse::<Timestamp>("2026-08-04T12:00:00Z").unwrap();
         let mut bal = weekly_bal(40.0, reset);
         bal.prepaid_balance_cents = Some(4321);
         let snap =
@@ -1992,12 +1972,8 @@ mod tests {
     /// visible empty track cells (`░`), not space-only fill that hides max extent.
     #[test]
     fn render_paints_tracked_remaining_bar_with_bounds() {
-        let reset = DateTime::parse_from_rfc3339("2026-08-03T19:25:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let now = DateTime::parse_from_rfc3339("2026-08-01T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let reset = str::parse::<Timestamp>("2026-08-03T19:25:00Z").unwrap();
+        let now = str::parse::<Timestamp>("2026-08-01T12:00:00Z").unwrap();
         let bal = weekly_bal(25.0, reset); // 75% remaining
         let snap =
             LimitsSnapshot::from_billing(Some(&bal), None, SamplingIdentityKind::SuperGrokSession);
@@ -2037,12 +2013,8 @@ mod tests {
         use crate::views::modal_window::{self as mw, ModalWindowOutcome};
         use crossterm::event::{MouseButton, MouseEventKind};
 
-        let reset = DateTime::parse_from_rfc3339("2026-08-03T19:25:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let now = DateTime::parse_from_rfc3339("2026-08-01T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let reset = str::parse::<Timestamp>("2026-08-03T19:25:00Z").unwrap();
+        let now = str::parse::<Timestamp>("2026-08-01T12:00:00Z").unwrap();
         let bal = weekly_bal(50.0, reset);
         let snap =
             LimitsSnapshot::from_billing(Some(&bal), None, SamplingIdentityKind::SuperGrokSession);
@@ -2126,12 +2098,8 @@ mod tests {
             .expect("write spend pin");
         let pin_before = std::fs::read(home.path().join("limits_pins.json")).expect("read pin");
 
-        let end = DateTime::parse_from_rfc3339("2026-08-08T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let now = DateTime::parse_from_rfc3339("2026-08-04T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let end = str::parse::<Timestamp>("2026-08-08T00:00:00Z").unwrap();
+        let now = str::parse::<Timestamp>("2026-08-04T12:00:00Z").unwrap();
         let bal = weekly_bal(62.0, end);
 
         crate::appearance::cache::set_hide_header(false);
@@ -2301,12 +2269,8 @@ mod tests {
     #[test]
     fn credits_tab_shows_personal_credits_separate_from_console_api_credits_and_a_failed_fetch_is_not_a_balance()
      {
-        let reset = DateTime::parse_from_rfc3339("2026-08-08T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let now = DateTime::parse_from_rfc3339("2026-08-04T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let reset = str::parse::<Timestamp>("2026-08-08T00:00:00Z").unwrap();
+        let now = str::parse::<Timestamp>("2026-08-04T12:00:00Z").unwrap();
 
         let paint = |personal_cents: i64,
                      console_cents: Option<i64>,
@@ -2437,12 +2401,8 @@ mod tests {
         let console_prepaid_cents = 8900_i64;
         let session_key = "included-period-session-token";
         let console_key = "console-api-credits-key";
-        let end = DateTime::parse_from_rfc3339("2026-08-08T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let now = DateTime::parse_from_rfc3339("2026-08-04T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let end = str::parse::<Timestamp>("2026-08-08T00:00:00Z").unwrap();
+        let now = str::parse::<Timestamp>("2026-08-04T12:00:00Z").unwrap();
         let mut bal = weekly_bal(28.0, end);
         bal.prepaid_balance_cents = Some(personal_cents);
         assert_eq!(bal.usage_pct, 28.0, "included period limits still remain");
@@ -2780,12 +2740,8 @@ mod tests {
         let console_prepaid_cents = 8900_i64;
         let session_key = "real-402-included-period-session-token";
         let console_key = "real-402-console-api-credits-key";
-        let end = DateTime::parse_from_rfc3339("2026-08-08T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let now = DateTime::parse_from_rfc3339("2026-08-04T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let end = str::parse::<Timestamp>("2026-08-08T00:00:00Z").unwrap();
+        let now = str::parse::<Timestamp>("2026-08-04T12:00:00Z").unwrap();
         let mut bal = weekly_bal(100.0, end);
         bal.prepaid_balance_cents = Some(personal_cents);
         assert_eq!(bal.usage_pct, 100.0, "client printout is 100%");
@@ -3139,11 +3095,11 @@ mod tests {
             ..Default::default()
         };
 
-        let period_end = Utc::now()
-            + chrono::Duration::days(2)
-            + chrono::Duration::hours(4)
-            + chrono::Duration::minutes(12)
-            + chrono::Duration::seconds(30);
+        let period_end = Timestamp::now()
+            + SignedDuration::from_secs(2 * 86_400)
+            + SignedDuration::from_hours(4)
+            + SignedDuration::from_mins(12)
+            + SignedDuration::from_secs(30);
         let mut bal = weekly_bal(100.0, period_end);
         bal.prepaid_balance_cents = Some(personal_cents);
         assert_eq!(bal.usage_pct, 100.0, "client printout is 100%");
@@ -3334,9 +3290,7 @@ mod tests {
         let console_prepaid_cents = 8900_i64;
         let session_key = "included-period-session-token";
         let console_key = "console-api-credits-key";
-        let end = DateTime::parse_from_rfc3339("2026-08-08T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let end = str::parse::<Timestamp>("2026-08-08T00:00:00Z").unwrap();
         let mut bal = weekly_bal(28.0, end);
         bal.prepaid_balance_cents = Some(personal_cents);
         assert_eq!(bal.usage_pct, 28.0, "included period limits still remain");
@@ -3563,12 +3517,10 @@ mod tests {
         )
         .expect("preferred oidc");
 
-        let end = DateTime::parse_from_rfc3339("2026-10-12T06:59:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let end = str::parse::<Timestamp>("2026-10-12T06:59:00Z").unwrap();
         let base = "https://auth.x.ai::use-limits-click";
-        let live = chrono::Utc::now() + chrono::Duration::days(1);
-        let expired = chrono::Utc::now() - chrono::Duration::days(1);
+        let live = Timestamp::now() + SignedDuration::from_secs(86_400);
+        let expired = Timestamp::now() - SignedDuration::from_secs(86_400);
         let session = |key: &str, user_id: &str, team_id: Option<&str>, expires_at| GrokAuth {
             key: key.into(),
             auth_mode: AuthMode::Oidc,
@@ -3883,12 +3835,10 @@ mod tests {
         )
         .expect("preferred oidc");
 
-        let end = DateTime::parse_from_rfc3339("2026-10-12T06:59:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let end = str::parse::<Timestamp>("2026-10-12T06:59:00Z").unwrap();
         let base = "https://auth.x.ai::using-credits-click";
-        let live = chrono::Utc::now() + chrono::Duration::days(1);
-        let expired = chrono::Utc::now() - chrono::Duration::days(1);
+        let live = Timestamp::now() + SignedDuration::from_secs(86_400);
+        let expired = Timestamp::now() - SignedDuration::from_secs(86_400);
         let session = |key: &str, user_id: &str, team_id: Option<&str>, expires_at| GrokAuth {
             key: key.into(),
             auth_mode: AuthMode::Oidc,
@@ -4094,12 +4044,8 @@ mod tests {
         let console_prepaid_cents = 8900_i64;
         let session_key = "included-period-session-token";
         let console_key = "console-api-credits-key";
-        let end = DateTime::parse_from_rfc3339("2026-08-08T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let now = DateTime::parse_from_rfc3339("2026-08-04T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let end = str::parse::<Timestamp>("2026-08-08T00:00:00Z").unwrap();
+        let now = str::parse::<Timestamp>("2026-08-04T12:00:00Z").unwrap();
         let mut bal = weekly_bal(28.0, end);
         bal.prepaid_balance_cents = Some(personal_cents);
         assert_eq!(bal.usage_pct, 28.0, "included period limits still remain");
@@ -4317,12 +4263,8 @@ mod tests {
         doc.management = fetched;
         write_limits_snapshot_file(home.path(), &doc).expect("write fetched balance");
 
-        let end = DateTime::parse_from_rfc3339("2026-08-08T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let now = DateTime::parse_from_rfc3339("2026-08-04T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let end = str::parse::<Timestamp>("2026-08-08T00:00:00Z").unwrap();
+        let now = str::parse::<Timestamp>("2026-08-04T12:00:00Z").unwrap();
         let mut bal = weekly_bal(28.0, end);
         bal.prepaid_balance_cents = Some(personal_cents);
         let snap =
@@ -4516,12 +4458,8 @@ mod tests {
         // snapshot `/limits` opens. It does not copy these cents on.
         let _fetched = fetch_management_into_snapshot().await;
 
-        let end = DateTime::parse_from_rfc3339("2026-08-08T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let now = DateTime::parse_from_rfc3339("2026-08-04T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let end = str::parse::<Timestamp>("2026-08-08T00:00:00Z").unwrap();
+        let now = str::parse::<Timestamp>("2026-08-04T12:00:00Z").unwrap();
         let mut bal = weekly_bal(28.0, end);
         bal.prepaid_balance_cents = None;
         let snap =
@@ -4636,12 +4574,8 @@ mod tests {
             "after apply, the next request is the console key or the SuperGrok session; api_key={active:?}"
         );
 
-        let end = DateTime::parse_from_rfc3339("2026-08-08T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let now = DateTime::parse_from_rfc3339("2026-08-04T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let end = str::parse::<Timestamp>("2026-08-08T00:00:00Z").unwrap();
+        let now = str::parse::<Timestamp>("2026-08-04T12:00:00Z").unwrap();
         let mut bal = weekly_bal(28.0, end);
         bal.prepaid_balance_cents = Some(4321);
         let snap =
@@ -4724,12 +4658,8 @@ mod tests {
         assert_eq!(CARD_TABS[0], "Personal");
         assert_eq!(CARD_TABS[1], "Business");
 
-        let end = DateTime::parse_from_rfc3339("2026-08-08T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let now = DateTime::parse_from_rfc3339("2026-08-04T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let end = str::parse::<Timestamp>("2026-08-08T00:00:00Z").unwrap();
+        let now = str::parse::<Timestamp>("2026-08-04T12:00:00Z").unwrap();
         let balance = weekly_bal(28.0, end);
 
         let paint_header = |balance: &CreditBalance| -> String {
@@ -4907,12 +4837,8 @@ mod tests {
         let home = tempfile::TempDir::new().expect("temp GROK_HOME");
         let _env = EnvGuard::set("GROK_HOME", home.path());
 
-        let end = DateTime::parse_from_rfc3339("2026-10-12T06:59:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let now = DateTime::parse_from_rfc3339("2026-10-06T22:08:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let end = str::parse::<Timestamp>("2026-10-12T06:59:00Z").unwrap();
+        let now = str::parse::<Timestamp>("2026-10-06T22:08:00Z").unwrap();
         let known = weekly_bal(28.0, end);
         let mut unread = weekly_bal(0.0, end);
         unread.included_usage_known = false;
@@ -5182,15 +5108,11 @@ mod tests {
         })
         .expect("stay pin");
 
-        let end = DateTime::parse_from_rfc3339("2026-10-12T06:59:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let now = DateTime::parse_from_rfc3339("2026-10-07T11:38:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let end = str::parse::<Timestamp>("2026-10-12T06:59:00Z").unwrap();
+        let now = str::parse::<Timestamp>("2026-10-07T11:38:00Z").unwrap();
         let base = "https://auth.x.ai::limits-paint-fixture";
-        let live = chrono::Utc::now() + chrono::Duration::days(1);
-        let expired = chrono::Utc::now() - chrono::Duration::days(1);
+        let live = Timestamp::now() + SignedDuration::from_secs(86_400);
+        let expired = Timestamp::now() - SignedDuration::from_secs(86_400);
         let session = |key: &str, user_id: &str, team: bool, expires_at| GrokAuth {
             key: key.into(),
             auth_mode: AuthMode::Oidc,
@@ -5425,15 +5347,11 @@ mod tests {
         })
         .expect("stay pin");
 
-        let end = DateTime::parse_from_rfc3339("2026-10-12T06:59:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let now = DateTime::parse_from_rfc3339("2026-10-07T11:38:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let end = str::parse::<Timestamp>("2026-10-12T06:59:00Z").unwrap();
+        let now = str::parse::<Timestamp>("2026-10-07T11:38:00Z").unwrap();
         let base = "https://auth.x.ai::plan-mode-limits-menu-fixture";
-        let live = chrono::Utc::now() + chrono::Duration::days(1);
-        let expired = chrono::Utc::now() - chrono::Duration::days(1);
+        let live = Timestamp::now() + SignedDuration::from_secs(86_400);
+        let expired = Timestamp::now() - SignedDuration::from_secs(86_400);
         let session = |key: &str, user_id: &str, team: bool, expires_at| GrokAuth {
             key: key.into(),
             auth_mode: AuthMode::Oidc,
@@ -5631,7 +5549,7 @@ mod tests {
         if let Some(body) = config_toml {
             std::fs::write(home.path().join("config.toml"), body).expect("config.toml");
         }
-        let live = chrono::Utc::now() + chrono::Duration::days(7);
+        let live = Timestamp::now() + SignedDuration::from_secs(7 * 86_400);
         let base = "https://auth.x.ai::four-cell-click";
         let mut map = std::collections::BTreeMap::new();
         upsert_supergrok_session(
@@ -5772,7 +5690,7 @@ mod tests {
             "[auth]\npreferred_method = \"oidc\"\n",
         )
         .expect("preferred oidc");
-        let live = chrono::Utc::now() + chrono::Duration::days(7);
+        let live = Timestamp::now() + SignedDuration::from_secs(7 * 86_400);
         let base = "https://auth.x.ai::personal-reauth-tab";
         let mut map = std::collections::BTreeMap::new();
         upsert_supergrok_session(
@@ -5807,12 +5725,8 @@ mod tests {
         });
         write_limits_snapshot_file(home.path(), &doc).expect("snapshot");
 
-        let end = DateTime::parse_from_rfc3339("2026-10-12T06:59:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let now = DateTime::parse_from_rfc3339("2026-10-06T22:08:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let end = str::parse::<Timestamp>("2026-10-12T06:59:00Z").unwrap();
+        let now = str::parse::<Timestamp>("2026-10-06T22:08:00Z").unwrap();
         let bal = weekly_bal(99.0, end);
         let snap =
             LimitsSnapshot::from_billing(Some(&bal), None, SamplingIdentityKind::SuperGrokSession);
@@ -5881,12 +5795,8 @@ mod tests {
             .expect("fetched Billing Credits card");
         write_limits_snapshot_file(seeded.home.path(), &doc).expect("fetched postpaid card");
 
-        let end = DateTime::parse_from_rfc3339("2026-10-12T06:59:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let now = DateTime::parse_from_rfc3339("2026-10-06T22:08:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let end = str::parse::<Timestamp>("2026-10-12T06:59:00Z").unwrap();
+        let now = str::parse::<Timestamp>("2026-10-06T22:08:00Z").unwrap();
         let mut bal = weekly_bal(99.0, end);
         bal.prepaid_balance_cents = Some(1_250);
         let snap =
@@ -6051,9 +5961,7 @@ mod tests {
         assert_eq!(row.usage_pct, Some(CELL_PERSONAL_PCT), "owed: {owed}");
         assert_ne!(row.usage_pct, Some(99.0), "owed: {owed}");
         assert_ne!(row.usage_pct, Some(CELL_BUSINESS_PCT), "owed: {owed}");
-        let end = DateTime::parse_from_rfc3339("2026-10-12T06:59:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let end = str::parse::<Timestamp>("2026-10-12T06:59:00Z").unwrap();
         let mut decoy = weekly_bal(99.0, end);
         decoy.usage_pct = 99.0;
         decoy.included_usage_known = true;
@@ -6371,18 +6279,14 @@ mod tests {
 
     fn render_seeded_card(state: &mut LimitsModalState, area: Rect) -> Buffer {
         let theme = Theme::default();
-        let now = DateTime::parse_from_rfc3339("2026-10-06T22:08:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = str::parse::<Timestamp>("2026-10-06T22:08:00Z").unwrap();
         let mut buf = Buffer::empty(area);
         render_limits_modal(&mut buf, area, state, &theme, false, now);
         buf
     }
 
     fn fresh_card_state() -> LimitsModalState {
-        let end = DateTime::parse_from_rfc3339("2026-10-12T06:59:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let end = str::parse::<Timestamp>("2026-10-12T06:59:00Z").unwrap();
         let mut bal = weekly_bal(99.0, end);
         bal.included_usage_known = true;
         let snap =
@@ -6433,9 +6337,7 @@ mod tests {
         let _theme = crate::theme::cache::pin_theme();
         crate::appearance::cache::set_hide_header(false);
         let mut agent = make_agent();
-        let end = DateTime::parse_from_rfc3339("2026-10-12T06:59:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let end = str::parse::<Timestamp>("2026-10-12T06:59:00Z").unwrap();
         let mut bal = weekly_bal(99.0, end);
         bal.included_usage_known = true;
         agent.credit_balance = Some(bal.clone());
@@ -6605,9 +6507,9 @@ mod tests {
     struct DualHeavyHome {
         _home: tempfile::TempDir,
         _env: xai_grok_test_support::EnvGuard,
-        now: DateTime<Utc>,
-        personal_end: DateTime<Utc>,
-        business_end: DateTime<Utc>,
+        now: Timestamp,
+        personal_end: Timestamp,
+        business_end: Timestamp,
         personal_id: String,
         business_id: String,
     }
@@ -6643,13 +6545,13 @@ mod tests {
         clear_account_billing_cache();
         xai_grok_shell::auth::clear_included_billing_cache();
 
-        let now = DateTime::parse_from_rfc3339("2026-10-16T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let personal_end = now + chrono::Duration::days(6) + chrono::Duration::hours(3);
-        let business_end = now + chrono::Duration::days(6) + chrono::Duration::hours(11);
+        let now = str::parse::<Timestamp>("2026-10-16T00:00:00Z").unwrap();
+        let personal_end =
+            now + SignedDuration::from_secs(6 * 86_400) + SignedDuration::from_hours(3);
+        let business_end =
+            now + SignedDuration::from_secs(6 * 86_400) + SignedDuration::from_hours(11);
 
-        let live = now + chrono::Duration::days(14);
+        let live = now + SignedDuration::from_secs(14 * 86_400);
         let base = "https://auth.x.ai::dual-heavy";
         let mut map = std::collections::BTreeMap::new();
         upsert_supergrok_session(
@@ -6695,17 +6597,16 @@ mod tests {
                 .expect("business poll target")
                 .identity_id;
 
-        let identity =
-            |identity_id: &str, usage_pct: f64, end: DateTime<Utc>| LimitsSnapshotIdentity {
-                identity_id: identity_id.to_owned(),
-                usage_pct: Some(usage_pct),
-                period_end: Some(end.to_rfc3339()),
-                period_type: Some("USAGE_PERIOD_TYPE_WEEKLY".into()),
-                dollar_credits_cents: Some(0),
-                grok_build_usage_pct: None,
-                is_unified_billing_user: None,
-                poll_outcome: POLL_OUTCOME_OK.to_owned(),
-            };
+        let identity = |identity_id: &str, usage_pct: f64, end: Timestamp| LimitsSnapshotIdentity {
+            identity_id: identity_id.to_owned(),
+            usage_pct: Some(usage_pct),
+            period_end: Some(end.to_string()),
+            period_type: Some("USAGE_PERIOD_TYPE_WEEKLY".into()),
+            dollar_credits_cents: Some(0),
+            grok_build_usage_pct: None,
+            is_unified_billing_user: None,
+            poll_outcome: POLL_OUTCOME_OK.to_owned(),
+        };
         let mut doc = LimitsSnapshotDocument::empty(1_700_000_000_000);
         doc.identities
             .push(identity(&personal_id, 100.0, personal_end));
@@ -6743,13 +6644,13 @@ mod tests {
         }
     }
 
-    fn dual_heavy_snapshot(personal_end: DateTime<Utc>) -> LimitsSnapshot {
+    fn dual_heavy_snapshot(personal_end: Timestamp) -> LimitsSnapshot {
         let mut bal = weekly_bal(100.0, personal_end);
         bal.prepaid_balance_cents = Some(0);
         LimitsSnapshot::from_billing(Some(&bal), None, SamplingIdentityKind::SuperGrokSession)
     }
 
-    fn paint_limits_tab(state: &mut LimitsModalState, tab: usize, now: DateTime<Utc>) -> String {
+    fn paint_limits_tab(state: &mut LimitsModalState, tab: usize, now: Timestamp) -> String {
         let theme = Theme::default();
         let area = Rect::new(0, 0, 120, 40);
         state.window.active_tab = tab;
@@ -7071,7 +6972,7 @@ mod tests {
     fn write_other_account_auth(home: &std::path::Path) {
         use xai_grok_shell::auth::{AuthMode, GrokAuth, upsert_supergrok_session};
 
-        let live = chrono::Utc::now() + chrono::Duration::days(7);
+        let live = Timestamp::now() + SignedDuration::from_secs(7 * 86_400);
         let base = "https://auth.x.ai::other-account";
         let mut map = std::collections::BTreeMap::new();
         upsert_supergrok_session(
@@ -7242,16 +7143,16 @@ mod tests {
         assert_ne!(same.home.path(), clicker.as_path());
         assert_ne!(other_host.path(), clicker.as_path());
         let same_session = xai_grok_active_sessions::ActiveSession::new(
-            agent_client_protocol::SessionId::new("peer-same-accounts"),
+            agent_client_protocol::v1::schema::SessionId::new("peer-same-accounts"),
             same.child.id(),
             same.home.path().display().to_string(),
-            Utc::now(),
+            Timestamp::now(),
         );
         let other_account_session = xai_grok_active_sessions::ActiveSession::new(
-            agent_client_protocol::SessionId::new("peer-other-account"),
+            agent_client_protocol::v1::schema::SessionId::new("peer-other-account"),
             other_account.child.id(),
             other_account.home.path().display().to_string(),
-            Utc::now(),
+            Timestamp::now(),
         );
         xai_grok_active_sessions::register_in(&clicker, same_session)
             .expect("list same-account peer");
@@ -7575,7 +7476,7 @@ mod tests {
     fn write_personal_and_business_sessions(home: &std::path::Path) {
         use xai_grok_shell::auth::{AuthMode, GrokAuth, upsert_supergrok_session};
 
-        let live = Utc::now() + chrono::Duration::days(7);
+        let live = Timestamp::now() + SignedDuration::from_secs(7 * 86_400);
         let base = "https://auth.x.ai::account-billing-fixture";
         let mut map = std::collections::BTreeMap::new();
         upsert_supergrok_session(
@@ -8082,7 +7983,7 @@ mod tests {
         let _proxy = AccountBillingProxyGuard::arm(&format!("http://127.0.0.1:{}/v1", server.port));
         let issuer = format!("http://127.0.0.1:{}", server.port);
         let base = format!("{issuer}::refresh-card");
-        let expired = chrono::Utc::now() - chrono::Duration::days(1);
+        let expired = Timestamp::now() - SignedDuration::from_secs(86_400);
         let mut map = std::collections::BTreeMap::new();
         upsert_supergrok_session(
             &mut map,
@@ -8109,7 +8010,7 @@ mod tests {
 
         let body = account_section_lines(
             xai_grok_shell::auth::SupergrokAccountRole::Personal,
-            Utc::now(),
+            Timestamp::now(),
         )
         .join("\n");
         assert!(
@@ -8271,8 +8172,8 @@ mod tests {
         let server = RejectedPersonalRefreshListener::start();
         let _proxy = AccountBillingProxyGuard::arm(&format!("http://127.0.0.1:{}/v1", server.port));
         let issuer = format!("http://127.0.0.1:{}", server.port);
-        let expired = chrono::Utc::now() - chrono::Duration::days(1);
-        let live = chrono::Utc::now() + chrono::Duration::days(7);
+        let expired = Timestamp::now() - SignedDuration::from_secs(86_400);
+        let live = Timestamp::now() + SignedDuration::from_secs(7 * 86_400);
         let mut map = std::collections::BTreeMap::new();
         upsert_supergrok_session(
             &mut map,
@@ -8313,7 +8214,7 @@ mod tests {
 
         let _body = account_section_lines(
             xai_grok_shell::auth::SupergrokAccountRole::Personal,
-            Utc::now(),
+            Timestamp::now(),
         )
         .join("\n");
         let authorizations = server.billing_authorizations();
@@ -8456,8 +8357,8 @@ mod tests {
         xai_grok_shell::auth::clear_included_billing_cache();
         let server = LivePersonalBearerListener::start();
         let _proxy = AccountBillingProxyGuard::arm(&server.base);
-        let expired_at = chrono::Utc::now() - chrono::Duration::days(30);
-        let live_at = chrono::Utc::now() + chrono::Duration::days(7);
+        let expired_at = Timestamp::now() - SignedDuration::from_secs(30 * 86_400);
+        let live_at = Timestamp::now() + SignedDuration::from_secs(7 * 86_400);
         let mut map = std::collections::BTreeMap::new();
         upsert_supergrok_session(
             &mut map,
@@ -8499,9 +8400,7 @@ mod tests {
         let mut state = fresh_card_state();
         let buf = render_seeded_card(&mut state, area);
         let personal = account_body_lines(&buf, area, &state).join("\n");
-        let end = DateTime::parse_from_rfc3339("2026-10-12T06:59:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let end = str::parse::<Timestamp>("2026-10-12T06:59:00Z").unwrap();
         let decoy = weekly_bal(99.0, end);
         crate::appearance::cache::set_hide_header(false);
         let mut agent = make_agent();
@@ -8723,8 +8622,8 @@ mod tests {
 
         let server = GrokCreditsConfigListener::start();
         let _url = GrokCreditsConfigUrlGuard::arm(&server.url);
-        let expired_at = chrono::Utc::now() - chrono::Duration::days(30);
-        let live_at = chrono::Utc::now() + chrono::Duration::days(7);
+        let expired_at = Timestamp::now() - SignedDuration::from_secs(30 * 86_400);
+        let live_at = Timestamp::now() + SignedDuration::from_secs(7 * 86_400);
         let mut map = std::collections::BTreeMap::new();
         upsert_supergrok_session(
             &mut map,
@@ -8766,9 +8665,7 @@ mod tests {
         let mut state = fresh_card_state();
         let buf = render_seeded_card(&mut state, area);
         let personal = account_body_lines(&buf, area, &state).join("\n");
-        let end = DateTime::parse_from_rfc3339("2026-10-12T06:59:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let end = str::parse::<Timestamp>("2026-10-12T06:59:00Z").unwrap();
         let decoy = weekly_bal(99.0, end);
         let mut agent = make_agent();
         agent.sampling_identity = SamplingIdentityKind::SuperGrokSession;
@@ -8835,7 +8732,7 @@ mod tests {
 
         let home = tempfile::TempDir::new().expect("temp GROK_HOME");
         let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
-        let expired = chrono::Utc::now() - chrono::Duration::days(1);
+        let expired = Timestamp::now() - SignedDuration::from_secs(86_400);
         write_session(
             home.path(),
             GrokAuth {
@@ -8859,7 +8756,7 @@ mod tests {
         .expect("included personal pin");
         let body = account_section_lines(
             xai_grok_shell::auth::SupergrokAccountRole::Personal,
-            Utc::now(),
+            Timestamp::now(),
         )
         .join("\n");
         assert!(
@@ -8876,7 +8773,7 @@ mod tests {
             "a dead personal session keeps Using limits: {dead:?}"
         );
 
-        let live = chrono::Utc::now() + chrono::Duration::days(7);
+        let live = Timestamp::now() + SignedDuration::from_secs(7 * 86_400);
         write_session(
             home.path(),
             GrokAuth {
@@ -8928,7 +8825,7 @@ mod tests {
         let home = tempfile::TempDir::new().expect("temp GROK_HOME");
         let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
         let base = "https://auth.x.ai::both-using";
-        let live = chrono::Utc::now() + chrono::Duration::days(7);
+        let live = Timestamp::now() + SignedDuration::from_secs(7 * 86_400);
         let mut map = std::collections::BTreeMap::new();
         upsert_supergrok_session(
             &mut map,
@@ -8983,7 +8880,7 @@ mod tests {
                 state,
                 &Theme::default(),
                 false,
-                chrono::Utc::now(),
+                Timestamp::now(),
             );
             (0..area.height)
                 .map(|y| {
@@ -9121,7 +9018,7 @@ mod tests {
         let home = tempfile::TempDir::new().expect("temp GROK_HOME");
         let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
         let base = "https://auth.x.ai::same-email-two-tokens";
-        let live = chrono::Utc::now() + chrono::Duration::days(7);
+        let live = Timestamp::now() + SignedDuration::from_secs(7 * 86_400);
         let mut map = std::collections::BTreeMap::new();
         upsert_supergrok_session(
             &mut map,
@@ -9185,7 +9082,7 @@ mod tests {
                 state,
                 &Theme::default(),
                 false,
-                chrono::Utc::now(),
+                Timestamp::now(),
             );
             (0..area.height)
                 .map(|y| {

@@ -1,5 +1,5 @@
 use super::{build_stt_routes, build_voice_auth};
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use pretty_assertions::assert_eq;
 use std::sync::Arc;
 use xai_grok_login::{AuthManager, AuthMode, GrokAuth, GrokComConfig};
@@ -11,7 +11,7 @@ fn session(issuer: &str) -> GrokAuth {
         auth_mode: AuthMode::Oidc,
         oidc_issuer: Some(issuer.to_owned()),
         refresh_token: Some("rt".to_owned()),
-        expires_at: Some(Utc::now() + Duration::hours(1)),
+        expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
         ..GrokAuth::test_default()
     }
 }

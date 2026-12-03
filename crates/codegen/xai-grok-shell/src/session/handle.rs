@@ -3,7 +3,7 @@
 //! Callers hold a `SessionHandle` and send `SessionCommand` messages via the internal channel.
 use super::commands::SessionCommand;
 use super::persistence::{LocalFeedbackEntry, PersistenceMsg};
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use std::collections::{HashMap, HashSet};
 use tokio::sync::{mpsc, oneshot};
 use xai_file_utils::queue::UploadQueue;
@@ -102,7 +102,7 @@ pub struct SessionHandle {
     pub tool_context: crate::tools::ToolContext,
     /// The model this session was created with (or switched to via setModel).
     /// Per-session tracking prevents cross-client contamination in leader mode where `MvpAgent.current_model_id` is shared mutable state.
-    pub model_id: acp::ModelId,
+    pub model_id: acp::SessionModeId,
     /// Whether this session's scheduled fires run as detached background
     /// subagents. Copied from the value the spawn resolved for the session's
     /// [`AgentRebuildSpec`](crate::session::agent_rebuild::AgentRebuildSpec), so
@@ -582,8 +582,8 @@ impl SessionHandle {
         &self,
         server_name: String,
         enabled: bool,
-        server_config: Option<agent_client_protocol::McpServer>,
-    ) -> Result<(), agent_client_protocol::Error> {
+        server_config: Option<agent_client_protocol::v1::schema::McpServer>,
+    ) -> Result<(), agent_client_protocol::v1::schema::Error> {
         let (tx, rx) = oneshot::channel();
         if self
             .cmd_tx
@@ -595,17 +595,20 @@ impl SessionHandle {
             })
             .is_err()
         {
-            return Err(agent_client_protocol::Error::internal_error().data("session closed"));
+            return Err(
+                agent_client_protocol::v1::schema::Error::internal_error().data("session closed")
+            );
         }
-        rx.await
-            .map_err(|_| agent_client_protocol::Error::internal_error().data("session closed"))?
+        rx.await.map_err(|_| {
+            agent_client_protocol::v1::schema::Error::internal_error().data("session closed")
+        })?
     }
     pub(crate) async fn toggle_mcp_tool(
         &self,
         server_name: String,
         tool_name: String,
         enabled: bool,
-    ) -> Result<(), agent_client_protocol::Error> {
+    ) -> Result<(), agent_client_protocol::v1::schema::Error> {
         self.toggle_mcp_tool_with_source(server_name, tool_name, enabled, false)
             .await
     }
@@ -614,7 +617,7 @@ impl SessionHandle {
         server_name: String,
         tool_name: String,
         enabled: bool,
-    ) -> Result<(), agent_client_protocol::Error> {
+    ) -> Result<(), agent_client_protocol::v1::schema::Error> {
         self.toggle_mcp_tool_with_source(server_name, tool_name, enabled, true)
             .await
     }
@@ -624,7 +627,7 @@ impl SessionHandle {
         tool_name: String,
         enabled: bool,
         is_managed_gateway: bool,
-    ) -> Result<(), agent_client_protocol::Error> {
+    ) -> Result<(), agent_client_protocol::v1::schema::Error> {
         let (tx, rx) = oneshot::channel();
         if self
             .cmd_tx
@@ -637,10 +640,13 @@ impl SessionHandle {
             })
             .is_err()
         {
-            return Err(agent_client_protocol::Error::internal_error().data("session closed"));
+            return Err(
+                agent_client_protocol::v1::schema::Error::internal_error().data("session closed")
+            );
         }
-        rx.await
-            .map_err(|_| agent_client_protocol::Error::internal_error().data("session closed"))?
+        rx.await.map_err(|_| {
+            agent_client_protocol::v1::schema::Error::internal_error().data("session closed")
+        })?
     }
     pub(crate) async fn managed_gateway_disabled_tool_names(
         &self,

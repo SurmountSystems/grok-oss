@@ -5,7 +5,7 @@ pub struct ClientMetric {
     pub metric: String,
     pub value: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timestamp: Option<chrono::DateTime<chrono::Utc>>,
+    pub timestamp: Option<jiff::Timestamp>,
     // Dedup key: server-side / downstream may use to drop replays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
@@ -21,7 +21,7 @@ impl ClientMetric {
         }
     }
 
-    pub fn with_timestamp(mut self, ts: chrono::DateTime<chrono::Utc>) -> Self {
+    pub fn with_timestamp(mut self, ts: jiff::Timestamp) -> Self {
         self.timestamp = Some(ts);
         self
     }

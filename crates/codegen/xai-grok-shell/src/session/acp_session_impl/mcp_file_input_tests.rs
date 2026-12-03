@@ -1186,7 +1186,7 @@ async fn real_auth_retry_uses_one_read_and_post_hook_snapshot() {
                 key: "fixture".into(),
                 auth_mode: xai_grok_login::AuthMode::Oidc,
                 refresh_token: Some("fixture".into()),
-                expires_at: Some(chrono::DateTime::from_timestamp(0, 0).unwrap()),
+                expires_at: Some(jiff::Timestamp::UNIX_EPOCH),
                 ..xai_grok_login::GrokAuth::test_default()
             });
             struct Refresh;
@@ -1199,9 +1199,7 @@ async fn real_auth_retry_uses_one_read_and_post_hook_snapshot() {
                     xai_grok_login::refresh::RefreshOutcome::Success(Box::new(
                         xai_grok_login::GrokAuth {
                             key: "fixture-refreshed".into(),
-                            expires_at: Some(
-                                chrono::DateTime::from_timestamp(4_102_444_800, 0).unwrap(),
-                            ),
+                            expires_at: Some(jiff::Timestamp::from_second(4_102_444_800).unwrap()),
                             ..xai_grok_login::GrokAuth::test_default()
                         },
                     ))

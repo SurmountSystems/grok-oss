@@ -833,12 +833,12 @@ impl ScrollbackPane {
                 &entry.block,
                 RenderBlock::UserPrompt(_) | RenderBlock::AgentMessage(_) | RenderBlock::Btw(_)
             )
-            && let Some(ts) = entry.created_at
+            && let Some(ts) = entry.created_at.as_ref()
         {
             let first_content_y = content_area.y + if use_vpad { 1 } else { 0 };
             let copy_inset =
                 crate::scrollback::wrappers::bubble_copy_trailing_inset(&ctx.appearance, true);
-            let short_str = ts.format("  %-I:%M %p").to_string();
+            let short_str = ts.strftime("  %-I:%M %p").to_string();
             let short_width = short_str.len() as u16;
             if first_content_y < content_area.y + content_area.height
                 && let Some(short_x) = crate::scrollback::wrappers::timestamp_overlay_x(
@@ -852,7 +852,7 @@ impl ScrollbackPane {
                     my == first_content_y && mx >= short_x && mx < short_x + short_width
                 });
                 let ts_str = if ts_hovered {
-                    ts.format("  %H:%M:%S | %b %d").to_string()
+                    ts.strftime("  %H:%M:%S | %b %d").to_string()
                 } else {
                     short_str
                 };

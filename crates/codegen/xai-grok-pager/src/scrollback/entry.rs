@@ -1,7 +1,7 @@
 use std::cell::{Ref, RefCell};
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Local};
+use jiff::ZonedDateTime;
 
 use super::block::{BlockContent, RenderBlock};
 use super::types::{BlockContext, BlockOutput, DisplayMode, RenderedBlockOutput};
@@ -78,7 +78,7 @@ pub struct ScrollbackEntry {
     /// Raw mode: if true and block has_raw_mode(), render markdown as raw.
     pub raw: bool,
 
-    pub created_at: Option<DateTime<Local>>,
+    pub created_at: Option<ZonedDateTime>,
 
     /// When this entry finished running (monotonic). Used by the renderer to flash the accent briefly after completion.
     pub finished_at: Option<std::time::Instant>,
@@ -160,7 +160,7 @@ impl ScrollbackEntry {
             display_mode,
             display_mode_pinned: false,
             raw: false,
-            created_at: Some(Local::now()),
+            created_at: Some(ZonedDateTime::now()),
             finished_at: None,
             cached_output: RefCell::new(None),
             cached_truncated_height: RefCell::new(None),
@@ -190,7 +190,7 @@ impl ScrollbackEntry {
             display_mode,
             display_mode_pinned: false,
             raw: false,
-            created_at: Some(Local::now()),
+            created_at: Some(ZonedDateTime::now()),
             finished_at: None,
             cached_output: RefCell::new(None),
             cached_truncated_height: RefCell::new(None),

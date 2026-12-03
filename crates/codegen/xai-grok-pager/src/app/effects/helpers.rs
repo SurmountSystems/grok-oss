@@ -1,6 +1,6 @@
 #![cfg_attr(rustfmt, rustfmt::skip)]
 use std::path::Path;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use tokio::task::JoinSet;
 use xai_acp_lib::{AcpAgentTx, acp_send};
 use xai_grok_telemetry::events::ClipboardProbeDropReason;
@@ -10,8 +10,7 @@ use super::actions::{
 use super::agent::AgentId;
 use crate::unified_log as ulog;
 use xai_grok_shell::sampling::error::{
-    RATE_LIMITED_ERROR_CODE, error_detail_from_data, error_kind_str_from_error,
-    format_rate_limited_user_message, http_status_from_error,
+    RATE_LIMITED_ERROR_CODE, error_detail_from_data, format_rate_limited_user_message,
 };
 use xai_grok_shell::session::ExtMethodResult;
 use xai_grok_shell::session::helpers::session_compact::{
@@ -30,7 +29,7 @@ pub(super) fn session_rpc_timeout() -> std::time::Duration {
 #[derive(Debug)]
 pub(crate) enum SessionRpcError {
     TimedOut { action: String, timeout: std::time::Duration },
-    Rpc(acp::Error),
+    Rpc(agent_client_protocol::Error),
 }
 impl SessionRpcError {
     pub(crate) fn timed_out(&self) -> bool {
@@ -122,7 +121,7 @@ pub(crate) struct RestoreProgressMsg {
 }
 pub(super) fn log_prompt_result(
     session_id: &acp::SessionId,
-    result: &Result<acp::PromptResponse, acp::Error>,
+    result: &Result<acp::PromptResponse, agent_client_protocol::Error>,
 ) {
     let sid = &session_id.0;
     match result {
@@ -294,7 +293,10 @@ pub(super) async fn fetch_plugin_cta_mcps(
 /// Convert an ACP error to a user-friendly string for display.
 /// Rate-limit errors render the free-usage paywall, else the server detail, else the auth-aware fallback (see [`format_rate_limited_user_message`]).
 /// The server detail is rewritten for API-key auth when the body pushes personal SuperGrok.
-pub(super) fn format_acp_error(err: &acp::Error, is_api_key_auth: bool) -> String {
+pub(super) fn format_acp_error(
+    err: &agent_client_protocol::Error,
+    is_api_key_auth: bool,
+) -> String {
     if i32::from(err.code) == RATE_LIMITED_ERROR_CODE {
         let detail = error_data_detail(err);
         return sanitize_user_error(
@@ -312,30 +314,37 @@ pub(super) fn format_acp_error(err: &acp::Error, is_api_key_auth: bool) -> Strin
         .as_ref()
         .and_then(|d| d.get("error_kind"))
         .and_then(|v| v.as_str());
+    let http_status = err
+        .data
+        .as_ref()
+        .and_then(|d| d.get("http_status"))
+        .and_then(|v| v.as_u64())
+        .map(|s| s as u16);
     crate::app::error_display::format_request_failure(
-            http_status_from_error(err),
-            crate::app::error_display::wire_error_kind(error_kind_str_from_error(err)),
+            http_status,
+            crate::app::error_display::wire_error_kind(error_kind),
             &raw,
         )
         .message()
 }
 /// The sentence an invalid-params error carries for the user, if any
-pub(super) fn invalid_params_detail(err: &acp::Error) -> Option<String> {
-    if err.code != acp::ErrorCode::InvalidParams {
+pub(super) fn invalid_params_detail(err: &agent_client_protocol::Error) -> Option<String> {
+    if err.code != agent_client_protocol::ErrorCode::INVALID_PARAMS {
         return None;
     }
     let detail = err.data.as_ref().and_then(error_detail_from_data)?;
     (!detail.is_empty()).then_some(detail)
 }
 /// Detail string carried in the error's `data` payload, if any.
-fn error_data_detail(err: &acp::Error) -> Option<String> {
+fn error_data_detail(err: &agent_client_protocol::Error) -> Option<String> {
     err.data.as_ref().and_then(error_detail_from_data)
 }
 /// A typed `data.kind` means the shell already normalized the payload at its wire boundary (`compact_error_data`), so it passes through untouched.
 /// Re-sanitizing would re-truncate (our 200-char cap against the shell's 300 bytes).
 /// Cancel text survives verbatim for the dispatch match; empty data yields an empty message (terse render); Display is used only when data is absent.
-pub(crate) fn compact_error_message(err: &acp::Error) -> String {
-    if compact_error_kind(err).is_some() {
+pub(crate) fn compact_error_message(err: &agent_client_protocol::Error) -> String {
+    let schema_err: acp::Error = err.clone().into();
+    if compact_error_kind(&schema_err).is_some() {
         return error_data_detail(err).unwrap_or_default();
     }
     let raw = if err.data.is_some() {
@@ -352,9 +361,10 @@ pub struct CompactError {
     pub message: String,
 }
 /// Cancel-vs-failure comes from the typed `data.kind`; the text match is only the old-shell fallback (upstream bodies can echo the cancel phrase).
-pub(crate) fn compact_error(err: &acp::Error) -> CompactError {
+pub(crate) fn compact_error(err: &agent_client_protocol::Error) -> CompactError {
     let message = compact_error_message(err);
-    let cancelled = match compact_error_kind(err) {
+    let schema_err: acp::Error = err.clone().into();
+    let cancelled = match compact_error_kind(&schema_err) {
         Some(CompactErrorKind::Cancelled) => true,
         Some(CompactErrorKind::Failed) => false,
         None => message.contains(COMPACT_CANCELLED_MSG),
@@ -1979,14 +1989,10 @@ pub(super) fn credit_balance_from_config(
         .as_ref()
         .and_then(|p| p.end.clone())
         .or(c.billing_period_end);
-    let period_end_at = period_end_raw.as_ref().and_then(|s| {
-        chrono::DateTime::parse_from_rfc3339(s)
-            .ok()
-            .map(|dt| dt.with_timezone(&chrono::Utc))
-    });
-    let period_end_display = period_end_at.map(|dt| {
-        dt.with_timezone(&chrono::Local)
-            .format("%B %-d, %H:%M")
+    let period_end_at = period_end_raw.as_ref().and_then(|s| s.parse().ok());
+    let period_end_display = period_end_at.map(|dt: jiff::Timestamp| {
+        dt.to_zoned_datetime(jiff::tz::TimeZone::system())
+            .strftime("%B %-d, %H:%M")
             .to_string()
     });
     let on_demand_val = c.on_demand_cap.map(|v| v.val).unwrap_or(0);

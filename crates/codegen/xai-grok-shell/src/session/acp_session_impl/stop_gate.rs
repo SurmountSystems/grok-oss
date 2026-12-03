@@ -172,7 +172,7 @@ impl SessionActor {
                 .map(stop_entry_from_subagent),
         );
 
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let crons = bridge
             .list_scheduled_tasks()
             .await

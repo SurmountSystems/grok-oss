@@ -1,6 +1,6 @@
 //! Its own binary: the grok home resolves once per process.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_grok_shell::session::info::Info;
 use xai_grok_shell::session::storage::search::{
     IndexDecision, SessionSearchRequest, execute_search,
@@ -33,7 +33,7 @@ async fn saved_session_is_neither_indexed_nor_found_with_search_off() {
     };
     let storage = JsonlStorageAdapter::with_root(root.to_path_buf());
     storage
-        .init_session(&info, acp::ModelId::new("test-model"))
+        .init_session(&info, acp::SessionModeId::new("test-model"))
         .await
         .unwrap();
     storage

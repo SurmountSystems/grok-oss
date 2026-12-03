@@ -9,6 +9,7 @@ use super::sampler_prewarm::spawn_sampler_transport_prewarm;
 use super::*;
 use crate::agent::session_metrics::SessionStartKind;
 use crate::sampling::EffortTarget;
+use agent_client_protocol::v1::schema as acp;
 /// Refusals resume must give verbatim, so a test cannot mistake some other `invalid_params` for the guard it is pinning.
 pub(super) const RESUME_REFUSES_CHAT: &str =
     "session/resume is not supported for chat sessions; use session/load";
@@ -556,7 +557,7 @@ impl MvpAgent {
         let resolved_custom_model = build_custom_model_id
             .as_deref()
             .and_then(|custom_model| match self
-                .resolve_model_id(&acp::ModelId::new(custom_model))
+                .resolve_model_id(&acp::SessionModeId::new(custom_model))
             {
                 Ok(model) if model.info.user_selectable => {
                     model_agent_type = Some(model.info().agent_type.clone());
@@ -631,9 +632,9 @@ impl MvpAgent {
         let (summary_client, summary_model) = self.build_summary_client(&session_sampling)?;
         let relay_sync = self.start_relay_sync(&session_id, &session_info);
         let model_id = match &session_initial_model {
-            Some(chat_model) => acp::ModelId::new(chat_model.clone()),
+            Some(chat_model) => acp::SessionModeId::new(chat_model.clone()),
             None => resolved_custom_model
-                .map(acp::ModelId::new)
+                .map(acp::SessionModeId::new)
                 .unwrap_or_else(|| self.models_manager.current_model_id()),
         };
         let session_model_id = model_id.clone();
@@ -799,7 +800,10 @@ impl MvpAgent {
             let switched = crate::timed!(log: "new_session: set_session_model", {
                 crate::agent::handlers::model_switch::apply(
                     self,
-                    acp::SetSessionModelRequest::new(session_id.clone(), acp::ModelId::new(model_id)),
+                    acp::SetSessionModeRequest::new(
+                        session_id.clone(),
+                        acp::SessionModeId::new(model_id),
+                    ),
                     crate::agent::handlers::model_switch::SwitchEffort::Set(switch_effort),
                     crate::agent::handlers::model_switch::SwitchContextWindow::Preserve,
                     crate::agent::handlers::model_switch::ConfigNotice::Skip,
@@ -835,7 +839,7 @@ impl MvpAgent {
             );
             self.send_model_auto_switched(
                 &session_id,
-                &acp::ModelId::new(requested),
+                &acp::SessionModeId::new(requested),
                 &current,
                 &reason,
             )
@@ -938,7 +942,7 @@ impl MvpAgent {
         let config_options = self.acp_config_options(Some(&session_id), &models);
         self.report_setup_phase(SessionSetupPhase::ResponseReady);
         Ok(acp::NewSessionResponse::new(session_id)
-            .models(Some(models))
+            .modes(Some(models))
             .config_options(Some(config_options))
             .meta(meta.as_object().cloned()))
     }
@@ -1415,7 +1419,7 @@ impl MvpAgent {
         xai_grok_telemetry::unified_log::info("session loaded", Some(session_id.0.as_ref()), None);
         let config_options = self.acp_config_options(Some(&session_id), &model_state);
         let response = acp::LoadSessionResponse::new()
-            .models(Some(model_state))
+            .modes(Some(model_state))
             .config_options(Some(config_options))
             .meta(response_meta.as_object().cloned());
         if let Some(handle) = self.resident_handle(&session_id) {
@@ -1831,7 +1835,10 @@ impl MvpAgent {
             };
             if let Err(err) = crate::agent::handlers::model_switch::apply(
                 self,
-                acp::SetSessionModelRequest::new(session_id.to_owned(), model_id),
+                acp::SetSessionModeRequest::new(
+                    session_id.to_owned(),
+                    acp::SessionModeId::new(model_id.0.clone()),
+                ),
                 crate::agent::handlers::model_switch::SwitchEffort::Set(restore_effort),
                 restore_window,
                 crate::agent::handlers::model_switch::ConfigNotice::Skip,
@@ -1852,8 +1859,8 @@ impl MvpAgent {
     async fn resolve_restored_model(
         &self,
         session_id: &acp::SessionId,
-        persisted_model: acp::ModelId,
-    ) -> acp::ModelId {
+        persisted_model: acp::SessionModeId,
+    ) -> acp::SessionModeId {
         let models = self.models_manager.models();
         let available = self.models_manager.available();
         self.session_registry.take_unavailable_model(session_id);
@@ -1917,8 +1924,8 @@ impl MvpAgent {
             );
             self.send_model_auto_switched(
                 session_id,
-                &acp::ModelId::new(notice.previous.clone()),
-                &acp::ModelId::new(notice.new.clone()),
+                &acp::SessionModeId::new(notice.previous.clone()),
+                &acp::SessionModeId::new(notice.new.clone()),
                 &notice.reason,
             )
             .await;
@@ -1936,7 +1943,7 @@ impl MvpAgent {
         summary: &crate::session::persistence::Summary,
         persist_data: Option<serde_json::Value>,
         code_restore_info: Option<serde_json::Value>,
-    ) -> (acp::SessionModelState, serde_json::Value) {
+    ) -> (acp::SessionModeState, serde_json::Value) {
         let session_id = session_id.clone();
         let mut response_meta_map = serde_json::Map::new();
         response_meta_map.insert("sessionId".to_string(), serde_json::json!(session_id));
@@ -2039,7 +2046,6 @@ impl MvpAgent {
             .await?;
         Ok(acp::ResumeSessionResponse::new()
             .modes(loaded.modes)
-            .models(loaded.models)
             .config_options(loaded.config_options)
             .meta(loaded.meta))
     }
@@ -2080,7 +2086,7 @@ pub(super) fn load_request_for_resume(args: acp::ResumeSessionRequest) -> acp::L
 #[cfg(test)]
 mod session_kind_claim_tests {
     use super::parse_client_session_kind;
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     fn meta(kind: serde_json::Value) -> acp::Meta {
         let mut m = acp::Meta::new();
         m.insert("sessionKind".into(), kind);

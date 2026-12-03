@@ -1,6 +1,9 @@
-use agent_client_protocol::{self as acp, Client as _};
+use std::pin::pin;
+
+use agent_client_protocol::v1::schema as acp;
 use futures_util::FutureExt as _;
 use serde_json::{Value, json};
+use xai_acp_lib::AcpClient as _;
 
 use super::ScriptedClient;
 use crate::acp_ask_user_question::ASK_USER_QUESTION_METHOD;
@@ -67,7 +70,7 @@ async fn held_permission_is_answered_and_recorded_only_once_its_session_is_relea
         ..ClientPolicy::default()
     });
     let session_id = acp::SessionId::new("s1");
-    let mut held = client.request_permission(permission_request("s1", "tc1"));
+    let mut held = pin!(client.request_permission(permission_request("s1", "tc1")));
 
     assert_eq!(None, held.as_mut().now_or_never());
     assert_eq!(Vec::<TranscriptEntry>::new(), client.transcript().entries());
@@ -182,7 +185,7 @@ async fn held_question_is_dismissed_once_the_session_in_its_params_is_released()
     });
     let session_id = acp::SessionId::new("s1");
     let params = json!({ "sessionId": "s1", "toolCallId": "tc1", "questions": [] });
-    let mut held = client.ext_method(ext_request(ASK_USER_QUESTION_METHOD, &params));
+    let mut held = pin!(client.ext_method(ext_request(ASK_USER_QUESTION_METHOD, &params)));
 
     assert!(held.as_mut().now_or_never().is_none());
 

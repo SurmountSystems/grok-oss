@@ -6,7 +6,7 @@ use crate::session::ExtMethodResult;
 use crate::session::file_system::{
     self as fs, FsListParams, FsReadFileData, check_file_size_limits,
 };
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use xai_grok_workspace::file_system::FsReadEncoding;

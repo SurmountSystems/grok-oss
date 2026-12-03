@@ -8,9 +8,9 @@ use super::scroll::*;
 //
 // User complaint: after wheeling up to read during a streaming turn, wheeling
 // back down to the bottom left a "dead wheel tick" before follow mode
-// resumed. `scroll_down` now re-engages follow on the first FULLY-CLAMPED
-// wheel-down at the bottom (zero rows moved), while a scroll that merely
-// lands there (real rows moved) still never engages.
+// resumed. `scroll_down` re-engages follow when the unpadded tail is reached
+// (a landing that moved rows, or a fully clamped overscroll). The page-flip
+// pad is not that tail.
 //
 // This test drives the whole loop end-to-end mid-stream: wheel up (follow
 // exits, viewport parks while deltas keep arriving), wheel back down past

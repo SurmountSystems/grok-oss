@@ -6,7 +6,7 @@ edition.workspace = true
 description = "Shared reqwest HTTP clients and User-Agent construction for the grok CLI."
 
 [dependencies]
-reqwest = { workspace = true, features = ["blocking", "rustls-tls-native-roots"] }
+reqwest = { workspace = true, features = ["blocking", "rustls"] }
 reqwest-middleware = { workspace = true }
 # Same 0.23 as reqwest's rustls, so the certificate classifier's downcast resolves.
 rustls = { workspace = true }

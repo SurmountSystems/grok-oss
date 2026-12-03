@@ -31,7 +31,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::Duration;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema as acp;
 use tempfile::TempDir;
 use tokio::task::{JoinSet, LocalSet};
 use tokio_util::sync::CancellationToken;
@@ -494,7 +495,7 @@ impl PagerLeaderCluster {
         let _init: acp::InitializeResponse = bounded(
             "initialize",
             acp_send(
-                acp::InitializeRequest::new(acp::ProtocolVersion::V1)
+                acp::InitializeRequest::new(ProtocolVersion::V1)
                     .client_capabilities(
                         acp::ClientCapabilities::new()
                             .fs(acp::FileSystemCapabilities::new())

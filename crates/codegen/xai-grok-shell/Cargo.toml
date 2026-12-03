@@ -46,7 +46,7 @@ async-openai = { workspace = true }
 async-trait = { workspace = true }
 blake3 = { workspace = true }
 bytes = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true, features = ["serde"] }
 indexmap = { workspace = true, features = ["serde"] }
 ignore = { workspace = true }
 jsonschema = { workspace = true }
@@ -101,7 +101,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = [
     "logging",
     "tls12",
 ] }
-rustls = { version = "0.23.46", default-features = false, features = [
+rustls = { version = "0.23.47", default-features = false, features = [
     "ring",
     "logging",
     "std",
@@ -118,7 +118,7 @@ notify = { workspace = true }
 notify-debouncer-mini = { workspace = true }
 nucleo = { workspace = true }
 arc-swap = { workspace = true }
-infer = "0.15"
+infer = "0.22"
 image = { workspace = true, features = ["png", "jpeg", "gif", "webp"] }
 moka = { workspace = true, features = ["future"] }
 dhat = { workspace = true, optional = true }

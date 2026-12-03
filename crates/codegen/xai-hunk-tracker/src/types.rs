@@ -1,6 +1,6 @@
 //! Core types for hunk tracking.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::{path::PathBuf, sync::Arc};
@@ -167,7 +167,7 @@ pub struct Hunk {
     /// Unified diff patch fragment for this hunk (e.g., "@@ -10,3 +10,5 @@\n-old\n+new\n")
     pub patch: Option<String>,
     /// When this hunk was first detected
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Whether this hunk is selected in the UI
     #[serde(skip)]
     pub selected: bool,
@@ -190,7 +190,7 @@ impl Hunk {
             old_text: None,
             new_text: content,
             patch: None,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             selected: false,
         }
     }
@@ -211,7 +211,7 @@ impl Hunk {
             old_text: Some(content),
             new_text: String::new(),
             patch: None,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             selected: false,
         }
     }
@@ -600,7 +600,6 @@ pub(crate) fn rewrite_single_path(
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
-    use chrono::Utc;
 
     fn make_snapshot(paths: &[&str]) -> HunkTrackerSnapshot {
         let mut file_states = HashMap::new();
@@ -622,7 +621,7 @@ mod snapshot_tests {
                 old_text: Some("old".to_string()),
                 new_text: "new".to_string(),
                 patch: None,
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
                 selected: false,
             };
             turn_index.entry(i).or_default().insert(hunk_id);

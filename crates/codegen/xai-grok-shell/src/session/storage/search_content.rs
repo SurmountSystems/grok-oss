@@ -311,7 +311,7 @@ pub(super) fn test_summary(
 ) -> crate::session::persistence::Summary {
     use crate::session::info::Info;
     use crate::session::persistence::Summary;
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
 
     Summary {
         info: Info {
@@ -325,11 +325,11 @@ pub(super) fn test_summary(
         pending_cwd_switch_reminder: None,
         cwd_switch_bookkeeping_generation: 0,
         session_summary: title.to_string(),
-        created_at: chrono::Utc::now(),
-        updated_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
+        updated_at: jiff::Timestamp::now(),
         num_messages: 0,
         num_chat_messages: 0,
-        current_model_id: acp::ModelId::new("test"),
+        current_model_id: acp::SessionModeId::new("test"),
         parent_session_id: None,
         forked_at: None,
         collection_id: None,

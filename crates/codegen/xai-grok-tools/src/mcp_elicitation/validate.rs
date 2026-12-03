@@ -240,14 +240,14 @@ fn validate_text_format(format: ElicitTextFormat, s: &str) -> Option<String> {
         ElicitTextFormat::Date => {
             // RFC 3339 full-date: zero-padded and calendar-valid.
             let padded = s.len() == 10;
-            if padded && chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok() {
+            if padded && jiff::civil::Date::strptime("%Y-%m-%d", s).is_ok() {
                 None
             } else {
                 Some("use YYYY-MM-DD".into())
             }
         }
         ElicitTextFormat::DateTime => {
-            if chrono::DateTime::parse_from_rfc3339(s).is_ok() {
+            if s.parse::<jiff::Timestamp>().is_ok() {
                 None
             } else {
                 Some("use RFC 3339 date-time".into())

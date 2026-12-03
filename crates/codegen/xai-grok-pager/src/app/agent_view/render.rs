@@ -481,10 +481,7 @@ fn both_refused_status_chip_label(
     let Some(end) = balance.period_end_at else {
         return Some("the reset time is not available".to_owned());
     };
-    let total_secs = end
-        .signed_duration_since(chrono::Utc::now())
-        .num_seconds()
-        .max(0) as u64;
+    let total_secs = (end - jiff::Timestamp::now()).as_secs().max(0) as u64;
     let days = total_secs / 86_400;
     let hours = (total_secs % 86_400) / 3_600;
     let mins = (total_secs % 3_600) / 60;
@@ -1480,7 +1477,13 @@ impl AgentView {
                     viewer.kind
                         == crate::views::file_search::line_viewer::LineViewerKind::PlanPreview
                 });
-                if plan_pane_open && caption == "Grok Build" {
+                let file_backed_approval = self
+                    .plan_approval_view
+                    .as_ref()
+                    .is_some_and(|pav| pav.source == PlanReviewSource::FileBacked);
+                // File-backed approval must not paint a second titled
+                // Grok OSS composer under the pane.
+                if plan_pane_open && caption == "Grok Build" && !file_backed_approval {
                     "Grok OSS".to_string()
                 } else {
                     caption
@@ -1720,12 +1723,7 @@ impl AgentView {
                 }
             }
         }
-        self.tasks.sync(
-            &self.session.bg_tasks,
-            &self.subagent_sessions,
-            &self.session.scheduled_tasks,
-            &self.workflow_runs,
-        );
+        self.refresh_subagents_list_from_live_host_tasks();
         if self.active_pane == ActivePane::Tasks && !self.tasks.is_visible() {
             self.active_pane = ActivePane::Scrollback;
         }
@@ -2127,13 +2125,33 @@ impl AgentView {
             status.push("credits", Line::from(Span::styled(label, chip_style)));
         }
         let (subagent_running, subagent_listed) = if self.dock_on {
+            // Depth-2 implementer rows stay on the dock and do not increment
+            // header `tasks N/M`. N and M are the live L2 rows.
             let rows = self.dock_subagent_rows();
-            (
-                rows.iter().filter(|(_, _, row)| row.spinning).count(),
-                rows.len(),
-            )
+            let child_ids: std::collections::HashSet<&str> = self
+                .subagent_sessions
+                .values()
+                .map(|info| info.child_session_id.as_ref())
+                .collect();
+            let mut running = 0usize;
+            let mut listed = 0usize;
+            for (sid, _, row) in &rows {
+                let is_l2 = self
+                    .subagent_sessions
+                    .get(sid.as_str())
+                    .is_some_and(|info| crate::app::subagent::is_l2_list_row(info, &child_ids));
+                if !is_l2 {
+                    continue;
+                }
+                listed += 1;
+                if row.spinning {
+                    running += 1;
+                }
+            }
+            (running, listed)
         } else {
-            self.tasks.listed_subagent_counts()
+            self.tasks
+                .listed_l2_subagent_counts(&self.subagent_sessions)
         };
         let (task_running, task_listed) =
             status_row_task_counts(subagent_running, subagent_listed, self.todo.todos());
@@ -3881,10 +3899,11 @@ impl AgentView {
             } else {
                 None
             };
-            // File-backed Isolated Preview with the pane open skips the
-            // main composer (idle screenshot, including Tab:prompt). Inline
-            // CreatePlan present and plan write still paint it.
-            let hide_main_composer = self
+            // File-backed Isolated Preview skips the main composer on
+            // idle Preview and on Comment (in-panel note box). After
+            // Revise the L1 composer paints the white stroke, including
+            // the top-left `┌`. Inline CreatePlan still paints it.
+            let file_backed_preview = self
                 .plan_approval_view
                 .as_ref()
                 .is_some_and(|pav| pav.source == PlanReviewSource::FileBacked)
@@ -3892,6 +3911,12 @@ impl AgentView {
                     viewer.kind
                         == crate::views::file_search::line_viewer::LineViewerKind::PlanPreview
                 });
+            let l1_revision_composer = self.plan_approval_view.as_ref().is_some_and(|pav| {
+                pav.focus == PlanApprovalFocus::Prompt
+                    && pav.prompt_intent
+                        != crate::views::plan_approval_view::PlanPromptIntent::Comment
+            });
+            let hide_main_composer = file_backed_preview && !l1_revision_composer;
             if hide_main_composer {
                 self.set_composer_copy_button(None);
                 if let Some((s, ovr)) = saved_scroll {
@@ -4402,32 +4427,22 @@ impl AgentView {
                 .map(|viewer| {
                     if let Some(ref pav) = self.plan_approval_view {
                         viewer.plan_mut().active_commenting_range = pav.commenting_range.clone();
-                        // File-backed Isolated Preview types in the in-panel
-                        // box after Tab:prompt / Revise. Inline Prompt keeps
-                        // the titled planning composer; a second in-panel
-                        // copy of the draft would steal the letter-caret scan.
                         // File-backed Comment (the selected footer button)
-                        // types into the in-panel comment buffer. Revise
-                        // still mirrors the main composer. Idle Preview
-                        // does not show this box.
+                        // types into the in-panel note box. Revise uses
+                        // AgentView.prompt. A second in-panel planning box
+                        // is the bug. Idle Preview does not show this box.
+                        // Attached pictures stay on the L1 composer.
                         let comment_selected = viewer.plan_ref().and_then(|plan| plan.selected_cta)
                             == Some(
                                 crate::views::file_search::line_viewer::SelectedPlanCta::Comment,
                             );
-                        let show_revision = pav.source == PlanReviewSource::FileBacked
+                        let show_comment_box = pav.source == PlanReviewSource::FileBacked
                             && pav.focus == PlanApprovalFocus::Prompt
-                            && (pav.prompt_intent
-                                == crate::views::plan_approval_view::PlanPromptIntent::Revise
-                                || (pav.prompt_intent
-                                    == crate::views::plan_approval_view::PlanPromptIntent::Comment
-                                    && comment_selected));
-                        viewer.plan_mut().show_revision_prompt = show_revision;
-                        if show_revision
                             && pav.prompt_intent
-                                == crate::views::plan_approval_view::PlanPromptIntent::Revise
-                        {
-                            viewer.plan_mut().revision_prompt_text = self.prompt.text().to_string();
-                        } else if !show_revision {
+                                == crate::views::plan_approval_view::PlanPromptIntent::Comment
+                            && comment_selected;
+                        viewer.plan_mut().show_revision_prompt = show_comment_box;
+                        if !show_comment_box {
                             viewer.plan_mut().revision_prompt_text.clear();
                         }
                     } else {
@@ -4559,11 +4574,11 @@ impl AgentView {
             } else {
                 None
             };
-            // Idle FileBacked Isolated Preview does not re-paint a Human-box
+            // Idle FileBacked Isolated Preview does not re-paint a composer
             // caret under the panel. After Revise that path types in the
-            // in-panel box. The focused Inline plan editor still re-paints
-            // after the pane so a right dock cannot hide the Operator-green
-            // plate on a letter.
+            // L1 composer, already painted before this overlay. The focused
+            // Inline plan editor still re-paints after the pane so a right
+            // dock cannot hide the Operator-green plate on a letter.
             let focused_inline_plan_editor = self.plan_approval_view.as_ref().is_some_and(|p| {
                 p.source == PlanReviewSource::Inline && p.focus == PlanApprovalFocus::Prompt
             });
@@ -6850,7 +6865,7 @@ mod plan_approval_draw_contract_tests {
         use crate::acp::meta::NotificationMeta;
         use crate::app::agent::AgentState;
         use crate::theme::{Theme, cache};
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
         use ratatui::style::Color;
         use std::sync::Arc;
 
@@ -7326,15 +7341,18 @@ mod plan_approval_draw_contract_tests {
             );
         }
 
-        let prompt = agent
-            .line_viewer
-            .as_ref()
-            .and_then(|viewer| viewer.plan_ref())
-            .and_then(|plan| plan.revision_prompt_area)
-            .expect("after Revise the in-panel box is the only input");
+        assert!(
+            agent
+                .line_viewer
+                .as_ref()
+                .and_then(|viewer| viewer.plan_ref())
+                .is_some_and(|plan| plan.revision_prompt_area.is_none()),
+            "after Revise a second in-panel boxed field is the bug"
+        );
+        let prompt = agent.pane_areas.prompt;
         assert!(
             prompt.width > 4 && prompt.height > 2,
-            "plan approval prompt must have a painted area; got {prompt:?}"
+            "plan approval prompt is the L1 composer; got {prompt:?}"
         );
         let stroke = prompt_stroke(&buf, prompt);
         let top_left = buf
@@ -7382,7 +7400,7 @@ mod plan_approval_draw_contract_tests {
             corner.is_some_and(|cell| cell.symbol() == "\u{2518}" && cell.fg == white);
         assert!(
             broken.is_none() && corner_white,
-            "every side of the in-panel approval prompt stroke must be Rgb(255, 255, 255). first break at {broken:?}"
+            "every side of the L1 composer stroke must be Rgb(255, 255, 255). first break at {broken:?}"
         );
     }
 
@@ -8067,8 +8085,8 @@ mod plan_approval_draw_contract_tests {
 
         let (_buf, text) = draw_buf(&mut agent);
         assert!(
-            text.contains("Type a revision"),
-            "after Tab:prompt the in-panel box may show Type a revision...:\n{text}"
+            !text.contains("Type a revision"),
+            "after Tab:prompt the plan pane must not paint Type a revision...; planning uses the L1 composer:\n{text}"
         );
         assert!(
             !text.contains("Grok OSS"),
@@ -8079,8 +8097,8 @@ mod plan_approval_draw_contract_tests {
                 .line_viewer
                 .as_ref()
                 .and_then(|viewer| viewer.plan_ref())
-                .is_some_and(|plan| plan.revision_prompt_area.is_some()),
-            "Tab:prompt focuses the in-panel plan prompt hit target"
+                .is_some_and(|plan| plan.revision_prompt_area.is_none()),
+            "Tab:prompt must not paint a second in-panel boxed field"
         );
     }
 
@@ -8131,19 +8149,22 @@ mod plan_approval_draw_contract_tests {
             );
         }
 
-        let box_text = agent
-            .line_viewer
-            .as_ref()
-            .and_then(|viewer| viewer.plan_ref())
-            .map(|plan| plan.revision_prompt_text.clone())
-            .unwrap_or_default();
+        let box_text = agent.prompt.text().to_string();
         assert_eq!(
             box_text, sentence,
-            "the revision box text must equal the typed sentence, with each character once and in order, and must not mix in Type a revision..."
+            "the L1 composer text must equal the typed sentence, with each character once and in order, and must not mix in Type a revision..."
         );
         assert!(
             !box_text.contains("Type a revision"),
             "the placeholder Type a revision... must not be mixed into the typed text; got {box_text:?}"
+        );
+        assert!(
+            agent
+                .line_viewer
+                .as_ref()
+                .and_then(|viewer| viewer.plan_ref())
+                .is_some_and(|plan| plan.revision_prompt_area.is_none()),
+            "typing after Revise must not paint a second in-panel boxed field"
         );
         assert!(
             agent.plan_approval_view.is_some()
@@ -8581,7 +8602,7 @@ mod nested_overlay_wait_extra_contracts {
     use crate::app::agent::AgentState;
     use crate::app::bundle::BundleState;
     use crate::scrollback::render::ScratchBuffer;
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
     use std::sync::Arc;
@@ -9266,7 +9287,7 @@ mod status_credits_meter_tests {
         use crate::acp::tracker::{TurnActivity, WaitingReason};
         use crate::app::ScreenMode;
         use crate::app::agent::AgentState;
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
         use std::sync::Arc;
 
         let mut agent = make_agent();
@@ -9613,7 +9634,7 @@ mod status_credits_meter_tests {
             "[auth]\npreferred_method = \"oidc\"\n",
         )
         .expect("preferred oidc");
-        let live = chrono::Utc::now() + chrono::Duration::days(7);
+        let live = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 7);
         let base = "https://auth.x.ai::header-remaining";
         let mut map = std::collections::BTreeMap::new();
         xai_grok_shell::auth::upsert_supergrok_session(
@@ -9700,7 +9721,7 @@ mod status_credits_meter_tests {
             "[auth]\npreferred_method = \"oidc\"\n",
         )
         .expect("preferred oidc");
-        let live = chrono::Utc::now() + chrono::Duration::days(7);
+        let live = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 7);
         let base = "https://auth.x.ai::header-reauth";
         let mut map = std::collections::BTreeMap::new();
         xai_grok_shell::auth::upsert_supergrok_session(
@@ -9790,8 +9811,8 @@ mod status_credits_meter_tests {
             "[auth]\npreferred_method = \"oidc\"\n",
         )
         .expect("preferred oidc");
-        let expired = chrono::Utc::now() - chrono::Duration::days(1);
-        let live = chrono::Utc::now() + chrono::Duration::days(7);
+        let expired = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24);
+        let live = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 7);
         let base = "https://auth.x.ai::header-reauth-expired";
         let personal_id = "u-header-reauth-expired";
         let business_id = "team-header-reauth-expired";
@@ -9905,7 +9926,7 @@ mod status_credits_meter_tests {
         xai_grok_shell::auth::clear_included_billing_cache();
         xai_grok_shell::auth::clear_console_team_prepaid_cache();
         xai_grok_shell::auth::clear_console_team_postpaid_cache();
-        let live = chrono::Utc::now() + chrono::Duration::days(7);
+        let live = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 7);
         let base = "https://auth.x.ai::four-meter-chip";
         let mut map = std::collections::BTreeMap::new();
         xai_grok_shell::auth::upsert_supergrok_session(
@@ -10151,7 +10172,7 @@ mod status_credits_meter_tests {
         let console_key = "console-key-not-this-switch";
         let personal_id = "u-fully-used-personal";
         let business_id = "team-fully-used-business";
-        let live = chrono::Utc::now() + chrono::Duration::days(7);
+        let live = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 7);
         let base = "https://auth.x.ai::fully-used-business-switch";
         let mut map = std::collections::BTreeMap::new();
         xai_grok_shell::auth::upsert_supergrok_session(
@@ -10297,7 +10318,7 @@ mod status_credits_meter_tests {
         let console_key = "console-key-not-this-billing-poll";
         let personal_id = "u-billing-poll-personal";
         let business_id = "team-billing-poll-business";
-        let live = chrono::Utc::now() + chrono::Duration::days(7);
+        let live = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 7);
         let base = "https://auth.x.ai::billing-poll-included-switch";
         let mut map = std::collections::BTreeMap::new();
         xai_grok_shell::auth::upsert_supergrok_session(
@@ -10569,7 +10590,7 @@ mod header_omits_uptime_and_supergrok_period_chip {
         )
         .expect("write auth.json");
 
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = jiff::Timestamp::now().as_millisecond();
         let store = UptimeStore::open(uptime_dir(home.path())).expect("uptime dir");
         for ago_ms in [60_000_i64, 120_000, 180_000] {
             store
@@ -10591,11 +10612,11 @@ mod header_omits_uptime_and_supergrok_period_chip {
             "capped status segment still carries both windows: {capped}"
         );
 
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let balance = CreditBalance {
             usage_pct: 28.0,
             effective_usage_pct: 28.0,
-            period_end_at: Some(now + chrono::Duration::hours(6)),
+            period_end_at: Some(now + jiff::SignedDuration::from_hours(6)),
             period_type: Some("USAGE_PERIOD_TYPE_WEEKLY".into()),
             included_usage_known: true,
             ..CreditBalance::default()
@@ -10949,7 +10970,7 @@ mod header_tasks_match_live_subagents_list {
         use crate::slash::command::{CommandExecCtx, CommandResult, SlashCommand};
         use crate::slash::commands::builtin_commands;
         use crate::slash::registry::CommandRegistry;
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
 
         let reg = CommandRegistry::new(builtin_commands());
         let cmd = reg
@@ -11158,7 +11179,7 @@ mod l1_does_not_leak_l3_context_draw_tests {
     use crate::actions::ActionRegistry;
     use crate::scrollback::block::RenderBlock;
     use crate::scrollback::render::ScratchBuffer;
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
     use std::sync::Arc;
@@ -12882,7 +12903,7 @@ mod nested_l2_overlay_wait_chrome_tests {
     use crate::acp::meta::NotificationMeta;
     use crate::actions::ActionRegistry;
     use crate::scrollback::render::ScratchBuffer;
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
     use std::sync::Arc;
@@ -12988,7 +13009,7 @@ mod nested_l2_overlay_wait_chrome_tests {
 mod permission_hint_tests {
     use super::super::test_fixtures::{make_agent, make_followup_permission_state};
     use crate::views::permission_view::PermissionFocus;
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use ratatui::layout::Rect;
     use std::sync::Arc;
     const ALL_FOCUSES: [PermissionFocus; 3] = [
@@ -13273,7 +13294,7 @@ mod red_status_corners_tests {
     use crate::app::bundle::BundleState;
     use crate::scrollback::render::ScratchBuffer;
     use crate::views::credit_bar::{CreditBalance, SamplingIdentityKind};
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
@@ -13623,7 +13644,7 @@ mod red_status_corners_tests {
         xai_grok_shell::auth::clear_included_billing_cache();
         xai_grok_shell::auth::clear_process_included_poll_history_only();
 
-        let live = chrono::Utc::now() + chrono::Duration::days(7);
+        let live = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 7);
         let base = "https://auth.x.ai::header-team-bearer";
         let personal_id = "u-personal-header-decoy";
         let business_id = "team-header-bearer";

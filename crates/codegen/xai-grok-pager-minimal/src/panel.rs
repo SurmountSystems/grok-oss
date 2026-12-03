@@ -628,8 +628,8 @@ mod tests {
         xai_grok_pager::app::app_view::SessionPickerEntry {
             id: id.into(),
             summary: id.into(),
-            updated_at: chrono::Utc::now(),
-            created_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
+            created_at: jiff::Timestamp::now(),
             cwd: "/tmp/repo".into(),
             hostname: None,
             source: String::new(),

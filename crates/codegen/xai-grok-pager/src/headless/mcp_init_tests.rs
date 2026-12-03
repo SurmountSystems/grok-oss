@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_acp_lib::AcpAgentMessage;
 
 use super::resolve_mcp_servers_until;
@@ -80,7 +80,9 @@ fn spawn_mcp_list_agent(replies: Vec<McpListReply>) -> (xai_acp_lib::AcpAgentTx,
                         .send(Ok(acp::ExtResponse::new(Arc::from(raw))));
                 }
                 Some(McpListReply::Fail) => {
-                    let _ = args.response_tx.send(Err(acp::Error::internal_error()));
+                    let _ = args
+                        .response_tx
+                        .send(Err(acp::Error::internal_error().into()));
                 }
                 Some(McpListReply::Hang) | None => held.push(args.response_tx),
             }

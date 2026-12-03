@@ -3,7 +3,7 @@
 //! These methods let the client read/write the API key via the agent and drive the OAuth login flow.
 //! The agent is the single source of truth for `auth.json`.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::{Deserialize, Serialize};
 
 use super::{ExtResult, parse_params, to_raw_response};

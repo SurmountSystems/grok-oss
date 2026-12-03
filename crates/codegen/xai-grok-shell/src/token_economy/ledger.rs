@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
@@ -262,7 +262,9 @@ pub fn insert_local_usage_event(
         return Ok(false);
     }
     drop_l3_rows_covered_by_arriving_l2(store, event)?;
-    let ingested_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let ingested_at = Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
     let changed = store.connection().execute(
         r#"
 INSERT OR IGNORE INTO local_usage_event (
@@ -543,7 +545,9 @@ pub fn insert_remote_meter_sample(
     window_end: Option<&str>,
     payload: &JsonValue,
 ) -> Result<i64, rusqlite::Error> {
-    let sampled_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let sampled_at = Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
     let payload_json = serde_json::to_string(payload).unwrap_or_else(|_| "{}".into());
     store.connection().execute(
         r#"
@@ -614,7 +618,9 @@ pub fn insert_reconciliation_run(
     remote_oauth_class_usd_cents: Option<i64>,
     notes: &str,
 ) -> Result<i64, rusqlite::Error> {
-    let ran_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let ran_at = Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
     store.connection().execute(
         r#"
 INSERT INTO reconciliation_run (
@@ -1079,6 +1085,10 @@ mod tests {
             l2_with_l3.input_plus_output,
             Some(1_650),
             "all L3 tokens contribute to the L2 cost: 1100 + 550 = 1650"
+        );
+        assert!(
+            l2_with_l3.input_plus_output.unwrap() >= l3_only.input_plus_output.unwrap(),
+            "the L2 total is at least the sum of its L3 totals"
         );
         assert_ne!(
             l2_with_l3.input_plus_output, l2_only.input_plus_output,

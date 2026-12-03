@@ -4,7 +4,7 @@
 //! The agent (xai-grok-shell) uses heuristics to determine when to request feedback,
 //! and clients submit feedback through these types to the feedback backend.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 // ============================================================================
@@ -665,7 +665,7 @@ pub struct FeedbackResponse {
     /// Unique ID of the created feedback entry
     pub feedback_id: String,
     /// Timestamp when feedback was recorded
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 /// Request body for completing a feedback request (with feedback data).
@@ -691,7 +691,7 @@ pub struct FeedbackRequestUpdateResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feedback_id: Option<String>,
     /// Timestamp of the update
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 }
 
 /// Request body for creating a new feedback request.
@@ -740,7 +740,7 @@ pub struct CreateFeedbackRequestInput {
 
     /// When the request expires (optional, defaults to 24 hours)
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<Timestamp>,
 
     /// Experiment ID (if applicable)
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -767,7 +767,7 @@ pub struct CreateFeedbackRequestResponse {
     /// The request ID that was created
     pub request_id: String,
     /// Timestamp when the request was created
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 /// Request body for recording a session event.
@@ -782,7 +782,7 @@ pub struct SessionEventRequest {
     pub event_data: Option<serde_json::Value>,
     /// Timestamp of the event (defaults to now if not provided)
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub timestamp: Option<DateTime<Utc>>,
+    pub timestamp: Option<Timestamp>,
 }
 
 /// Types of session events that can be recorded.
@@ -823,7 +823,7 @@ pub struct SessionEventResponse {
     /// Whether the event was recorded successfully
     pub success: bool,
     /// Timestamp when event was recorded
-    pub recorded_at: DateTime<Utc>,
+    pub recorded_at: Timestamp,
 }
 
 /// Request body for updating session signals.
@@ -1057,10 +1057,10 @@ pub struct SessionSignals {
     pub client_type: ClientType,
 
     /// When the session started
-    pub session_start_at: DateTime<Utc>,
+    pub session_start_at: Timestamp,
 
     /// Last activity timestamp
-    pub last_activity_at: DateTime<Utc>,
+    pub last_activity_at: Timestamp,
 
     /// Session duration in seconds
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1152,13 +1152,13 @@ pub struct SessionSignals {
 
     /// Last feedback request timestamp
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_feedback_request_at: Option<DateTime<Utc>>,
+    pub last_feedback_request_at: Option<Timestamp>,
 
     /// Record created at
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 
     /// Record updated at
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 
     /// Additional metadata
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1172,7 +1172,7 @@ pub struct SessionSignalsUpdateResponse {
     /// Session ID
     pub session_id: String,
     /// Timestamp when signals were updated
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 }
 
 /// Pending feedback request (returned by GET /v1/feedback/requests).
@@ -1214,11 +1214,11 @@ pub struct FeedbackRequest {
     pub status: FeedbackRequestStatus,
 
     /// When the request was created
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 
     /// When the request expires
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<Timestamp>,
 
     /// Experiment ID (if applicable)
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1439,10 +1439,10 @@ pub struct FeedbackHeuristicsConfig {
     // === Metadata ===
     /// When this config was created
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub created_at: Option<DateTime<Utc>>,
+    pub created_at: Option<Timestamp>,
     /// When this config was last updated
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<Timestamp>,
     /// Who created this config
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
@@ -1453,10 +1453,10 @@ pub struct FeedbackHeuristicsConfig {
     // === Lifecycle ===
     /// When this config becomes effective
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub effective_from: Option<DateTime<Utc>>,
+    pub effective_from: Option<Timestamp>,
     /// When this config expires
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub effective_until: Option<DateTime<Utc>>,
+    pub effective_until: Option<Timestamp>,
     /// Whether this config is active
     #[serde(default = "default_true")]
     pub is_active: bool,
@@ -1860,7 +1860,7 @@ pub struct SessionTurnDelta {
     /// **[context]** Wall-clock time when the session was created. Used for
     /// table partitioning in the analytics backend.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_start_at: Option<DateTime<Utc>>,
+    pub session_start_at: Option<Timestamp>,
 
     // ── Feedback state ──────────────────────────────────────────────────
     /// **[accumulated]** Total number of feedback requests sent this session.
@@ -1871,7 +1871,7 @@ pub struct SessionTurnDelta {
     /// **[accumulated]** Wall-clock timestamp of the most recent feedback request sent this session.
     /// Supplied by `FeedbackHeuristics`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_feedback_request_at: Option<DateTime<Utc>>,
+    pub last_feedback_request_at: Option<Timestamp>,
 
     // ── Turn-level token counts ─────────────────────────────────────────
     /// **[turn-level]** Number of response (completion minus reasoning) tokens generated during this turn. `None` when no inference occurred.
@@ -1943,7 +1943,7 @@ pub struct SessionTurnDelta {
 pub struct SessionTurnDeltaResponse {
     pub session_id: String,
     pub turn_number: i64,
-    pub recorded_at: DateTime<Utc>,
+    pub recorded_at: Timestamp,
 }
 
 #[cfg(test)]

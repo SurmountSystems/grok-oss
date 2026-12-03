@@ -26,7 +26,7 @@ use crate::scrollback::block::RenderBlock;
 use crate::scrollback::blocks::SessionEvent;
 use crate::scrollback::state::ScrollbackState;
 use crate::slash::commands::context_window::format_window;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use std::time::Instant;
 use xai_grok_shell::sampling::types::ReasoningEffort;
 /// A deferred model switch to apply once the session exists, plus any effort error to report.
@@ -240,7 +240,7 @@ pub(in crate::app::dispatch) fn open_new_session_question(app: &mut AppView) -> 
 /// The answer routes to [`dispatch_new_session_inner`] with a deferred model switch.
 pub(in crate::app::dispatch) fn open_agent_type_mismatch_question(
     app: &mut AppView,
-    model_id: acp::ModelId,
+    model_id: acp::SessionModeId,
     effort: Option<xai_grok_shell::sampling::types::ReasoningEffort>,
     model_name: &str,
 ) -> Vec<Effect> {
@@ -351,7 +351,7 @@ fn assign_pending_session_id(
 /// Factored out of [`dispatch_new_session`] so the worktree-question "No" path can call it directly without re-opening the modal.
 pub(in crate::app::dispatch) fn dispatch_new_session_inner(
     app: &mut AppView,
-    model_id: Option<acp::ModelId>,
+    model_id: Option<acp::SessionModeId>,
 ) -> Vec<Effect> {
     let (_id, effects) = dispatch_new_session_inner_with_id(app, model_id, false);
     effects
@@ -366,7 +366,7 @@ pub(in crate::app::dispatch) fn dispatch_new_session_from_tab(app: &mut AppView)
 /// Used by `dispatch_dashboard_dispatch` so it doesn't rely on the (correct-but-brittle) `app.agents.last()` lookup.
 pub(in crate::app::dispatch) fn dispatch_new_session_inner_with_id(
     app: &mut AppView,
-    model_id: Option<acp::ModelId>,
+    model_id: Option<acp::SessionModeId>,
     stay_on_welcome: bool,
 ) -> (AgentId, Vec<Effect>) {
     let (previous_session_id, effective_cwd, inherit_worktree) = match get_active_agent(app) {
@@ -1120,7 +1120,7 @@ pub(in crate::app::dispatch) fn dispatch_new_worktree_session(
     load_session_id: Option<String>,
     label: Option<String>,
     prompt: Option<String>,
-    model_id: Option<acp::ModelId>,
+    model_id: Option<acp::SessionModeId>,
     git_ref: Option<String>,
     preferred_session_id: Option<String>,
 ) -> Vec<Effect> {
@@ -1387,7 +1387,7 @@ pub(in crate::app::dispatch) fn refuse_chat_mode_build_agent(app: &mut AppView, 
 pub(in crate::app::dispatch) fn models_keeping_chosen_effort(
     chosen: &crate::acp::model_state::ModelState,
     fallback: &crate::acp::model_state::ModelState,
-    incoming: acp::SessionModelState,
+    incoming: acp::SessionModeState,
 ) -> crate::acp::model_state::ModelState {
     let previous_id = chosen.current.clone();
     let previous_effort = chosen.reasoning_effort.or_else(|| {
@@ -1440,7 +1440,7 @@ pub(in crate::app::dispatch) fn handle_session_created(
     app: &mut AppView,
     agent_id: AgentId,
     session_id: acp::SessionId,
-    new_models: Option<acp::SessionModelState>,
+    new_models: Option<acp::SessionModeState>,
     modes: Option<acp::SessionModeState>,
 ) -> Vec<Effect> {
     let identity_rebind = super::super::dashboard::WorkspaceIdentityRebind::capture(app);
@@ -1590,7 +1590,7 @@ pub(in crate::app::dispatch) fn handle_worktree_session_created(
     session_id: acp::SessionId,
     worktree_path: std::path::PathBuf,
     session_cwd: std::path::PathBuf,
-    new_models: Option<acp::SessionModelState>,
+    new_models: Option<acp::SessionModeState>,
     modes: Option<acp::SessionModeState>,
     strategy_summary: Option<String>,
 ) -> Vec<Effect> {
@@ -1953,7 +1953,7 @@ pub(in crate::app::dispatch) fn handle_switch_model_complete(
     agent_id: AgentId,
     choice: ModelChoice,
     result: Result<(), SwitchModelError>,
-    prev_model_id: Option<acp::ModelId>,
+    prev_model_id: Option<acp::SessionModeId>,
 ) -> Vec<Effect> {
     let ModelChoice {
         model_id,
@@ -2048,7 +2048,7 @@ pub(in crate::app::dispatch) fn handle_switch_model_complete(
 pub(in crate::app::dispatch) fn dispatch_agent_type_mismatch_answered(
     app: &mut AppView,
     start_new: bool,
-    model_id: acp::ModelId,
+    model_id: acp::SessionModeId,
     effort: Option<ReasoningEffort>,
 ) -> Vec<Effect> {
     if start_new {

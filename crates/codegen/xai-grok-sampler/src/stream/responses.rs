@@ -93,7 +93,8 @@ pub(crate) fn responses_event_has_meaningful_content(event: &rs::ResponseStreamE
         | ResponseStreamEvent::ResponseCodeInterpreterCallInterpreting(_)
         | ResponseStreamEvent::ResponseCodeInterpreterCallCompleted(_)
         | ResponseStreamEvent::ResponseOutputTextAnnotationAdded(_)
-        | ResponseStreamEvent::ResponseError(_) => true,
+        | ResponseStreamEvent::ResponseError(_)
+        | ResponseStreamEvent::CompactionCompacting(_) => true,
         ResponseStreamEvent::ResponseAudioDelta(event) => !event.delta.is_empty(),
         ResponseStreamEvent::ResponseAudioTranscriptDelta(event) => !event.delta.is_empty(),
         ResponseStreamEvent::ResponseAudioDone(_)
@@ -252,7 +253,7 @@ pub(crate) fn stream_responses_tracked<'a>(
 
         yield SamplingEvent::StreamStarted {
             request_id: request_id.clone(),
-            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+            timestamp_ms: jiff::Timestamp::now().as_millisecond(),
         };
 
         if let Some(metadata) = model_metadata {
@@ -923,6 +924,8 @@ mod tests {
             prompt_cache_options: None,
             prompt_cache_diagnostics: None,
             moderation: None,
+            access_programs: None,
+            tool_usage: None,
         }
     }
 
@@ -936,6 +939,8 @@ mod tests {
             code: rs_types::ResponseErrorCode::ServerError,
             message: message.into(),
             misalignment: None,
+            param: None,
+            r#type: None,
         });
         r
     }
@@ -1579,6 +1584,19 @@ mod tests {
             },
         );
         assert!(responses_event_may_have_output(&backend_progress));
+
+        let compacting = rs::ResponseStreamEvent::CompactionCompacting(
+            rs_types::ResponseCompactionCompactingEvent {
+                sequence_number: 3,
+                output_index: 0,
+                item_id: "compaction-1".into(),
+            },
+        );
+        assert!(
+            responses_event_has_meaningful_content(&compacting),
+            "compaction progress is real server-side work, not a Created/Queued keepalive"
+        );
+        assert!(responses_event_may_have_output(&compacting));
     }
 
     #[tokio::test]

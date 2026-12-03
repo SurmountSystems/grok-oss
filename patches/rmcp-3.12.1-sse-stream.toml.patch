@@ -1,0 +1,11 @@
+# Leftover sse-stream 0.3.0. One-line parent-req change only. Apply on a
+# crates.io rmcp 3.12.1 unpack (generated Cargo.toml) or a git fork that
+# still advertises 3.12.1. Do not copy patches/rmcp-3.12.1/. Official
+# rust-sdk main still has sse-stream 0.2.4. Accessed: 2026-12-03.
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,6 +1,6 @@
+ [dependencies.sse-stream]
+-version = "0.2.4"
++version = "0.3.0"
+ optional = true

@@ -787,7 +787,7 @@ pub fn truncate_label(s: &str) -> String {
 
 /// Generate an automatic label: `YYYY-MM-DD-<uuid_prefix>`.
 pub fn auto_label() -> String {
-    let date = chrono::Local::now().format("%Y-%m-%d");
+    let date = jiff::ZonedDateTime::now().strftime("%Y-%m-%d");
     let uuid_hex = uuid::Uuid::new_v4().simple().to_string();
     let Some(short) = uuid_hex.get(..8) else {
         return format!("{date}");

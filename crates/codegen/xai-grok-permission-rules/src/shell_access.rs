@@ -736,7 +736,7 @@ fn cwd_poison_positions(root: Node<'_>, src: &str) -> Vec<CwdPoison> {
                 scope: execution_scope(node),
             });
         }
-        for i in 0..node.child_count() as u32 {
+        for i in 0..node.child_count() {
             if let Some(child) = node.child(i) {
                 stack.push(child);
             }
@@ -835,7 +835,7 @@ pub(crate) enum ArgText {
 fn node_has_expansion(node: Node<'_>) -> bool {
     let mut stack = vec![node];
     while let Some(n) = stack.pop() {
-        for i in 0..n.child_count() as u32 {
+        for i in 0..n.child_count() {
             let Some(child) = n.child(i) else { continue };
             if matches!(
                 child.kind(),
@@ -989,7 +989,7 @@ fn shell_command_invocations(root: Node<'_>, src: &str) -> Vec<ShellInvocation> 
                 wrapper_words,
             });
         }
-        for i in 0..node.child_count() as u32 {
+        for i in 0..node.child_count() {
             if let Some(child) = node.child(i) {
                 stack.push(child);
             }
@@ -1034,7 +1034,7 @@ fn shell_redirect_targets(root: Node<'_>, src: &str) -> Vec<ShellRedirectTarget>
                 ambiguous,
             });
         }
-        for i in 0..node.child_count() as u32 {
+        for i in 0..node.child_count() {
             if let Some(child) = node.child(i) {
                 stack.push(child);
             }
@@ -1045,7 +1045,7 @@ fn shell_redirect_targets(root: Node<'_>, src: &str) -> Vec<ShellRedirectTarget>
 
 fn shell_redirect_one(node: Node<'_>, src: &str) -> Option<(Option<String>, ShellFileMode, bool)> {
     let mut redirect = None;
-    for i in 0..node.child_count() as u32 {
+    for i in 0..node.child_count() {
         let kind = node.child(i)?.kind();
         // `<<`/`<<<` read from inline text, not a file.
         if kind.contains("<<") {

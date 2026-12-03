@@ -1,5 +1,5 @@
-use agent_client_protocol as acp;
-use chrono::{DateTime, Utc};
+use agent_client_protocol::v1::schema as acp;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 pub use xai_grok_permission_rules::types::*;
@@ -19,7 +19,7 @@ pub struct PermissionEvent {
     pub prompt_outcome: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reject_reason: Option<String>,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -300,7 +300,7 @@ mod tests {
             decision: "allow".into(),
             prompt_outcome: None,
             reject_reason: None,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             subagent_session_id: Some("child-1".into()),
             subagent_type: Some("explore".into()),
             subagent_description: Some("Find endpoints".into()),
@@ -381,7 +381,7 @@ mod tests {
             decision: "allow".into(),
             prompt_outcome: None,
             reject_reason: None,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             subagent_session_id: None,
             subagent_type: None,
             subagent_description: None,

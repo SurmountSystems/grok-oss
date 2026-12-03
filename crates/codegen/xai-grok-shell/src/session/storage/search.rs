@@ -5,7 +5,7 @@ use std::io;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 use super::StorageAdapter;
 use super::jsonl::JsonlStorageAdapter;
@@ -143,7 +143,7 @@ impl JsonlSessionSource {
         IndexableSession {
             session_id: summary.info.id.to_string(),
             cwd: summary.info.cwd.clone(),
-            updated_at_unix: summary.updated_at.timestamp(),
+            updated_at_unix: summary.updated_at.as_second(),
             title: summary.display_title().to_owned(),
             updates_path: self.0.updates_file_path(&summary.info),
         }
@@ -233,7 +233,7 @@ mod tests {
         let session = indexable_of(&summary);
         assert_eq!(session.session_id, "s1");
         assert_eq!(session.cwd, "/workspace");
-        assert_eq!(session.updated_at_unix, summary.updated_at.timestamp());
+        assert_eq!(session.updated_at_unix, summary.updated_at.as_second());
     }
 
     fn env_disables_session_search(env_value: Option<&str>) -> bool {

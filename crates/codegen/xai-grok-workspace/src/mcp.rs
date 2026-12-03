@@ -2,6 +2,7 @@
 //!
 //! Bridges [`McpClient`] to the server's [`McpTransport`] trait.
 
+use agent_client_protocol::v1::schema as acp;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -486,7 +487,7 @@ pub(crate) async fn begin_mcp_drive(
 pub(crate) async fn drive_server_starts(
     session: &WorkspaceSession,
     session_id: &str,
-    configs: Vec<agent_client_protocol::McpServer>,
+    configs: Vec<acp::McpServer>,
     discovery_timeout: Duration,
     first_party: &HashSet<String>,
     call_gates: &McpCallGates,
@@ -703,7 +704,7 @@ async fn finish_init_if_life(session: &WorkspaceSession, life: u64, claim: Optio
 
 /// Dedupe MCP server configs by name, LAST definition wins (JSON-object semantics — name-keyed sources can only produce duplicates through list-shaped construction).
 /// One helper for BOTH config chokepoints — `BindMcpConfig::new` (machine-owned) and `start_session_mcp_servers` (client-driven `workspace.configure_mcp`) — so the two paths cannot drift.
-pub(crate) fn dedupe_servers_last_wins(servers: &mut Vec<agent_client_protocol::McpServer>) {
+pub(crate) fn dedupe_servers_last_wins(servers: &mut Vec<acp::McpServer>) {
     let mut seen = std::collections::HashSet::new();
     let mut dropped = 0usize;
     // Iterate from the back so the LAST occurrence of each name is the one
@@ -729,9 +730,9 @@ pub(crate) fn dedupe_servers_last_wins(servers: &mut Vec<agent_client_protocol::
 /// Compose a host-owned built-in `entry` into `servers`: same-named entries are dropped so none
 /// can take its first-party posture, and it goes first so [`cap_servers`] keeps it.
 pub fn compose_built_in(
-    servers: Vec<agent_client_protocol::McpServer>,
-    entry: agent_client_protocol::McpServer,
-) -> Vec<agent_client_protocol::McpServer> {
+    servers: Vec<acp::McpServer>,
+    entry: acp::McpServer,
+) -> Vec<acp::McpServer> {
     let name = xai_grok_mcp::servers::mcp_server_name(&entry);
     let (same_name, mut composed): (Vec<_>, Vec<_>) = servers
         .into_iter()
@@ -750,7 +751,7 @@ pub fn compose_built_in(
 
 /// Cap a server-config list at [`crate::config::BindMcpConfig::MAX_SERVERS`], keeping the first entries in config order.
 /// Shared by BOTH config chokepoints — `BindMcpConfig::new` (machine-owned) and `start_session_mcp_servers` (client-driven `workspace.configure_mcp`) — so every entry ends up costing bounded resources (process, connection, discovery work) no matter which path configured it.
-pub(crate) fn cap_servers(servers: &mut Vec<agent_client_protocol::McpServer>) {
+pub(crate) fn cap_servers(servers: &mut Vec<acp::McpServer>) {
     if servers.len() > crate::config::BindMcpConfig::MAX_SERVERS {
         tracing::warn!(
             configured = servers.len(),
@@ -767,7 +768,7 @@ pub(crate) fn cap_servers(servers: &mut Vec<agent_client_protocol::McpServer>) {
 pub(crate) async fn connect_servers(
     session: &WorkspaceSession,
     session_id: &str,
-    configs: Vec<agent_client_protocol::McpServer>,
+    configs: Vec<acp::McpServer>,
     discovery_timeout: Duration,
     first_party: &HashSet<String>,
     event_writer: xai_grok_session_events::EventWriter,
@@ -1432,9 +1433,8 @@ pub(crate) mod tests {
     #[test]
     fn cap_servers_keeps_the_first_entries_in_config_order() {
         let http = |name: &str| {
-            agent_client_protocol::McpServer::Http(
-                agent_client_protocol::McpServerHttp::new(name, "http://cap.invalid/mcp")
-                    .headers(vec![]),
+            acp::McpServer::Http(
+                acp::McpServerHttp::new(name, "http://cap.invalid/mcp").headers(vec![]),
             )
         };
         let over = crate::config::BindMcpConfig::MAX_SERVERS + 5;
@@ -1494,9 +1494,7 @@ pub(crate) mod tests {
     #[test]
     fn dedupe_servers_last_wins_keeps_last_definition_in_place() {
         let http = |name: &str, url: &str| {
-            agent_client_protocol::McpServer::Http(
-                agent_client_protocol::McpServerHttp::new(name, url).headers(vec![]),
-            )
+            acp::McpServer::Http(acp::McpServerHttp::new(name, url).headers(vec![]))
         };
         let mut servers = vec![
             http("dup", "http://first.invalid/mcp"),
@@ -1507,7 +1505,7 @@ pub(crate) mod tests {
         let named: Vec<(&str, &str)> = servers
             .iter()
             .map(|server| {
-                let agent_client_protocol::McpServer::Http(http) = server else {
+                let acp::McpServer::Http(http) = server else {
                     panic!("fixture builds http servers only");
                 };
                 (
@@ -1526,10 +1524,8 @@ pub(crate) mod tests {
         );
     }
 
-    fn stdio(name: &str, command: &str) -> agent_client_protocol::McpServer {
-        agent_client_protocol::McpServer::Stdio(agent_client_protocol::McpServerStdio::new(
-            name, command,
-        ))
+    fn stdio(name: &str, command: &str) -> acp::McpServer {
+        acp::McpServer::Stdio(acp::McpServerStdio::new(name, command))
     }
 
     fn names(values: &[&str]) -> Vec<String> {
@@ -1634,29 +1630,58 @@ pub(crate) mod tests {
 
     /// A stdio MCP server standing in for the computer-use helper: it appends every message it
     /// reads to `log`, answers `initialize` and `tools/call fast`, and never answers
-    /// `tools/call slow`.
-    const RECORDING_STDIO_SERVER: &str = r#"
-import json, sys
-log = open(sys.argv[1], "a")
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    log.write(line + "\n")
-    log.flush()
-    method = msg.get("method")
-    reply = None
-    if method == "initialize":
-        reply = {"protocolVersion": msg["params"]["protocolVersion"],
-                 "capabilities": {"tools": {}},
-                 "serverInfo": {"name": "recording", "version": "0"}}
-    elif method == "tools/call" and msg["params"]["name"] == "fast":
-        reply = {"content": [{"type": "text", "text": "done"}], "isError": False}
-    if reply is not None:
-        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": reply}) + "\n")
-        sys.stdout.flush()
-"#;
+    /// `tools/call slow`. The binary is the `recording_mcp_server` package bin.
+    fn recording_server_bin() -> std::path::PathBuf {
+        const NAME: &str = "recording_mcp_server";
+        // Set for integration tests. Unit tests under `cargo test` do not get it.
+        // Nextest also publishes `NEXTEST_BIN_EXE_<name>` for those same tests.
+        for key in [
+            "CARGO_BIN_EXE_recording_mcp_server",
+            "NEXTEST_BIN_EXE_recording_mcp_server",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                let path = std::path::PathBuf::from(value);
+                if path.is_file() {
+                    return path;
+                }
+            }
+        }
+        let exe = std::env::current_exe().expect("current test executable");
+        let mut legacy = exe.parent().expect("exe dir").to_path_buf();
+        if legacy.file_name().and_then(|name| name.to_str()) == Some("deps") {
+            legacy.pop();
+        }
+        legacy.push(NAME);
+        if legacy.is_file() {
+            return legacy;
+        }
+        // Cargo 1.100 leaves the package bin in the profile directory and places the
+        // unit-test executable under `build/<package>/<hash>/out/`. The profile directory
+        // is an ancestor of that executable. A split build directory is not, so the
+        // `CARGO_TARGET_DIR` check below covers the check-remote export.
+        let mut dir = exe.parent().map(|parent| parent.to_path_buf());
+        for _ in 0..8 {
+            let Some(current) = dir else {
+                break;
+            };
+            let candidate = current.join(NAME);
+            if candidate.is_file() {
+                return candidate;
+            }
+            dir = current.parent().map(|parent| parent.to_path_buf());
+        }
+        if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR") {
+            for profile in ["debug", "release"] {
+                let candidate = std::path::PathBuf::from(&target_dir)
+                    .join(profile)
+                    .join(NAME);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+        legacy
+    }
 
     fn child_messages(log: &std::path::Path, method: &str, pointer: &str) -> Vec<Value> {
         std::fs::read_to_string(log)
@@ -1674,20 +1699,22 @@ for line in sys.stdin:
         dir: &std::path::Path,
         gate: Option<Arc<dyn McpCallGate>>,
     ) -> (McpClientTransportAdapter, std::path::PathBuf) {
-        let script = dir.join("server.py");
-        std::fs::write(&script, RECORDING_STDIO_SERVER).expect("write script");
         let log = dir.join("received.jsonl");
-        let config = agent_client_protocol::McpServer::Stdio(
-            agent_client_protocol::McpServerStdio::new("recording", "python3").args(vec![
-                script.display().to_string(),
-                log.display().to_string(),
-            ]),
+        let bin = recording_server_bin();
+        let config = acp::McpServer::Stdio(
+            acp::McpServerStdio::new("recording", bin.to_string_lossy().into_owned())
+                .args(vec![log.display().to_string()]),
         );
         let event_writer = xai_grok_session_events::EventWriter::noop();
         let ctx = McpSpawnCtx::standalone(&event_writer);
         let client = xai_grok_mcp::servers::start_mcp_server(config, None, None, None, &ctx)
             .await
-            .expect("spawn the recording stdio server (needs python3 on PATH)");
+            .unwrap_or_else(|err| {
+                panic!(
+                    "spawn the recording stdio server at {}: {err}",
+                    bin.display()
+                )
+            });
         let adapter = McpClientTransportAdapter::new(Arc::new(client), gate);
         adapter.initialize().await.expect("handshake");
         (adapter, log)

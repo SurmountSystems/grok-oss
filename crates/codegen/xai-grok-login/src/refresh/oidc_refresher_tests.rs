@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::{GrokAuth, GrokComConfig};
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 // ── OIDC refresh E2E with mock IdP ─────────────────────────────────
 
@@ -83,11 +83,11 @@ async fn oidc_refresher_e2e_full_refresh_cycle() {
     // Seed an expired OIDC token with all required fields.
     let expired = GrokAuth {
         key: "old-expired-token".into(),
-        create_time: Utc::now() - Duration::hours(2),
+        create_time: Timestamp::now() - SignedDuration::from_hours(2),
         user_id: "user-42".into(),
         email: Some("test@corp.com".into()),
         refresh_token: Some("old-refresh-token".into()),
-        expires_at: Some(Utc::now() - Duration::hours(1)),
+        expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
         oidc_issuer: Some(base_url.clone()),
         oidc_client_id: Some("test-client".into()),
         can_administer_team: Some(false),
@@ -127,7 +127,7 @@ async fn oidc_refresher_e2e_proactive_returns_cached_when_valid() {
         user_id: "user-42".into(),
         email: Some("test@corp.com".into()),
         refresh_token: Some("rt".into()),
-        expires_at: Some(Utc::now() + Duration::hours(1)),
+        expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
         oidc_issuer: Some(base_url.clone()),
         oidc_client_id: Some("test-client".into()),
         ..GrokAuth::test_default()
@@ -162,7 +162,7 @@ async fn oidc_refresher_e2e_force_refreshes_locally_valid_token() {
         user_id: "user-42".into(),
         email: Some("test@corp.com".into()),
         refresh_token: Some("rt".into()),
-        expires_at: Some(Utc::now() + Duration::hours(1)),
+        expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
         oidc_issuer: Some(base_url.clone()),
         oidc_client_id: Some("test-client".into()),
         ..GrokAuth::test_default()
@@ -203,7 +203,7 @@ async fn oidc_refresher_e2e_near_expiry_within_buffer_refreshes() {
         user_id: "user-42".into(),
         email: Some("test@corp.com".into()),
         refresh_token: Some("rt-still-valid".into()),
-        expires_at: Some(Utc::now() + Duration::minutes(3)),
+        expires_at: Some(Timestamp::now() + SignedDuration::from_mins(3)),
         oidc_issuer: Some(base_url.clone()),
         oidc_client_id: Some("test-client".into()),
         ..GrokAuth::test_default()
@@ -288,7 +288,7 @@ async fn oidc_refresher_attributes_the_refresh_token_it_spent_on_invalid_grant()
         key: "spent-access-token".into(),
         user_id: "user-42".into(),
         refresh_token: Some("rt-spent".into()),
-        expires_at: Some(Utc::now() - Duration::minutes(1)),
+        expires_at: Some(Timestamp::now() - SignedDuration::from_mins(1)),
         oidc_issuer: Some(base_url.clone()),
         oidc_client_id: Some("test-client".into()),
         ..GrokAuth::test_default()
@@ -360,7 +360,7 @@ async fn oidc_refresher_e2e_near_expiry_idp_rejects_refresh() {
         key: "about-to-expire-token".into(),
         user_id: "user-42".into(),
         refresh_token: Some("rt-revoked".into()),
-        expires_at: Some(Utc::now() + Duration::minutes(3)),
+        expires_at: Some(Timestamp::now() + SignedDuration::from_mins(3)),
         oidc_issuer: Some(base_url.clone()),
         oidc_client_id: Some("test-client".into()),
         ..GrokAuth::test_default()
@@ -429,10 +429,10 @@ async fn oidc_refresher_e2e_invalid_client_retains_credentials() {
 
     let expired = GrokAuth {
         key: "old-token".into(),
-        create_time: Utc::now() - Duration::hours(2),
+        create_time: Timestamp::now() - SignedDuration::from_hours(2),
         user_id: "user-42".into(),
         refresh_token: Some("rt-valid".into()),
-        expires_at: Some(Utc::now() - Duration::hours(1)),
+        expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
         oidc_issuer: Some(base_url.clone()),
         oidc_client_id: Some("deleted-client-id".into()),
         ..GrokAuth::test_default()
@@ -509,7 +509,7 @@ async fn oidc_refresher_e2e_invalid_client_adopts_valid_sibling_disk_token() {
         key: "disk-fresh-token".into(),
         user_id: "user-42".into(),
         refresh_token: Some("rt-disk".into()),
-        expires_at: Some(Utc::now() + Duration::hours(1)),
+        expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
         oidc_issuer: Some(base_url.clone()),
         oidc_client_id: Some("rotated-new-client-id".into()),
         ..GrokAuth::test_default()
@@ -522,10 +522,10 @@ async fn oidc_refresher_e2e_invalid_client_adopts_valid_sibling_disk_token() {
     // In-memory auth has the OLD client_id that the server rejects.
     let expired = GrokAuth {
         key: "old-token".into(),
-        create_time: Utc::now() - Duration::hours(2),
+        create_time: Timestamp::now() - SignedDuration::from_hours(2),
         user_id: "user-42".into(),
         refresh_token: Some("rt-old".into()),
-        expires_at: Some(Utc::now() - Duration::hours(1)),
+        expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
         oidc_issuer: Some(base_url.clone()),
         oidc_client_id: Some("deleted-client-id".into()),
         ..GrokAuth::test_default()
@@ -564,10 +564,10 @@ async fn oidc_refresh_picks_up_valid_disk_token() {
     // Seed in-memory with an expired token (stale refresh_token).
     let expired = GrokAuth {
         key: "old-expired-token".into(),
-        create_time: Utc::now() - Duration::hours(2),
+        create_time: Timestamp::now() - SignedDuration::from_hours(2),
         user_id: "user-42".into(),
         refresh_token: Some("stale-rt".into()),
-        expires_at: Some(Utc::now() - Duration::hours(1)),
+        expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
         oidc_issuer: Some("https://idp.example.com".into()),
         oidc_client_id: Some("client-1".into()),
         ..GrokAuth::test_default()
@@ -580,7 +580,7 @@ async fn oidc_refresh_picks_up_valid_disk_token() {
         user_id: "user-42".into(),
         email: Some("user@test.com".into()),
         refresh_token: Some("new-rt".into()),
-        expires_at: Some(Utc::now() + Duration::hours(1)),
+        expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
         oidc_issuer: Some("https://idp.example.com".into()),
         oidc_client_id: Some("client-1".into()),
         ..GrokAuth::test_default()
@@ -658,11 +658,11 @@ async fn oidc_refresh_uses_disk_refresh_token() {
 
     mgr.hot_swap(GrokAuth {
         key: "old-mem-token".into(),
-        create_time: Utc::now() - Duration::hours(2),
+        create_time: Timestamp::now() - SignedDuration::from_hours(2),
         user_id: "user-42".into(),
         email: Some("test@corp.com".into()),
         refresh_token: Some("stale-rt-will-fail".into()),
-        expires_at: Some(Utc::now() - Duration::hours(1)),
+        expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
         oidc_issuer: Some(base_url.clone()),
         oidc_client_id: Some("test-client".into()),
         ..GrokAuth::test_default()
@@ -673,11 +673,11 @@ async fn oidc_refresh_uses_disk_refresh_token() {
         &scope,
         &GrokAuth {
             key: "old-disk-token".into(),
-            create_time: Utc::now() - Duration::hours(2),
+            create_time: Timestamp::now() - SignedDuration::from_hours(2),
             user_id: "user-42".into(),
             email: Some("test@corp.com".into()),
             refresh_token: Some("disk-rt-valid".into()),
-            expires_at: Some(Utc::now() - Duration::hours(1)),
+            expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             oidc_issuer: Some(base_url.clone()),
             oidc_client_id: Some("test-client".into()),
             ..GrokAuth::test_default()
@@ -709,11 +709,11 @@ async fn lock_timeout_falls_through_to_refresh() {
     // Seed with expired token that has a valid refresh_token.
     let expired = GrokAuth {
         key: "old-token".into(),
-        create_time: Utc::now() - Duration::hours(2),
+        create_time: Timestamp::now() - SignedDuration::from_hours(2),
         user_id: "user-42".into(),
         email: Some("test@corp.com".into()),
         refresh_token: Some("rt-valid".into()),
-        expires_at: Some(Utc::now() - Duration::hours(1)),
+        expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
         oidc_issuer: Some(base_url.clone()),
         oidc_client_id: Some("test-client".into()),
         ..GrokAuth::test_default()
@@ -882,10 +882,10 @@ async fn refresher_retries_with_disk_token_after_invalid_grant() {
     // Disk and memory both have rt-stale; the mock rotates disk on the first invalid_grant so the retry sees the fresh RT
     let stale = GrokAuth {
         key: "stale-access-token".into(),
-        create_time: Utc::now() - Duration::hours(2),
+        create_time: Timestamp::now() - SignedDuration::from_hours(2),
         user_id: "user-42".into(),
         refresh_token: Some("rt-stale".into()),
-        expires_at: Some(Utc::now() - Duration::hours(1)),
+        expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
         oidc_issuer: Some(base_url.clone()),
         oidc_client_id: Some("test-client".into()),
         ..GrokAuth::test_default()
@@ -1006,10 +1006,10 @@ async fn refresher_disk_retry_invalid_client_with_different_client_id_preserves_
 
     let stale = GrokAuth {
         key: "stale-access".into(),
-        create_time: Utc::now() - Duration::hours(2),
+        create_time: Timestamp::now() - SignedDuration::from_hours(2),
         user_id: "user-42".into(),
         refresh_token: Some("rt-stale".into()),
-        expires_at: Some(Utc::now() - Duration::hours(1)),
+        expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
         oidc_issuer: Some(base_url.clone()),
         oidc_client_id: Some("client-stale".into()),
         ..GrokAuth::test_default()
@@ -1071,10 +1071,10 @@ async fn refresher_disk_retry_is_one_shot() {
 
     let stale = GrokAuth {
         key: "stale-access-token".into(),
-        create_time: Utc::now() - Duration::hours(2),
+        create_time: Timestamp::now() - SignedDuration::from_hours(2),
         user_id: "user-42".into(),
         refresh_token: Some("rt-stale".into()),
-        expires_at: Some(Utc::now() - Duration::hours(1)),
+        expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
         oidc_issuer: Some(base_url.clone()),
         oidc_client_id: Some("test-client".into()),
         ..GrokAuth::test_default()
@@ -1158,11 +1158,11 @@ async fn start_counting_mock_oidc(
 fn expired_oidc_for(base_url: &str) -> GrokAuth {
     GrokAuth {
         key: "old-expired-token".into(),
-        create_time: Utc::now() - Duration::hours(2),
+        create_time: Timestamp::now() - SignedDuration::from_hours(2),
         user_id: "user-42".into(),
         email: Some("test@corp.com".into()),
         refresh_token: Some("rt-valid".into()),
-        expires_at: Some(Utc::now() - Duration::hours(1)),
+        expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
         oidc_issuer: Some(base_url.to_owned()),
         oidc_client_id: Some("test-client".into()),
         ..GrokAuth::test_default()

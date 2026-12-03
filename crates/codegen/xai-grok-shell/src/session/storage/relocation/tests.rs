@@ -2,9 +2,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use agent_client_protocol as acp;
-use nix::sys::stat::Mode;
-use nix::unistd::mkfifo;
+use agent_client_protocol::v1::schema as acp;
+use nix::sys::stat::{Mode, mkfifo};
 
 use super::*;
 use crate::session::info::Info;
@@ -200,7 +199,7 @@ fn create_source(root: &Path, cwd: &str, id: &str, generation: u64) -> PathBuf {
             id: acp::SessionId::new(id),
             cwd: cwd.into(),
         },
-        acp::ModelId::new("test-model"),
+        acp::SessionModeId::new("test-model"),
     )
     .unwrap();
     summary.cwd_generation = generation;

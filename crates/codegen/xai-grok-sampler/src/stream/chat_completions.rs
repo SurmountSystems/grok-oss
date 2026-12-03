@@ -39,7 +39,7 @@ pub fn stream_chat_completions<'a>(
         // Emit StreamStarted before reading any chunks so subscribers can record TTFB / TTLB baselines
         yield SamplingEvent::StreamStarted {
             request_id: request_id.clone(),
-            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+            timestamp_ms: jiff::Timestamp::now().as_millisecond(),
         };
 
         if let Some(metadata) = model_metadata {

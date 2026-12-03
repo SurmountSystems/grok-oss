@@ -8,6 +8,7 @@
 
 use crate::app::error_display::WireErrorType;
 use crate::scrollback::blocks::SessionEvent;
+use agent_client_protocol::v1::schema as acp;
 
 use super::agent::AgentId;
 use super::agent_view::AgentView;
@@ -731,7 +732,7 @@ pub(super) fn apply_terminal_outcome(
 /// session ledger or `live_tokens_used`.
 pub(in crate::app) fn record_driver_prompt_outcome(
     agent: &AgentView,
-    result: &Result<agent_client_protocol::PromptResponse, String>,
+    result: &Result<acp::PromptResponse, String>,
     http_status: Option<u16>,
     usage_meta: Option<&serde_json::Map<String, serde_json::Value>>,
     elapsed: Option<std::time::Duration>,
@@ -821,7 +822,7 @@ pub(in crate::app) fn note_painted_announcement(
     #[cfg(not(test))]
     {
         let dir = crate::uptime::uptime_dir(&xai_grok_config::grok_home());
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let _ = crate::uptime::record_announcement_if_recognized(&dir, session_id, &text, now);
     }
     #[cfg(test)]
@@ -922,7 +923,7 @@ fn persist_completed(
     #[cfg(not(test))]
     {
         let dir = crate::uptime::uptime_dir(&xai_grok_config::grok_home());
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let _ = crate::uptime::record_completed_observation(
             &dir,
             &session_id_of(agent),

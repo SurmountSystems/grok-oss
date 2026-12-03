@@ -2,10 +2,10 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_client_protocol as acp;
-use agent_client_protocol::Client as _;
+use agent_client_protocol::v1::schema as acp;
 use futures::stream::{FuturesUnordered, StreamExt as _};
 use serde_json::value::RawValue;
+use xai_acp_lib::AcpClient as _;
 use xai_grok_hooks::event::{
     HookEventEnvelope, HookEventName, HookPayload, MAX_HOOK_FEEDBACK_CHARS, clip_text,
 };
@@ -151,7 +151,7 @@ impl SessionActor {
             session_id: self.session_id_string(),
             cwd: self.session_info.cwd.clone(),
             workspace_root: self.hook_workspace_root(),
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: jiff::Timestamp::now().to_string(),
             transcript_path: self.get_transcript_path(),
             client_identifier: None,
             prompt_id,
@@ -535,7 +535,7 @@ impl SessionActor {
             .await
         {
             Ok(Ok(raw)) => ReverseOutcome::Responded(raw.0),
-            Ok(Err(err)) => ReverseOutcome::Transport(err),
+            Ok(Err(err)) => ReverseOutcome::Transport(err.into()),
             Err(_) => ReverseOutcome::Timeout,
         }
     }

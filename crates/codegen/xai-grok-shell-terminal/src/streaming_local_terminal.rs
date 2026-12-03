@@ -4,7 +4,7 @@ use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use futures::future::{self, Either};
 use tokio::fs::OpenOptions;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -57,7 +57,7 @@ pub trait SessionNotificationSender: Send + Sync {
     async fn session_notification(
         &self,
         notification: acp::SessionNotification,
-    ) -> Result<(), acp::Error>;
+    ) -> Result<(), agent_client_protocol::Error>;
 }
 
 #[async_trait::async_trait]
@@ -65,7 +65,7 @@ impl SessionNotificationSender for xai_acp_lib::AcpAgentGatewaySender {
     async fn session_notification(
         &self,
         notification: acp::SessionNotification,
-    ) -> Result<(), acp::Error> {
+    ) -> Result<(), agent_client_protocol::Error> {
         self.send(notification).await
     }
 }
@@ -95,7 +95,7 @@ impl SessionNotificationSender for GatedNotifier {
     async fn session_notification(
         &self,
         notification: acp::SessionNotification,
-    ) -> Result<(), acp::Error> {
+    ) -> Result<(), agent_client_protocol::Error> {
         if self
             .gateway_enabled
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -878,8 +878,10 @@ fn spawn_with_argv(
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
         });
-        // CreationFlags must precede JobObject per process-wrap docs.
-        cmd.wrap(CreationFlags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW));
+        // process-wrap 11 stores creation flags as u32; JobObject may wrap in either order.
+        cmd.wrap(CreationFlags(
+            (CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW).0,
+        ));
         // JobObject and KillOnDrop: dropping terminates every descendant
         cmd.wrap(JobObject);
         cmd.wrap(KillOnDrop);
@@ -1141,7 +1143,7 @@ mod tests {
         async fn session_notification(
             &self,
             notification: acp::SessionNotification,
-        ) -> Result<(), acp::Error> {
+        ) -> Result<(), agent_client_protocol::Error> {
             self.notifications.lock().await.push(notification);
             Ok(())
         }

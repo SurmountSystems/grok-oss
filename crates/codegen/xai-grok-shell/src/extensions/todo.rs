@@ -4,7 +4,7 @@
 //! Resources + plan.json, and re-emits ACP `Plan` so the todo pane stays in
 //! sync. Not the same as pane `h` (view-only hide) or agent `merge: false`.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 

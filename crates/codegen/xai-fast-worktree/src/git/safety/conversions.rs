@@ -38,7 +38,17 @@ pub(super) fn find_converted_path(worktree: &Path, snapshot: &str) -> Option<Kee
         let Some(path) = record.get(3..).filter(|path| !path.is_empty()) else {
             continue;
         };
-        let path = gix::path::from_byte_slice(path).to_owned();
+        let path = match gix::path::from_byte_slice(path) {
+            Ok(path) => path.to_owned(),
+            Err(error) => {
+                tracing::warn!(
+                    path = %worktree.display(),
+                    %error,
+                    "failed to convert a listed path; keeping"
+                );
+                return Some(KeepReason::CheckFailed);
+            }
+        };
         // A stat error here would silently drop the path from the round-trip
         // comparison and could let the gate delete; keep instead. NotFound is
         // fine (status listed a file removed since).
@@ -106,8 +116,19 @@ fn find_converted_path_in(
         return Some(KeepReason::CheckFailed);
     };
     for (path, raw) in paths.iter().zip(raw) {
-        let asked = gix::path::into_bstr(path.as_path());
-        let Some(stored) = by_path.get(&asked as &[u8]) else {
+        let asked = match gix::path::into_bstr(path.as_path()) {
+            Ok(asked) => asked,
+            Err(error) => {
+                tracing::warn!(
+                    path = %worktree.display(),
+                    file = %path.display(),
+                    %error,
+                    "failed to convert a snapshot path"
+                );
+                return Some(KeepReason::CheckFailed);
+            }
+        };
+        let Some(stored) = by_path.get(&**asked) else {
             continue;
         };
         if *stored == raw {

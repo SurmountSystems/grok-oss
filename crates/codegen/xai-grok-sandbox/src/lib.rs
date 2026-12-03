@@ -89,7 +89,7 @@ struct GlobalSandboxState {
     restrict_network_at_known_linux_launches: bool,
 }
 /// The per-spawn seccomp filter is self-contained: it needs neither Landlock nor bwrap, so it keys on the resolved `restrict_network` alone.
-/// In the degraded states (Landlock unsupported, or `Sandbox::apply` failing inside bwrap) this filter is the only remaining enforcement.
+/// In the degraded states (Landlock unsupported, or `Sandbox::apply_auto` failing inside bwrap) this filter is the only remaining enforcement.
 /// Keying on Landlock success would silently disable that session-long child-network control; keying on the config is the fail-closed direction.
 fn restrict_network_at_known_linux_launches(configured: bool) -> bool {
     configured && cfg!(target_os = "linux")
@@ -218,7 +218,7 @@ impl SandboxManager {
         }
         let caps = ProfileName::capability_set_from_profile(workspace, &resolved)?;
         resolved.deny = deny::effective_deny_paths(workspace, &resolved.deny);
-        match Sandbox::apply(&caps) {
+        match Sandbox::apply_auto(&caps) {
             Ok(_) => {
                 self.applied = true;
                 self.logger.log(SandboxEvent::profile_applied(

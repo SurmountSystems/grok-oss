@@ -800,7 +800,7 @@ impl TodoState {
             id,
             snapshot,
             reason,
-            cleared_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            cleared_at: format!("{:.0}", jiff::Timestamp::now()),
             work_ulid,
         });
         while self.cleared_todos.len() > MAX_CLEARED_TODOS {

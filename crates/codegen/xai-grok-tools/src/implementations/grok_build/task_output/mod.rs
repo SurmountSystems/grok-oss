@@ -825,12 +825,10 @@ fn terminal_subagent_result_capped(snap: &SubagentSnapshot, cap: bool) -> TaskOu
 }
 
 fn format_epoch_ms_as_rfc3339(epoch_ms: u64) -> String {
-    use chrono::{DateTime, Utc};
-    let secs = (epoch_ms / 1000) as i64;
-    let nanos = ((epoch_ms % 1000) * 1_000_000) as u32;
-    match DateTime::from_timestamp(secs, nanos) {
-        Some(dt) => dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        None => Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    let millis = i64::try_from(epoch_ms).ok();
+    match millis.and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok()) {
+        Some(ts) => format!("{ts:.0}"),
+        None => format!("{:.0}", jiff::Timestamp::now()),
     }
 }
 

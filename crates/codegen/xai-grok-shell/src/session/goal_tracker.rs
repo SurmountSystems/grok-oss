@@ -197,7 +197,7 @@ impl GoalHistoryEntry {
     /// Single constructor so the timestamp and defaults aren't re-spelled at every call site.
     pub(crate) fn now(event: GoalEvent, detail: Option<String>) -> Self {
         Self {
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: jiff::Timestamp::now().to_string(),
             event,
             detail,
             round: None,

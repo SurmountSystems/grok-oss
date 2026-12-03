@@ -4,7 +4,7 @@
 //! Paths in `FileSnapshot` and `RewindPoint` are stored as `FlexiblePath`: a `RelPathBuf` relative to the session CWD, or an absolute `PathBuf`.
 //! Relative paths keep sessions portable across machines; absolute ones come from older sessions.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{self, BufRead};
@@ -200,7 +200,7 @@ pub struct FileSnapshot {
     pub path: FlexiblePath,
     /// None if the file didn't exist
     pub content: Option<String>,
-    pub captured_at: DateTime<Utc>,
+    pub captured_at: Timestamp,
 }
 
 impl FileSnapshot {
@@ -208,7 +208,7 @@ impl FileSnapshot {
         Self {
             path: FlexiblePath::Relative(path),
             content,
-            captured_at: Utc::now(),
+            captured_at: Timestamp::now(),
         }
     }
 
@@ -216,7 +216,7 @@ impl FileSnapshot {
         Self {
             path,
             content,
-            captured_at: Utc::now(),
+            captured_at: Timestamp::now(),
         }
     }
 
@@ -248,7 +248,7 @@ impl FileSnapshot {
 pub struct RewindPoint {
     /// Index of the user prompt in the session (0-based)
     pub prompt_index: usize,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// File snapshots captured BEFORE any operations for this prompt.
     #[serde(with = "flexible_path_map_serde")]
     pub file_snapshots: HashMap<FlexiblePath, FileSnapshot>,
@@ -262,7 +262,7 @@ impl RewindPoint {
     pub fn new(prompt_index: usize) -> Self {
         Self {
             prompt_index,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             file_snapshots: HashMap::new(),
             after_snapshots: HashMap::new(),
         }
@@ -319,7 +319,7 @@ impl RewindPoint {
 #[derive(Debug)]
 pub struct RewindPointMeta {
     pub prompt_index: usize,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub num_file_snapshots: usize,
 }
 
@@ -399,7 +399,7 @@ fn scan_rewind_point_metas(path: &Path) -> io::Result<Vec<RewindPointMeta>> {
     #[derive(Deserialize)]
     struct MetaRow {
         prompt_index: usize,
-        created_at: DateTime<Utc>,
+        created_at: Timestamp,
         file_snapshots: MapEntryCount,
     }
     Ok(read_rewind_jsonl_lines::<MetaRow>(path)?

@@ -181,7 +181,7 @@ pub struct FeedbackHeuristics {
     /// Time of the last feedback request (for cooldown tracking)
     last_request_time: Option<std::time::Instant>,
     /// Wall-clock timestamp of the last feedback request (for BQ ingestion)
-    last_request_at: Option<chrono::DateTime<chrono::Utc>>,
+    last_request_at: Option<jiff::Timestamp>,
 }
 
 impl Default for FeedbackHeuristics {
@@ -497,7 +497,7 @@ impl FeedbackHeuristics {
             // Track request for cooldown and max requests limits
             self.requests_sent += 1;
             self.last_request_time = Some(std::time::Instant::now());
-            self.last_request_at = Some(chrono::Utc::now());
+            self.last_request_at = Some(jiff::Timestamp::now());
         }
 
         let reason = condition.trigger_reason();
@@ -521,7 +521,7 @@ impl FeedbackHeuristics {
         self.requests_sent
     }
 
-    pub(crate) fn last_request_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+    pub(crate) fn last_request_at(&self) -> Option<jiff::Timestamp> {
         self.last_request_at
     }
 }

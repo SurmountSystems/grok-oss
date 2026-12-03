@@ -290,7 +290,7 @@ impl HunkBuilder {
             old_text,
             new_text,
             patch: None, // Patch is generated later when requested
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             selected: false,
         }
     }
@@ -545,7 +545,7 @@ mod tests {
             old_text: Some("old line\n".to_string()),
             new_text: "new line\n".to_string(),
             patch: None,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             selected: false,
         };
 
@@ -573,7 +573,7 @@ mod tests {
             old_text: Some("let a = b;\n".to_string()),
             new_text: "let c = b;\n".to_string(),
             patch: None,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             selected: false,
         });
 
@@ -590,7 +590,7 @@ mod tests {
             old_text: Some("let a = b;\n".to_string()),
             new_text: "let c = b;\n".to_string(),
             patch: None,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             selected: false,
         });
 
@@ -610,7 +610,7 @@ mod tests {
             old_text: Some("let a = b;\n".to_string()),
             new_text: "let c = b;\n".to_string(),
             patch: None,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             selected: false,
         };
 
@@ -632,7 +632,7 @@ mod tests {
             old_text: Some("let a = b;\n".to_string()),
             new_text: "let c = b;\n".to_string(),
             patch: None,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             selected: false,
         };
 
@@ -660,7 +660,7 @@ mod tests {
             old_text: Some("old-small\n".to_string()),
             new_text: "new-small\n".to_string(),
             patch: None,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             selected: false,
         });
 
@@ -677,7 +677,7 @@ mod tests {
             old_text: Some("old-large\n".to_string()),
             new_text: "new-large\n".to_string(),
             patch: None,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             selected: false,
         });
 
@@ -698,7 +698,7 @@ mod tests {
             old_text: Some("different-old\n".to_string()),
             new_text: "different-new\n".to_string(),
             patch: None,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             selected: false,
         };
 
@@ -777,7 +777,7 @@ mod tests {
             old_text: Some("line 3\n".to_string()),
             new_text: "changed line 3\n".to_string(),
             patch: None,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             selected: false,
         };
 

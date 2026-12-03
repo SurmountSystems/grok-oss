@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::{Deserialize, Serialize};
 
 use super::{ExtResult, parse_params, to_ext_response};
@@ -537,7 +537,7 @@ pub async fn handle(
 #[cfg(test)]
 mod tests {
     use super::{GetAllFileContentsResponse, GetHunksResponse, compute_file_summaries};
-    use chrono::Utc;
+    use jiff::Timestamp;
     use std::collections::HashSet;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -567,7 +567,7 @@ mod tests {
             old_text: old_text.map(|text| text.to_string()),
             new_text: new_text.to_string(),
             patch: None,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             selected: false,
         })
     }

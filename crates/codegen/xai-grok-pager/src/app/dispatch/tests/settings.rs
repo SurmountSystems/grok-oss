@@ -298,7 +298,7 @@ fn cancel_before_first_activity_resets_state_and_discards_orphan_response() {
 fn set_default_model_allowed_when_agent_chat_kind() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = acp::ModelId::new(std::sync::Arc::from("auto"));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("auto"));
     app.agents
         .get_mut(&id)
         .unwrap()
@@ -307,7 +307,7 @@ fn set_default_model_allowed_when_agent_chat_kind() {
         .available
         .insert(
             model_id.clone(),
-            acp::ModelInfo::new(model_id.clone(), "Auto".to_string()),
+            acp::SessionMode::new(model_id.clone(), "Auto".to_string()),
         );
     app.agents.get_mut(&id).unwrap().chat_kind = true;
     let effects = dispatch(Action::SetDefaultModel(model_id.clone()), &mut app);
@@ -325,7 +325,7 @@ fn set_default_model_allowed_when_agent_chat_kind() {
 fn slash_model_valid_dispatches_set_default_model_with_switch_and_persist() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = acp::ModelId::new(std::sync::Arc::from("grok-4.5"));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("grok-4.5"));
     app.agents
         .get_mut(&id)
         .unwrap()
@@ -334,7 +334,7 @@ fn slash_model_valid_dispatches_set_default_model_with_switch_and_persist() {
         .available
         .insert(
             model_id.clone(),
-            acp::ModelInfo::new(model_id.clone(), "Grok 4.5".to_string()),
+            acp::SessionMode::new(model_id.clone(), "Grok 4.5".to_string()),
         );
     let effects = dispatch(Action::SendPrompt("/model Grok 4.5".into()), &mut app);
     assert_eq!(
@@ -364,8 +364,8 @@ fn slash_model_valid_dispatches_set_default_model_with_switch_and_persist() {
 fn model_switch_pending_resets_correctly_across_success_and_failure() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_a = acp::ModelId::new(std::sync::Arc::from("model-a"));
-    let model_b = acp::ModelId::new(std::sync::Arc::from("model-b"));
+    let model_a = acp::SessionModeId::new(std::sync::Arc::from("model-a"));
+    let model_b = acp::SessionModeId::new(std::sync::Arc::from("model-b"));
     dispatch(
         Action::SwitchModel(ModelChoice::new(model_a.clone())),
         &mut app,
@@ -1359,11 +1359,11 @@ fn every_persisting_setting_has_rollback_arm() {
 /// It deliberately does NOT mutate `agent.session.models.current`.
 #[test]
 fn clear_default_model_persists_but_keeps_live_current() {
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use std::sync::Arc;
     let mut app = test_app_with_agent();
-    let id = acp::ModelId::new(Arc::from("grok-test"));
-    let info = acp::ModelInfo::new(id.clone(), "Grok Test".to_string());
+    let id = acp::SessionModeId::new(Arc::from("grok-test"));
+    let info = acp::SessionMode::new(id.clone(), "Grok Test".to_string());
     let agent_id = AgentId(0);
     app.agents
         .get_mut(&agent_id)
@@ -1402,11 +1402,11 @@ fn clear_default_model_persists_but_keeps_live_current() {
 /// This is the dispatch-level analog of `slash_model_valid_dispatches_set_default_model_with_switch_and_persist`.
 #[test]
 fn set_default_model_resolves_known_name() {
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use std::sync::Arc;
     let mut app = test_app_with_agent();
-    let id = acp::ModelId::new(Arc::from("grok-4.5"));
-    let info = acp::ModelInfo::new(id.clone(), "Grok 4.5".to_string());
+    let id = acp::SessionModeId::new(Arc::from("grok-4.5"));
+    let info = acp::SessionMode::new(id.clone(), "Grok 4.5".to_string());
     let agent_id = AgentId(0);
     app.agents
         .get_mut(&agent_id)
@@ -1432,11 +1432,11 @@ fn set_default_model_resolves_known_name() {
 /// Re-dispatching the same model id is idempotent: no PersistSetting, no SwitchModel, no reasoning_effort reset.
 #[test]
 fn set_default_model_idempotent_when_already_current() {
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use std::sync::Arc;
     let mut app = test_app_with_agent();
-    let id = acp::ModelId::new(Arc::from("grok-already"));
-    let info = acp::ModelInfo::new(id.clone(), "Grok Already".to_string());
+    let id = acp::SessionModeId::new(Arc::from("grok-already"));
+    let info = acp::SessionMode::new(id.clone(), "Grok Already".to_string());
     let agent_id = AgentId(0);
     app.agents
         .get_mut(&agent_id)
@@ -1778,13 +1778,13 @@ fn move_setting_away_from_default(app: &mut AppView, key: crate::settings::Setti
             let _ = dispatch(Action::SetYoloMode(true), app);
         }
         "default_model" => {
-            use agent_client_protocol as acp;
+            use agent_client_protocol::v1::schema as acp;
             use std::sync::Arc;
             if let ActiveView::Agent(aid) = app.active_view
                 && let Some(agent) = app.agents.get_mut(&aid)
             {
-                let id = acp::ModelId::new(Arc::from("test-model-move"));
-                let info = acp::ModelInfo::new(id.clone(), "Test Model Move".to_string());
+                let id = acp::SessionModeId::new(Arc::from("test-model-move"));
+                let info = acp::SessionMode::new(id.clone(), "Test Model Move".to_string());
                 agent.session.models.available.insert(id.clone(), info);
                 agent.session.models.set_current(id, None);
             }
@@ -2027,13 +2027,13 @@ fn move_setting_away_from_default(app: &mut AppView, key: crate::settings::Setti
             let _ = dispatch(Action::SetDefaultReasoningEffort("high".to_string()), app);
         }
         "fork_secondary_model" => {
-            use agent_client_protocol as acp;
+            use agent_client_protocol::v1::schema as acp;
             use std::sync::Arc;
             if let ActiveView::Agent(aid) = app.active_view
                 && let Some(agent) = app.agents.get_mut(&aid)
             {
-                let id = acp::ModelId::new(Arc::from("test-fork-move"));
-                let info = acp::ModelInfo::new(id.clone(), "Test Fork Move".to_string());
+                let id = acp::SessionModeId::new(Arc::from("test-fork-move"));
+                let info = acp::SessionMode::new(id.clone(), "Test Fork Move".to_string());
                 agent.session.models.available.insert(id.clone(), info);
                 let _ = dispatch(Action::SetForkSecondaryModel(id), app);
             }
@@ -4050,8 +4050,8 @@ fn new_session_inherits_switched_default_model_for_welcome() {
     use std::sync::Arc;
     let mut app = test_app_with_agent();
     let mk = |slug: &str, name: &str| {
-        let id = acp::ModelId::new(Arc::from(slug));
-        (id.clone(), acp::ModelInfo::new(id, name.to_string()))
+        let id = acp::SessionModeId::new(Arc::from(slug));
+        (id.clone(), acp::SessionMode::new(id, name.to_string()))
     };
     let (id_a, info_a) = mk("model-a", "Model A");
     let (id_b, info_b) = mk("model-b", "Model B");

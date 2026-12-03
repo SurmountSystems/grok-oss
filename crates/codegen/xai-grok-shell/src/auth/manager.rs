@@ -2,7 +2,7 @@
 //! in-memory bearer cache. Mutations go through `refresh_chain` or `update`; lock
 //! and enrichment helpers live in submodules.
 
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use parking_lot::RwLock;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -46,8 +46,6 @@ use super::storage::{
 
 #[cfg(test)]
 use super::storage::read_auth_json_or_empty;
-#[cfg(test)]
-use chrono::DateTime;
 #[cfg(test)]
 use enrichment::apply_user_info_enrichment;
 
@@ -953,18 +951,18 @@ impl AuthManager {
     /// because a token still inside the buffer is sent — and accepted — on the
     /// wire via `current_or_expired()`, so it must not count as unusable.
     fn is_token_hard_expired(&self, auth: &GrokAuth) -> bool {
-        self.token_expired_with_buffer(auth, Duration::zero())
+        self.token_expired_with_buffer(auth, SignedDuration::ZERO)
     }
 
-    fn token_expired_with_buffer(&self, auth: &GrokAuth, buffer: Duration) -> bool {
+    fn token_expired_with_buffer(&self, auth: &GrokAuth, buffer: SignedDuration) -> bool {
         if auth.expires_at.is_some() {
             return is_expired_with_buffer(auth, buffer);
         }
         if auth.auth_mode == AuthMode::External
             && let Some(ttl) = self.grok_com_config.auth_token_ttl
         {
-            let age = Utc::now().signed_duration_since(auth.create_time);
-            return age >= Duration::seconds(ttl as i64) - buffer;
+            let age = Timestamp::now() - auth.create_time;
+            return age >= SignedDuration::from_secs(ttl as i64) - buffer;
         }
         is_expired_with_buffer(auth, buffer)
     }
@@ -1817,7 +1815,7 @@ impl AuthManager {
             Some(serde_json::json!({
                 "user_id": auth.user_id,
                 "has_refresh_token": auth.refresh_token.is_some(),
-                "expires_at": auth.expires_at.map(|e| e.to_rfc3339()),
+                "expires_at": auth.expires_at.map(|e| e.to_string()),
             })),
         );
 
@@ -2224,7 +2222,7 @@ impl AuthManager {
                         "auth.refresh.success",
                         None,
                         Some(serde_json::json!({
-                            "expires_at": auth.expires_at.map(|e| e.to_rfc3339()),
+                            "expires_at": auth.expires_at.map(|e| e.to_string()),
                             "old_key_prefix": pre_key_suffix,
                             "new_key_prefix": new_suffix,
                             "key_changed": pre_key_suffix != Some(new_suffix),
@@ -2442,7 +2440,7 @@ impl AuthManager {
                 None,
                 Some(serde_json::json!({
                     "adopted_key_prefix": bearer_suffix(&a.key),
-                    "expires_at": a.expires_at.map(|e| e.to_rfc3339()),
+                    "expires_at": a.expires_at.map(|e| e.to_string()),
                     "rt_prefix": a.refresh_token.as_deref().map(bearer_suffix),
                 })),
             );
@@ -2830,7 +2828,7 @@ impl AuthManager {
                         .inner
                         .read()
                         .as_ref()
-                        .and_then(|a| a.expires_at.map(|e| e.to_rfc3339()));
+                        .and_then(|a| a.expires_at.map(|e| e.to_string()));
                     // Distinguish "a sibling's token replaced ours" from "our
                     // own token is still valid". Both skip the refresh, but
                     // conflating them makes the log actively misleading when
@@ -2868,7 +2866,7 @@ impl AuthManager {
                             Some(serde_json::json!({
                                 "result": "success",
                                 "key_prefix": bearer_suffix(&auth.key),
-                                "expires_at": auth.expires_at.map(|e| e.to_rfc3339()),
+                                "expires_at": auth.expires_at.map(|e| e.to_string()),
                             })),
                         );
                     }
@@ -2970,10 +2968,10 @@ pub(crate) fn compute_proactive_sleep(this: &AuthManager) -> StdDuration {
             // first process to wake refreshes and writes to disk; later
             // processes pick up the sibling token via
             // `pick_up_sibling_token` at the top of the loop.
-            let jitter = Duration::seconds(rand::random_range(0..JITTER_RANGE_SECS));
+            let jitter = SignedDuration::from_secs(rand::random_range(0..JITTER_RANGE_SECS));
             let target = expires_at - buffer - jitter;
-            let delta = target.signed_duration_since(Utc::now());
-            if delta <= Duration::zero() {
+            let delta = target - Timestamp::now();
+            if delta <= SignedDuration::ZERO {
                 // Already past the early-invalidation boundary: `auth()`
                 // will enter `refresh_chain` on the next pass. Floored
                 // (never a raw zero) so the adopt/skip `continue` paths
@@ -2981,12 +2979,11 @@ pub(crate) fn compute_proactive_sleep(this: &AuthManager) -> StdDuration {
                 PROACTIVE_MIN_SLEEP
             } else {
                 // The earlier `delta <= 0` branch already handled the
-                // negative case, so `to_std` cannot fail here. expect
+                // negative case, so `try_from` cannot fail here. expect
                 // surfaces a clear panic message if a future change
                 // breaks the invariant.
-                delta
-                    .to_std()
-                    .expect("delta > 0 above; chrono::Duration -> std::Duration must succeed")
+                StdDuration::try_from(delta)
+                    .expect("delta > 0 above; SignedDuration -> std::Duration must succeed")
                     .max(PROACTIVE_MIN_SLEEP)
             }
         }

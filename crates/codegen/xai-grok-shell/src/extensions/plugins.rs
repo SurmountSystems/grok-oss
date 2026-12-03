@@ -1,6 +1,6 @@
 //! `x.ai/plugins/*` extension handlers, backing the pager's hooks/plugins modal.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::Deserialize;
 use xai_hooks_plugins_types::{
     HookStatus, McpStatus, PluginInfo, PluginOrigin, PluginScope, PluginsListResponse,

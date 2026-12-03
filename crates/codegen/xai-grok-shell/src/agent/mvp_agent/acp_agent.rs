@@ -6,6 +6,8 @@ use super::turn_end::{
     run_detached_turn_end, run_registry_turn_end, run_trace_completion,
     upload_error_turn_artifacts,
 };
+use agent_client_protocol::schema::ProtocolVersion;
+use xai_acp_lib::{AcpAgent, AcpResult};
 use xai_grok_telemetry::instrument_task;
 use xai_grok_telemetry::region;
 use xai_grok_telemetry::region::Parent;
@@ -39,9 +41,10 @@ fn tool_overrides_capability() -> serde_json::Value {
 impl MvpAgent {
     pub(crate) async fn set_model_gated(
         &self,
-        args: acp::SetSessionModelRequest,
-    ) -> Result<acp::SetSessionModelResponse, acp::Error> {
-        let model = match self.resolve_model_id(&args.model_id) {
+        args: acp::SetSessionModeRequest,
+    ) -> Result<acp::SetSessionModeResponse, acp::Error> {
+        let model_id = acp::SessionModeId::new(args.mode_id.0.clone());
+        let model = match self.resolve_model_id(&model_id) {
             Ok(model) => model,
             Err(_) => {
                 self.models_manager
@@ -49,7 +52,7 @@ impl MvpAgent {
                         self.models_manager.is_models_fetch_enabled(),
                     )
                     .await;
-                self.resolve_model_id(&args.model_id)?
+                self.resolve_model_id(&model_id)?
             }
         };
         if !model.info.user_selectable {
@@ -73,7 +76,7 @@ impl MvpAgent {
         let switch_window = resolve_switch_window(
             args.meta.as_ref(),
             &model.info,
-            &args.model_id,
+            &model_id,
         )?;
         let res = crate::agent::handlers::model_switch::apply(
                 self,
@@ -96,12 +99,36 @@ impl MvpAgent {
         }
         res
     }
+    pub(crate) async fn list_sessions(
+        &self,
+        args: acp::ListSessionsRequest,
+    ) -> Result<acp::ListSessionsResponse, acp::Error> {
+        crate::agent::handlers::session::handle_list_sessions(self, args).await
+    }
+    pub(crate) async fn resume_session(
+        &self,
+        args: acp::ResumeSessionRequest,
+    ) -> Result<acp::ResumeSessionResponse, acp::Error> {
+        self.resume_session_inner(args).await
+    }
+    pub(crate) async fn close_session(
+        &self,
+        args: acp::CloseSessionRequest,
+    ) -> Result<acp::CloseSessionResponse, acp::Error> {
+        self.close_session_inner(args).await
+    }
+    pub(crate) async fn set_session_config_option(
+        &self,
+        args: acp::SetSessionConfigOptionRequest,
+    ) -> Result<acp::SetSessionConfigOptionResponse, acp::Error> {
+        crate::agent::handlers::config_option::apply(self, args).await
+    }
 }
 /// Rejects a `_meta.contextWindow` that is malformed or that the model does not support.
 fn resolve_switch_window(
     meta: Option<&acp::Meta>,
     info: &ModelInfo,
-    model_id: &acp::ModelId,
+    model_id: &acp::SessionModeId,
 ) -> Result<SwitchContextWindow, acp::Error> {
     let Some(raw) = meta.and_then(|meta| meta.get(CONTEXT_WINDOW_META_KEY)) else {
         return Ok(SwitchContextWindow::Preserve);
@@ -122,7 +149,7 @@ fn resolve_switch_window(
     Ok(SwitchContextWindow::Set(Some(window)))
 }
 #[async_trait::async_trait(?Send)]
-impl acp::Agent for MvpAgent {
+impl AcpAgent for MvpAgent {
     /// The response meta carries `model_state` so the client can display the available models and the default model. SINGLE-CALL INVARIANT: this method is the sole writer of `self.auth_method_id` during initialization.
     /// It is called exactly once per agent process by the ACP server before any session-creating requests. At that point `auth_method_id` is still `None` (initialized at `MvpAgent::new`).
     /// The auth-method block below relies on that invariant when it unconditionally writes the default id from `auth_method::build_auth_methods`.
@@ -130,7 +157,7 @@ impl acp::Agent for MvpAgent {
     async fn initialize(
         &self,
         arguments: acp::InitializeRequest,
-    ) -> Result<acp::InitializeResponse, acp::Error> {
+    ) -> AcpResult<acp::InitializeResponse> {
         if let Some(meta) = arguments.meta.as_ref() {
             xai_grok_otel::link_current_span_to_meta(
                 &serde_json::Value::Object(meta.clone()),
@@ -595,7 +622,7 @@ impl acp::Agent for MvpAgent {
                     .resume(acp::SessionResumeCapabilities::new())
         };
         Ok(
-            acp::InitializeResponse::new(acp::ProtocolVersion::V1)
+            acp::InitializeResponse::new(ProtocolVersion::V1)
                 .agent_capabilities(
                     acp::AgentCapabilities::new()
                         .load_session(true)
@@ -667,7 +694,7 @@ impl acp::Agent for MvpAgent {
     async fn authenticate(
         &self,
         arguments: acp::AuthenticateRequest,
-    ) -> Result<AuthenticateResponse, acp::Error> {
+    ) -> AcpResult<AuthenticateResponse> {
         tracing::info!(method = %arguments.method_id.0, "auth: authenticate request");
         xai_grok_telemetry::unified_log::info(
             "auth started",
@@ -701,7 +728,7 @@ impl acp::Agent for MvpAgent {
                     None,
                     Some("preferred_method_mismatch"),
                 );
-                return Err(acp::Error::auth_required().data(msg));
+                return Err(acp::Error::auth_required().data(msg).into());
             }
         }
         match arguments.method_id.0.as_ref() {
@@ -710,7 +737,8 @@ impl acp::Agent for MvpAgent {
                     emit_login_span(false, "api_key", None, Some("disabled_by_admin"));
                     return Err(
                         acp::Error::auth_required()
-                            .data("API-key auth is disabled by your administrator."),
+                            .data("API-key auth is disabled by your administrator.")
+                            .into(),
                     );
                 }
                 let mut sampling_config = self.sampling_config.borrow_mut();
@@ -739,7 +767,8 @@ impl acp::Agent for MvpAgent {
                             acp::Error::auth_required()
                                 .data(
                                     "Set XAI_API_KEY or add api_key/env_key to config.toml.",
-                                ),
+                                )
+                                .into(),
                         );
                     }
                 }
@@ -813,7 +842,8 @@ impl acp::Agent for MvpAgent {
                     );
                     return self
                         .authenticate_after_cached_token_unavailable(arguments)
-                        .await;
+                        .await
+                        .map_err(Into::into);
                 };
                 if auth.auth_mode == xai_grok_login::AuthMode::WebLogin {
                     tracing::info!("auth: rejecting legacy WebLogin token");
@@ -833,7 +863,8 @@ impl acp::Agent for MvpAgent {
                     }
                     return self
                         .authenticate_after_cached_token_unavailable(arguments)
-                        .await;
+                        .await
+                        .map_err(Into::into);
                 }
                 self.enforce_grok_code_access(&auth).await;
                 self.maybe_sync_bundle_in_background(false);
@@ -960,7 +991,7 @@ impl acp::Agent for MvpAgent {
                     }
                 };
                 let (auth, _did_auth) = auth_result
-                    .map_err(|e| {
+                    .map_err(|e| -> agent_client_protocol::Error {
                         emit_login_span(
                             false,
                             arguments.method_id.0.as_ref(),
@@ -975,7 +1006,7 @@ impl acp::Agent for MvpAgent {
                         );
                         let mut err = acp::Error::auth_required();
                         err.message = e.to_string();
-                        err
+                        err.into()
                     })?;
                 {
                     let mut sampling_config = self.sampling_config.borrow_mut();
@@ -1022,7 +1053,8 @@ impl acp::Agent for MvpAgent {
                 "unsupported auth method: {}",
                 arguments.method_id.0
             ),
-                        ),
+                        )
+                        .into(),
                 )
             }
         }
@@ -1030,7 +1062,7 @@ impl acp::Agent for MvpAgent {
     async fn new_session(
         &self,
         arguments: acp::NewSessionRequest,
-    ) -> Result<acp::NewSessionResponse, acp::Error> {
+    ) -> AcpResult<acp::NewSessionResponse> {
         let span = tracing::info_span!("agent.new_session");
         if let Some(meta) = arguments.meta.as_ref() {
             xai_grok_otel::link_span_to_meta(
@@ -1038,31 +1070,13 @@ impl acp::Agent for MvpAgent {
                 &serde_json::Value::Object(meta.clone()),
             );
         }
-        self.new_session_inner(arguments).instrument(span).await
+        self.new_session_inner(arguments).instrument(span).await.map_err(Into::into)
     }
     async fn load_session(
         &self,
         arguments: acp::LoadSessionRequest,
-    ) -> Result<acp::LoadSessionResponse, acp::Error> {
-        self.load_session_inner(arguments).await
-    }
-    async fn list_sessions(
-        &self,
-        args: acp::ListSessionsRequest,
-    ) -> Result<acp::ListSessionsResponse, acp::Error> {
-        crate::agent::handlers::session::handle_list_sessions(self, args).await
-    }
-    async fn resume_session(
-        &self,
-        args: acp::ResumeSessionRequest,
-    ) -> Result<acp::ResumeSessionResponse, acp::Error> {
-        self.resume_session_inner(args).await
-    }
-    async fn close_session(
-        &self,
-        args: acp::CloseSessionRequest,
-    ) -> Result<acp::CloseSessionResponse, acp::Error> {
-        self.close_session_inner(args).await
+    ) -> AcpResult<acp::LoadSessionResponse> {
+        self.load_session_inner(arguments).await.map_err(Into::into)
     }
     #[tracing::instrument(
         name = "agent.prompt",
@@ -1073,7 +1087,7 @@ impl acp::Agent for MvpAgent {
     async fn prompt(
         &self,
         mut arguments: acp::PromptRequest,
-    ) -> Result<acp::PromptResponse, acp::Error> {
+    ) -> AcpResult<acp::PromptResponse> {
         use crate::session::plan_mode::PromptMode;
         if let Some(meta) = arguments.meta.as_ref() {
             xai_grok_otel::link_current_span_to_meta(
@@ -1098,8 +1112,8 @@ impl acp::Agent for MvpAgent {
         if let Some(deny) = self.models_manager.prompt_block_message().await {
             self.send_model_auto_switched(
                     &arguments.session_id,
-                    &acp::ModelId::new(String::new()),
-                    &acp::ModelId::new(String::new()),
+                    &acp::SessionModeId::new(String::new()),
+                    &acp::SessionModeId::new(String::new()),
                     &deny,
                 )
                 .await;
@@ -1144,9 +1158,9 @@ impl acp::Agent for MvpAgent {
                 self.session_registry.take_unavailable_model(&arguments.session_id);
                 if let Err(e) = crate::agent::handlers::model_switch::apply(
                         self,
-                        acp::SetSessionModelRequest::new(
+                        acp::SetSessionModeRequest::new(
                             arguments.session_id.clone(),
-                            restore_model_id.clone(),
+                            acp::SessionModeId::new(restore_model_id.0.clone()),
                         ),
                         crate::agent::handlers::model_switch::SwitchEffort::Preserve,
                         SwitchContextWindow::Preserve,
@@ -1181,8 +1195,8 @@ impl acp::Agent for MvpAgent {
                 );
                 self.send_model_auto_switched(
                         &arguments.session_id,
-                        &acp::ModelId::new(String::new()),
-                        &acp::ModelId::new(String::new()),
+                        &acp::SessionModeId::new(String::new()),
+                        &acp::SessionModeId::new(String::new()),
                         "Your previous model is no longer available and could not \
                      be switched to a compatible model. Please start a new session.",
                     )
@@ -1213,7 +1227,7 @@ impl acp::Agent for MvpAgent {
                 });
             mode_rx.await.unwrap_or_default()
         };
-        let turn_started_at = chrono::Utc::now().to_rfc3339();
+        let turn_started_at = jiff::Timestamp::now().to_string();
         let prompt_id = arguments
             .meta
             .as_ref()
@@ -1329,7 +1343,7 @@ impl acp::Agent for MvpAgent {
                 // spawn-time inherit fallback.
                 return Err(acp::Error::internal_error().data(
                     "nested recoveredBearer has no live parent sampler JWT",
-                ));
+                ).into());
             };
             handle.sampler_handle.set_api_key(Some(recovered.clone()));
             // set_api_key restamps the shared inherit resolver and live_api_key
@@ -1338,7 +1352,7 @@ impl acp::Agent for MvpAgent {
             if handle.sampler_handle.live_api_key().as_deref() != Some(recovered.as_str()) {
                 return Err(acp::Error::internal_error().data(
                     "nested recoveredBearer SetApiKey did not restamp live parent sampler JWT",
-                ));
+                ).into());
             }
         }
         let mut before_upload_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
@@ -1368,11 +1382,11 @@ impl acp::Agent for MvpAgent {
                 .map(|s| s.to_string())
                 .or_else(|| self.cfg.borrow().client_version.clone());
             let plugin_registry = self.plugin_registry_snapshot();
-            let prompt_images: Vec<agent_client_protocol::ImageContent> = arguments
+            let prompt_images: Vec<acp::ImageContent> = arguments
                 .prompt
                 .iter()
                 .filter_map(|block| {
-                    if let agent_client_protocol::ContentBlock::Image(img) = block {
+                    if let acp::ContentBlock::Image(img) = block {
                         Some(img.clone())
                     } else {
                         None
@@ -1496,7 +1510,8 @@ impl acp::Agent for MvpAgent {
         if json_schema.as_ref().is_some_and(|schema| !schema.is_object()) {
             return Err(
                 acp::Error::invalid_params()
-                    .data("outputSchema must be a JSON object describing a JSON Schema"),
+                    .data("outputSchema must be a JSON object describing a JSON Schema")
+                    .into(),
             );
         }
         let tool_overrides_update = match arguments
@@ -1511,7 +1526,8 @@ impl acp::Agent for MvpAgent {
                     Err(reason) => {
                         return Err(
                             acp::Error::invalid_params()
-                                .data(format!("toolOverrides: {reason}")),
+                                .data(format!("toolOverrides: {reason}"))
+                                .into(),
                         );
                     }
                 }
@@ -1806,7 +1822,7 @@ impl acp::Agent for MvpAgent {
                         stop_reason: format!("{stop_reason:?}"),
                         total_tokens: Some(total_tokens),
                         error: None,
-                        finished_at: chrono::Utc::now().to_rfc3339(),
+                        finished_at: jiff::Timestamp::now().to_string(),
                         turn_snapshot,
                         prompt_mode: prompt_mode.to_string(),
                         subagents_spawned: subagent_refs,
@@ -1938,7 +1954,7 @@ impl acp::Agent for MvpAgent {
                             .to_string(),
                         total_tokens: None,
                         error: Some(format!("{err:?}")),
-                        finished_at: chrono::Utc::now().to_rfc3339(),
+                        finished_at: jiff::Timestamp::now().to_string(),
                         turn_snapshot: None,
                         prompt_mode: prompt_mode.to_string(),
                         subagents_spawned: subagent_refs,
@@ -2006,11 +2022,11 @@ impl acp::Agent for MvpAgent {
                     };
                     crate::sampling::error::attach_prompt_usage(err, usage)
                 };
-                Err(err)
+                Err(err.into())
             }
         }
     }
-    async fn cancel(&self, args: acp::CancelNotification) -> Result<(), acp::Error> {
+    async fn cancel(&self, args: acp::CancelNotification) -> AcpResult<()> {
         tracing::info!("Received cancel request {args:?}");
         let handle = self.session_handle_waiting_for_load(&args.session_id).await;
         let cancel_trigger = args
@@ -2076,10 +2092,22 @@ impl acp::Agent for MvpAgent {
         }
         Ok(())
     }
+    async fn resume_session(
+        &self,
+        args: acp::ResumeSessionRequest,
+    ) -> AcpResult<acp::ResumeSessionResponse> {
+        self.resume_session_inner(args).await.map_err(Into::into)
+    }
+    async fn close_session(
+        &self,
+        args: acp::CloseSessionRequest,
+    ) -> AcpResult<acp::CloseSessionResponse> {
+        self.close_session_inner(args).await.map_err(Into::into)
+    }
     async fn set_session_mode(
         &self,
         args: acp::SetSessionModeRequest,
-    ) -> Result<acp::SetSessionModeResponse, acp::Error> {
+    ) -> AcpResult<acp::SetSessionModeResponse> {
         tracing::info!("Received set session mode request {args:?}");
         let handle = self.session_handle_waiting_for_load(&args.session_id).await;
         let (tx, rx) = oneshot::channel();
@@ -2093,22 +2121,16 @@ impl acp::Agent for MvpAgent {
         }
         let _ = rx
             .await
-            .map_err(|_| {
-                acp::Error::internal_error().data("response to set session failed")
+            .map_err(|_| -> agent_client_protocol::Error {
+                acp::Error::internal_error().data("response to set session failed").into()
             })?;
         Ok(acp::SetSessionModeResponse::new())
     }
     async fn set_session_model(
         &self,
-        args: acp::SetSessionModelRequest,
-    ) -> Result<acp::SetSessionModelResponse, acp::Error> {
-        self.set_model_gated(args).await
-    }
-    async fn set_session_config_option(
-        &self,
-        args: acp::SetSessionConfigOptionRequest,
-    ) -> Result<acp::SetSessionConfigOptionResponse, acp::Error> {
-        crate::agent::handlers::config_option::apply(self, args).await
+        args: acp::SetSessionModeRequest,
+    ) -> AcpResult<acp::SetSessionModeResponse> {
+        self.set_model_gated(args).await.map_err(Into::into)
     }
     #[tracing::instrument(
         name = "agent.ext_method",
@@ -2118,7 +2140,7 @@ impl acp::Agent for MvpAgent {
     async fn ext_method(
         &self,
         args: acp::ExtRequest,
-    ) -> Result<acp::ExtResponse, acp::Error> {
+    ) -> AcpResult<acp::ExtResponse> {
         let request_meta = serde_json::from_str::<serde_json::Value>(args.params.get())
             .ok()
             .and_then(|v| v.get("_meta").cloned());
@@ -2510,14 +2532,14 @@ impl acp::Agent for MvpAgent {
         if let Some(err) = backend_no_bridge_err
             && matches!(&result, Err(e) if e.code == acp::Error::method_not_found().code)
         {
-            return Err(err);
+            return Err(err.into());
         }
-        result
+        result.map_err(Into::into)
     }
     async fn ext_notification(
         &self,
         args: acp::ExtNotification,
-    ) -> Result<(), acp::Error> {
+    ) -> AcpResult<()> {
         tracing::info!("Received extension notification: method={}", args.method);
         if args.method.as_ref() == "x.ai/yolo_mode_changed"
             && let Ok(params) = serde_json::from_str::<

@@ -9,7 +9,7 @@ use crate::session::persistence::Summary;
 use crate::session::signals::SessionSignals;
 use crate::session::wire_tags::{REWIND_MARKER, USER_MESSAGE_CHUNK};
 use crate::tools::todo::TodoState;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_grok_sampling_types::ReasoningEffort;
 use xai_grok_workspace::session::file_state::RewindPoint;
 
@@ -258,7 +258,7 @@ pub(crate) mod chat_rebuild {
     use std::io;
     use std::path::Path;
 
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
 
     use super::{CHAT_HISTORY_FILE, SessionUpdate, UPDATES_FILE, UpdatesIterator};
     use crate::sampling::{
@@ -1169,7 +1169,7 @@ impl SessionFileSet {
 #[async_trait]
 pub trait StorageAdapter: Send + Sync {
     /// Initialize a new session or load existing one
-    async fn init_session(&self, info: &Info, model_id: acp::ModelId) -> io::Result<Summary>;
+    async fn init_session(&self, info: &Info, model_id: acp::SessionModeId) -> io::Result<Summary>;
 
     /// Set the session title unconditionally (manual `/rename`); last write wins.
     /// Also marks the title manual (`Summary::title_is_manual`) so clients restore the prompt-border title on resume.
@@ -1274,7 +1274,11 @@ pub trait StorageAdapter: Send + Sync {
     }
 
     /// Update the current model in summary (delegates to `update_current_model_and_agent` with no agent change).
-    async fn update_current_model(&self, info: &Info, model_id: &acp::ModelId) -> io::Result<()> {
+    async fn update_current_model(
+        &self,
+        info: &Info,
+        model_id: &acp::SessionModeId,
+    ) -> io::Result<()> {
         self.update_current_model_and_agent(info, model_id, None, None, None)
             .await
     }
@@ -1284,7 +1288,7 @@ pub trait StorageAdapter: Send + Sync {
     async fn update_current_model_and_agent(
         &self,
         info: &Info,
-        model_id: &acp::ModelId,
+        model_id: &acp::SessionModeId,
         agent: Option<&crate::session::persistence::PersistedAgent>,
         reasoning_effort: Option<Option<ReasoningEffort>>,
         context_window: Option<Option<std::num::NonZeroU64>>,

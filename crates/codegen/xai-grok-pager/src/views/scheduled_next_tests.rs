@@ -1,12 +1,14 @@
 use std::time::Duration;
 
-use chrono::{DateTime, TimeZone, Utc};
+use jiff::Timestamp;
 use pretty_assertions::assert_eq;
 
 use super::suffix;
 
-fn now() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 9, 10, 0, 0, 0).unwrap()
+fn now() -> Timestamp {
+    "2026-09-10T00:00:00Z"
+        .parse()
+        .expect("pinned scheduled-next clock")
 }
 
 #[test]

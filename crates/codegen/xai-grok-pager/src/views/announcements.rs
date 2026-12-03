@@ -115,20 +115,14 @@ fn is_promo(a: &xai_grok_announcements::RemoteAnnouncement) -> bool {
 }
 
 /// One definition of "live critical" (visible message + critical + not expired) shared by every predicate below so the meanings cannot drift.
-fn is_live_critical(
-    a: &xai_grok_announcements::RemoteAnnouncement,
-    now: chrono::DateTime<chrono::Utc>,
-) -> bool {
+fn is_live_critical(a: &xai_grok_announcements::RemoteAnnouncement, now: jiff::Timestamp) -> bool {
     is_critical(a) && !xai_grok_announcements::is_expired_at(a, now)
 }
 
 /// Promo twin of [`is_live_critical`].
 /// A CTA is NOT required: a promo without one is still a valid 1-line message row.
 /// (The selection already guarantees a visible message, so it skips items with nothing to render.)
-fn is_live_promo(
-    a: &xai_grok_announcements::RemoteAnnouncement,
-    now: chrono::DateTime<chrono::Utc>,
-) -> bool {
+fn is_live_promo(a: &xai_grok_announcements::RemoteAnnouncement, now: jiff::Timestamp) -> bool {
     is_promo(a) && !xai_grok_announcements::is_expired_at(a, now)
 }
 
@@ -136,7 +130,7 @@ fn is_live_promo(
 /// The one name the hide-key set and the slash-gate predicate share, so the set of severities that open the in-session slot cannot drift.
 fn is_live_session_announcement(
     a: &xai_grok_announcements::RemoteAnnouncement,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) -> bool {
     is_live_critical(a, now) || is_live_promo(a, now)
 }
@@ -196,7 +190,7 @@ fn first_critical_session_announcement<'a>(
     announcements: &'a [xai_grok_announcements::RemoteAnnouncement],
     hidden_ids: &BTreeSet<String>,
 ) -> Option<&'a xai_grok_announcements::RemoteAnnouncement> {
-    first_critical_session_announcement_at(announcements, hidden_ids, chrono::Utc::now())
+    first_critical_session_announcement_at(announcements, hidden_ids, jiff::Timestamp::now())
 }
 
 /// The critical the session banner shows: the first live critical whose hide key is NOT in
@@ -205,7 +199,7 @@ fn first_critical_session_announcement<'a>(
 fn first_critical_session_announcement_at<'a>(
     announcements: &'a [xai_grok_announcements::RemoteAnnouncement],
     hidden_ids: &BTreeSet<String>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) -> Option<&'a xai_grok_announcements::RemoteAnnouncement> {
     visible_announcements(announcements)
         .into_iter()
@@ -218,7 +212,7 @@ fn first_promo_session_announcement<'a>(
     announcements: &'a [xai_grok_announcements::RemoteAnnouncement],
     hidden_ids: &BTreeSet<String>,
 ) -> Option<&'a xai_grok_announcements::RemoteAnnouncement> {
-    first_promo_session_announcement_at(announcements, hidden_ids, chrono::Utc::now())
+    first_promo_session_announcement_at(announcements, hidden_ids, jiff::Timestamp::now())
 }
 
 /// Promo sibling of [`first_critical_session_announcement_at`] (same expiry handling and hidden-ids filtering).
@@ -226,7 +220,7 @@ fn first_promo_session_announcement<'a>(
 fn first_promo_session_announcement_at<'a>(
     announcements: &'a [xai_grok_announcements::RemoteAnnouncement],
     hidden_ids: &BTreeSet<String>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) -> Option<&'a xai_grok_announcements::RemoteAnnouncement> {
     visible_announcements(announcements)
         .into_iter()
@@ -239,7 +233,7 @@ pub fn first_session_announcement<'a>(
     announcements: &'a [xai_grok_announcements::RemoteAnnouncement],
     hidden_ids: &BTreeSet<String>,
 ) -> Option<&'a xai_grok_announcements::RemoteAnnouncement> {
-    first_session_announcement_at(announcements, hidden_ids, chrono::Utc::now())
+    first_session_announcement_at(announcements, hidden_ids, jiff::Timestamp::now())
 }
 
 /// Whether a live critical session announcement exists.
@@ -249,14 +243,15 @@ pub fn has_critical_session_announcement(
     announcements: &[xai_grok_announcements::RemoteAnnouncement],
     hidden_ids: &BTreeSet<String>,
 ) -> bool {
-    first_critical_session_announcement_at(announcements, hidden_ids, chrono::Utc::now()).is_some()
+    first_critical_session_announcement_at(announcements, hidden_ids, jiff::Timestamp::now())
+        .is_some()
 }
 
 /// [`first_session_announcement`] with an injectable clock.
 pub fn first_session_announcement_at<'a>(
     announcements: &'a [xai_grok_announcements::RemoteAnnouncement],
     hidden_ids: &BTreeSet<String>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) -> Option<&'a xai_grok_announcements::RemoteAnnouncement> {
     first_critical_session_announcement_at(announcements, hidden_ids, now)
         .or_else(|| first_promo_session_announcement_at(announcements, hidden_ids, now))
@@ -292,13 +287,13 @@ pub fn promo_cta_target<'a>(
 pub fn session_announcement_hide_keys(
     announcements: &[xai_grok_announcements::RemoteAnnouncement],
 ) -> Vec<String> {
-    session_announcement_hide_keys_at(announcements, chrono::Utc::now())
+    session_announcement_hide_keys_at(announcements, jiff::Timestamp::now())
 }
 
 /// [`session_announcement_hide_keys`] with an injectable clock.
 pub fn session_announcement_hide_keys_at(
     announcements: &[xai_grok_announcements::RemoteAnnouncement],
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) -> Vec<String> {
     visible_announcements(announcements)
         .into_iter()
@@ -312,7 +307,7 @@ pub fn session_announcement_hide_keys_at(
 pub fn has_session_announcements(
     announcements: &[xai_grok_announcements::RemoteAnnouncement],
 ) -> bool {
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     visible_announcements(announcements)
         .into_iter()
         .any(|a| is_live_session_announcement(a, now))
@@ -711,11 +706,9 @@ mod tests {
             ..Default::default()
         };
         let list = vec![expiring, evergreen];
-        let expiry = chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let expiry: jiff::Timestamp = "2030-01-01T00:00:00Z".parse().expect("expiry rfc3339");
 
-        let before = expiry - chrono::Duration::seconds(1);
+        let before = expiry - jiff::SignedDuration::from_secs(1);
         assert_eq!(
             first_critical_session_announcement_at(&list, &no_hidden(), before)
                 .and_then(|a| a.message.as_deref()),
@@ -769,9 +762,9 @@ mod tests {
             promo("promo-1", "upsell", Some(("Go", "https://x.ai"))),
             expired_promo,
         ];
-        let now = chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let now: jiff::Timestamp = "2020-01-01T00:00:00Z"
+            .parse()
+            .expect("pinned announcement clock");
         let keys = session_announcement_hide_keys_at(&list, now);
         assert_eq!(
             keys,
@@ -1021,11 +1014,9 @@ mod tests {
         let mut expiring = promo("p-exp", "expiring", None);
         expiring.expires_at = Some("2030-01-01T00:00:00Z".into());
         let list = vec![expiring, promo("p-live", "evergreen", None)];
-        let expiry = chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let expiry: jiff::Timestamp = "2030-01-01T00:00:00Z".parse().expect("expiry rfc3339");
 
-        let before = expiry - chrono::Duration::seconds(1);
+        let before = expiry - jiff::SignedDuration::from_secs(1);
         assert_eq!(
             first_promo_session_announcement_at(&list, &no_hidden(), before)
                 .and_then(|a| a.id.as_deref()),

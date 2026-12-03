@@ -172,8 +172,8 @@ let
       nativeBuildInputs = nativeBuildInputs ++ [
         pkgs.cargo-nextest
         pkgs.git
-        pkgs.python3
         pkgs.ripgrep
+        pkgs.rsync
       ];
       # One workspace Cargo.lock (cargo-mem-guard and grok-nix-helper
       # are members). Do not vendor leftover crate-local locks.
@@ -182,6 +182,12 @@ let
       # Order: fmt, then workspace clippy --all-targets, then nextest, doctests.
       doCheck = false;
       buildPhaseCargoCommand = ''
+        # tesseract-rs 0.6.0: English tessdata and FOD sources, no sandbox network.
+        export TESSERACT_RS_CACHE_DIR="$NIX_BUILD_TOP/tesseract-rs-cache"
+        mkdir -p "$TESSERACT_RS_CACHE_DIR/tessdata"
+        if [ -n "''${TESSERACT_RS_ENG_TRAINEDDATA:-}" ]; then
+          cp -f "$TESSERACT_RS_ENG_TRAINEDDATA" "$TESSERACT_RS_CACHE_DIR/tessdata/eng.traineddata"
+        fi
         # install.sh contract also requires this desktop path. The pin body
         # stays in the tracked CLI installer. Copy it here so a git source
         # that omits an untracked desktop script still has the file.

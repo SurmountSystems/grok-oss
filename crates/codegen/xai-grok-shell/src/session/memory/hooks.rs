@@ -97,7 +97,7 @@ pub fn on_session_end(
     let summary = generate_metadata_summary(conversation, &real_queries);
 
     // Write to daily session log.
-    let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let date = jiff::Timestamp::now().strftime("%Y-%m-%d").to_string();
     match storage.write_daily_log(&date, slug, session_id, &summary, false) {
         Ok(path) => {
             tracing::info!(
@@ -141,7 +141,7 @@ pub(crate) fn generate_metadata_summary(
     ));
     summary.push_str(&format!(
         "- **Date:** {}\n\n",
-        chrono::Utc::now().format("%Y-%m-%d %H:%M UTC")
+        jiff::Timestamp::now().strftime("%Y-%m-%d %H:%M UTC")
     ));
 
     // Topics: first few real queries (never the synthetic prefix text)

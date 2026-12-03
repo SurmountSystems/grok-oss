@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_grok_login::{AuthManager, GrokComConfig};
 use xai_grok_shell::session::info::Info;
 use xai_grok_shell::session::persistence::delete_session_history;
@@ -45,7 +45,7 @@ async fn seed_session(root: &std::path::Path, id: &str, cwd: &str) {
         cwd: cwd.to_string(),
     };
     storage
-        .init_session(&info, acp::ModelId::new("test-model"))
+        .init_session(&info, acp::SessionModeId::new("test-model"))
         .await
         .unwrap();
     storage

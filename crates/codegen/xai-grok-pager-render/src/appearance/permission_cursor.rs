@@ -9,7 +9,7 @@
 
 use std::cell::Cell;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_grok_workspace::permission::is_enable_always_approve_option;
 
 /// Persisted as `[ui].default_selected_permission`. Steers only the first prompt; later prompts stick to the last-used kind.

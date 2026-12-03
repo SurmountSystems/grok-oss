@@ -15,7 +15,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::extensions::agent_runtime::AgentRuntime;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::{Deserialize, Serialize};
 
 /// Reason why a client is not eligible to use codebase indexing.

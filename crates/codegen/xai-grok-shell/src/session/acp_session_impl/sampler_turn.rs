@@ -1307,7 +1307,7 @@ impl SessionActor {
                 "key_prefix": auth.as_ref().map(|a| xai_grok_auth::bearer_suffix(&a.key).to_owned()),
                 "expires_at": auth
                     .as_ref()
-                    .and_then(|a| a.expires_at.map(|e| e.to_rfc3339())),
+                    .and_then(|a| a.expires_at.map(|e| e.to_string())),
                 "message": crate::util::truncate(message, 300),
             })),
         );
@@ -1527,6 +1527,64 @@ impl SessionActor {
     /// Classify a terminal sampler failure and decide recovery.
     /// `transient`: turn-loop retry state (the loop owns the counters).
     /// `park`: already parked — a still-credential-less 401 re-parks without a recovery dispatch.
+    /// Tools recorded this session, plus assistant and tool-result text.
+    /// User prompt text is not a blocker report.
+    async fn owed_l2_work_now(
+        &self,
+    ) -> xai_grok_tools::implementations::grok_build::task::repetitive_l2_session_end::OwedL2Work
+    {
+        use xai_grok_sampling_types::ConversationItem;
+        use xai_grok_tools::implementations::grok_build::task::repetitive_l2_session_end::owed_l2_work_from_session_record;
+
+        let mut names = self
+            .signals_handle()
+            .snapshot()
+            .await
+            .map(|signals| signals.tools_used)
+            .unwrap_or_default();
+        let conversation = self.chat_state_handle.get_conversation().await;
+        let mut transcript = String::new();
+        for item in &conversation {
+            match item {
+                ConversationItem::Assistant(assistant) => {
+                    if !assistant.content.is_empty() {
+                        transcript.push_str(&assistant.content);
+                        transcript.push('\n');
+                    }
+                    for call in &assistant.tool_calls {
+                        names.push(call.name.clone());
+                    }
+                }
+                ConversationItem::ToolResult(result) if !result.content.is_empty() => {
+                    transcript.push_str(&result.content);
+                    transcript.push('\n');
+                }
+                _ => {}
+            }
+        }
+        owed_l2_work_from_session_record(&names, &transcript)
+    }
+
+    /// Unfinished ordinary L2 (depth 1, not once-run) must not end on this stop.
+    /// Other depths stay on the fatal internal-error path.
+    async fn unfinished_ordinary_l2_must_stay_up(
+        &self,
+        error: &xai_grok_sampler::SamplingErrorInfo,
+    ) -> bool {
+        use xai_grok_tools::implementations::grok_build::task::repetitive_l2_session_end::{
+            RepetitiveGenerationSessionEnd, repetitive_generation_session_end,
+        };
+
+        if error.kind != xai_grok_sampler::SamplingErrorKind::RepetitiveGeneration {
+            return false;
+        }
+        if !self.is_ordinary_l2_coordinator() {
+            return false;
+        }
+        let owed = self.owed_l2_work_now().await;
+        repetitive_generation_session_end(true, owed) == RepetitiveGenerationSessionEnd::StayUp
+    }
+
     pub(crate) async fn handle_sampling_failure(
         self: &Arc<Self>,
         error: xai_grok_sampler::SamplingErrorInfo,
@@ -2130,6 +2188,13 @@ impl SessionActor {
             } else {
                 detailed_message
             };
+        if self.unfinished_ordinary_l2_must_stay_up(&error).await {
+            tracing::info!(
+                session_id = %self.session_info.id,
+                "unfinished ordinary L2 repeated the same sentence; session stays up"
+            );
+            return Ok(SamplerFailureRecovery::StayUpUnfinishedL2);
+        }
         self.log_terminal_failure(error_type, error.status_code, &detailed_message);
         self.send_xai_notification(XaiSessionUpdate::RetryState(
             crate::extensions::notification::RetryState::Failed {
@@ -2171,7 +2236,7 @@ impl SessionActor {
         let model_id = self
             .models_manager
             .catalog_key(&cfg.model)
-            .unwrap_or_else(|| acp::ModelId::new(cfg.model.clone()));
+            .unwrap_or_else(|| acp::SessionModeId::new(cfg.model.clone()));
         let agent_name = self.agent.borrow().definition().name.clone();
         let _ = self
             .notifications
@@ -2460,6 +2525,9 @@ impl SessionActor {
             SamplerFailureRecovery::RetryTransient { kind, status_code } => {
                 Ok(SamplerTurnOutcome::RetryTransient { kind, status_code })
             }
+            SamplerFailureRecovery::StayUpUnfinishedL2 => {
+                Ok(SamplerTurnOutcome::StayUpUnfinishedL2)
+            }
         }
     }
 
@@ -2623,7 +2691,7 @@ impl SessionActor {
         // JWT from config.toml: a separate mechanism for BYOK tokens
         use xai_grok_login::{is_jwt_expired_or_near, parse_jwt_expiration};
 
-        const REFRESH_THRESHOLD: chrono::Duration = chrono::Duration::minutes(5);
+        const REFRESH_THRESHOLD: jiff::SignedDuration = jiff::SignedDuration::from_mins(5);
 
         let creds = self.chat_state_handle.get_credentials().await;
         let current_key = creds.api_key;
@@ -2650,7 +2718,7 @@ impl SessionActor {
 
         if !is_jwt_expired_or_near(key, REFRESH_THRESHOLD) {
             if let Some(exp) = parse_jwt_expiration(key) {
-                let remaining_secs = (exp - chrono::Utc::now()).num_seconds();
+                let remaining_secs = (exp - jiff::Timestamp::now()).as_secs();
                 tracing::debug!(
                     model = %current_model_id,
                     remaining_secs,
@@ -2668,7 +2736,7 @@ impl SessionActor {
 
         // is_jwt_expired_or_near(true) guarantees parse_jwt_expiration is Some
         let remaining_secs =
-            parse_jwt_expiration(key).map_or(0, |exp| (exp - chrono::Utc::now()).num_seconds());
+            parse_jwt_expiration(key).map_or(0, |exp| (exp - jiff::Timestamp::now()).as_secs());
         tracing::info!(
             model = %current_model_id,
             remaining_secs,
@@ -2688,7 +2756,7 @@ impl SessionActor {
         }
 
         let new_remaining_secs = parse_jwt_expiration(&new_key)
-            .map_or(0, |exp| (exp - chrono::Utc::now()).num_seconds());
+            .map_or(0, |exp| (exp - jiff::Timestamp::now()).as_secs());
         tracing::info!(
             model = %current_model_id,
             new_remaining_secs,

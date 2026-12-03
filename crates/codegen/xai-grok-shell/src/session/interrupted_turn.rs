@@ -3,6 +3,8 @@
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;
 
+use agent_client_protocol::v1::schema as acp;
+
 use crate::session::persistence::Summary;
 
 /// `stop_reason` for a turn lost with its process; distinct from `error` and `cancelled` so trace consumers can tell them apart.
@@ -33,7 +35,7 @@ impl InterruptedTurn {
     /// Closes the turn on the replay rail so clients paint an end marker. Meta matches the actor's own emits so it stays cursor-addressable.
     pub(crate) fn turn_completed_update(
         &self,
-        session_id: &agent_client_protocol::SessionId,
+        session_id: &acp::SessionId,
     ) -> crate::session::storage::SessionUpdate {
         let update = crate::session::turn_completion::build_turn_completed(
             self.prompt_id.clone(),
@@ -48,7 +50,7 @@ impl InterruptedTurn {
             update,
             meta: Some(serde_json::json!({
                 "eventId": crate::util::event_id::generate_event_id(&session_id.0),
-                "agentTimestampMs": chrono::Utc::now().timestamp_millis(),
+                "agentTimestampMs": jiff::Timestamp::now().as_millisecond(),
             })),
         };
         crate::session::storage::SessionUpdate::Xai(Box::new(notification))
@@ -66,7 +68,7 @@ impl InterruptedTurn {
             cached_input_tokens: None,
             output_tokens: None,
             error: Some(INTERRUPTED_MESSAGE.to_string()),
-            finished_at: chrono::Utc::now().to_rfc3339(),
+            finished_at: jiff::Timestamp::now().to_string(),
             signals: None,
             turn_delta: None,
             resolved_model: None,

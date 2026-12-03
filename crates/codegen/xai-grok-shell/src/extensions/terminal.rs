@@ -2,7 +2,7 @@ use crate::extensions::agent_runtime::AgentRuntime;
 use crate::extensions::routing::RequestMeta;
 use crate::session::ExtMethodResult;
 use crate::terminal::{self, KillOutcome};
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 

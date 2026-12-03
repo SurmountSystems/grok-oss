@@ -12,7 +12,7 @@ use crate::scrollback::EntryId;
 use crate::scrollback::block::RenderBlock;
 use crate::scrollback::blocks::{MemoryCommandKind, SessionEvent};
 use crate::scrollback::state::ScrollbackState;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use std::time::Instant;
 
 fn page_flip_on_send() -> bool {
@@ -1487,10 +1487,13 @@ mod tests {
 
         let mut app = test_app_with_agent();
         let id = AgentId(0);
-        let wire_error = agent_client_protocol::Error::internal_error().data(compact_error_data(
-            CompactErrorKind::Failed,
-            "API error (status 500 Internal Server Error): should never be seen",
-        ));
+        let wire_error: agent_client_protocol::Error =
+            agent_client_protocol::v1::schema::Error::internal_error()
+                .data(compact_error_data(
+                    CompactErrorKind::Failed,
+                    "API error (status 500 Internal Server Error): should never be seen",
+                ))
+                .into();
 
         // Two back-to-back invocations: each drain pushes exactly one marker, so each failure line is visibly owned by its own `/compact`
         for _ in 0..2 {
@@ -3749,10 +3752,10 @@ mod tests {
         // The model resumes with a message chunk (no Completed for the wait).
         let meta = crate::acp::meta::NotificationMeta::default();
         agent.session.handle_update(
-            agent_client_protocol::SessionUpdate::AgentMessageChunk(
-                agent_client_protocol::ContentChunk::new(
-                    agent_client_protocol::ContentBlock::Text(
-                        agent_client_protocol::TextContent::new("resuming".to_string()),
+            agent_client_protocol::v1::schema::SessionUpdate::AgentMessageChunk(
+                agent_client_protocol::v1::schema::ContentChunk::new(
+                    agent_client_protocol::v1::schema::ContentBlock::Text(
+                        agent_client_protocol::v1::schema::TextContent::new("resuming".to_string()),
                     ),
                 ),
             ),
@@ -3807,10 +3810,12 @@ mod tests {
             ..Default::default()
         };
         agent.session.handle_update(
-            agent_client_protocol::SessionUpdate::AgentThoughtChunk(
-                agent_client_protocol::ContentChunk::new(
-                    agent_client_protocol::ContentBlock::Text(
-                        agent_client_protocol::TextContent::new("thinking again".to_string()),
+            agent_client_protocol::v1::schema::SessionUpdate::AgentThoughtChunk(
+                agent_client_protocol::v1::schema::ContentChunk::new(
+                    agent_client_protocol::v1::schema::ContentBlock::Text(
+                        agent_client_protocol::v1::schema::TextContent::new(
+                            "thinking again".to_string(),
+                        ),
                     ),
                 ),
             ),
@@ -4072,13 +4077,13 @@ mod tests {
         let meta = crate::acp::meta::NotificationMeta::default();
         // Meta-less task ToolCall (old shell): provisional Subagent wait.
         agent.session.handle_update(
-            agent_client_protocol::SessionUpdate::ToolCall(
-                agent_client_protocol::ToolCall::new(
-                    agent_client_protocol::ToolCallId::new(Arc::from("task-old-shell")),
+            agent_client_protocol::v1::schema::SessionUpdate::ToolCall(
+                agent_client_protocol::v1::schema::ToolCall::new(
+                    agent_client_protocol::v1::schema::ToolCallId::new(Arc::from("task-old-shell")),
                     "task",
                 )
-                .kind(agent_client_protocol::ToolKind::Other)
-                .status(agent_client_protocol::ToolCallStatus::Pending)
+                .kind(agent_client_protocol::v1::schema::ToolKind::Other)
+                .status(agent_client_protocol::v1::schema::ToolCallStatus::Pending)
                 .content(vec![])
                 .locations(vec![]),
             ),
@@ -4094,10 +4099,10 @@ mod tests {
         );
         // Refinement with raw_input that omits run_in_background/background.
         agent.session.handle_update(
-            agent_client_protocol::SessionUpdate::ToolCallUpdate(
-                agent_client_protocol::ToolCallUpdate::new(
-                    agent_client_protocol::ToolCallId::new(Arc::from("task-old-shell")),
-                    agent_client_protocol::ToolCallUpdateFields::new().raw_input(Some(
+            agent_client_protocol::v1::schema::SessionUpdate::ToolCallUpdate(
+                agent_client_protocol::v1::schema::ToolCallUpdate::new(
+                    agent_client_protocol::v1::schema::ToolCallId::new(Arc::from("task-old-shell")),
+                    agent_client_protocol::v1::schema::ToolCallUpdateFields::new().raw_input(Some(
                         serde_json::json!({
                             "variant": "Task",
                             "task_id": "t-1",

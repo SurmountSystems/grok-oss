@@ -1,4 +1,5 @@
 use super::*;
+use jiff::{SignedDuration, Timestamp};
 
 // ── Disk cache ──────────────────────────────────────────────────────────────
 
@@ -7,7 +8,7 @@ pub(crate) const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct ModelsCache {
-    pub(crate) fetched_at: DateTime<Utc>,
+    pub(crate) fetched_at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) grok_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -22,11 +23,11 @@ pub(crate) struct ModelsCache {
 
 impl ModelsCache {
     fn is_fresh(&self, ttl: std::time::Duration) -> bool {
-        let Ok(ttl) = ChronoDuration::from_std(ttl) else {
+        let Ok(ttl) = SignedDuration::try_from(ttl) else {
             return false;
         };
-        let age = Utc::now().signed_duration_since(self.fetched_at);
-        age >= ChronoDuration::zero() && age < ttl
+        let age = Timestamp::now() - self.fetched_at;
+        age >= SignedDuration::ZERO && age < ttl
     }
 }
 
@@ -94,7 +95,7 @@ impl ModelsCacheManager {
         origin: &str,
     ) {
         let cache = ModelsCache {
-            fetched_at: Utc::now(),
+            fetched_at: Timestamp::now(),
             grok_version: Some(xai_grok_version::VERSION.to_string()),
             auth_method: Some(auth_method),
             origin: Some(origin.to_string()),
@@ -124,7 +125,7 @@ impl ModelsCacheManager {
             tracing::debug!("models cache TTL renewal skipped: origin mismatch");
             return;
         }
-        cache.fetched_at = Utc::now();
+        cache.fetched_at = Timestamp::now();
         self.atomic_write_async(&cache).await;
         tracing::debug!("models cache TTL renewed");
     }

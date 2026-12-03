@@ -1,5 +1,5 @@
 use crate::session::user_message::user_query;
-use agent_client_protocol::{self as acp, ImageContent};
+use agent_client_protocol::v1::schema::{self as acp, ImageContent};
 use serde::Deserialize;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -554,7 +554,7 @@ mod tests {
             "inspect @status.log",
         ))];
         let info = crate::session::info::Info {
-            id: agent_client_protocol::SessionId::new("test"),
+            id: agent_client_protocol::v1::schema::SessionId::new("test"),
             cwd: dir.path().display().to_string(),
         };
         let parsed = parse_prompt_with_skills(
@@ -583,7 +583,7 @@ mod tests {
             )),
         ];
         let info = crate::session::info::Info {
-            id: agent_client_protocol::SessionId::new("test"),
+            id: agent_client_protocol::v1::schema::SessionId::new("test"),
             cwd: dir.path().display().to_string(),
         };
         let parsed = parse_prompt_with_skills(

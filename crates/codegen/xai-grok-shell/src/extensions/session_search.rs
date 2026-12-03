@@ -12,7 +12,7 @@
 
 use std::io;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::MvpAgent;
@@ -249,8 +249,9 @@ fn to_response(resp: SessionSearchResponse) -> SearchSessionsResponse {
                 session_id: row.session_id,
                 cwd: row.cwd,
                 summary: row.title,
-                updated_at: chrono::DateTime::from_timestamp(row.updated_at_unix, 0)
-                    .map(|dt| dt.to_rfc3339())
+                updated_at: jiff::Timestamp::from_second(row.updated_at_unix)
+                    .ok()
+                    .map(|ts| ts.to_string())
                     .unwrap_or_default(),
                 score: row.score,
                 matched_fields: row.matched_fields,

@@ -1,6 +1,6 @@
 //! `x.ai/models/list`: the model catalog for one-shot consumers.
 
-use agent_client_protocol::{self as acp};
+use agent_client_protocol::v1::schema as acp;
 
 use super::super::mvp_agent::MvpAgent;
 use crate::session::ExtMethodResult;

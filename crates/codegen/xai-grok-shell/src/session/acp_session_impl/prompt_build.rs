@@ -11,7 +11,7 @@ pub(super) fn is_remote_image_url(url: &str) -> bool {
 /// The remote API accepts only a base64 `data:` URL or an HTTP(S) URL; `file://` and other local schemes return 400.
 /// Inline bytes win when present (the canonical payload); `uri` is forwarded directly only when it is a remote URL with no inline bytes.
 /// Extracted so production and the regression tests assert against the same selector, and a rule change cannot drift past the tests.
-pub(super) fn pick_user_image_url(image: &agent_client_protocol::ImageContent) -> String {
+pub(super) fn pick_user_image_url(image: &acp::ImageContent) -> String {
     if let Some(uri) = image.uri.as_deref() {
         if uri.starts_with("file://") || is_remote_image_url(uri) {
             return uri.to_owned();
@@ -79,7 +79,7 @@ pub(super) fn nested_grok_oss_inlines_images(is_cursor: bool, subagent_depth: u3
 
 /// Handle stored on the conversation item: file id, remote URL, or last-resort data URL.
 pub(super) fn conversation_image_handle(
-    image: &agent_client_protocol::ImageContent,
+    image: &acp::ImageContent,
     session_images_dir: Option<&std::path::Path>,
 ) -> String {
     persist_inline_data_url(pick_user_image_url(image), session_images_dir)
@@ -637,7 +637,7 @@ impl SessionActor {
             );
         }
         self.last_announced_local_date
-            .set(chrono::Local::now().date_naive());
+            .set(jiff::ZonedDateTime::now().date());
         self.prefix_carries_fallback_date
             .set(prefix_carries_fallback_date);
         out
@@ -706,7 +706,7 @@ impl SessionActor {
         }
         user_rules.extend(discovered_user_rules);
         let shell = resolve_session_shell();
-        let today_local = chrono::Local::now().date_naive();
+        let today_local = jiff::ZonedDateTime::now().date();
         let mcps_root = Self::workspace_mcps_root(cwd).map(|p| p.to_string_lossy().to_string());
         #[allow(unused_variables)]
         let is_cursor_template = crate::session::is_cursor_user_template(&template);
@@ -882,7 +882,7 @@ impl SessionActor {
     pub(super) async fn transcribe_user_images(
         &self,
         original_user_message: String,
-        images: &[agent_client_protocol::ImageContent],
+        images: &[acp::ImageContent],
     ) -> Result<String, acp::Error> {
         let prior = self.chat_state_handle.get_conversation().await;
         let outline = crate::session::image_describe::build_conversation_outline(&prior);

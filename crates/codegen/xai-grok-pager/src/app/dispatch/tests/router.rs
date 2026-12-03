@@ -963,7 +963,7 @@ fn announcements_show_clears_hidden_promo_ids() {
 fn switch_model_dispatch_produces_effect_and_sets_pending() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = acp::ModelId::new(std::sync::Arc::from("grok-4.5"));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("grok-4.5"));
     assert!(!agent_ref(&app, id).session.model_switch_pending);
     let effects = dispatch(
         Action::SwitchModel(ModelChoice::new(model_id.clone())),
@@ -980,8 +980,8 @@ fn switch_model_dispatch_produces_effect_and_sets_pending() {
 fn context_window_selection_is_refused_while_a_model_switch_is_pending() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let old_model = acp::ModelId::new(std::sync::Arc::from("grok-4.5"));
-    let new_model = acp::ModelId::new(std::sync::Arc::from("grok-4.7"));
+    let old_model = acp::SessionModeId::new(std::sync::Arc::from("grok-4.5"));
+    let new_model = acp::SessionModeId::new(std::sync::Arc::from("grok-4.7"));
     test_agent_mut(&mut app, id).session.models.current = Some(old_model.clone());
     dispatch(Action::SwitchModel(ModelChoice::new(new_model)), &mut app);
     let scrollback_before = agent_ref(&app, id).scrollback.len();
@@ -1011,7 +1011,7 @@ fn a_window_pick_sends_only_a_change_to_the_session_selection() {
         let mut app = test_app_with_catalog(selection);
         let effects = dispatch(
             Action::SwitchModel(ModelChoice {
-                model_id: acp::ModelId::new(std::sync::Arc::from(target)),
+                model_id: acp::SessionModeId::new(std::sync::Arc::from(target)),
                 effort: None,
                 context_window_selection: std::num::NonZeroU64::new(picked),
             }),
@@ -1030,15 +1030,15 @@ fn a_window_pick_sends_only_a_change_to_the_session_selection() {
 fn a_redundant_window_pick_is_refused_while_a_model_switch_is_pending() {
     let mut app = test_app_with_catalog(Some(500_000));
     dispatch(
-        Action::SwitchModel(ModelChoice::new(acp::ModelId::new(std::sync::Arc::from(
-            "grok-4.5",
-        )))),
+        Action::SwitchModel(ModelChoice::new(acp::SessionModeId::new(
+            std::sync::Arc::from("grok-4.5"),
+        ))),
         &mut app,
     );
     let scrollback_before = agent_ref(&app, AgentId(0)).scrollback.len();
     let effects = dispatch(
         Action::SwitchModel(ModelChoice {
-            model_id: acp::ModelId::new(std::sync::Arc::from("grok-4.8")),
+            model_id: acp::SessionModeId::new(std::sync::Arc::from("grok-4.8")),
             effort: None,
             context_window_selection: std::num::NonZeroU64::new(500_000),
         }),
@@ -1066,9 +1066,9 @@ fn test_app_with_catalog(selection: Option<u64>) -> AppView {
         );
         models
             .available
-            .insert(acp::ModelId::new(std::sync::Arc::from(id)), info);
+            .insert(acp::SessionModeId::new(std::sync::Arc::from(id)), info);
     }
-    models.current = Some(acp::ModelId::new(std::sync::Arc::from("grok-4.7")));
+    models.current = Some(acp::SessionModeId::new(std::sync::Arc::from("grok-4.7")));
     models.context_window_selection = selection;
     app
 }
@@ -1077,7 +1077,7 @@ fn switch_model_allowed_when_agent_chat_kind() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
     app.agents.get_mut(&id).unwrap().chat_kind = true;
-    let model_id = acp::ModelId::new(std::sync::Arc::from("auto"));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("auto"));
     let effects = dispatch(
         Action::SwitchModel(ModelChoice::new(model_id.clone())),
         &mut app,
@@ -1093,7 +1093,7 @@ fn switch_model_allowed_when_app_chat_mode() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
     app.chat_mode = true;
-    let model_id = acp::ModelId::new(std::sync::Arc::from("auto"));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("auto"));
     let effects = dispatch(
         Action::SwitchModel(ModelChoice::new(model_id.clone())),
         &mut app,
@@ -1108,7 +1108,7 @@ fn switch_model_allowed_when_app_chat_mode() {
 fn agent_type_mismatch_cancel_is_noop() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = acp::ModelId::new(std::sync::Arc::from("cursor-model"));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("cursor-model"));
     let agent_count_before = app.agents.len();
     let effects = dispatch(
         Action::AgentTypeMismatchAnswered {
@@ -1126,7 +1126,7 @@ fn agent_type_mismatch_cancel_is_noop() {
 fn agent_type_mismatch_with_effort_stashes_deferred_switch() {
     use xai_grok_shell::sampling::types::ReasoningEffort;
     let mut app = test_app_with_agent();
-    let model_id = acp::ModelId::new(std::sync::Arc::from("cursor-reasoning"));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("cursor-reasoning"));
     let effort = Some(ReasoningEffort::High);
     let effects = dispatch(
         Action::AgentTypeMismatchAnswered {
@@ -1164,7 +1164,7 @@ fn agent_type_mismatch_with_effort_stashes_deferred_switch() {
 #[test]
 fn deferred_model_switch_still_works_for_cli_override() {
     let mut app = test_app();
-    let cli_model = acp::ModelId::new(std::sync::Arc::from("cli-override"));
+    let cli_model = acp::SessionModeId::new(std::sync::Arc::from("cli-override"));
     app.cli_model_override = Some(cli_model.clone());
     dispatch(Action::NewSession, &mut app);
     let id = AgentId(0);
@@ -1585,8 +1585,8 @@ fn all_constructor_paths_initialize_slash_fields() {
 fn deferred_switch_overwritten_by_second_switch() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_a = acp::ModelId::new(std::sync::Arc::from("model-a"));
-    let model_b = acp::ModelId::new(std::sync::Arc::from("model-b"));
+    let model_a = acp::SessionModeId::new(std::sync::Arc::from("model-a"));
+    let model_b = acp::SessionModeId::new(std::sync::Arc::from("model-b"));
     app.agents.get_mut(&id).unwrap().session.session_id = None;
     dispatch(
         Action::SwitchModel(ModelChoice::new(model_a.clone())),
@@ -1609,9 +1609,9 @@ fn deferred_switch_overwritten_by_second_switch() {
 fn pick_over_cli_seed_keeps_display_as_rollback_target() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let displayed = acp::ModelId::new(std::sync::Arc::from("displayed-model"));
-    let cli_model = acp::ModelId::new(std::sync::Arc::from("cli-model"));
-    let picked = acp::ModelId::new(std::sync::Arc::from("picked-model"));
+    let displayed = acp::SessionModeId::new(std::sync::Arc::from("displayed-model"));
+    let cli_model = acp::SessionModeId::new(std::sync::Arc::from("cli-model"));
+    let picked = acp::SessionModeId::new(std::sync::Arc::from("picked-model"));
     let agent = app.agents.get_mut(&id).unwrap();
     agent.session.session_id = None;
     agent.session.models.current = Some(displayed.clone());
@@ -1637,7 +1637,7 @@ fn pick_over_cli_seed_keeps_display_as_rollback_target() {
 fn deferred_switch_updates_display_and_persists() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = acp::ModelId::new(std::sync::Arc::from("model-b"));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("model-b"));
     app.agents.get_mut(&id).unwrap().session.session_id = None;
     let effects = dispatch(
         Action::SwitchModel(ModelChoice::new(model_id.clone())),

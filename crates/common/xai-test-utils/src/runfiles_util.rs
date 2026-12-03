@@ -13,9 +13,11 @@ use std::path::PathBuf;
 pub fn try_resolve_runfiles(_path: &str) -> Option<PathBuf> {
     #[cfg(feature = "bazel")]
     {
-        // runfiles 0.1: method on Runfiles (older crates used rlocation! macro).
+        // runfiles 0.3: rlocation returns Option. Prefer rlocation! / rlocation_from
+        // when REPOSITORY_NAME is set (Bazel bzlmod). This helper stays on the
+        // method so cargo with the bazel feature does not require that env.
         let r = runfiles::Runfiles::create().ok()?;
-        let path = r.rlocation(_path);
+        let path = r.rlocation(_path)?;
         path.exists().then_some(path)
     }
     #[cfg(not(feature = "bazel"))]

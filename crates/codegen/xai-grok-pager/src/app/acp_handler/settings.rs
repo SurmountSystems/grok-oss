@@ -3,7 +3,7 @@ use serde::Deserialize;
 
 /// Handle `x.ai/models/update`: the model list changed (etag-triggered refresh).
 pub(super) fn handle_models_update(notif: &acp::ExtNotification, app: &mut AppView) -> bool {
-    if let Ok(model_state) = serde_json::from_str::<acp::SessionModelState>(notif.params.get()) {
+    if let Ok(model_state) = serde_json::from_str::<acp::SessionModeState>(notif.params.get()) {
         use crate::acp::model_state::ModelState;
         let new_models = ModelState::from(Some(model_state));
         tracing::info!(
@@ -517,7 +517,7 @@ pub(super) fn pick_random_announcement(
     if announcements.is_empty() {
         return None;
     }
-    use rand::Rng;
+    use rand::RngExt;
     let idx = rand::rng().random_range(0..announcements.len());
     announcements.get(idx).cloned()
 }

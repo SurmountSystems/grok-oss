@@ -212,7 +212,7 @@ pub(crate) fn loops_from_resources_state(session_dir: &Path) -> Vec<ResumeLoop> 
     else {
         return Vec::new();
     };
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     tasks
         .iter()
         .filter(|task| loop_still_scheduled(task, now))
@@ -226,12 +226,12 @@ pub(crate) fn loops_from_resources_state(session_dir: &Path) -> Vec<ResumeLoop> 
         .collect()
 }
 
-fn loop_still_scheduled(task: &serde_json::Value, now: chrono::DateTime<chrono::Utc>) -> bool {
+fn loop_still_scheduled(task: &serde_json::Value, now: jiff::Timestamp) -> bool {
     if let Some(exp) = task
         .get("expiresAt")
         .and_then(|v| v.as_str())
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        && now >= exp.with_timezone(&chrono::Utc)
+        .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+        && now >= exp
     {
         return false;
     }

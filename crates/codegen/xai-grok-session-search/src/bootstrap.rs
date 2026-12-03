@@ -274,7 +274,7 @@ async fn claim_bootstrap_lease(
 ) -> io::Result<bool> {
     let token = token.as_str().to_string();
     with_search_index_blocking(db_path, move |index| {
-        index.try_claim_bootstrap(chrono::Utc::now().timestamp(), lease, &token)
+        index.try_claim_bootstrap(jiff::Timestamp::now().as_second(), lease, &token)
     })
     .await
 }
@@ -310,7 +310,9 @@ fn spawn_claim_refresher(db_path: PathBuf, token: ClaimToken, every: Duration) -
             interval.tick().await;
             let refreshed = with_search_index_blocking(&db_path, {
                 let token = token.as_str().to_string();
-                move |index| index.refresh_bootstrap_claim(chrono::Utc::now().timestamp(), &token)
+                move |index| {
+                    index.refresh_bootstrap_claim(jiff::Timestamp::now().as_second(), &token)
+                }
             })
             .await;
             match refreshed {
@@ -381,7 +383,7 @@ pub(crate) fn try_read_last_bootstrap_at(db_path: &Path) -> io::Result<Option<i6
 
 /// Fenced marker write: returns `false` (no write) when the claim under `token` was lost, so a stale claimant never asserts completion.
 fn write_last_bootstrap_at_if_claim_owner(db_path: &Path, token: &str) -> io::Result<bool> {
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     with_search_index(db_path, |index| {
         index.set_meta_if_claim_owner(META_KEY_LAST_BOOTSTRAP, &now.to_string(), token)
     })
@@ -618,7 +620,7 @@ async fn reindex_all(
     tokio::task::spawn_blocking(move || -> io::Result<()> {
         shared.with(&db_path, |index| {
             if !index.prune_missing_if_claim_owner(
-                chrono::Utc::now().timestamp(),
+                jiff::Timestamp::now().as_second(),
                 &token,
                 &expected_ids,
             )? {

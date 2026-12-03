@@ -88,7 +88,7 @@ pub async fn run(
             pid,
             command: command.clone(),
             cwd: cwd_str,
-            started_at: chrono::Utc::now().to_rfc3339(),
+            started_at: jiff::Timestamp::now().to_string(),
         };
         registry::register_session(session_name, &info)?;
     }

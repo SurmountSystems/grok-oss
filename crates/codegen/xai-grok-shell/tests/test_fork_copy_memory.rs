@@ -9,7 +9,7 @@
 
 use std::io::BufRead;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use tempfile::TempDir;
 use xai_grok_shell::session::info::Info;
 use xai_grok_shell::session::storage::{CopySessionOptions, JsonlStorageAdapter, StorageAdapter};

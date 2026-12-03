@@ -144,7 +144,7 @@ fn format_event(event: &tracing::Event<'_>) -> String {
     let meta = event.metadata();
     let mut visitor = EventVisitor::default();
     event.record(&mut visitor);
-    let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    let ts = format!("{:.6}", jiff::Timestamp::now());
     let level = meta.level();
     let target = meta.target();
     // Skip the message gap when there's no `message` field; each field already carries a leading space

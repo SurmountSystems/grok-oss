@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_acp_lib::{AcpAgentTx, AcpClientMessageBox, acp_send};
 use xai_grok_telemetry::events::{
     PromptAckDisposition, PromptAckPromptKind, PromptAckSurface, PromptAckTimeoutFired,
@@ -110,6 +110,7 @@ pub(super) async fn abort_unacknowledged_prompt(
     xai_acp_lib::acp_internal_error(format!(
         "{PROMPT_ACK_TIMEOUT_ERROR_PREFIX}: the agent did not acknowledge the prompt within {limit_secs}s"
     ))
+    .into()
 }
 
 #[cfg(test)]

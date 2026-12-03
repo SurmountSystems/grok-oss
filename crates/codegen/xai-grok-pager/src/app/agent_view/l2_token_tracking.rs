@@ -216,7 +216,9 @@ fn nested_l2_sqlite_pair(
             event_ulid: row.event_ulid.clone(),
             session_id: row.nested_session_id.clone(),
             work_ulid: Some(row.work_ulid.clone()),
-            timestamp_utc: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            timestamp_utc: jiff::Timestamp::now()
+                .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+                .to_string(),
             turn_type: "nested".to_string(),
             agent_kind: "l2".to_string(),
             model_id: None,

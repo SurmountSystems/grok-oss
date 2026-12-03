@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use notify::{RecursiveMode, Watcher};
-use notify_debouncer_mini::{DebounceEventResult, Debouncer, new_debouncer_opt};
+use notify_debouncer_mini::{
+    DebounceEventResult, DebouncedEventBatch, Debouncer, new_debouncer_opt,
+};
 use tokio::sync::mpsc;
 
 const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(1000);
@@ -115,7 +117,9 @@ impl ConfigFileWatcher {
 
         let dest_watch_for_events = dest_watch.clone();
         let mut debouncer = new_filtered_debouncer(debounce, move |res: DebounceEventResult| {
-            let Ok(events) = res else { return };
+            let Ok(DebouncedEventBatch::Events(events)) = res else {
+                return;
+            };
 
             let mut saw_slot = false;
             let mut batch_events: Vec<ConfigChangeEvent> = Vec::new();
@@ -602,7 +606,9 @@ impl ProjectDiscoveryWatcher {
         let project_grok_for_events = project_grok.clone();
         let mut debouncer =
             new_filtered_debouncer(SKILLS_DEBOUNCE, move |res: DebounceEventResult| {
-                let Ok(events) = res else { return };
+                let Ok(DebouncedEventBatch::Events(events)) = res else {
+                    return;
+                };
                 let mut change = None;
                 for next in events
                     .iter()
@@ -717,7 +723,9 @@ impl SkillsFileWatcher {
 
         let mut debouncer =
             new_filtered_debouncer(SKILLS_DEBOUNCE, move |res: DebounceEventResult| {
-                let Ok(events) = res else { return };
+                let Ok(DebouncedEventBatch::Events(events)) = res else {
+                    return;
+                };
                 let mut change = None;
                 for next in events
                     .iter()
@@ -1245,7 +1253,9 @@ mod tests {
         let mut debouncer = new_filtered_debouncer(
             Duration::from_millis(50),
             move |res: DebounceEventResult| {
-                let Ok(events) = res else { return };
+                let Ok(DebouncedEventBatch::Events(events)) = res else {
+                    return;
+                };
                 if events
                     .iter()
                     .any(|event| discovery_change_for_path(&event.path).is_some())
@@ -1301,7 +1311,9 @@ mod tests {
         let mut debouncer = new_filtered_debouncer(
             Duration::from_millis(50),
             move |res: DebounceEventResult| {
-                let Ok(events) = res else { return };
+                let Ok(DebouncedEventBatch::Events(events)) = res else {
+                    return;
+                };
                 if events
                     .iter()
                     .any(|event| discovery_change_for_path(&event.path).is_some())
@@ -1428,7 +1440,9 @@ mod tests {
         let mut debouncer = new_filtered_debouncer(
             Duration::from_millis(50),
             move |result: DebounceEventResult| {
-                let Ok(events) = result else { return };
+                let Ok(DebouncedEventBatch::Events(events)) = result else {
+                    return;
+                };
                 if events
                     .iter()
                     .any(|event| event.path.starts_with(&root_for_handler))
@@ -1491,7 +1505,9 @@ mod tests {
         let mut debouncer = new_filtered_debouncer(
             Duration::from_millis(50),
             move |result: DebounceEventResult| {
-                let Ok(events) = result else { return };
+                let Ok(DebouncedEventBatch::Events(events)) = result else {
+                    return;
+                };
                 if events
                     .iter()
                     .any(|event| discovery_change_for_path(&event.path).is_some())

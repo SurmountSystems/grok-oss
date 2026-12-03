@@ -6,7 +6,7 @@
 //! write a row.
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use jiff::Timestamp;
 use rusqlite::OptionalExtension;
 
 use super::GrokOssStore;
@@ -68,7 +68,7 @@ impl GrokOssStore {
         choice: PlanRecordedChoice,
     ) -> Result<PlanRecordedChoiceRow> {
         let id = xai_grok_tools::util::ulid::mint();
-        let now = Utc::now().to_rfc3339();
+        let now = Timestamp::now().to_string();
         let store_id = self.grok_oss_store_session_key(session_id);
         self.connection()
             .execute(

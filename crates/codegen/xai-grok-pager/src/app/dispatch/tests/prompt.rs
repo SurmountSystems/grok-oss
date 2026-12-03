@@ -3750,7 +3750,7 @@ fn send_prompt_works_after_reconnect_clears() {
 fn switch_model_holds_prompt_until_complete() {
     let mut app = test_app_with_agent();
     let id = AgentId(0);
-    let model_id = acp::ModelId::new(std::sync::Arc::from("grok-4.5"));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("grok-4.5"));
 
     dispatch(
         Action::SwitchModel(ModelChoice::new(model_id.clone())),
@@ -5229,7 +5229,7 @@ fn send_prompt_now_during_reconnect_requeues_locally() {
 /// A failed send-now RPC requeues its payload (front) instead of silently dropping the message, and retires the optimistic queue echo.
 #[test]
 fn failed_send_now_requeues_payload_and_retires_echo() {
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
 
     let mut app = test_app_with_agent();
     let id = AgentId(0);
@@ -7061,7 +7061,7 @@ fn live_composer_submit_inserts_prompt_task_and_writes_exec_metrics_on_turn_comp
     let id = AgentId(0);
     {
         let agent = app.agents.get_mut(&id).unwrap();
-        agent.session.models.current = Some(acp::ModelId::new("grok-4.6"));
+        agent.session.models.current = Some(acp::SessionModeId::new("grok-4.6"));
     }
 
     let effects = dispatch(
@@ -7217,7 +7217,7 @@ fn live_prompt_task_pauses_honest_clock_during_reconnect_reload() {
     let id = AgentId(0);
     {
         let agent = app.agents.get_mut(&id).unwrap();
-        agent.session.models.current = Some(acp::ModelId::new("grok-4.6"));
+        agent.session.models.current = Some(acp::SessionModeId::new("grok-4.6"));
     }
 
     let effects = dispatch(
@@ -7304,7 +7304,7 @@ fn live_prompt_task_pauses_honest_clock_at_disconnect_toast() {
     let id = AgentId(0);
     {
         let agent = app.agents.get_mut(&id).unwrap();
-        agent.session.models.current = Some(acp::ModelId::new("grok-4.6"));
+        agent.session.models.current = Some(acp::SessionModeId::new("grok-4.6"));
     }
 
     let effects = dispatch(

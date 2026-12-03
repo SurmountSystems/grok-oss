@@ -1,6 +1,6 @@
 //! Shared on-disk cache-file primitives.
 
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 /// Why an on-disk cache read yielded no usable entry. Shared by the models
 /// and settings caches so both classify and log misses with one policy.
@@ -36,12 +36,12 @@ impl CacheLoadError {
     }
 }
 
-pub fn is_fresh(fetched_at: DateTime<Utc>, ttl: std::time::Duration) -> bool {
-    let Ok(ttl) = ChronoDuration::from_std(ttl) else {
+pub fn is_fresh(fetched_at: Timestamp, ttl: std::time::Duration) -> bool {
+    let Ok(ttl) = SignedDuration::try_from(ttl) else {
         return false;
     };
-    let age = Utc::now().signed_duration_since(fetched_at);
-    age >= ChronoDuration::zero() && age < ttl
+    let age = Timestamp::now() - fetched_at;
+    age >= SignedDuration::ZERO && age < ttl
 }
 
 pub fn read_capped(path: &std::path::Path, max: u64) -> Option<Vec<u8>> {

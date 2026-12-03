@@ -31,7 +31,7 @@ use crate::scrollback::block::RenderBlock;
 use crate::scrollback::blocks::SessionEvent;
 use crate::scrollback::state::ScrollbackState;
 use crate::views::session_picker_surface::SessionPickerHost;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use std::path::{Path, PathBuf};
 /// Create a placeholder agent and load an existing session by ID.
 /// `session_cwd` overrides the CWD in the `LoadSessionRequest`.
@@ -1317,7 +1317,7 @@ pub(in crate::app::dispatch) fn handle_session_loaded(
     app: &mut AppView,
     agent_id: AgentId,
     session_id: acp::SessionId,
-    new_models: Option<acp::SessionModelState>,
+    new_models: Option<acp::SessionModeState>,
     modes: Option<acp::SessionModeState>,
     code_restored: bool,
     restore_summary: Option<String>,

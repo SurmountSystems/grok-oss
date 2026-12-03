@@ -3,7 +3,7 @@
 //! Parses the `_meta` JSON from `SessionNotification` into a struct with typed fields.
 //! All fields are `Option`, so parsing degrades gracefully when grok-shell hasn't been updated or meta is absent.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::{Deserialize, Serialize};
 
 /// Parsed fields from `SessionNotification._meta`.

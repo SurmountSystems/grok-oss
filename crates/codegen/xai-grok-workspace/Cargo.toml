@@ -61,20 +61,19 @@ xai-grok-paths = { path = "../xai-grok-paths" }
 xai-grok-permission-rules = { workspace = true }
 base64 = { workspace = true }
 infer = { workspace = true }
-sha2 = { workspace = true, features = ["force-soft"] }
-bstr = "1.12.1"
-hashbrown = "0.16.1"
+sha2 = { workspace = true }
+bstr = "1.14.0"
+hashbrown = "0.17.2"
 nohash-hasher = "0.2.0"
-rustc-hash = "2.1.1"
+rustc-hash = "2.1.3"
 # Backs `file_system`'s fuzzy path picker (matcher + background daemon).
 xai-fuzzy-file-search = { workspace = true }
 indexmap = { workspace = true, features = ["serde"] }
 smallvec = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true, features = ["serde"] }
 tree-sitter = { workspace = true }
 url = { workspace = true }
 xai-grok-env = { workspace = true }
-humantime-serde = { workspace = true }
 prometheus = { workspace = true }
 xai-grok-egress-proxy = { path = "../xai-grok-egress-proxy" }
 xai-grok-sandbox = { path = "../xai-grok-sandbox", default-features = false }
@@ -129,6 +128,10 @@ path = "src/bin/workspace_server.rs"
 [[bin]]
 name = "workspace-server-probe"
 path = "src/bin/workspace_server_probe.rs"
+
+[[bin]]
+name = "recording_mcp_server"
+path = "src/bin/recording_mcp_server.rs"
 
 [features]
 default = ["sandbox-enforce"]

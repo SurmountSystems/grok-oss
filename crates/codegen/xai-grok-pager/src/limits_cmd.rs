@@ -1131,14 +1131,10 @@ fn credit_balance_from_snapshot_identity(
 ) -> CreditBalance {
     let included_usage_known = row.usage_pct.is_some();
     let usage_pct = row.usage_pct.unwrap_or(0.0).clamp(0.0, 100.0);
-    let period_end_at = row.period_end.as_ref().and_then(|s| {
-        chrono::DateTime::parse_from_rfc3339(s)
-            .ok()
-            .map(|dt| dt.with_timezone(&chrono::Utc))
-    });
-    let period_end_display = period_end_at.map(|dt| {
-        dt.with_timezone(&chrono::Local)
-            .format("%B %-d, %H:%M")
+    let period_end_at = row.period_end.as_ref().and_then(|s| s.parse().ok());
+    let period_end_display = period_end_at.map(|dt: jiff::Timestamp| {
+        dt.to_zoned_datetime(jiff::tz::TimeZone::system())
+            .strftime("%B %-d, %H:%M")
             .to_string()
     });
     CreditBalance {
@@ -1172,14 +1168,10 @@ pub fn credit_balance_from_billing_config(
         .as_ref()
         .and_then(|p| p.end.clone())
         .or_else(|| c.billing_period_end.clone());
-    let period_end_at = period_end_raw.as_ref().and_then(|s| {
-        chrono::DateTime::parse_from_rfc3339(s)
-            .ok()
-            .map(|dt| dt.with_timezone(&chrono::Utc))
-    });
-    let period_end_display = period_end_at.map(|dt| {
-        dt.with_timezone(&chrono::Local)
-            .format("%B %-d, %H:%M")
+    let period_end_at = period_end_raw.as_ref().and_then(|s| s.parse().ok());
+    let period_end_display = period_end_at.map(|dt: jiff::Timestamp| {
+        dt.to_zoned_datetime(jiff::tz::TimeZone::system())
+            .strftime("%B %-d, %H:%M")
             .to_string()
     });
     let on_demand_val = c.on_demand_cap.as_ref().map(|v| v.val).unwrap_or(0);
@@ -2047,7 +2039,7 @@ pub fn extract_multipoll_sample_fields(
 
 /// Default multipoll output directory with UTC timestamp.
 pub fn default_multipoll_out_dir() -> PathBuf {
-    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+    let stamp = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ");
     let base = std::env::var("HOME")
         .ok()
         .filter(|s| !s.is_empty())
@@ -2085,7 +2077,7 @@ pub async fn run_multipoll(args: MultipollArgs) -> Result<()> {
     let mut fields_file = std::fs::File::create(&fields_path)?;
 
     for i in 0..n {
-        let captured_at = chrono::Utc::now().to_rfc3339();
+        let captured_at = jiff::Timestamp::now().to_string();
         let (report, _snap) = collect_limits_report().await?;
         let json_text = format_limits_json_pretty(&report)?;
         let value: serde_json::Value = serde_json::from_str(&json_text)
@@ -2605,14 +2597,13 @@ mod tests {
     #[serial_test::serial]
     fn limits_snapshot_sets_flat_poll_from_history_not_only_tests() {
         use crate::views::limits_honesty::flat_poll_unproven_debit_note;
-        use chrono::{TimeZone, Utc};
         use xai_grok_shell::auth::{
             IncludedPollSample, clear_included_poll_history, record_included_poll_sample,
         };
 
         clear_included_poll_history();
         let sample = |secs: i64| IncludedPollSample {
-            ts: Utc.timestamp_opt(secs, 0).single().expect("ts"),
+            ts: jiff::Timestamp::from_second(secs).expect("ts"),
             credit_usage_percent: 65.0,
             build_usage_percent: Some(54.0),
             prepaid_balance_cents: Some(10029),

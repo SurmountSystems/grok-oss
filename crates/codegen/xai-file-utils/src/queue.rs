@@ -1331,7 +1331,7 @@ impl UploadQueue {
             gcs_path: gcs_path.to_string(),
             content_type: content_type.to_string(),
             artifact_name: artifact_name.to_string(),
-            enqueued_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            enqueued_at: format!("{:.3}", jiff::Timestamp::now()),
             sha256: crate::sha256_hex(content),
         };
         let json =
@@ -2257,8 +2257,8 @@ fn pair_age(
     };
     let bytes = std::fs::read(&sidecar_path).ok()?;
     let sidecar: QueueItemSidecar = serde_json::from_slice(&bytes).ok()?;
-    let dt = chrono::DateTime::parse_from_rfc3339(&sidecar.enqueued_at).ok()?;
-    let enqueued: std::time::SystemTime = dt.with_timezone(&chrono::Utc).into();
+    let dt = sidecar.enqueued_at.parse::<jiff::Timestamp>().ok()?;
+    let enqueued: std::time::SystemTime = std::time::SystemTime::try_from(dt).ok()?;
     Some(
         std::time::SystemTime::now()
             .duration_since(enqueued)

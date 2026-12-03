@@ -26,9 +26,7 @@ mod tests {
     async fn smoke_push_pull_round_trip() {
         use crate::remote::sync::RemoteSync;
         use crate::session::export::ExportedMetadata;
-        use agent_client_protocol::{
-            ContentBlock, ContentChunk, SessionNotification, SessionUpdate, TextContent,
-        };
+        use agent_client_protocol::v1::schema as acp;
 
         let auth = load_prod_auth().expect("No auth.json — run `grok login`");
         let am = Arc::new(xai_grok_login::AuthManager::new(
@@ -47,8 +45,8 @@ mod tests {
             title: Some(test_title.into()),
             cwd: test_cwd.clone(),
             model_id: Some("grok-3".into()),
-            created_at: Some(chrono::Utc::now().to_rfc3339()),
-            updated_at: Some(chrono::Utc::now().to_rfc3339()),
+            created_at: Some(jiff::Timestamp::now().to_string()),
+            updated_at: Some(jiff::Timestamp::now().to_string()),
             total_messages: None,
             parent_session_id: None,
             agent_id: None,
@@ -67,17 +65,17 @@ mod tests {
             BackendClient::new().with_auth_manager(am.clone()),
         );
 
-        let sid = agent_client_protocol::SessionId::new(Arc::from(session_id.as_str()));
-        sync.queue(SessionNotification::new(
+        let sid = acp::SessionId::new(Arc::from(session_id.as_str()));
+        sync.queue(acp::SessionNotification::new(
             sid.clone(),
-            SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(
-                TextContent::new("Hello from smoke test — user".to_string()),
+            acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(acp::ContentBlock::Text(
+                acp::TextContent::new("Hello from smoke test — user".to_string()),
             ))),
         ));
-        sync.queue(SessionNotification::new(
+        sync.queue(acp::SessionNotification::new(
             sid.clone(),
-            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
-                TextContent::new("Hello from smoke test — agent".to_string()),
+            acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(acp::ContentBlock::Text(
+                acp::TextContent::new("Hello from smoke test — agent".to_string()),
             ))),
         ));
         sync.flush();

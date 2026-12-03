@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 use super::{
     SessionMcpServer, SessionMcpTier, canonicalize_mcp_maps, mcp_server_definitions_equal,

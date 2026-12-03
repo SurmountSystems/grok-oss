@@ -23,7 +23,7 @@ pub struct CreditBalance {
     /// Used by `/limits` live countdown; display string stays local format.
     /// With [`Self::period_type`], also drives free SuperGrok period linear-burn
     /// pacing (start derived when wire start is absent).
-    pub period_end_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub period_end_at: Option<jiff::Timestamp>,
     /// Whether pay-as-you-go (on-demand) billing is enabled.
     pub pay_as_you_go: bool,
     /// On-demand spending cap in USD cents (e.g. 500 is $5.00).
@@ -525,7 +525,7 @@ impl CreditBalance {
     /// bounds → `None`. Respects `[token_economy] show_period_pacing`.
     pub fn period_pacing(
         &self,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> Option<xai_grok_shell::token_economy::PeriodPacing> {
         let cfg = xai_grok_shell::token_economy::token_economy_from_disk();
         if !cfg.show_period_pacing {
@@ -541,11 +541,7 @@ impl CreditBalance {
     }
 
     /// Compact pacing chip for credit/status chrome, or `None` when omitted.
-    pub fn pacing_chip(
-        &self,
-        live: SamplingIdentityKind,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Option<String> {
+    pub fn pacing_chip(&self, live: SamplingIdentityKind, now: jiff::Timestamp) -> Option<String> {
         let p = self.period_pacing(now)?;
         Some(if live.is_console() {
             p.compact_label_console_live()
@@ -558,7 +554,7 @@ impl CreditBalance {
     pub fn pacing_sentence(
         &self,
         live: SamplingIdentityKind,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> Option<String> {
         let p = self.period_pacing(now)?;
         Some(if live.is_console() {
@@ -663,7 +659,7 @@ pub fn format_usage_summary(balance: &CreditBalance, autotopup: Option<&AutoTopu
         balance,
         autotopup,
         SamplingIdentityKind::SuperGrokSession,
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
     )
 }
 
@@ -672,7 +668,7 @@ pub fn format_usage_summary_with_live(
     balance: &CreditBalance,
     autotopup: Option<&AutoTopupInfo>,
     live: SamplingIdentityKind,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) -> String {
     // Floor to match the backend SpendingLimiter's `as u8` truncation (99.994% renders as 99%, never 100% until truly exhausted).
     // An unknown included SuperGrok period reading must not paint a silent 0%.
@@ -819,7 +815,7 @@ pub fn format_usage_summary_with_live_identity_gap_and_honesty(
         // SuperGrok period pacing is context only (not live principal); never dollars.
         if let Some(bal) = balance
             && let Some(pacing) =
-                bal.pacing_sentence(SamplingIdentityKind::ConsoleKey, chrono::Utc::now())
+                bal.pacing_sentence(SamplingIdentityKind::ConsoleKey, jiff::Timestamp::now())
         {
             lines.push(pacing);
         }
@@ -827,9 +823,12 @@ pub fn format_usage_summary_with_live_identity_gap_and_honesty(
     }
 
     let mut body = match balance {
-        Some(bal) => {
-            format_usage_summary_with_live(bal, autotopup, sampling_identity, chrono::Utc::now())
-        }
+        Some(bal) => format_usage_summary_with_live(
+            bal,
+            autotopup,
+            sampling_identity,
+            jiff::Timestamp::now(),
+        ),
         None => "No billing data available.".to_string(),
     };
     // SuperGrok live still surfaces team Management prepaid when known (or an
@@ -1441,9 +1440,10 @@ pub fn credit_bar_line_for_session_emphasizing_meter_source(
     let on_console = meter.starts_with("console");
     let text = if on_dollar_credits || on_console {
         meter
-    } else if let Some(pacing) =
-        balance.pacing_chip(SamplingIdentityKind::SuperGrokSession, chrono::Utc::now())
-    {
+    } else if let Some(pacing) = balance.pacing_chip(
+        SamplingIdentityKind::SuperGrokSession,
+        jiff::Timestamp::now(),
+    ) {
         format!("{meter} · {pacing}")
     } else {
         meter
@@ -3564,13 +3564,13 @@ mod tests {
     /// is not this meter.
     #[test]
     fn compact_meter_does_not_stamp_live_workspace_on_unified_collapsed_other_pool_percent() {
-        use chrono::{TimeZone, Utc};
+        use jiff::Timestamp;
         use xai_grok_shell::auth::{
             IncludedPoolReading, chrome_included_usage_from_combined, combined_included_remaining,
         };
 
-        let reset_personal = Utc.timestamp_opt(1_000, 0).single().unwrap();
-        let reset_business = Utc.timestamp_opt(2_000, 0).single().unwrap();
+        let reset_personal = Timestamp::from_second(1_000).unwrap();
+        let reset_business = Timestamp::from_second(2_000).unwrap();
         // Guard identity chrome if remaining were already collapsed.
         let collapsed = combined_included_remaining(&[
             IncludedPoolReading {
@@ -3769,7 +3769,7 @@ mod tests {
     /// business pools must not wear a single-workspace label.
     #[test]
     fn compact_meter_says_combined_not_one_workspace_when_distinct_pools() {
-        use chrono::{TimeZone, Utc};
+        use jiff::Timestamp;
         use xai_grok_shell::auth::{
             IncludedPoolReading, chrome_included_usage_from_combined, combined_included_remaining,
         };
@@ -3778,13 +3778,13 @@ mod tests {
             IncludedPoolReading {
                 identity_id: "personal".into(),
                 usage_pct: Some(5.0),
-                reset_at: Some(Utc.timestamp_opt(1_000, 0).single().unwrap()),
+                reset_at: Some(Timestamp::from_second(1_000).unwrap()),
                 is_unified_billing_user: None,
             },
             IncludedPoolReading {
                 identity_id: "business".into(),
                 usage_pct: Some(40.0),
-                reset_at: Some(Utc.timestamp_opt(2_000, 0).single().unwrap()),
+                reset_at: Some(Timestamp::from_second(2_000).unwrap()),
                 is_unified_billing_user: None,
             },
         ]);
@@ -3824,7 +3824,7 @@ mod tests {
     /// dollar credits as the live driver.
     #[test]
     fn compact_meter_stays_included_while_sibling_pool_has_remaining() {
-        use chrono::{TimeZone, Utc};
+        use jiff::Timestamp;
         use xai_grok_shell::auth::{
             IncludedPoolReading, chrome_included_usage_from_combined, combined_included_remaining,
         };
@@ -3833,13 +3833,13 @@ mod tests {
             IncludedPoolReading {
                 identity_id: "personal".into(),
                 usage_pct: Some(100.0),
-                reset_at: Some(Utc.timestamp_opt(1_000, 0).single().unwrap()),
+                reset_at: Some(Timestamp::from_second(1_000).unwrap()),
                 is_unified_billing_user: None,
             },
             IncludedPoolReading {
                 identity_id: "business".into(),
                 usage_pct: Some(40.0),
-                reset_at: Some(Utc.timestamp_opt(2_000, 0).single().unwrap()),
+                reset_at: Some(Timestamp::from_second(2_000).unwrap()),
                 is_unified_billing_user: None,
             },
         ]);
@@ -3868,7 +3868,7 @@ mod tests {
     /// at 100% with SuperGrok dollar credits.
     #[test]
     fn active_spend_driver_stays_included_while_any_distinct_pool_has_remaining() {
-        use chrono::{TimeZone, Utc};
+        use jiff::Timestamp;
         use xai_grok_shell::auth::{
             IncludedPoolReading, chrome_included_usage_from_combined, combined_included_remaining,
         };
@@ -3877,13 +3877,13 @@ mod tests {
             IncludedPoolReading {
                 identity_id: "personal".into(),
                 usage_pct: Some(100.0),
-                reset_at: Some(Utc.timestamp_opt(1_000, 0).single().unwrap()),
+                reset_at: Some(Timestamp::from_second(1_000).unwrap()),
                 is_unified_billing_user: None,
             },
             IncludedPoolReading {
                 identity_id: "business".into(),
                 usage_pct: Some(40.0),
-                reset_at: Some(Utc.timestamp_opt(2_000, 0).single().unwrap()),
+                reset_at: Some(Timestamp::from_second(2_000).unwrap()),
                 is_unified_billing_user: None,
             },
         ]);

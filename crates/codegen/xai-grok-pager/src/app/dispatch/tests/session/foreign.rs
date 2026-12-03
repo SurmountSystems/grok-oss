@@ -19,7 +19,7 @@ fn at(
     mut entry: crate::app::app_view::SessionPickerEntry,
     seconds: i64,
 ) -> crate::app::app_view::SessionPickerEntry {
-    let timestamp = chrono::DateTime::from_timestamp(seconds, 0).unwrap();
+    let timestamp = jiff::Timestamp::from_second(seconds).unwrap();
     entry.updated_at = timestamp;
     entry.last_active_at = Some(timestamp);
     entry

@@ -1493,7 +1493,7 @@ mod queue_edit_routing_tests {
 
     /// A running agent whose only queued row is a local skill-injected row (kind Prompt with wire_blocks), mirroring the `InjectSkill` enqueue.
     fn running_agent_with_local_skill(display: &str, wire: &str) -> AgentView {
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
         let mut agent = running_agent_local_only();
         agent.session.pending_prompts.clear();
         let id = agent.session.next_queue_id;

@@ -25,7 +25,7 @@ pub fn make_agent_view(session_id: Option<&str>, cwd: &str) -> crate::app::agent
     let session = AgentSession {
         id: AgentId(0),
         acp_tx: tx,
-        session_id: session_id.map(agent_client_protocol::SessionId::new),
+        session_id: session_id.map(agent_client_protocol::v1::schema::SessionId::new),
         models: crate::acp::model_state::ModelState::default(),
         state: AgentState::Idle,
         tracker: crate::acp::tracker::AcpUpdateTracker::new(),

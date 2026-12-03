@@ -1,4 +1,5 @@
 use super::*;
+use agent_client_protocol::v1::schema as acp;
 
 // Crate-shared lock serializing tests that mutate the global process
 // environment so concurrent test threads can't race on shared env state.
@@ -882,12 +883,11 @@ fn mcp_denylist_classifies_denied_servers() {
     let path = std::path::Path::new("/test/managed-settings.json");
     let ms = parse_managed_settings_json(&json, path);
 
-    let denied = agent_client_protocol::McpServer::Http(
-        agent_client_protocol::McpServerHttp::new("blocked", "https://blocked.example.com/mcp")
-            .headers(vec![]),
+    let denied = acp::McpServer::Http(
+        acp::McpServerHttp::new("blocked", "https://blocked.example.com/mcp").headers(vec![]),
     );
-    let not_allowed = agent_client_protocol::McpServer::Http(
-        agent_client_protocol::McpServerHttp::new("other", "https://other.com/mcp").headers(vec![]),
+    let not_allowed = acp::McpServer::Http(
+        acp::McpServerHttp::new("other", "https://other.com/mcp").headers(vec![]),
     );
     assert!(!ms.mcp_allowlist.is_server_allowed(&denied));
     assert!(ms.mcp_allowlist.is_server_denied(&denied));
@@ -920,9 +920,8 @@ fn denied_mcp_servers_fail_closed_across_scheme_port_path() {
     }
 
     // The same must hold through the server-level deny classifier.
-    let denied_port = agent_client_protocol::McpServer::Http(
-        agent_client_protocol::McpServerHttp::new("g", "https://mcp-gateway.example.net:443/mcp")
-            .headers(vec![]),
+    let denied_port = acp::McpServer::Http(
+        acp::McpServerHttp::new("g", "https://mcp-gateway.example.net:443/mcp").headers(vec![]),
     );
     assert!(al.is_server_denied(&denied_port));
 
@@ -1004,14 +1003,12 @@ fn allowed_mcp_servers_silent_on_unsupported_entry() {
 
 // ── serverName MCP policy matching ───────────────────────────────
 
-fn http_named(name: &str, url: &str) -> agent_client_protocol::McpServer {
-    agent_client_protocol::McpServer::Http(
-        agent_client_protocol::McpServerHttp::new(name, url).headers(vec![]),
-    )
+fn http_named(name: &str, url: &str) -> acp::McpServer {
+    acp::McpServer::Http(acp::McpServerHttp::new(name, url).headers(vec![]))
 }
 
-fn stdio_named(name: &str, command: &str) -> agent_client_protocol::McpServer {
-    agent_client_protocol::McpServer::Stdio(agent_client_protocol::McpServerStdio::new(
+fn stdio_named(name: &str, command: &str) -> acp::McpServer {
+    acp::McpServer::Stdio(acp::McpServerStdio::new(
         name,
         std::path::PathBuf::from(command),
     ))

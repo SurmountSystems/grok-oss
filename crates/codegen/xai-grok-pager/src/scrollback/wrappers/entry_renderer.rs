@@ -948,11 +948,11 @@ impl Renderable for EntryRenderer<'_> {
         if self.appearance().show_timestamps
             && !output.is_empty()
             && self.should_show_timestamp()
-            && let Some(ts) = self.entry.created_at
+            && let Some(ts) = self.entry.created_at.as_ref()
             && first_content_y < max_row
         {
-            let short = ts.format("  %-I:%M %p").to_string();
-            let expanded = ts.format("  %H:%M:%S | %b %d").to_string();
+            let short = ts.strftime("  %-I:%M %p").to_string();
+            let expanded = ts.strftime("  %H:%M:%S | %b %d").to_string();
             let short_x = timestamp_overlay_x(
                 content_area.x,
                 content_area.width,
@@ -1293,7 +1293,12 @@ mod tests {
         renderer.render(area, &mut buf);
 
         // UserPrompt has vpad=true, first content row is y=1.
-        let expected = entry.created_at.unwrap().format("%-I:%M %p").to_string();
+        let expected = entry
+            .created_at
+            .as_ref()
+            .unwrap()
+            .strftime("%-I:%M %p")
+            .to_string();
         let content_row = 1u16;
         let row = collect_row_symbols(&buf, content_row, 0, width);
         assert!(
@@ -1323,7 +1328,12 @@ mod tests {
 
         let content_row = 1u16;
         let row = collect_row_symbols(&buf, content_row, 0, width);
-        let ts = entry.created_at.unwrap().format("%-I:%M %p").to_string();
+        let ts = entry
+            .created_at
+            .as_ref()
+            .unwrap()
+            .strftime("%-I:%M %p")
+            .to_string();
         let body_end = row
             .find(BODY)
             .expect("message body must paint on the first content row")
@@ -1354,7 +1364,12 @@ mod tests {
         renderer.render(area, &mut buf);
 
         // AgentMessage has vpad=false, first content row is y=0.
-        let expected = entry.created_at.unwrap().format("%-I:%M %p").to_string();
+        let expected = entry
+            .created_at
+            .as_ref()
+            .unwrap()
+            .strftime("%-I:%M %p")
+            .to_string();
         let row = collect_row_symbols(&buf, 0, 0, width);
         assert!(
             row.contains(&expected),
@@ -1392,7 +1407,12 @@ mod tests {
             row.find(BODY)
                 .expect("message body must paint on the first content row") as u16;
         let body_end = body_start + BODY.len() as u16;
-        let ts = entry.created_at.unwrap().format("%-I:%M %p").to_string();
+        let ts = entry
+            .created_at
+            .as_ref()
+            .unwrap()
+            .strftime("%-I:%M %p")
+            .to_string();
         let ts_start =
             row.find(&ts)
                 .expect("short timestamp must paint on the first content row") as u16;
@@ -1443,7 +1463,12 @@ mod tests {
             renderer.render(area, &mut buf);
 
             let row = collect_row_symbols(&buf, content_row, 0, width);
-            let ts = entry.created_at.unwrap().format("%-I:%M %p").to_string();
+            let ts = entry
+                .created_at
+                .as_ref()
+                .unwrap()
+                .strftime("%-I:%M %p")
+                .to_string();
             let ts_start = ascii_run_x(&buf, content_row, width, &ts).unwrap_or_else(|| {
                 panic!("{kind}: enabled timestamp must paint on the first content row, got {row:?}")
             });
@@ -1512,7 +1537,12 @@ mod tests {
         let full_area = Rect::new(0, 0, width, height);
         let mut full_buf = Buffer::empty(full_area);
         renderer.render(full_area, &mut full_buf);
-        let short = entry.created_at.unwrap().format("%-I:%M %p").to_string();
+        let short = entry
+            .created_at
+            .as_ref()
+            .unwrap()
+            .strftime("%-I:%M %p")
+            .to_string();
         let ts_row = (0..height)
             .find(|&y| collect_row_symbols(&full_buf, y, 0, width).contains(&short))
             .expect("unclipped message must paint a clock");
@@ -1543,7 +1573,12 @@ mod tests {
         let area = Rect::new(0, 0, width, height);
         let mut buf_short = Buffer::empty(area);
         renderer.render(area, &mut buf_short);
-        let short = entry.created_at.unwrap().format("%-I:%M %p").to_string();
+        let short = entry
+            .created_at
+            .as_ref()
+            .unwrap()
+            .strftime("%-I:%M %p")
+            .to_string();
         let row_short = collect_row_symbols(&buf_short, 0, 0, width);
         let hover_x = row_short
             .find(&short)
@@ -1557,8 +1592,9 @@ mod tests {
         // Re-sampling the clock here races the second boundary (%H:%M:%S) and made this test flaky
         let expected = entry
             .created_at
+            .as_ref()
             .unwrap()
-            .format("%H:%M:%S | %b %d")
+            .strftime("%H:%M:%S | %b %d")
             .to_string();
         let row = collect_row_symbols(&buf, 0, 0, width);
         assert!(
@@ -1579,7 +1615,12 @@ mod tests {
         let area = Rect::new(0, 0, width, height);
         let mut buf_short = Buffer::empty(area);
         renderer.render(area, &mut buf_short);
-        let short = entry.created_at.unwrap().format("%-I:%M %p").to_string();
+        let short = entry
+            .created_at
+            .as_ref()
+            .unwrap()
+            .strftime("%-I:%M %p")
+            .to_string();
         let row_short = collect_row_symbols(&buf_short, 0, 0, width);
         let hover_x = row_short
             .find(&short)
@@ -1715,22 +1756,20 @@ mod tests {
     fn l2_window_thought_row_shows_local_clock_not_only_duration() {
         use std::time::Duration;
 
-        use chrono::TimeZone;
-
         use crate::scrollback::blocks::SubagentBlock;
 
         crate::appearance::cache::set_show_thinking_blocks(true);
         let theme = Theme::current();
-        let created_at = chrono::Local
-            .with_ymd_and_hms(2026, 9, 24, 11, 12, 36)
-            .single()
+        let created_at = jiff::civil::date(2026, 9, 24)
+            .at(11, 12, 36, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
             .expect("2026-09-24 11:12:36 is a real local time");
-        let clock = created_at.format("%-I:%M %p").to_string();
+        let clock = created_at.strftime("%-I:%M %p").to_string();
         assert_eq!(clock, "11:12 AM");
 
         let paint = |block: RenderBlock, clocks: bool| -> String {
             let mut entry = ScrollbackEntry::new(block);
-            entry.created_at = Some(created_at);
+            entry.created_at = Some(created_at.clone());
             if matches!(entry.block, RenderBlock::Thinking(_)) {
                 entry.display_mode = DisplayMode::Collapsed;
             }
@@ -1869,7 +1908,12 @@ mod tests {
         renderer.render(area, &mut buf);
 
         // AgentMessage has no vpad, so the first content row is y=0
-        let expected = entry.created_at.unwrap().format("%-I:%M %p").to_string();
+        let expected = entry
+            .created_at
+            .as_ref()
+            .unwrap()
+            .strftime("%-I:%M %p")
+            .to_string();
         let row = collect_row_symbols(&buf, 0, 0, width);
         assert!(
             row.contains(&expected),

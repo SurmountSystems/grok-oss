@@ -315,7 +315,7 @@ model = "file-model"
 
     fn store_live_personal_session(home: &std::path::Path, token: &str) {
         use crate::auth::{AuthMode, GrokAuth, upsert_supergrok_session};
-        let live = chrono::Utc::now() + chrono::Duration::days(7);
+        let live = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(7 * 24);
         let mut map = std::collections::BTreeMap::new();
         upsert_supergrok_session(
             &mut map,

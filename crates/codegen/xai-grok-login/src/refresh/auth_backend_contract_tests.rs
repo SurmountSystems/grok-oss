@@ -5,7 +5,7 @@ use super::*;
 use crate::error::RefreshTokenFailedReason;
 use crate::recovery::RecoverySource;
 use crate::{GrokAuth, GrokComConfig};
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use xai_grok_telemetry::events::{AuthTokenKind, ManualAuthReason};
@@ -67,11 +67,11 @@ async fn start_idp(
 fn expired_oidc(base_url: &str) -> GrokAuth {
     GrokAuth {
         key: "expired-at".into(),
-        create_time: Utc::now() - Duration::hours(2),
+        create_time: Timestamp::now() - SignedDuration::from_hours(2),
         user_id: "user-42".into(),
         auth_mode: crate::model::AuthMode::Oidc,
         refresh_token: Some("rt-under-test".into()),
-        expires_at: Some(Utc::now() - Duration::hours(1)),
+        expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
         oidc_issuer: Some(base_url.to_owned()),
         oidc_client_id: Some("client-under-test".into()),
         ..GrokAuth::test_default()
@@ -351,7 +351,7 @@ async fn auth_backend_contract_transient_failures_escalate_to_non_sticky_permane
 }
 
 /// Two `AuthManager`s sharing one auth.json stand in for two CLI processes.
-/// The auth.json flock must serialize their refreshes so the shared refresh token is spent at the IdP exactly once.
+/// The auth.json file lock must serialize their refreshes so the shared refresh token is spent at the IdP exactly once.
 /// The loser adopts the rotated token from disk instead of racing a second exchange (which the IdP could revoke as reuse).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auth_backend_contract_two_instances_share_one_idp_call() {
@@ -365,7 +365,7 @@ async fn auth_backend_contract_two_instances_share_one_idp_call() {
     .await;
     let dir = tempfile::tempdir().unwrap();
 
-    // Distinct managers, same on-disk auth.json: separate flock OFDs, so they genuinely contend like two processes
+    // Distinct managers, same on-disk auth.json: separate file lock OFDs, so they genuinely contend like two processes
     let new_instance = || {
         let m = Arc::new(
             AuthManager::new(dir.path(), GrokComConfig::default()).with_proxy_base_url(&url),

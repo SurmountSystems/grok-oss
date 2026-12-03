@@ -162,9 +162,22 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 .agent_message_quotas
                 .target_incarnations
                 .insert(id.to_owned(), previous),
-            None => self.agent_message_quotas.target_incarnations.remove(id),
+            None => {
+                // Take current and push it back. Do not abandon: `pairs.remove`
+                // of that key drops live pair permits (quota at 594 must stay [3]).
+                self.push_back_taken_target_incarnation(id);
+                None
+            }
         };
         self.agent_message_quotas.abandon(abandoned.as_ref());
+    }
+    /// Take current and insert it back. Does not `pairs.remove`.
+    pub(super) fn push_back_taken_target_incarnation(&mut self, id: &str) {
+        if let Some(key) = self.agent_message_quotas.target_incarnations.remove(id) {
+            self.agent_message_quotas
+                .target_incarnations
+                .insert(id.to_owned(), key);
+        }
     }
     /// The child completed: its incarnation stays the record's identity but owns no permits.
     pub(super) fn complete_target_incarnation(&mut self, id: &str) {

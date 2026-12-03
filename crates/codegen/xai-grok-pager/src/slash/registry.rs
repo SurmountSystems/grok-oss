@@ -30,7 +30,7 @@ pub(crate) const BLOCKED_ACP_NAMES: &[&str] = &[
 ];
 
 fn client_collision_qualified_name(
-    cmd: &agent_client_protocol::AvailableCommand,
+    cmd: &agent_client_protocol::v1::schema::AvailableCommand,
 ) -> Option<String> {
     let meta = cmd.meta.as_ref()?;
     meta.get("path").and_then(|v| v.as_str())?;
@@ -404,7 +404,7 @@ impl CommandRegistry {
     /// the previous `available_tools` value. This is the preferred entry point from the per-tick ACP sync.
     pub fn set_acp_state(
         &mut self,
-        commands: &[agent_client_protocol::AvailableCommand],
+        commands: &[agent_client_protocol::v1::schema::AvailableCommand],
         tools: Option<HashSet<String>>,
     ) {
         self.apply_acp_commands(commands);
@@ -417,7 +417,10 @@ impl CommandRegistry {
     /// Replace all ACP-sourced commands with a new set. Builtin commands are preserved. ACP names that collide with a
     /// builtin trigger or blocked name are skipped. The shell advertises colliding skills already qualified
     /// (`acme:login`). Triggers a full `rebuild_triggers()`.
-    pub fn set_acp_commands(&mut self, commands: &[agent_client_protocol::AvailableCommand]) {
+    pub fn set_acp_commands(
+        &mut self,
+        commands: &[agent_client_protocol::v1::schema::AvailableCommand],
+    ) {
         self.apply_acp_commands(commands);
         self.rebuild_triggers();
     }
@@ -427,7 +430,10 @@ impl CommandRegistry {
         &self.saved_workflows
     }
 
-    fn apply_acp_commands(&mut self, commands: &[agent_client_protocol::AvailableCommand]) {
+    fn apply_acp_commands(
+        &mut self,
+        commands: &[agent_client_protocol::v1::schema::AvailableCommand],
+    ) {
         // The catalog of launchable workflows is independent of which ACP names survive reserved/claimed filtering; `/workflow` still needs them
         let mut saved_workflows: Vec<WorkflowChoice> = commands
             .iter()
@@ -472,7 +478,7 @@ impl CommandRegistry {
         };
 
         // Shadowed builtins are by design; a shadowed skill or workflow breaks `PAGER_COMMAND_KEYS`
-        let is_skill_or_workflow = |cmd: &agent_client_protocol::AvailableCommand| {
+        let is_skill_or_workflow = |cmd: &agent_client_protocol::v1::schema::AvailableCommand| {
             matches!(SkillMeta::parse(cmd.meta.as_ref()), SkillMeta::Skill(_))
                 || WorkflowChoice::from_acp(cmd).is_some()
         };
@@ -699,7 +705,7 @@ mod tests {
         assert_eq!(registry.command_count(), 1);
 
         // Add ACP commands.
-        let acp_cmds = vec![agent_client_protocol::AvailableCommand::new(
+        let acp_cmds = vec![agent_client_protocol::v1::schema::AvailableCommand::new(
             "flush".to_string(),
             "Flush memory".to_string(),
         )];
@@ -718,14 +724,17 @@ mod tests {
         name: &str,
         description: &str,
         source: &str,
-    ) -> agent_client_protocol::AvailableCommand {
-        agent_client_protocol::AvailableCommand::new(name.to_string(), description.to_string())
-            .meta(
-                serde_json::json!({ "workflowSource": source })
-                    .as_object()
-                    .cloned()
-                    .expect("object"),
-            )
+    ) -> agent_client_protocol::v1::schema::AvailableCommand {
+        agent_client_protocol::v1::schema::AvailableCommand::new(
+            name.to_string(),
+            description.to_string(),
+        )
+        .meta(
+            serde_json::json!({ "workflowSource": source })
+                .as_object()
+                .cloned()
+                .expect("object"),
+        )
     }
 
     #[test]
@@ -735,7 +744,7 @@ mod tests {
             aliases: &[],
         })]);
         registry.set_acp_commands(&[
-            agent_client_protocol::AvailableCommand::new(
+            agent_client_protocol::v1::schema::AvailableCommand::new(
                 "flush".to_string(),
                 "Flush memory".to_string(),
             ),
@@ -914,7 +923,7 @@ mod tests {
             aliases: &[],
         });
         let mut registry = CommandRegistry::new(vec![builtin]);
-        registry.set_acp_commands(&[agent_client_protocol::AvailableCommand::new(
+        registry.set_acp_commands(&[agent_client_protocol::v1::schema::AvailableCommand::new(
             "flush".to_string(),
             "Flush memory".to_string(),
         )]);
@@ -924,7 +933,7 @@ mod tests {
         assert!(registry.get("flush").is_none());
 
         // Deny list survives an ACP catalog resync.
-        registry.set_acp_commands(&[agent_client_protocol::AvailableCommand::new(
+        registry.set_acp_commands(&[agent_client_protocol::v1::schema::AvailableCommand::new(
             "flush".to_string(),
             "Flush memory".to_string(),
         )]);
@@ -941,7 +950,7 @@ mod tests {
                 "/{name} is hidden until the shell advertises it"
             );
 
-            registry.set_acp_commands(&[agent_client_protocol::AvailableCommand::new(
+            registry.set_acp_commands(&[agent_client_protocol::v1::schema::AvailableCommand::new(
                 name.to_string(),
                 String::new(),
             )]);
@@ -1003,9 +1012,15 @@ mod tests {
         })
     }
 
-    fn acp_skill(name: &str, meta: serde_json::Value) -> agent_client_protocol::AvailableCommand {
-        agent_client_protocol::AvailableCommand::new(name.to_string(), format!("{name} skill"))
-            .meta(meta.as_object().cloned().unwrap())
+    fn acp_skill(
+        name: &str,
+        meta: serde_json::Value,
+    ) -> agent_client_protocol::v1::schema::AvailableCommand {
+        agent_client_protocol::v1::schema::AvailableCommand::new(
+            name.to_string(),
+            format!("{name} skill"),
+        )
+        .meta(meta.as_object().cloned().unwrap())
     }
 
     #[test]
@@ -1085,7 +1100,7 @@ mod tests {
     #[test]
     fn first_claimant_wins_duplicate_acp_name() {
         let mut registry = CommandRegistry::new(vec![login_builtin()]);
-        let first = agent_client_protocol::AvailableCommand::new(
+        let first = agent_client_protocol::v1::schema::AvailableCommand::new(
             "acme:login".to_string(),
             "first".to_string(),
         )
@@ -1095,7 +1110,7 @@ mod tests {
                 .cloned()
                 .unwrap(),
         );
-        let second = agent_client_protocol::AvailableCommand::new(
+        let second = agent_client_protocol::v1::schema::AvailableCommand::new(
             "acme:login".to_string(),
             "second".to_string(),
         )
@@ -1113,7 +1128,7 @@ mod tests {
 
     #[test]
     fn colliding_non_skill_or_malformed_command_is_dropped() {
-        let non_skill = agent_client_protocol::AvailableCommand::new(
+        let non_skill = agent_client_protocol::v1::schema::AvailableCommand::new(
             "login".to_string(),
             "shell login".to_string(),
         );
@@ -1134,7 +1149,7 @@ mod tests {
             aliases: &["quit"],
         });
         let mut registry = CommandRegistry::new(vec![builtin]);
-        registry.set_acp_commands(&[agent_client_protocol::AvailableCommand::new(
+        registry.set_acp_commands(&[agent_client_protocol::v1::schema::AvailableCommand::new(
             "quit".to_string(),
             "Should be dropped".to_string(),
         )]);

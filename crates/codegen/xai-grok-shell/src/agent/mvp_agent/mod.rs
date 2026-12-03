@@ -31,11 +31,12 @@ impl<T> Clone for LocalRef<T> {
         Self { ptr: self.ptr }
     }
 }
-use agent_client_protocol::Client as _;
-use agent_client_protocol::{self as acp, AuthenticateResponse};
+use agent_client_protocol::v1::schema as acp;
+use agent_client_protocol::v1::schema::AuthenticateResponse;
 use indexmap::IndexMap;
 use tokio::sync::oneshot;
 use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;
+use xai_acp_lib::AcpClient as _;
 use crate::agent::auth_method;
 use crate::agent::config::{self, Config as AgentConfig, ModelEntry, resolve_credentials};
 use crate::agent::feedback_client::FeedbackClient;
@@ -304,7 +305,7 @@ pub(crate) struct SessionSpawnOptions<'a> {
     pub session_meta: Option<&'a acp::Meta>,
     pub persisted_agent_profile: Option<xai_grok_agent::AgentDefinition>,
     pub model_agent_type: Option<&'a str>,
-    pub session_model_id: acp::ModelId,
+    pub session_model_id: acp::SessionModeId,
     /// A `session/new` reasoning-effort hint applied to the spawn sampling; `None` for loads.
     pub initial_reasoning_effort: Option<ReasoningEffort>,
     pub session_yolo_mode: bool,
@@ -393,14 +394,14 @@ fn chat_initial_model(
     if is_chat_kind { custom_model_id.map(str::to_owned) } else { None }
 }
 fn chat_new_session_model_state(
-    mut state: acp::SessionModelState,
+    mut state: acp::SessionModeState,
     requested: Option<String>,
-) -> acp::SessionModelState {
+) -> acp::SessionModeState {
     let Some(requested) = requested else {
         return state;
     };
-    if !state.available_models.is_empty()
-        && !state.available_models.iter().any(|m| m.model_id.0.as_ref() == requested)
+    if !state.available_modes.is_empty()
+        && !state.available_modes.iter().any(|m| m.id.0.as_ref() == requested)
     {
         tracing::warn!(
             requested_model = %requested,
@@ -408,7 +409,7 @@ fn chat_new_session_model_state(
              reporting it as current anyway (picker may diverge from catalog)"
         );
     }
-    state.current_model_id = acp::ModelId::new(requested);
+    state.current_mode_id = acp::SessionModeId::new(requested);
     state
 }
 /// `initialize` response `_meta` key advertising `pluginDirs` support.
@@ -421,7 +422,7 @@ pub(crate) fn chat_session_spawn_options<'a>(
     cwd: AbsPathBuf,
     session_meta: Option<&'a acp::Meta>,
     model_agent_type: Option<&'a str>,
-    session_model_id: acp::ModelId,
+    session_model_id: acp::SessionModeId,
     session_yolo_mode: bool,
 ) -> SessionSpawnOptions<'a> {
     SessionSpawnOptions {
@@ -644,7 +645,7 @@ pub(crate) enum AnnouncementsPushMode {
 fn announcements_push_payload(
     stored: Option<&[xai_grok_announcements::RemoteAnnouncement]>,
     last_emitted: &[xai_grok_announcements::RemoteAnnouncement],
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
     mode: AnnouncementsPushMode,
 ) -> Option<Vec<xai_grok_announcements::RemoteAnnouncement>> {
     let current = xai_grok_announcements::filter_expired_at(
@@ -1035,7 +1036,7 @@ use crate::agent::mvp_agent::system_prompt::{
 };
 /// How a client's `systemPromptOverride` and `rules` `_meta` keys shape a new session's system prompt.
 pub mod system_prompt {
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     /// The system prompt a client asks a new session to start with.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum RequestedSystemPrompt<'a> {
@@ -2198,7 +2199,7 @@ async fn handle_synthetic_turn_trace(
     use crate::upload::turn::{
         UploadWait, complete_prompt_trace, spawn_linked_upload_task, spawn_upload_task,
     };
-    let turn_started_at = chrono::Utc::now().to_rfc3339();
+    let turn_started_at = jiff::Timestamp::now().to_string();
     let (info, turn_number, user_id, user_email, client_source, client_version, model) = {
         let this = agent_ref.get();
         let session_info = this
@@ -2319,7 +2320,7 @@ async fn handle_synthetic_turn_trace(
                     .as_ref()
                     .map(|s| s.turn_output_tokens),
                 error: None,
-                finished_at: chrono::Utc::now().to_rfc3339(),
+                finished_at: jiff::Timestamp::now().to_string(),
                 signals: turn_ok.turn_snapshot.as_ref().map(|s| s.current.clone()),
                 turn_delta: turn_ok.turn_snapshot.as_ref().map(|s| s.delta.clone()),
                 start_prompt_mode: None,
@@ -2340,7 +2341,7 @@ async fn handle_synthetic_turn_trace(
                 cached_input_tokens: None,
                 output_tokens: None,
                 error: Some(e.to_string()),
-                finished_at: chrono::Utc::now().to_rfc3339(),
+                finished_at: jiff::Timestamp::now().to_string(),
                 signals: None,
                 turn_delta: None,
                 start_prompt_mode: None,

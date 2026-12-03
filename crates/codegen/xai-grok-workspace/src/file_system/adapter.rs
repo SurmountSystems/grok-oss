@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;
 use xai_grok_tools::computer::types::{AsyncFileSystem, ComputerError};
 
@@ -63,14 +63,14 @@ impl AsyncFileSystem for AcpFsAdapter {
     }
 }
 
-fn acp_error_to_computer_error(err: acp::Error) -> ComputerError {
+fn acp_error_to_computer_error(err: agent_client_protocol::Error) -> ComputerError {
     match acp_error_to_io_kind(&err) {
         Some(kind) => ComputerError::io_with_kind(err.to_string(), kind),
         None => ComputerError::io(err.to_string()),
     }
 }
 
-fn acp_error_to_io_kind(err: &acp::Error) -> Option<std::io::ErrorKind> {
+fn acp_error_to_io_kind(err: &agent_client_protocol::Error) -> Option<std::io::ErrorKind> {
     let msg_lower = err.message.to_ascii_lowercase();
 
     if err.code == acp::ErrorCode::ResourceNotFound {

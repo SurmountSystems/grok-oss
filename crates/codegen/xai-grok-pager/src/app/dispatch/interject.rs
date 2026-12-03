@@ -7,7 +7,7 @@ use crate::app::agent::AgentId;
 use crate::app::agent_view::AgentView;
 use crate::app::app_view::{ActiveView, AppView};
 use crate::scrollback::block::RenderBlock;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 pub(super) enum OverlayOperatorClarify {
     /// Fullscreen overlay is an L3. Operator text stays off that view.
@@ -283,7 +283,7 @@ mod tests {
     use crate::app::dispatch::router::dispatch;
     use crate::app::dispatch::tests::test_app_with_agent;
     use crate::input::key::KeyShortcut;
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use crossterm::event::{
         Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };

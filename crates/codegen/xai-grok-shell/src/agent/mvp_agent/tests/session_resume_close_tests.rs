@@ -8,7 +8,7 @@ use crate::agent::mvp_agent::session_setup::{
     load_request_for_resume,
 };
 use crate::session::SessionLiveState;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 fn meta_of(value: serde_json::Value) -> acp::Meta {
@@ -49,7 +49,7 @@ fn expected_load(meta: serde_json::Value) -> acp::LoadSessionRequest {
 #[test]
 fn resume_refuses_additional_directories_it_cannot_honor() {
     super::run_local_for_bridge_test(|| async {
-        use acp::Agent as _;
+        use xai_acp_lib::AcpAgent as _;
         let err = super::build_minimal_agent_for_tests()
             .resume_session(
                 resume_request(json!({}))
@@ -191,7 +191,7 @@ fn the_sweep_still_reaps_a_resident_session_whose_actor_died_mid_attach() {
 /// A resident session's thread is the actor this attach reuses, so it never finishes, and draining it spends the whole budget on every reconnect.
 #[test]
 fn attaching_to_a_resident_session_does_not_wait_on_its_live_thread() {
-    use acp::Agent as _;
+    use xai_acp_lib::AcpAgent as _;
     super::run_local_for_bridge_test(|| async {
         let agent = super::build_minimal_agent_for_tests();
         let sid = acp::SessionId::new("sess-resident-attach");
@@ -308,7 +308,7 @@ fn a_superseded_load_leaves_the_newer_attach_attaching() {
 /// Time is paused, so this pins the timeout rather than sleeping on it.
 #[test]
 fn close_gives_up_on_an_intake_that_stalls() {
-    use acp::Agent as _;
+    use xai_acp_lib::AcpAgent as _;
     super::run_local_for_bridge_test(|| async {
         tokio::time::pause();
         let agent = super::build_minimal_agent_for_tests();
@@ -368,7 +368,7 @@ fn close_answers_within_the_aggregate_budget() {
 /// The response carries what the close did, so a caller can see the quiet cases (`notResident`, `superseded`) without reading agent logs.
 #[test]
 fn close_reports_its_outcome_in_response_meta() {
-    use acp::Agent as _;
+    use xai_acp_lib::AcpAgent as _;
     super::run_local_for_bridge_test(|| async {
         let agent = super::build_minimal_agent_for_tests();
         let response = agent
@@ -391,7 +391,7 @@ fn close_reports_its_outcome_in_response_meta() {
 /// Holding the lock stands in for a prompt mid-intake: pending while held, resolved once released.
 #[test]
 fn close_orders_behind_prompt_intake() {
-    use acp::Agent as _;
+    use xai_acp_lib::AcpAgent as _;
     super::run_local_for_bridge_test(|| async {
         let agent = super::build_minimal_agent_for_tests();
         let sid = acp::SessionId::new("sess-close-contended");

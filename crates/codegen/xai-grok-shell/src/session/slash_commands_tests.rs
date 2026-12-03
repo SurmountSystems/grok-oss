@@ -51,7 +51,7 @@ fn product_skills_cache_matches_identity_and_team() {
         user_id: "user-1".into(),
         team_id: Some("team-a".into()),
         auth_mode: AuthMode::Oidc,
-        create_time: chrono::Utc::now(),
+        create_time: jiff::Timestamp::now(),
         ..Default::default()
     };
     assert!(product_skills_cache_matches(&base, &same));
@@ -65,7 +65,7 @@ fn product_skills_cache_matches_identity_and_team() {
         user_id: "user-1".into(),
         team_id: Some("team-a".into()),
         auth_mode: AuthMode::WebLogin,
-        create_time: chrono::Utc::now(),
+        create_time: jiff::Timestamp::now(),
         ..Default::default()
     };
     assert!(product_skills_cache_matches(&base, &same_user_other_key));
@@ -74,7 +74,7 @@ fn product_skills_cache_matches_identity_and_team() {
         user_id: "user-2".into(),
         team_id: Some("team-a".into()),
         auth_mode: AuthMode::Oidc,
-        create_time: chrono::Utc::now(),
+        create_time: jiff::Timestamp::now(),
         ..Default::default()
     };
     assert!(!product_skills_cache_matches(&base, &other_user));
@@ -85,7 +85,7 @@ fn product_skills_cache_matches_identity_and_team() {
         team_id: None,
         organization_id: None,
         auth_mode: AuthMode::WebLogin,
-        create_time: chrono::Utc::now(),
+        create_time: jiff::Timestamp::now(),
         ..Default::default()
     };
     assert!(!product_skills_cache_matches(&base, &personal_same_user));
@@ -100,7 +100,7 @@ fn product_skills_cache_after_untagged_recovery_keeps_primary_tenant() {
         team_id: Some("team-a".into()),
         organization_id: Some("org-1".into()),
         auth_mode: AuthMode::Oidc,
-        create_time: chrono::Utc::now(),
+        create_time: jiff::Timestamp::now(),
         ..Default::default()
     };
     let entry = product_skills_cache_entry_after_fetch(&primary, vec![], true);
@@ -114,7 +114,7 @@ fn product_skills_cache_after_untagged_recovery_keeps_primary_tenant() {
         team_id: None,
         organization_id: None,
         auth_mode: AuthMode::WebLogin,
-        create_time: chrono::Utc::now(),
+        create_time: jiff::Timestamp::now(),
         ..Default::default()
     };
     assert!(!product_skills_cache_matches(&entry, &personal));

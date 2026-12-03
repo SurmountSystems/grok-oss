@@ -150,7 +150,7 @@
     fn handle_rebuild_done_persists_open_plan_pane_and_session_load_docks_it() {
         use crate::app::actions::{Action, TaskResult};
         use crate::app::dispatch::dispatch;
-        use agent_client_protocol as acp;
+        use agent_client_protocol::v1::schema as acp;
 
         let grok_home = tempfile::tempdir().unwrap();
         let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", grok_home.path());

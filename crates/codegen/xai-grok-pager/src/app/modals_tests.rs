@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
 use crate::actions::ActionRegistry;
@@ -12,10 +12,10 @@ use crate::views::modal::ActiveModal;
 #[test]
 fn arg_picker_effort_phase_opens_on_default_row() {
     let mut agent = make_agent();
-    let id = acp::ModelId::new(Arc::from("reasoning-x"));
+    let id = acp::SessionModeId::new(Arc::from("reasoning-x"));
     agent.session.models.available.insert(
         id.clone(),
-        acp::ModelInfo::new(id, "Reasoning X").meta(
+        acp::SessionMode::new(id, "Reasoning X").meta(
             serde_json::json!({ "supportsReasoningEffort": true, "reasoningEffort": "high" })
                 .as_object()
                 .cloned(),
@@ -63,10 +63,10 @@ fn arg_picker_effort_phase_opens_on_default_row() {
 #[test]
 fn arg_picker_chains_through_the_window_phase_to_effort() {
     let mut agent = make_agent();
-    let id = acp::ModelId::new(Arc::from("grok-4.7"));
+    let id = acp::SessionModeId::new(Arc::from("grok-4.7"));
     agent.session.models.available.insert(
         id.clone(),
-        acp::ModelInfo::new(id, "Grok 4.7").meta(
+        acp::SessionMode::new(id, "Grok 4.7").meta(
             serde_json::json!({
                 "supportsReasoningEffort": true,
                 "totalContextTokens": 256_000,

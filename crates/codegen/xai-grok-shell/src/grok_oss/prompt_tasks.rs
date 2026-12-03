@@ -4,7 +4,7 @@
 //! unsent drafts, not Token Economy ledger rows.
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use jiff::Timestamp;
 use rusqlite::OptionalExtension;
 
 use super::GrokOssStore;
@@ -131,7 +131,7 @@ impl GrokOssStore {
     /// Insert a durable draft. Mints a 26-character Crockford ULID.
     pub fn insert_prompt_task_draft(&self, text: &str) -> Result<PromptTaskDraft> {
         let id = xai_grok_tools::util::ulid::mint();
-        let now = Utc::now().to_rfc3339();
+        let now = Timestamp::now().to_string();
         self.connection()
             .execute(
                 "INSERT INTO prompt_task_drafts (id, text, created_at, updated_at)
@@ -169,7 +169,7 @@ impl GrokOssStore {
     /// Insert a reusable template. Mints a ULID.
     pub fn insert_prompt_template(&self, title: &str, body: &str) -> Result<PromptTemplate> {
         let id = xai_grok_tools::util::ulid::mint();
-        let now = Utc::now().to_rfc3339();
+        let now = Timestamp::now().to_string();
         self.connection()
             .execute(
                 "INSERT INTO prompt_templates (id, title, body, created_at, updated_at)
@@ -215,7 +215,7 @@ impl GrokOssStore {
         template_id: Option<&str>,
     ) -> Result<PromptTask> {
         let id = xai_grok_tools::util::ulid::mint();
-        let now = Utc::now().to_rfc3339();
+        let now = Timestamp::now().to_string();
         self.connection()
             .execute(
                 "INSERT INTO prompt_tasks

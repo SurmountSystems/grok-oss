@@ -21,11 +21,20 @@ pub enum ChecksumVerifyFailure {
     Io(String),
 }
 
+/// SHA-256 digest bytes as lowercase hex. sha2 0.11 `Array<u8, _>` does not implement `LowerHex`.
+fn digest_to_hex(digest: impl AsRef<[u8]>) -> String {
+    digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 /// SHA-256 of `bytes` as lowercase hex. Not SHA-1.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
+    digest_to_hex(hasher.finalize())
 }
 
 /// Stream SHA-256 of a file. Does not load the whole file into memory.
@@ -40,7 +49,7 @@ pub fn sha256_hex_file(path: &Path) -> std::io::Result<String> {
         }
         hasher.update(buffer.get(..n).expect("index out of bounds"));
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(digest_to_hex(hasher.finalize()))
 }
 
 /// First field must be exactly 64 hex digits. Not SHA-1. Not the openssl

@@ -1,6 +1,6 @@
 //! Jujutsu extension handlers; delegates to [`xai_grok_workspace::session::jj`].
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 use super::{Empty, ExtResult, to_ext_response, to_ext_response_partial};
 use xai_grok_workspace::session::git::{CommitData, StageData};

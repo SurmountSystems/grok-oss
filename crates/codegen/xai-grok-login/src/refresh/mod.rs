@@ -202,7 +202,7 @@ pub fn build_refresher(
 mod tests {
     use super::*;
     use crate::{AuthMode, GrokAuth, GrokComConfig};
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     /// auth_token_ttl makes is_token_expired use create_time + ttl for External tokens without expires_at, instead of the 30-day fallback.
     #[test]
     fn token_ttl_expires_external_token_by_create_time() {
@@ -215,7 +215,7 @@ mod tests {
         let old_token = GrokAuth {
             key: "old-external-token".into(),
             auth_mode: AuthMode::External,
-            create_time: Utc::now() - Duration::hours(2),
+            create_time: Timestamp::now() - SignedDuration::from_hours(2),
             expires_at: None,
             ..GrokAuth::test_default()
         };
@@ -228,7 +228,7 @@ mod tests {
         let new_token = GrokAuth {
             key: "new-external-token".into(),
             auth_mode: AuthMode::External,
-            create_time: Utc::now(),
+            create_time: Timestamp::now(),
             expires_at: None,
             ..GrokAuth::test_default()
         };

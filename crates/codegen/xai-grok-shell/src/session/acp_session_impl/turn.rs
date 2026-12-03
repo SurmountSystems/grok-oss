@@ -265,6 +265,15 @@ enum ModelSamplePrep {
     },
     Finished(TurnOutcome),
 }
+/// After a sampled `Response`, either continue the tool loop or finish the turn.
+/// Split out of `process_conversation_turn_inner` so that function's generated
+/// future (and its Drop glue) stays small enough for the default 2 MB test stack.
+/// The integrity test runs eight identical tool steps then `StationarityEnded`;
+/// dropping the combined loop overflowed that stack after the turn had finished.
+enum SampleCommitStep {
+    Continue,
+    Done(TurnOutcome),
+}
 impl TurnSampling {
     /// Takes the round by value: a late interjection continues the loop after bookkeeping, and
     /// the next fold must see only the new samples.
@@ -388,6 +397,12 @@ impl SessionActor {
     ) -> Vec<acp::ImageContent> {
         let mut norm_result =
             crate::session::image_normalize::normalize_images(images, is_cursor).await;
+        for text in std::mem::take(&mut norm_result.recovered_text) {
+            if !text_out.is_empty() && !text_out.ends_with('\n') {
+                text_out.push('\n');
+            }
+            text_out.push_str(&text);
+        }
         let user_images = std::mem::take(&mut norm_result.images);
         use crate::extensions::notification::ImageCompressedEntry;
         if !norm_result.compressed.is_empty() {
@@ -546,7 +561,7 @@ impl SessionActor {
         let prompt_id = prompt_id_owned.as_str();
         let handle_prompt_start = std::time::Instant::now();
         self.chat_state_handle
-            .record_turn_start(chrono::Utc::now().timestamp_millis());
+            .record_turn_start(jiff::Timestamp::now().as_millisecond());
         Box::pin(self.apply_supported_context_window_selection()).await;
         *self.active_skill.lock() = None;
         xai_grok_telemetry::unified_log::info(
@@ -3111,6 +3126,609 @@ impl SessionActor {
         })
     }
 
+    /// Commit one sampled response and run its tools, or finish the turn.
+    /// Boxed at the call site so `process_conversation_turn_inner`'s Drop glue
+    /// does not include this phase. See [`SampleCommitStep`].
+    async fn commit_sample_and_run_tools(
+        self: &Arc<Self>,
+        req_id: &str,
+        response: Box<ConversationResponse>,
+        latency: Box<xai_grok_sampler::InferenceLatencyStats>,
+        model_timer: std::time::Instant,
+        requested_model: Option<String>,
+        salvage: &mut super::length_salvage::LengthSalvage,
+        turn_sampling: &mut TurnSampling,
+        turn_span_totals: &mut TurnSpanTotals,
+        turn_tools_called: &mut Vec<String>,
+        loop_index: u32,
+        identical_tool_calls: &mut IdenticalToolCallRun,
+        todo_gate_fires: &mut u32,
+        tool_turn_count: &mut usize,
+        media_gen_resamples: &mut u32,
+        structured_output_retries: &mut u32,
+        prompt_timing: &mut Option<crate::session::prompt_timing::PromptTiming>,
+        length_salvage_streak: &mut super::sampler_turn::LengthSalvageStreak,
+        metrics_drop_guard: &mut TurnMetrics,
+        structured_output_validator: Option<&Result<jsonschema::Validator, String>>,
+        structured_output_tool: bool,
+        schema_ok: bool,
+        has_json_schema: bool,
+        conv_turn_start: std::time::Instant,
+    ) -> Result<SampleCommitStep, acp::Error> {
+        let model_elapsed_ms = model_timer.elapsed().as_millis() as u64;
+        let usage = response.usage.as_ref();
+        let prompt_tokens = usage.map(|u| u.prompt_tokens);
+        let cached_prompt_tokens = usage.map(|u| u.cached_prompt_tokens);
+        let completion_tokens = usage.map(|u| u.completion_tokens);
+        let reasoning_tokens = usage.map(|u| u.reasoning_tokens);
+        self.long_reasoning_turn_state.lock().record_call(
+            self.long_reasoning_reminder,
+            reasoning_tokens.unwrap_or(0),
+            completion_tokens.unwrap_or(0),
+        );
+        let ttft_ms = latency.time_to_first_token_ms;
+        let tokens_per_sec = match completion_tokens {
+            Some(ct) if ct > 0 => {
+                let decode_ms = match ttft_ms {
+                    Some(ttft) if model_elapsed_ms > ttft => model_elapsed_ms - ttft,
+                    _ => model_elapsed_ms,
+                };
+                (decode_ms > 0).then(|| {
+                    let tps = f64::from(ct) * 1000.0 / decode_ms as f64;
+                    (tps * 10.0).round() / 10.0
+                })
+            }
+            _ => None,
+        };
+        xai_grok_telemetry::unified_log::info(
+            "shell.turn.inference_done",
+            Some(self.session_info.id.0.as_ref()),
+            Some(serde_json::json!({
+                "loop_index": loop_index,
+                "model_elapsed_ms": model_elapsed_ms,
+                "elapsed_since_turn_start_ms": conv_turn_start.elapsed().as_millis() as u64,
+                "ttft_ms": ttft_ms,
+                "itl_p50_ms": latency.itl_p50_ms,
+                "attempts": latency.attempts,
+                "prompt_tokens": prompt_tokens,
+                "cached_prompt_tokens": cached_prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "reasoning_tokens": reasoning_tokens,
+                "tokens_per_sec": tokens_per_sec,
+            })),
+        );
+        if let Some(usage) = response.usage.as_ref() {
+            self.chat_state_handle
+                .record_token_usage(u64::from(usage.total_tokens));
+            self.send_available_commands_update(AdvertiseTrigger::UsageMeta)
+                .await;
+        }
+        turn_span_totals.record(&tracing::Span::current(), &response);
+        let _ = self.compaction.auto_compact_suppressed.compare_exchange(
+            crate::session::compaction_config::SUPPRESS_UNTIL_SUCCESS,
+            crate::session::compaction_config::SUPPRESS_NONE,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.clear_auth_compact_suppression();
+        let model_duration_ms = model_timer.elapsed().as_millis() as u64;
+        {
+            let model_id = self.current_model_id().await;
+            xai_grok_telemetry::session_ctx::log_event(
+                xai_grok_telemetry::events::ModelResponseReceived {
+                    model_id,
+                    duration_ms: model_duration_ms,
+                    stop_reason: response
+                        .stop_reason
+                        .as_ref()
+                        .map(|r| format!("{r:?}").to_ascii_lowercase()),
+                    prompt_tokens: response.usage.as_ref().map(|u| u.prompt_tokens),
+                    completion_tokens: response.usage.as_ref().map(|u| u.completion_tokens),
+                    reasoning_tokens: response.usage.as_ref().map(|u| u.reasoning_tokens),
+                    cached_prompt_tokens: response.usage.as_ref().map(|u| u.cached_prompt_tokens),
+                    cache_creation_tokens: response
+                        .usage
+                        .as_ref()
+                        .map(|u| u.cache_creation_prompt_tokens),
+                    context_tokens: response.usage.as_ref().map(|u| u.total_tokens),
+                    cost_usd_ticks: response.cost_usd_ticks,
+                },
+            );
+        }
+        self.record_response_token_usage(&response, Some(model_duration_ms));
+        let response_completed = self.response_completed_update(&response);
+        if let Some(mut pt) = prompt_timing.take() {
+            pt.record_stream_latency(latency.time_to_last_byte_ms);
+            pt.record_model_result(
+                latency.attempts,
+                response.usage.as_ref().map(|u| u.completion_tokens),
+            );
+            let mcp_count = self.mcp_state.lock().await.configs.len() as u32;
+            let mcp_tools = self
+                .agent
+                .borrow()
+                .tool_bridge()
+                .tool_definitions()
+                .await
+                .iter()
+                .filter(|t| t.function.name.contains("__"))
+                .count() as u32;
+            let turn_index = self
+                .chat_state_handle
+                .get_prompt_index()
+                .await
+                .saturating_sub(1) as u32;
+            self.turn_phases.arm_latency(pt.build(
+                model_duration_ms,
+                turn_index,
+                mcp_count,
+                mcp_tools,
+                self.mcp_strategy.get(),
+                self.current_model_id().await,
+            ));
+        }
+        let mut tool_calls = response.tool_calls().to_vec();
+        let over_cap = self.media_gen_over_cap(&tool_calls);
+        if xai_grok_tools::media_gen_limits::should_resample_egregious(
+            &over_cap,
+            *media_gen_resamples,
+            MAX_MEDIA_GEN_OVER_CAP_RESAMPLES,
+        ) {
+            *media_gen_resamples += 1;
+            let egregious: Vec<_> = over_cap.into_iter().filter(|o| o.is_egregious()).collect();
+            let reminder = xai_grok_tools::media_gen_limits::resample_reminder(&egregious);
+            tracing::warn!(
+                session_id = %self.session_info.id,
+                resample = *media_gen_resamples,
+                "media_gen 2x over-cap — discarding generation and resampling"
+            );
+            xai_grok_telemetry::unified_log::info(
+                "shell.media_gen.batch_resampled",
+                Some(self.session_info.id.0.as_ref()),
+                Some(serde_json::json!({
+                    "over": egregious.iter().map(|o| serde_json::json!({
+                        "tool_name": o.name,
+                        "total": o.total,
+                        "max": o.max,
+                    })).collect::<Vec<_>>(),
+                    "attempt": *media_gen_resamples,
+                    "max_retries": MAX_MEDIA_GEN_OVER_CAP_RESAMPLES,
+                })),
+            );
+            self.send_xai_notification(XaiSessionUpdate::RetryState(
+                crate::extensions::notification::RetryState::Retrying {
+                    attempt: *media_gen_resamples,
+                    max_retries: MAX_MEDIA_GEN_OVER_CAP_RESAMPLES,
+                    reason: "Too many parallel media-gen calls; retrying".to_string(),
+                    error_type: None,
+                },
+            ))
+            .await;
+            self.push_system_reminder(&reminder);
+            self.turn_phases.discard_uncommitted_first_token();
+            self.turn_phases.discard_uncommitted_first_meaningful();
+            return Ok(SampleCommitStep::Continue);
+        }
+        metrics_drop_guard.record_model_response(tool_calls.len());
+        if !tool_calls.is_empty() {
+            self.record_turn_first_token(None);
+        }
+        self.turn_phases.commit_first_token();
+        self.turn_phases.commit_first_meaningful();
+        if let Some(fp) = response
+            .assistant()
+            .and_then(|a| a.model_fingerprint.clone())
+        {
+            self.signals_handle().record_model_fingerprint(fp);
+        }
+        let fallback_text = response.fallback_text();
+        let stop_reason = response.stop_reason;
+        let response_is_empty = response.is_empty();
+        let turn_refused = stop_reason == Some(xai_grok_sampling_types::StopReason::ContentFilter);
+        let refusal_explanation = response.stop_message.clone();
+        let final_answer_text = has_json_schema.then(|| response.assistant_text());
+        match length_salvage_streak.on_sample(
+            stop_reason == Some(xai_grok_sampling_types::StopReason::Length)
+                && !tool_calls.is_empty(),
+        ) {
+            LengthSalvageAction::Exhausted => {
+                tracing::error!(
+                    session_id = %self.session_info.id,
+                    max = MAX_OUTPUT_TOKEN_LIMIT_RETRIES,
+                    "consecutive Length-salvaged tool-call samples hit the cap — failing the turn"
+                );
+                self.tool_context.fail_task_output_usage_closed();
+                return Err(self.fail_turn_length_salvage_exhausted().await);
+            }
+            LengthSalvageAction::Proceed { inject_reminder } => {
+                if inject_reminder {
+                    self.push_system_reminder(OUTPUT_TOKEN_LIMIT_REMINDER);
+                }
+            }
+            LengthSalvageAction::NotSalvage => {}
+        }
+        let usage_reported = response.usage.is_some();
+        let response_item_count = response.items.len() as i64;
+        let record_response_span = xai_grok_telemetry::region::Region::from_span(
+            tracing::info_span!("turn.record_response", item_count = response_item_count),
+        );
+        Box::pin(self.record_response_items(response.items, usage_reported)).await;
+        record_response_span.close();
+        if let Some(text) = fallback_text {
+            tracing::warn!(
+                text_len = text.len(),
+                "emitting fallback AgentMessageChunk — no text chunks were streamed"
+            );
+            self.record_turn_first_token(None);
+            self.record_turn_first_meaningful_output(None);
+            self.send_update(
+                acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                    acp::ContentBlock::Text(acp::TextContent::new(text)),
+                )),
+                None,
+            )
+            .await;
+        }
+        if turn_refused && response_is_empty {
+            let mut notice = "The model provider refused to generate a response \
+                 for this turn (content filter)."
+                .to_string();
+            if let Some(explanation) = refusal_explanation.as_deref() {
+                notice.push_str("\n\nProvider explanation: ");
+                notice.push_str(explanation);
+            }
+            tracing::warn!(
+                has_explanation = refusal_explanation.is_some(),
+                "model response was a provider refusal — emitting notice chunk"
+            );
+            self.send_update(
+                acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                    acp::ContentBlock::Text(acp::TextContent::new(notice)),
+                )),
+                None,
+            )
+            .await;
+        }
+        self.send_buffered_xai_update(response_completed).await;
+        let schema_complete_at_cap = if stop_reason
+            == Some(xai_grok_sampling_types::StopReason::Length)
+            && tool_calls.is_empty()
+            && salvage.enabled()
+            && let Some(validator) = structured_output_validator
+        {
+            let report = self.chat_state_handle.get_trailing_assistant_report().await;
+            report.and_then(|text| validate_structured_output(validator, &text).ok())
+        } else {
+            None
+        };
+        if let Some(value) = &schema_complete_at_cap {
+            xai_grok_telemetry::unified_log::info(
+                "shell.turn.length_schema_complete_at_cap",
+                Some(self.session_info.id.0.as_ref()),
+                Some(serde_json::json!({
+                    "continue_attempts": salvage.continues(),
+                    "continue_budget": salvage.budget(),
+                    "document_len": value.to_string().len(),
+                })),
+            );
+        }
+        if stop_reason == Some(xai_grok_sampling_types::StopReason::Length)
+            && tool_calls.is_empty()
+            && schema_complete_at_cap.is_none()
+        {
+            match salvage.on_length_stop() {
+                super::length_salvage::SalvageStep::Continue { inject_reminder } => {
+                    if inject_reminder {
+                        let tag = self.reminder_wrapper_tag();
+                        self.chat_state_handle.push_user_message(
+                            ConversationItem::length_continue_reminder(format!(
+                                "<{tag}>{}</{tag}>",
+                                super::length_salvage::LENGTH_CONTINUE_REMINDER_BODY
+                            )),
+                        );
+                    }
+                    tracing::warn!(
+                        session_id = %self.session_info.id,
+                        retry = salvage.continues(),
+                        max = salvage.budget(),
+                        "Output token limit exceeded — injecting reminder and retrying"
+                    );
+                    xai_grok_telemetry::unified_log::warn(
+                        "shell.turn.length_truncation_continue",
+                        Some(self.session_info.id.0.as_ref()),
+                        Some(serde_json::json!({
+                            "continue_attempts": salvage.continues(),
+                            "continue_budget": salvage.budget(),
+                        })),
+                    );
+                    return Ok(SampleCommitStep::Continue);
+                }
+                super::length_salvage::SalvageStep::Exhaust => {
+                    tracing::error!(
+                        session_id = %self.session_info.id,
+                        retries = salvage.continues(),
+                        "Output token limit retries exhausted, completing the turn truncated"
+                    );
+                    xai_grok_telemetry::unified_log::warn(
+                        "shell.turn.length_truncation_exhausted",
+                        Some(self.session_info.id.0.as_ref()),
+                        Some(serde_json::json!({
+                            "continue_attempts": salvage.continues(),
+                            "continue_budget": salvage.budget(),
+                        })),
+                    );
+                }
+                super::length_salvage::SalvageStep::None => {}
+            }
+        }
+        if tool_calls.is_empty() {
+            if !schema_ok
+                && !turn_refused
+                && !salvage.is_truncated()
+                && let Some(gate_cfg) = self.todo_gate_policy()
+            {
+                let collected = Box::pin(self.collect_todo_gate_input(req_id)).await;
+                let input = collected.as_input();
+                if let TodoGateDecision::Nudge { reminder, reason } = evaluate_todo_gate(&input) {
+                    if *todo_gate_fires < gate_cfg.max_fires_per_prompt {
+                        *todo_gate_fires += 1;
+                        tracing::info!(
+                            prompt_id = %req_id,
+                            pending = ?input.pending,
+                            unbacked_in_progress = ?input.in_progress_unbacked,
+                            backed_in_progress = ?input.in_progress_backed,
+                            backing_task_count = input.backing_task_count,
+                            todo_gate_fires = *todo_gate_fires,
+                            reason = reason.as_str(),
+                            "turn-end TodoGate: nudging model to advance remaining todos"
+                        );
+                        self.events
+                            .emit(crate::session::events::Event::TodoGateFired {
+                                fires: *todo_gate_fires,
+                                pending: input.pending.len(),
+                                in_progress: input.in_progress_unbacked.len()
+                                    + input.in_progress_backed.len(),
+                                reason: reason.as_str(),
+                            });
+                        let rendered = self
+                            .tool_bridge_handle()
+                            .render_prompt(&reminder, &serde_json::json!({}))
+                            .await
+                            .unwrap_or(reminder);
+                        self.push_system_reminder(&rendered);
+                        salvage.step_boundary();
+                        return Ok(SampleCommitStep::Continue);
+                    }
+                    let cap = gate_cfg.max_fires_per_prompt;
+                    tracing::warn!(
+                        prompt_id = %req_id,
+                        todo_gate_cap = cap,
+                        "turn-end TodoGate: exhausted retries, falling through"
+                    );
+                    self.events
+                        .emit(crate::session::events::Event::TodoGateExhausted {
+                            pending: input.pending.len(),
+                        });
+                    self.push_system_reminder(&format!(
+                        "The agent attempted to end this turn {cap} times \
+                         with todos still pending or in_progress. Falling through \
+                         to user. If you want autonomous progress, prompt the agent \
+                         to continue explicitly, or clean up the todo list."
+                    ));
+                }
+            }
+            if Box::pin(self.drain_interjections_at_safe_point()).await {
+                salvage.round_boundary();
+                tracing::info!("Drained interjection(s) before turn completion; continuing");
+                return Ok(SampleCommitStep::Continue);
+            }
+            self.finalize_turn_bookkeeping(req_id, std::mem::take(turn_span_totals), turn_sampling)
+                .await;
+            if Box::pin(self.drain_admitted_messages_at_safe_point()).await {
+                salvage.round_boundary();
+                tracing::info!(
+                    "Drained late interjection(s) or parent Steer(s) during turn-end bookkeeping; continuing"
+                );
+                return Ok(SampleCommitStep::Continue);
+            }
+            let structured_output = match (structured_output_validator, final_answer_text.as_ref())
+            {
+                _ if schema_complete_at_cap.is_some() => schema_complete_at_cap.map(Ok),
+                (Some(validator), Some(text)) => {
+                    let joined = if salvage.any_continues() {
+                        self.chat_state_handle.get_trailing_assistant_report().await
+                    } else {
+                        None
+                    };
+                    Some(validate_structured_output(
+                        validator,
+                        joined.as_deref().unwrap_or(text),
+                    ))
+                }
+                _ => None,
+            };
+            return Ok(SampleCommitStep::Done(TurnOutcome::Completed {
+                tools_called: std::mem::take(turn_tools_called),
+                structured_output,
+                stop: if turn_refused {
+                    CompletedStop::Refusal(refusal_explanation.clone().unwrap_or_default())
+                } else if salvage.is_truncated() {
+                    CompletedStop::MaxTokens
+                } else {
+                    CompletedStop::EndTurn
+                },
+            }));
+        }
+        salvage.step_boundary();
+        if structured_output_tool && let Some(validator) = structured_output_validator {
+            match Box::pin(self.handle_structured_output_tool_call(
+                &mut tool_calls,
+                validator,
+                structured_output_retries,
+            ))
+            .await
+            {
+                StructuredOutputStep::Complete(validated) => {
+                    turn_tools_called.push(STRUCTURED_OUTPUT_TOOL.to_string());
+                    self.finalize_turn_bookkeeping(
+                        req_id,
+                        std::mem::take(turn_span_totals),
+                        turn_sampling,
+                    )
+                    .await;
+                    return Ok(SampleCommitStep::Done(TurnOutcome::Completed {
+                        tools_called: std::mem::take(turn_tools_called),
+                        structured_output: Some(validated),
+                        stop: if salvage.is_truncated() {
+                            CompletedStop::MaxTokens
+                        } else {
+                            CompletedStop::EndTurn
+                        },
+                    }));
+                }
+                StructuredOutputStep::Retry => return Ok(SampleCommitStep::Continue),
+                StructuredOutputStep::Proceed => {}
+            }
+        }
+        for tc in &tool_calls {
+            if let Some((server, tool)) = crate::session::mcp_servers::parse_mcp_tool_name(&tc.name)
+            {
+                let span = tracing::Span::current();
+                span.record("mcp_server.name", server.as_str());
+                span.record("mcp_tool.name", tool.as_str());
+            }
+            turn_tools_called.push(tc.name.clone());
+        }
+        let step_signature = step_signature(&tool_calls);
+        let step_tool_name = tool_calls
+            .iter()
+            .map(|tc| tc.name.clone())
+            .min()
+            .unwrap_or_default();
+        let tool_bridge = self.tool_bridge_handle();
+        let step_tool_kinds = tool_calls
+            .iter()
+            .map(|tc| tool_bridge.tool_kind(&tc.name))
+            .collect::<Vec<_>>();
+        let step_problematic = step_is_problematically_repeating(&step_tool_kinds);
+        let is_true_noop = Box::pin(self.is_run_true_step(&tool_calls)).await;
+        identical_tool_calls.observe(
+            &step_signature,
+            &step_tool_name,
+            step_problematic,
+            is_true_noop,
+        );
+        if is_true_noop {
+            xai_grok_telemetry::session_ctx::log_event(xai_grok_telemetry::events::ShellTrueNoop {
+                tool_name: step_tool_name.clone(),
+            });
+        }
+        let tool_call_responses: Vec<ToolCallResponse> = tool_calls
+            .into_iter()
+            .map(|tc| ToolCallResponse {
+                id: tc.id.as_ref().to_owned(),
+                kind: "function".to_string(),
+                function: crate::sampling::types::ToolCallFunction {
+                    name: tc.name,
+                    arguments: tc.arguments.as_ref().to_owned(),
+                },
+            })
+            .collect();
+        self.emit_event(crate::session::events::Event::PhaseChanged {
+            phase: crate::session::events::Phase::ToolExecution,
+        });
+        self.observability_bridge
+            .emit(
+                xai_tool_protocol::session_event::SessionEvent::PhaseChanged {
+                    phase: xai_tool_protocol::session_event::SessionPhase::ToolExecution,
+                },
+            )
+            .await;
+        let execute_tool_calls_result = {
+            let _tool_phase = self.turn_phases.begin_tool_blocking();
+            Box::pin(self.execute_tool_calls(tool_call_responses, requested_model)).await
+        };
+        match execute_tool_calls_result {
+            Ok(ToolLoop::PermissionReject { tool_name, reason }) => {
+                return Ok(SampleCommitStep::Done(TurnOutcome::Cancelled {
+                    category: Some(
+                        crate::session::events::CancellationCategory::PermissionRejected,
+                    ),
+                    context: Some(crate::session::commands::CancellationContext {
+                        tool_name: Some(tool_name),
+                        reason: Some(reason),
+                        ..Default::default()
+                    }),
+                }));
+            }
+            Ok(ToolLoop::HookDenied { .. }) => {}
+            Ok(ToolLoop::Cancelled) => {
+                return Ok(SampleCommitStep::Done(TurnOutcome::Cancelled {
+                    category: Some(
+                        crate::session::events::CancellationCategory::PermissionCancelled,
+                    ),
+                    context: None,
+                }));
+            }
+            Ok(ToolLoop::FollowupMessage(followup_message)) => {
+                self.add_followup_message_as_user_turn(&followup_message)
+                    .await;
+                return Ok(SampleCommitStep::Continue);
+            }
+            _ => {}
+        }
+        let next_turn = *tool_turn_count + 1;
+        if let Some(limit) = self.max_turns
+            && next_turn > limit
+        {
+            tracing::info!(
+                session_id = %self.session_info.id,
+                tool_turn_count = *tool_turn_count,
+                limit,
+                "max-turns limit reached, stopping"
+            );
+            return Ok(SampleCommitStep::Done(TurnOutcome::MaxTurnsReached {
+                limit,
+            }));
+        }
+        *tool_turn_count = next_turn;
+        if self.tool_context.task_output_token_budget.is_none()
+            && let Some(trigger_info) = self.check_preflight_overflow().await
+        {
+            if let Err(e) = Box::pin(self.run_compact_only(trigger_info, false)).await {
+                tracing::error!(error = %e, "Preflight overflow compaction failed");
+                if Self::is_compact_cancelled_error(&e) {
+                    return Ok(SampleCommitStep::Done(TurnOutcome::Cancelled {
+                        category: Some(crate::session::events::CancellationCategory::MidTurnAbort),
+                        context: Some(crate::session::commands::CancellationContext {
+                            reason: Some("auto_compact_cancelled".to_string()),
+                            ..Default::default()
+                        }),
+                    }));
+                }
+                if Self::is_auth_compact_error(&e) {
+                    return Err(self.surface_compact_auth_failure(e).await);
+                }
+            }
+            return Ok(SampleCommitStep::Continue);
+        }
+        self.clamp_stored_sampling_window_for_nested().await;
+        if self.l3_nested_window_is_full().await {
+            tracing::info!(
+                session_id = %self.session_info.id,
+                "nested window is full after tools; ending child without compact"
+            );
+            self.finalize_turn_bookkeeping(req_id, std::mem::take(turn_span_totals), turn_sampling)
+                .await;
+            return Ok(SampleCommitStep::Done(TurnOutcome::Completed {
+                tools_called: std::mem::take(turn_tools_called),
+                structured_output: None,
+                stop: CompletedStop::EndTurn,
+            }));
+        }
+        Ok(SampleCommitStep::Continue)
+    }
+
     #[tracing::instrument(
         name = "session.process_conversation_turn",
         skip_all,
@@ -3164,7 +3782,7 @@ impl SessionActor {
         Box::pin(self.maybe_refresh_model_metadata_on_resume()).await;
         Box::pin(self.maybe_compact_on_model_switch()).await?;
         self.chat_state_handle
-            .record_turn_start(chrono::Utc::now().timestamp_millis());
+            .record_turn_start(jiff::Timestamp::now().as_millisecond());
         {
             let span = tracing::Span::current();
             if let Some(agent) = self.active_agent_type.lock().clone() {
@@ -3431,6 +4049,18 @@ impl SessionActor {
                     turn_phases.record_sampling_retries(1);
                     continue;
                 }
+                Ok(SamplerTurnOutcome::StayUpUnfinishedL2) => {
+                    tracing::info!(
+                        session_id = %self.session_info.id,
+                        "unfinished ordinary L2 repeated the same sentence; session stays up"
+                    );
+                    self.push_system_reminder(&format!(
+                        "{} The owed work is not done. Continue the session.",
+                        xai_grok_sampling_types::REPETITIVE_GENERATION_USER_MESSAGE
+                    ));
+                    turn_phases.record_sampling_retries(1);
+                    continue;
+                }
                 Ok(SamplerTurnOutcome::EndChildWithoutCompact) => {
                     tracing::info!(
                         session_id = %self.session_info.id,
@@ -3612,597 +4242,35 @@ impl SessionActor {
             auth_retry_schedule.reset_on_success();
             transient_retry_attempts = 0;
             self.transient_episode_start.set(None);
-            let model_elapsed_ms = model_timer.elapsed().as_millis() as u64;
-            let usage = response.usage.as_ref();
-            let prompt_tokens = usage.map(|u| u.prompt_tokens);
-            let cached_prompt_tokens = usage.map(|u| u.cached_prompt_tokens);
-            let completion_tokens = usage.map(|u| u.completion_tokens);
-            let reasoning_tokens = usage.map(|u| u.reasoning_tokens);
-            self.long_reasoning_turn_state.lock().record_call(
-                self.long_reasoning_reminder,
-                reasoning_tokens.unwrap_or(0),
-                completion_tokens.unwrap_or(0),
-            );
-            let ttft_ms = latency.time_to_first_token_ms;
-            let tokens_per_sec = match completion_tokens {
-                Some(ct) if ct > 0 => {
-                    let decode_ms = match ttft_ms {
-                        Some(ttft) if model_elapsed_ms > ttft => model_elapsed_ms - ttft,
-                        _ => model_elapsed_ms,
-                    };
-                    (decode_ms > 0).then(|| {
-                        let tps = f64::from(ct) * 1000.0 / decode_ms as f64;
-                        (tps * 10.0).round() / 10.0
-                    })
-                }
-                _ => None,
-            };
-            xai_grok_telemetry::unified_log::info(
-                "shell.turn.inference_done",
-                Some(self.session_info.id.0.as_ref()),
-                Some(serde_json::json!({
-                    "loop_index": loop_index,
-                    "model_elapsed_ms": model_elapsed_ms,
-                    "elapsed_since_turn_start_ms": conv_turn_start.elapsed().as_millis() as u64,
-                    "ttft_ms": ttft_ms,
-                    "itl_p50_ms": latency.itl_p50_ms,
-                    "attempts": latency.attempts,
-                    "prompt_tokens": prompt_tokens,
-                    "cached_prompt_tokens": cached_prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "reasoning_tokens": reasoning_tokens,
-                    "tokens_per_sec": tokens_per_sec,
-                })),
-            );
-            if let Some(usage) = response.usage.as_ref() {
-                self.chat_state_handle
-                    .record_token_usage(u64::from(usage.total_tokens));
-                self.send_available_commands_update(AdvertiseTrigger::UsageMeta)
-                    .await;
-            }
-            turn_span_totals.record(&tracing::Span::current(), &response);
-            let _ = self.compaction.auto_compact_suppressed.compare_exchange(
-                crate::session::compaction_config::SUPPRESS_UNTIL_SUCCESS,
-                crate::session::compaction_config::SUPPRESS_NONE,
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-            self.clear_auth_compact_suppression();
-            let model_duration_ms = model_timer.elapsed().as_millis() as u64;
+            match Box::pin(self.commit_sample_and_run_tools(
+                req_id,
+                response,
+                latency,
+                model_timer,
+                requested_model,
+                salvage,
+                turn_sampling,
+                &mut turn_span_totals,
+                &mut turn_tools_called,
+                loop_index,
+                &mut identical_tool_calls,
+                &mut todo_gate_fires,
+                &mut tool_turn_count,
+                &mut media_gen_resamples,
+                &mut structured_output_retries,
+                &mut prompt_timing,
+                &mut length_salvage_streak,
+                &mut metrics_drop_guard,
+                structured_output_validator.as_ref(),
+                structured_output_tool,
+                schema_ok,
+                json_schema.is_some(),
+                conv_turn_start,
+            ))
+            .await?
             {
-                let model_id = self.current_model_id().await;
-                xai_grok_telemetry::session_ctx::log_event(
-                    xai_grok_telemetry::events::ModelResponseReceived {
-                        model_id,
-                        duration_ms: model_duration_ms,
-                        stop_reason: response
-                            .stop_reason
-                            .as_ref()
-                            .map(|r| format!("{r:?}").to_ascii_lowercase()),
-                        prompt_tokens: response.usage.as_ref().map(|u| u.prompt_tokens),
-                        completion_tokens: response.usage.as_ref().map(|u| u.completion_tokens),
-                        reasoning_tokens: response.usage.as_ref().map(|u| u.reasoning_tokens),
-                        cached_prompt_tokens: response
-                            .usage
-                            .as_ref()
-                            .map(|u| u.cached_prompt_tokens),
-                        cache_creation_tokens: response
-                            .usage
-                            .as_ref()
-                            .map(|u| u.cache_creation_prompt_tokens),
-                        context_tokens: response.usage.as_ref().map(|u| u.total_tokens),
-                        cost_usd_ticks: response.cost_usd_ticks,
-                    },
-                );
-            }
-            self.record_response_token_usage(&response, Some(model_duration_ms));
-            let response_completed = self.response_completed_update(&response);
-            if let Some(mut pt) = prompt_timing.take() {
-                pt.record_stream_latency(latency.time_to_last_byte_ms);
-                pt.record_model_result(
-                    latency.attempts,
-                    response.usage.as_ref().map(|u| u.completion_tokens),
-                );
-                let mcp_count = self.mcp_state.lock().await.configs.len() as u32;
-                let mcp_tools = self
-                    .agent
-                    .borrow()
-                    .tool_bridge()
-                    .tool_definitions()
-                    .await
-                    .iter()
-                    .filter(|t| t.function.name.contains("__"))
-                    .count() as u32;
-                let turn_index = self
-                    .chat_state_handle
-                    .get_prompt_index()
-                    .await
-                    .saturating_sub(1) as u32;
-                turn_phases.arm_latency(pt.build(
-                    model_duration_ms,
-                    turn_index,
-                    mcp_count,
-                    mcp_tools,
-                    self.mcp_strategy.get(),
-                    self.current_model_id().await,
-                ));
-            }
-            let mut tool_calls = response.tool_calls().to_vec();
-            let over_cap = self.media_gen_over_cap(&tool_calls);
-            if xai_grok_tools::media_gen_limits::should_resample_egregious(
-                &over_cap,
-                media_gen_resamples,
-                MAX_MEDIA_GEN_OVER_CAP_RESAMPLES,
-            ) {
-                media_gen_resamples += 1;
-                let egregious: Vec<_> = over_cap.into_iter().filter(|o| o.is_egregious()).collect();
-                let reminder = xai_grok_tools::media_gen_limits::resample_reminder(&egregious);
-                tracing::warn!(
-                    session_id = %self.session_info.id,
-                    resample = media_gen_resamples,
-                    "media_gen 2x over-cap — discarding generation and resampling"
-                );
-                xai_grok_telemetry::unified_log::info(
-                    "shell.media_gen.batch_resampled",
-                    Some(self.session_info.id.0.as_ref()),
-                    Some(serde_json::json!({
-                        "over": egregious.iter().map(|o| serde_json::json!({
-                            "tool_name": o.name,
-                            "total": o.total,
-                            "max": o.max,
-                        })).collect::<Vec<_>>(),
-                        "attempt": media_gen_resamples,
-                        "max_retries": MAX_MEDIA_GEN_OVER_CAP_RESAMPLES,
-                    })),
-                );
-                self.send_xai_notification(XaiSessionUpdate::RetryState(
-                    crate::extensions::notification::RetryState::Retrying {
-                        attempt: media_gen_resamples,
-                        max_retries: MAX_MEDIA_GEN_OVER_CAP_RESAMPLES,
-                        reason: "Too many parallel media-gen calls; retrying".to_string(),
-                        error_type: None,
-                    },
-                ))
-                .await;
-                self.push_system_reminder(&reminder);
-                self.turn_phases.discard_uncommitted_first_token();
-                self.turn_phases.discard_uncommitted_first_meaningful();
-                continue;
-            }
-            metrics_drop_guard.record_model_response(tool_calls.len());
-            if !tool_calls.is_empty() {
-                self.record_turn_first_token(None);
-            }
-            self.turn_phases.commit_first_token();
-            self.turn_phases.commit_first_meaningful();
-            if let Some(fp) = response
-                .assistant()
-                .and_then(|a| a.model_fingerprint.clone())
-            {
-                self.signals_handle().record_model_fingerprint(fp);
-            }
-            let fallback_text = response.fallback_text();
-            let stop_reason = response.stop_reason;
-            let response_is_empty = response.is_empty();
-            let turn_refused =
-                stop_reason == Some(xai_grok_sampling_types::StopReason::ContentFilter);
-            let refusal_explanation = response.stop_message.clone();
-            let final_answer_text = json_schema.is_some().then(|| response.assistant_text());
-            match length_salvage_streak.on_sample(
-                stop_reason == Some(xai_grok_sampling_types::StopReason::Length)
-                    && !tool_calls.is_empty(),
-            ) {
-                LengthSalvageAction::Exhausted => {
-                    tracing::error!(
-                        session_id = %self.session_info.id,
-                        max = MAX_OUTPUT_TOKEN_LIMIT_RETRIES,
-                        "consecutive Length-salvaged tool-call samples hit the cap — failing the turn"
-                    );
-                    self.tool_context.fail_task_output_usage_closed();
-                    return Err(self.fail_turn_length_salvage_exhausted().await);
-                }
-                LengthSalvageAction::Proceed { inject_reminder } => {
-                    if inject_reminder {
-                        self.push_system_reminder(OUTPUT_TOKEN_LIMIT_REMINDER);
-                    }
-                }
-                LengthSalvageAction::NotSalvage => {}
-            }
-            let usage_reported = response.usage.is_some();
-            let response_item_count = response.items.len() as i64;
-            let record_response_span = xai_grok_telemetry::region::Region::from_span(
-                tracing::info_span!("turn.record_response", item_count = response_item_count),
-            );
-            self.record_response_items(response.items, usage_reported)
-                .await;
-            record_response_span.close();
-            if let Some(text) = fallback_text {
-                tracing::warn!(
-                    text_len = text.len(),
-                    "emitting fallback AgentMessageChunk — no text chunks were streamed"
-                );
-                self.record_turn_first_token(None);
-                self.record_turn_first_meaningful_output(None);
-                self.send_update(
-                    acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
-                        acp::ContentBlock::Text(acp::TextContent::new(text)),
-                    )),
-                    None,
-                )
-                .await;
-            }
-            if turn_refused && response_is_empty {
-                let mut notice = "The model provider refused to generate a response \
-                     for this turn (content filter)."
-                    .to_string();
-                if let Some(explanation) = refusal_explanation.as_deref() {
-                    notice.push_str("\n\nProvider explanation: ");
-                    notice.push_str(explanation);
-                }
-                tracing::warn!(
-                    has_explanation = refusal_explanation.is_some(),
-                    "model response was a provider refusal — emitting notice chunk"
-                );
-                self.send_update(
-                    acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
-                        acp::ContentBlock::Text(acp::TextContent::new(notice)),
-                    )),
-                    None,
-                )
-                .await;
-            }
-            self.send_buffered_xai_update(response_completed).await;
-            let schema_complete_at_cap = if stop_reason
-                == Some(xai_grok_sampling_types::StopReason::Length)
-                && tool_calls.is_empty()
-                && salvage.enabled()
-                && let Some(validator) = structured_output_validator.as_ref()
-            {
-                let report = self.chat_state_handle.get_trailing_assistant_report().await;
-                report.and_then(|text| validate_structured_output(validator, &text).ok())
-            } else {
-                None
-            };
-            if let Some(value) = &schema_complete_at_cap {
-                xai_grok_telemetry::unified_log::info(
-                    "shell.turn.length_schema_complete_at_cap",
-                    Some(self.session_info.id.0.as_ref()),
-                    Some(serde_json::json!({
-                        "continue_attempts": salvage.continues(),
-                        "continue_budget": salvage.budget(),
-                        "document_len": value.to_string().len(),
-                    })),
-                );
-            }
-            if stop_reason == Some(xai_grok_sampling_types::StopReason::Length)
-                && tool_calls.is_empty()
-                && schema_complete_at_cap.is_none()
-            {
-                match salvage.on_length_stop() {
-                    super::length_salvage::SalvageStep::Continue { inject_reminder } => {
-                        if inject_reminder {
-                            let tag = self.reminder_wrapper_tag();
-                            self.chat_state_handle.push_user_message(
-                                ConversationItem::length_continue_reminder(format!(
-                                    "<{tag}>{}</{tag}>",
-                                    super::length_salvage::LENGTH_CONTINUE_REMINDER_BODY
-                                )),
-                            );
-                        }
-                        tracing::warn!(
-                            session_id = %self.session_info.id,
-                            retry = salvage.continues(),
-                            max = salvage.budget(),
-                            "Output token limit exceeded — injecting reminder and retrying"
-                        );
-                        xai_grok_telemetry::unified_log::warn(
-                            "shell.turn.length_truncation_continue",
-                            Some(self.session_info.id.0.as_ref()),
-                            Some(serde_json::json!({
-                                "continue_attempts": salvage.continues(),
-                                "continue_budget": salvage.budget(),
-                            })),
-                        );
-                        continue;
-                    }
-                    super::length_salvage::SalvageStep::Exhaust => {
-                        tracing::error!(
-                            session_id = %self.session_info.id,
-                            retries = salvage.continues(),
-                            "Output token limit retries exhausted, completing the turn truncated"
-                        );
-                        xai_grok_telemetry::unified_log::warn(
-                            "shell.turn.length_truncation_exhausted",
-                            Some(self.session_info.id.0.as_ref()),
-                            Some(serde_json::json!({
-                                "continue_attempts": salvage.continues(),
-                                "continue_budget": salvage.budget(),
-                            })),
-                        );
-                    }
-                    super::length_salvage::SalvageStep::None => {}
-                }
-            }
-            if tool_calls.is_empty() {
-                if !schema_ok
-                    && !turn_refused
-                    && !salvage.is_truncated()
-                    && let Some(gate_cfg) = self.todo_gate_policy()
-                {
-                    let collected = self.collect_todo_gate_input(req_id).await;
-                    let input = collected.as_input();
-                    if let TodoGateDecision::Nudge { reminder, reason } = evaluate_todo_gate(&input)
-                    {
-                        if todo_gate_fires < gate_cfg.max_fires_per_prompt {
-                            todo_gate_fires += 1;
-                            tracing::info!(
-                                prompt_id = %req_id,
-                                pending = ?input.pending,
-                                unbacked_in_progress = ?input.in_progress_unbacked,
-                                backed_in_progress = ?input.in_progress_backed,
-                                backing_task_count = input.backing_task_count,
-                                todo_gate_fires,
-                                reason = reason.as_str(),
-                                "turn-end TodoGate: nudging model to advance remaining todos"
-                            );
-                            self.events
-                                .emit(crate::session::events::Event::TodoGateFired {
-                                    fires: todo_gate_fires,
-                                    pending: input.pending.len(),
-                                    in_progress: input.in_progress_unbacked.len()
-                                        + input.in_progress_backed.len(),
-                                    reason: reason.as_str(),
-                                });
-                            let rendered = self
-                                .tool_bridge_handle()
-                                .render_prompt(&reminder, &serde_json::json!({}))
-                                .await
-                                .unwrap_or(reminder);
-                            self.push_system_reminder(&rendered);
-                            salvage.step_boundary();
-                            continue;
-                        }
-                        let cap = gate_cfg.max_fires_per_prompt;
-                        tracing::warn!(
-                            prompt_id = %req_id,
-                            todo_gate_cap = cap,
-                            "turn-end TodoGate: exhausted retries, falling through"
-                        );
-                        self.events
-                            .emit(crate::session::events::Event::TodoGateExhausted {
-                                pending: input.pending.len(),
-                            });
-                        self.push_system_reminder(&format!(
-                            "The agent attempted to end this turn {cap} times \
-                             with todos still pending or in_progress. Falling through \
-                             to user. If you want autonomous progress, prompt the agent \
-                             to continue explicitly, or clean up the todo list."
-                        ));
-                    }
-                }
-                if self.drain_interjections_at_safe_point().await {
-                    salvage.round_boundary();
-                    tracing::info!("Drained interjection(s) before turn completion; continuing");
-                    continue;
-                }
-                self.finalize_turn_bookkeeping(
-                    req_id,
-                    std::mem::take(&mut turn_span_totals),
-                    turn_sampling,
-                )
-                .await;
-                if self.drain_admitted_messages_at_safe_point().await {
-                    salvage.round_boundary();
-                    tracing::info!(
-                        "Drained late interjection(s) or parent Steer(s) during turn-end bookkeeping; continuing"
-                    );
-                    continue;
-                }
-                let structured_output = match (
-                    structured_output_validator.as_ref(),
-                    final_answer_text.as_ref(),
-                ) {
-                    _ if schema_complete_at_cap.is_some() => schema_complete_at_cap.map(Ok),
-                    (Some(validator), Some(text)) => {
-                        let joined = if salvage.any_continues() {
-                            self.chat_state_handle.get_trailing_assistant_report().await
-                        } else {
-                            None
-                        };
-                        Some(validate_structured_output(
-                            validator,
-                            joined.as_deref().unwrap_or(text),
-                        ))
-                    }
-                    _ => None,
-                };
-                return Ok(TurnOutcome::Completed {
-                    tools_called: turn_tools_called,
-                    structured_output,
-                    stop: if turn_refused {
-                        CompletedStop::Refusal(refusal_explanation.clone().unwrap_or_default())
-                    } else if salvage.is_truncated() {
-                        CompletedStop::MaxTokens
-                    } else {
-                        CompletedStop::EndTurn
-                    },
-                });
-            }
-            salvage.step_boundary();
-            if structured_output_tool && let Some(validator) = structured_output_validator.as_ref()
-            {
-                match self
-                    .handle_structured_output_tool_call(
-                        &mut tool_calls,
-                        validator,
-                        &mut structured_output_retries,
-                    )
-                    .await
-                {
-                    StructuredOutputStep::Complete(validated) => {
-                        turn_tools_called.push(STRUCTURED_OUTPUT_TOOL.to_string());
-                        self.finalize_turn_bookkeeping(
-                            req_id,
-                            std::mem::take(&mut turn_span_totals),
-                            turn_sampling,
-                        )
-                        .await;
-                        return Ok(TurnOutcome::Completed {
-                            tools_called: turn_tools_called,
-                            structured_output: Some(validated),
-                            stop: if salvage.is_truncated() {
-                                CompletedStop::MaxTokens
-                            } else {
-                                CompletedStop::EndTurn
-                            },
-                        });
-                    }
-                    StructuredOutputStep::Retry => continue,
-                    StructuredOutputStep::Proceed => {}
-                }
-            }
-            for tc in &tool_calls {
-                if let Some((server, tool)) =
-                    crate::session::mcp_servers::parse_mcp_tool_name(&tc.name)
-                {
-                    let span = tracing::Span::current();
-                    span.record("mcp_server.name", server.as_str());
-                    span.record("mcp_tool.name", tool.as_str());
-                }
-                turn_tools_called.push(tc.name.clone());
-            }
-            let step_signature = step_signature(&tool_calls);
-            let step_tool_name = tool_calls
-                .iter()
-                .map(|tc| tc.name.clone())
-                .min()
-                .unwrap_or_default();
-            let tool_bridge = self.tool_bridge_handle();
-            let step_tool_kinds = tool_calls
-                .iter()
-                .map(|tc| tool_bridge.tool_kind(&tc.name))
-                .collect::<Vec<_>>();
-            let step_problematic = step_is_problematically_repeating(&step_tool_kinds);
-            let is_true_noop = self.is_run_true_step(&tool_calls).await;
-            identical_tool_calls.observe(
-                &step_signature,
-                &step_tool_name,
-                step_problematic,
-                is_true_noop,
-            );
-            if is_true_noop {
-                xai_grok_telemetry::session_ctx::log_event(
-                    xai_grok_telemetry::events::ShellTrueNoop {
-                        tool_name: step_tool_name.clone(),
-                    },
-                );
-            }
-            let tool_call_responses: Vec<ToolCallResponse> = tool_calls
-                .into_iter()
-                .map(|tc| ToolCallResponse {
-                    id: tc.id.as_ref().to_owned(),
-                    kind: "function".to_string(),
-                    function: crate::sampling::types::ToolCallFunction {
-                        name: tc.name,
-                        arguments: tc.arguments.as_ref().to_owned(),
-                    },
-                })
-                .collect();
-            self.emit_event(crate::session::events::Event::PhaseChanged {
-                phase: crate::session::events::Phase::ToolExecution,
-            });
-            self.observability_bridge
-                .emit(
-                    xai_tool_protocol::session_event::SessionEvent::PhaseChanged {
-                        phase: xai_tool_protocol::session_event::SessionPhase::ToolExecution,
-                    },
-                )
-                .await;
-            let execute_tool_calls_result = {
-                let _tool_phase = turn_phases.begin_tool_blocking();
-                Box::pin(self.execute_tool_calls(tool_call_responses, requested_model)).await
-            };
-            match execute_tool_calls_result {
-                Ok(ToolLoop::PermissionReject { tool_name, reason }) => {
-                    return Ok(TurnOutcome::Cancelled {
-                        category: Some(
-                            crate::session::events::CancellationCategory::PermissionRejected,
-                        ),
-                        context: Some(crate::session::commands::CancellationContext {
-                            tool_name: Some(tool_name),
-                            reason: Some(reason),
-                            ..Default::default()
-                        }),
-                    });
-                }
-                Ok(ToolLoop::HookDenied { .. }) => {}
-                Ok(ToolLoop::Cancelled) => {
-                    return Ok(TurnOutcome::Cancelled {
-                        category: Some(
-                            crate::session::events::CancellationCategory::PermissionCancelled,
-                        ),
-                        context: None,
-                    });
-                }
-                Ok(ToolLoop::FollowupMessage(followup_message)) => {
-                    self.add_followup_message_as_user_turn(&followup_message)
-                        .await;
-                    continue;
-                }
-                _ => {}
-            }
-            let next_turn = tool_turn_count + 1;
-            if let Some(limit) = self.max_turns
-                && next_turn > limit
-            {
-                tracing::info!(
-                    session_id = %self.session_info.id,
-                    tool_turn_count,
-                    limit,
-                    "max-turns limit reached, stopping"
-                );
-                return Ok(TurnOutcome::MaxTurnsReached { limit });
-            }
-            tool_turn_count = next_turn;
-            if self.tool_context.task_output_token_budget.is_none()
-                && let Some(trigger_info) = self.check_preflight_overflow().await
-            {
-                if let Err(e) = Box::pin(self.run_compact_only(trigger_info, false)).await {
-                    tracing::error!(error = %e, "Preflight overflow compaction failed");
-                    if Self::is_compact_cancelled_error(&e) {
-                        return Ok(TurnOutcome::Cancelled {
-                            category: Some(
-                                crate::session::events::CancellationCategory::MidTurnAbort,
-                            ),
-                            context: Some(crate::session::commands::CancellationContext {
-                                reason: Some("auto_compact_cancelled".to_string()),
-                                ..Default::default()
-                            }),
-                        });
-                    }
-                    if Self::is_auth_compact_error(&e) {
-                        return Err(self.surface_compact_auth_failure(e).await);
-                    }
-                }
-                continue;
-            }
-            self.clamp_stored_sampling_window_for_nested().await;
-            if self.l3_nested_window_is_full().await {
-                tracing::info!(
-                    session_id = %self.session_info.id,
-                    "nested window is full after tools; ending child without compact"
-                );
-                self.finalize_turn_bookkeeping(
-                    req_id,
-                    std::mem::take(&mut turn_span_totals),
-                    turn_sampling,
-                )
-                .await;
-                return Ok(TurnOutcome::Completed {
-                    tools_called: turn_tools_called,
-                    structured_output: None,
-                    stop: CompletedStop::EndTurn,
-                });
+                SampleCommitStep::Continue => continue,
+                SampleCommitStep::Done(outcome) => return Ok(outcome),
             }
         }
     }

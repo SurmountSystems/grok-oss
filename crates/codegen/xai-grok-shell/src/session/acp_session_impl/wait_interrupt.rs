@@ -24,7 +24,7 @@ const WAIT_INTERRUPT_POLL: Duration = Duration::from_millis(50);
 
 /// Human first, then parent.
 pub(super) async fn wait_for_wait_interrupt(
-    human: &InterjectionBuffer<agent_client_protocol::ImageContent>,
+    human: &InterjectionBuffer<agent_client_protocol::v1::schema::ImageContent>,
     parent: &ParentInterjectSignal,
 ) -> WaitInterruptCause {
     loop {

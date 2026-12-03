@@ -341,7 +341,7 @@ impl SessionActor {
                 GapsUpdate::Clear => o.last_classifier_gaps = None,
                 GapsUpdate::Preserve => {}
             }
-            o.last_classifier_at = Some(chrono::Utc::now().to_rfc3339());
+            o.last_classifier_at = Some(jiff::Timestamp::now().to_string());
         }
     }
 
@@ -880,7 +880,7 @@ impl SessionActor {
             return GoalSetupOutcome::Message("Could not start the goal.".to_string());
         };
         let goal_id = uuid::Uuid::new_v4().to_string();
-        let created_at = chrono::Utc::now().to_rfc3339();
+        let created_at = jiff::Timestamp::now().to_string();
         let token_baseline = self.chat_state_handle.get_total_tokens().await as i64;
         let baseline_commit =
             crate::session::goal_classifier::capture_git_baseline(self.tool_context.cwd.as_path())

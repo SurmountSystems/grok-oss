@@ -113,21 +113,19 @@ async fn poll_scheduler_handle(handle: &SchedulerHandle) -> SchedulerAnswer {
     match tokio::time::timeout(REPLY_TIMEOUT, rx).await {
         Err(_elapsed) => SchedulerAnswer::NoReply,
         Ok(Err(_closed)) => SchedulerAnswer::Dead,
-        Ok(Ok(snapshot)) => {
-            SchedulerAnswer::Alive(earliest_pending_fire(&snapshot.tasks, chrono::Utc::now()))
-        }
+        Ok(Ok(snapshot)) => SchedulerAnswer::Alive(earliest_pending_fire(
+            &snapshot.tasks,
+            jiff::Timestamp::now(),
+        )),
     }
 }
 
 /// The earliest run still to come (epoch ms), by the scheduler's own rules.
-fn earliest_pending_fire(
-    tasks: &[ScheduledTask],
-    now: chrono::DateTime<chrono::Utc>,
-) -> Option<u64> {
+fn earliest_pending_fire(tasks: &[ScheduledTask], now: jiff::Timestamp) -> Option<u64> {
     tasks
         .iter()
         .filter_map(|task| task.pending_fire_at(now))
-        .map(|fire| fire.timestamp_millis().max(0) as u64)
+        .map(|fire| fire.as_millisecond().max(0) as u64)
         .min()
 }
 
@@ -137,14 +135,14 @@ mod tests {
 
     #[test]
     fn earliest_pending_fire_skips_expired_and_fired_one_shots() {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
 
         let hourly = ScheduledTask::new(3600, "p".into(), true, false);
         let minutely = ScheduledTask::new(60, "p".into(), true, false);
         let mut expired = ScheduledTask::new(60, "p".into(), true, false);
-        expired.expires_at = Some(now - chrono::Duration::seconds(1));
+        expired.expires_at = Some(now - jiff::SignedDuration::from_secs(1));
         let mut fired_one_shot = ScheduledTask::new(60, "p".into(), false, false);
-        fired_one_shot.last_fired_at = Some(now - chrono::Duration::minutes(9));
+        fired_one_shot.last_fired_at = Some(now - jiff::SignedDuration::from_mins(9));
         let due_unfired_one_shot = ScheduledTask::new(0, "p".into(), false, false);
 
         assert_eq!(
@@ -164,10 +162,10 @@ mod tests {
         .expect("live recurring tasks have a run coming");
         assert_eq!(
             earliest,
-            minutely.next_fire_at().timestamp_millis() as u64,
+            minutely.next_fire_at().as_millisecond() as u64,
             "the earliest coming run wins"
         );
-        assert!(earliest < hourly.next_fire_at().timestamp_millis() as u64);
+        assert!(earliest < hourly.next_fire_at().as_millisecond() as u64);
     }
 
     #[tokio::test]
@@ -273,7 +271,7 @@ mod tests {
         match poll_schedulers_once(&handle.shared).await {
             PollUpdate::Record(Some(run)) => {
                 assert!(
-                    run > chrono::Utc::now().timestamp_millis() as u64,
+                    run > jiff::Timestamp::now().as_millisecond() as u64,
                     "the recorded run must be in the future"
                 );
             }

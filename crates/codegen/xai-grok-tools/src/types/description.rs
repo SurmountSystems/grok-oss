@@ -58,7 +58,10 @@ pub fn resolve_description(template: &str, context: &DescriptionContext) -> Stri
     env.add_template("desc", template)
         .and_then(|()| {
             let tmpl = env.get_template("desc")?;
-            tmpl.render(context)
+            // MiniJinja 3.1.0 `Template::render` takes `Into<Value>`, not `Serialize`.
+            tmpl.render(json_to_minijinja(
+                &serde_json::to_value(context).unwrap_or_default(),
+            ))
         })
         .unwrap_or_else(|e| {
             tracing::warn!("Description template render failed, using raw template: {e}");
@@ -86,6 +89,35 @@ pub fn render_with_model_slugs(
     };
     env.render_str(template, context)
         .expect("Task description template with model_slugs must render")
+}
+
+/// MiniJinja 3.1.0 rendering takes `Into<Value>`. `value::Serde` needs the
+/// `serde` crate feature, which this crate does not enable, so JSON is converted
+/// through native constructors (`Value::from`, `Value::from_pairs`).
+pub(crate) fn json_to_minijinja(value: &serde_json::Value) -> minijinja::Value {
+    match value {
+        serde_json::Value::Null => minijinja::Value::from(()),
+        serde_json::Value::Bool(b) => minijinja::Value::from(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                minijinja::Value::from(i)
+            } else if let Some(u) = n.as_u64() {
+                minijinja::Value::from(u)
+            } else if let Some(f) = n.as_f64() {
+                minijinja::Value::from(f)
+            } else {
+                minijinja::Value::from(n.to_string())
+            }
+        }
+        serde_json::Value::String(s) => minijinja::Value::from(s.as_str()),
+        serde_json::Value::Array(items) => {
+            minijinja::Value::from(items.iter().map(json_to_minijinja).collect::<Vec<_>>())
+        }
+        serde_json::Value::Object(map) => minijinja::Value::from_pairs(
+            map.iter()
+                .map(|(k, v)| (minijinja::Value::from(k.as_str()), json_to_minijinja(v))),
+        ),
+    }
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-use chrono::Duration as ChronoDuration;
+use jiff::{SignedDuration, Timestamp};
 
 use super::*;
 
@@ -76,7 +76,7 @@ fn disabled_cache_fetches_every_load_and_writes_nothing() {
     let manager = SettingsCacheManager::new(dir.path(), SettingsCacheMode::Disabled);
 
     manager
-        .write_through(&scope("id"), &settings(), Utc::now())
+        .write_through(&scope("id"), &settings(), Timestamp::now())
         .unwrap();
     let load = manager.load_or_fetch(scope("id"), || Some(settings()));
 
@@ -98,7 +98,7 @@ fn load_or_fetch_does_not_persist_a_failed_fetch() {
 fn misses_on_identity_origin_or_ttl_mismatch() {
     let (dir, manager) = temp_manager(SETTINGS_CACHE_TTL);
     manager
-        .persist(&scope("id"), &settings(), Utc::now())
+        .persist(&scope("id"), &settings(), Timestamp::now())
         .unwrap();
 
     assert!(manager.load_fresh(&scope("other")).is_none());
@@ -119,7 +119,7 @@ fn misses_on_identity_origin_or_ttl_mismatch() {
     assert!(expired.load_fresh(&scope("id")).is_none());
 }
 
-fn cache_file(fetched_at: DateTime<Utc>) -> SettingsCache {
+fn cache_file(fetched_at: Timestamp) -> SettingsCache {
     SettingsCache {
         fetched_at,
         grok_version: xai_grok_version::VERSION.to_string(),
@@ -140,7 +140,7 @@ fn signed_cache_bytes(cache: &SettingsCache) -> Vec<u8> {
 fn hand_written_file_with_stale_version_or_client_misses() {
     let (dir, manager) = temp_manager(SETTINGS_CACHE_TTL);
     let path = dir.path().join(SETTINGS_CACHE_FILE);
-    let base = || cache_file(Utc::now());
+    let base = || cache_file(Timestamp::now());
     let write = |c: &SettingsCache| std::fs::write(&path, signed_cache_bytes(c)).unwrap();
 
     write(&SettingsCache {
@@ -161,7 +161,7 @@ fn load_rejects_a_tampered_cache() {
     let (dir, manager) = temp_manager(SETTINGS_CACHE_TTL);
     let path = dir.path().join(SETTINGS_CACHE_FILE);
     manager
-        .persist(&scope("id"), &settings(), Utc::now())
+        .persist(&scope("id"), &settings(), Timestamp::now())
         .unwrap();
     assert!(manager.load_fresh(&scope("id")).is_some());
 
@@ -176,7 +176,7 @@ fn load_rejects_a_tampered_cache() {
 
 #[test]
 fn persist_replaces_a_newer_entry_this_process_cannot_read() {
-    let newer = Utc::now() - ChronoDuration::seconds(30);
+    let newer = Timestamp::now() - SignedDuration::from_secs(30);
     let unreadable = || SettingsCache {
         settings: RemoteSettings::default(),
         ..cache_file(newer)
@@ -209,7 +209,7 @@ fn persist_replaces_a_newer_entry_this_process_cannot_read() {
             .persist(
                 &scope("id"),
                 &settings(),
-                newer - ChronoDuration::seconds(60),
+                newer - SignedDuration::from_secs(60),
             )
             .unwrap();
 
@@ -234,12 +234,12 @@ fn persist_does_not_regress_to_an_older_fetch() {
         ..RemoteSettings::default()
     };
 
-    let newer = Utc::now() - ChronoDuration::seconds(30);
+    let newer = Timestamp::now() - SignedDuration::from_secs(30);
     manager.persist(&scope("id"), &settings(), newer).unwrap();
     let stored = std::fs::read(&path).unwrap();
 
     manager
-        .persist(&scope("id"), &alt(), newer - ChronoDuration::seconds(60))
+        .persist(&scope("id"), &alt(), newer - SignedDuration::from_secs(60))
         .unwrap();
     assert_eq!(
         stored,
@@ -247,7 +247,9 @@ fn persist_does_not_regress_to_an_older_fetch() {
         "an older fetch must not overwrite a newer entry",
     );
 
-    manager.persist(&scope("id"), &alt(), Utc::now()).unwrap();
+    manager
+        .persist(&scope("id"), &alt(), Timestamp::now())
+        .unwrap();
     assert_eq!(
         Some(false),
         manager
@@ -260,7 +262,7 @@ fn persist_does_not_regress_to_an_older_fetch() {
 
 #[test]
 fn read_keys_accept_a_superseded_signing_key() {
-    use hmac::Mac;
+    use hmac::{KeyInit, Mac};
 
     let old_key: &[u8] = b"grok-shell-settings-cache-hmac-v0-superseded";
     let payload = b"cache-payload";
@@ -281,7 +283,7 @@ fn read_keys_accept_a_superseded_signing_key() {
 #[test]
 fn load_clears_fields_only_a_live_fetch_may_set() {
     let (dir, manager) = temp_manager(SETTINGS_CACHE_TTL);
-    let mut cache = cache_file(Utc::now());
+    let mut cache = cache_file(Timestamp::now());
     cache.settings.managed_config_signature_verification = Some(false);
     cache.settings.accept_request_encodings = vec![xai_grok_config::RemoteRequestEncoding::Zstd];
     std::fs::write(
@@ -304,7 +306,7 @@ fn corrupt_cache_file_is_ignored() {
 }
 
 fn padded_cache_file(len: usize) -> Vec<u8> {
-    let mut json = signed_cache_bytes(&cache_file(Utc::now()));
+    let mut json = signed_cache_bytes(&cache_file(Timestamp::now()));
     assert!(
         json.len() <= len,
         "base envelope already exceeds the target size"
@@ -338,7 +340,7 @@ fn load_enforces_the_size_cap() {
 #[test]
 fn load_rejects_a_future_dated_cache() {
     let (dir, manager) = temp_manager(SETTINGS_CACHE_TTL);
-    let future = cache_file(Utc::now() + ChronoDuration::hours(1));
+    let future = cache_file(Timestamp::now() + SignedDuration::from_hours(1));
     std::fs::write(
         dir.path().join(SETTINGS_CACHE_FILE),
         signed_cache_bytes(&future),
@@ -354,7 +356,7 @@ fn write_into_a_grok_home_that_is_a_file_reports_the_failure() {
     std::fs::write(&grok_home, b"").unwrap();
 
     let error = SettingsCacheManager::new(&grok_home, SettingsCacheMode::Enabled)
-        .write_through(&scope("id"), &settings(), Utc::now())
+        .write_through(&scope("id"), &settings(), Timestamp::now())
         .unwrap_err();
 
     assert_eq!(std::io::ErrorKind::AlreadyExists, error.kind());
@@ -368,7 +370,7 @@ fn persist_writes_an_owner_only_file() {
     let (dir, manager) = temp_manager(SETTINGS_CACHE_TTL);
 
     manager
-        .persist(&scope("id"), &settings(), Utc::now())
+        .persist(&scope("id"), &settings(), Timestamp::now())
         .unwrap();
 
     let mode = std::fs::metadata(dir.path().join(SETTINGS_CACHE_FILE))

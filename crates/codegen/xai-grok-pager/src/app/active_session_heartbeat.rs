@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_grok_active_sessions::{
     HeartbeatPhrase, HeartbeatUpdate, SessionActivity, format_safe_activity_line,
 };
@@ -96,6 +96,7 @@ pub(crate) fn register_effect(agent: &AgentView) -> Option<Effect> {
 
 pub(crate) fn enable_writer() {
     HEARTBEAT_WRITER_ENABLED.store(true, Ordering::Relaxed);
+    crate::app::eyes::enable_live_publisher();
 }
 
 pub(crate) fn write_blocking(

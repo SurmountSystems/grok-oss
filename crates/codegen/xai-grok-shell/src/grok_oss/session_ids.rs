@@ -4,7 +4,7 @@
 //! The ACP / Grok Build wire session id stays a UUID.
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use jiff::Timestamp;
 use rusqlite::OptionalExtension;
 
 use super::GrokOssStore;
@@ -33,7 +33,7 @@ impl GrokOssStore {
         if !xai_grok_tools::util::ulid::is_valid(&session_ulid) {
             anyhow::bail!("minted session_ulid is not a valid Crockford ULID");
         }
-        let created_at = Utc::now().to_rfc3339();
+        let created_at = Timestamp::now().to_string();
         match self.connection().execute(
             "INSERT INTO session_id_map (session_uuid, session_ulid, created_at)
              VALUES (?1, ?2, ?3)",

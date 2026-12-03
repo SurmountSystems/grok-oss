@@ -1234,7 +1234,7 @@ async fn test_set_model_broadcasts_to_session_subscribers() {
     assert_eq!(json["params"]["modelId"], "grok-4");
 
     // Simulate the agent's two outputs for a successful switch: A session-scoped `ModelChanged` broadcast, which `model_switch::apply` emits via the gateway after the actor confirms the swap.
-    // The `SetSessionModelResponse`, routed by the leader to the invoker only via namespaced-id matching.
+    // The session/set_model response, routed by the leader to the invoker only via namespaced-id matching.
     // Order matters: `model_switch::apply` fires the broadcast BEFORE the response, so it arrives at each subscriber's recv() first
     let broadcast = format!(
         r#"{{"jsonrpc":"2.0","method":"x.ai/session_notification","params":{{"sessionId":"{}","update":{{"sessionUpdate":"model_changed","model_id":"grok-4","reasoning_effort":"high"}}}}}}"#,

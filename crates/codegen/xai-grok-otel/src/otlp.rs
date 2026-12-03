@@ -199,18 +199,19 @@ mod tests {
     fn blocking_otlp_client_builds_with_generated_client_identity() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 
         let ca_key = KeyPair::generate().expect("ca key");
         let mut ca_params = CertificateParams::new(Vec::new()).expect("ca params");
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let ca_cert = ca_params.self_signed(&ca_key).expect("ca");
+        let ca_issuer = Issuer::new(ca_params, ca_key);
 
         let client_key = KeyPair::generate().expect("client key");
         let client_params =
             CertificateParams::new(vec!["grok-client".into()]).expect("client params");
         let client_cert = client_params
-            .signed_by(&client_key, &ca_cert, &ca_key)
+            .signed_by(&client_key, &ca_issuer)
             .expect("sign client");
 
         let cert_file = tempfile::NamedTempFile::new().expect("cert file");

@@ -10,7 +10,7 @@ use crate::extensions::notification::{
 use crate::sampling::ConversationItem;
 use crate::session::storage::{SessionUpdate, SessionUpdateEnvelope};
 use crate::session::{RewindMode, RewindRequest};
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 fn user_chunk(text: &str, prompt_index: usize) -> SessionUpdate {
     SessionUpdate::Acp(Box::new(acp::SessionNotification::new(

@@ -6,6 +6,7 @@ use std::path::Path;
 
 use super::layer::{PolicyLayerOwnership, PolicySourceAuthority};
 use super::url_match::{AllowUrlMatcher, DenyUrlMatcher, argv_matches, mcp_server_name};
+use agent_client_protocol::v1::schema as acp;
 
 /// What defined the server or marketplace a policy is applied to.
 /// `GrokNative` (user/system config, plugins, admin pins) is exempt from advisory sources; everything else is `Foreign` and subject to every source.
@@ -81,15 +82,10 @@ fn compile_entries<M>(
 
 /// The runtime URL an `Http` policy entry matches against (`Http`/`Sse`
 /// transports; anything else has no URL to grant or deny by).
-fn server_url(server: &agent_client_protocol::McpServer) -> Option<&str> {
+fn server_url(server: &acp::McpServer) -> Option<&str> {
     match server {
-        agent_client_protocol::McpServer::Http(agent_client_protocol::McpServerHttp {
-            url,
-            ..
-        })
-        | agent_client_protocol::McpServer::Sse(agent_client_protocol::McpServerSse {
-            url, ..
-        }) => Some(url),
+        acp::McpServer::Http(acp::McpServerHttp { url, .. })
+        | acp::McpServer::Sse(acp::McpServerSse { url, .. }) => Some(url),
         _ => None,
     }
 }
@@ -97,19 +93,19 @@ fn server_url(server: &agent_client_protocol::McpServer) -> Option<&str> {
 /// Entry-vs-server match on the NON-URL dimensions (name: any transport;
 /// command/argv: Stdio). Callers route `Http` entries through the
 /// precompiled matchers first, so `Http` here deliberately yields `false`.
-fn mcp_entry_matches(entry: &AllowedMcpServer, server: &agent_client_protocol::McpServer) -> bool {
+fn mcp_entry_matches(entry: &AllowedMcpServer, server: &acp::McpServer) -> bool {
     match (entry, server) {
         (AllowedMcpServer::Name { name }, _) => mcp_name_matches(name, mcp_server_name(server)),
         (
             AllowedMcpServer::Stdio { command },
-            agent_client_protocol::McpServer::Stdio(agent_client_protocol::McpServerStdio {
+            acp::McpServer::Stdio(acp::McpServerStdio {
                 command: server_command,
                 ..
             }),
         ) => *command == server_command.to_string_lossy(),
         (
             AllowedMcpServer::StdioArgv { argv },
-            agent_client_protocol::McpServer::Stdio(agent_client_protocol::McpServerStdio {
+            acp::McpServer::Stdio(acp::McpServerStdio {
                 command: server_command,
                 args,
                 ..
@@ -121,33 +117,27 @@ fn mcp_entry_matches(entry: &AllowedMcpServer, server: &agent_client_protocol::M
 
 /// `McpServer` is `#[non_exhaustive]`: Http / Sse / Stdio are the only
 /// transports this build can inspect. A new ACP variant must fail closed.
-pub(super) fn mcp_transport_known(server: &agent_client_protocol::McpServer) -> bool {
+pub(super) fn mcp_transport_known(server: &acp::McpServer) -> bool {
     matches!(
         server,
-        agent_client_protocol::McpServer::Http(_)
-            | agent_client_protocol::McpServer::Sse(_)
-            | agent_client_protocol::McpServer::Stdio(_)
+        acp::McpServer::Http(_) | acp::McpServer::Sse(_) | acp::McpServer::Stdio(_)
     )
 }
 
 /// Whether an entry restricts `server`'s transport at all.
 /// A transport this build can't inspect is restricted by every entry so a new
 /// ACP variant cannot slip a lockdown.
-fn mcp_entry_restricts(
-    entry: &AllowedMcpServer,
-    server: &agent_client_protocol::McpServer,
-) -> bool {
+fn mcp_entry_restricts(entry: &AllowedMcpServer, server: &acp::McpServer) -> bool {
     if !mcp_transport_known(server) {
         return true;
     }
     match entry {
         AllowedMcpServer::Name { .. } => true,
-        AllowedMcpServer::Http { .. } => matches!(
-            server,
-            agent_client_protocol::McpServer::Http(_) | agent_client_protocol::McpServer::Sse(_)
-        ),
+        AllowedMcpServer::Http { .. } => {
+            matches!(server, acp::McpServer::Http(_) | acp::McpServer::Sse(_))
+        }
         AllowedMcpServer::Stdio { .. } | AllowedMcpServer::StdioArgv { .. } => {
-            matches!(server, agent_client_protocol::McpServer::Stdio(_))
+            matches!(server, acp::McpServer::Stdio(_))
         }
     }
 }
@@ -225,7 +215,7 @@ impl McpServerAllowlist {
 
     /// Per-dimension allow check without the deny or managed-only checks (those
     /// are policy-level). A locked-down source allows nothing; no grant punches through.
-    fn allows_ignoring_managed_only(&self, server: &agent_client_protocol::McpServer) -> bool {
+    fn allows_ignoring_managed_only(&self, server: &acp::McpServer) -> bool {
         if self.lockdown {
             return false;
         }
@@ -253,7 +243,7 @@ impl McpServerAllowlist {
     /// Positive grant: matches at least one allow entry (an entry-less
     /// dimension grants nothing) — the lockdown / project-exception check.
     /// URL entries hit the matcher compiled with them in `new`.
-    pub(super) fn matches_allow_entry(&self, server: &agent_client_protocol::McpServer) -> bool {
+    pub(super) fn matches_allow_entry(&self, server: &acp::McpServer) -> bool {
         self.entries
             .iter()
             .any(|compiled| match &compiled.url_matcher {
@@ -265,15 +255,11 @@ impl McpServerAllowlist {
     /// Explicit `deniedMcpServers` match (vs merely missing from the
     /// allowlist); URL denies are host-normalized via `DenyUrlMatcher`.
     /// Unrecognized ACP transports fail closed when this source has deny entries.
-    pub fn is_server_denied(&self, server: &agent_client_protocol::McpServer) -> bool {
+    pub fn is_server_denied(&self, server: &acp::McpServer) -> bool {
         self.is_server_denied_known(server, mcp_transport_known(server))
     }
 
-    pub(super) fn is_server_denied_known(
-        &self,
-        server: &agent_client_protocol::McpServer,
-        known: bool,
-    ) -> bool {
+    pub(super) fn is_server_denied_known(&self, server: &acp::McpServer, known: bool) -> bool {
         if !known {
             return !self.deny_entries.is_empty();
         }
@@ -364,18 +350,14 @@ impl McpServerPolicy {
             .any(McpServerAllowlist::managed_only)
     }
 
-    pub fn is_server_denied(
-        &self,
-        server: &agent_client_protocol::McpServer,
-        origin: PolicySubjectOrigin,
-    ) -> bool {
+    pub fn is_server_denied(&self, server: &acp::McpServer, origin: PolicySubjectOrigin) -> bool {
         self.denying_source(server, origin).is_some()
     }
 
     /// The binding source whose denylist matches `server`, if any.
     pub fn denying_source(
         &self,
-        server: &agent_client_protocol::McpServer,
+        server: &acp::McpServer,
         origin: PolicySubjectOrigin,
     ) -> Option<&McpServerAllowlist> {
         self.binding_sources(origin)
@@ -386,7 +368,7 @@ impl McpServerPolicy {
     /// source is consulted regardless of its `authority`: a grant widens, it never binds.
     pub fn grants_exception(
         &self,
-        server: &agent_client_protocol::McpServer,
+        server: &acp::McpServer,
         restriction_ownership: PolicyLayerOwnership,
     ) -> bool {
         self.sources.iter().any(|s| {
@@ -396,11 +378,7 @@ impl McpServerPolicy {
 
     /// Denied by no binding source and blocked by none: delegates to
     /// [`Self::blocking_allow_source`] so decision and attribution never desync.
-    pub fn is_server_allowed(
-        &self,
-        server: &agent_client_protocol::McpServer,
-        origin: PolicySubjectOrigin,
-    ) -> bool {
+    pub fn is_server_allowed(&self, server: &acp::McpServer, origin: PolicySubjectOrigin) -> bool {
         !self.is_server_denied(server, origin)
             && self.blocking_allow_source(server, origin).is_none()
     }
@@ -409,7 +387,7 @@ impl McpServerPolicy {
     /// unsatisfied lockdown first, else a restricted source excluding the server.
     pub fn blocking_allow_source(
         &self,
-        server: &agent_client_protocol::McpServer,
+        server: &acp::McpServer,
         origin: PolicySubjectOrigin,
     ) -> Option<&McpServerAllowlist> {
         self.binding_sources(origin)

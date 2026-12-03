@@ -1,4 +1,4 @@
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_grok_telemetry::enums::PermissionMode;
 
 use crate::util::config::auto_mode_session_active;

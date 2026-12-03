@@ -4,7 +4,7 @@
 //! instead of invoking it this turn. Not a second queue.
 
 use super::command::CommandResult;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 /// True when `token` is the named hold path (`queue` or `later`).
 pub fn is_schedule_token(token: &str) -> bool {

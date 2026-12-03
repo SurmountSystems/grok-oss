@@ -5,7 +5,7 @@
 use crate::session::info::Info;
 use crate::session::persistence::Summary;
 use crate::session::storage::{JsonlStorageAdapter, PersistedData, SessionUpdate, StorageAdapter};
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize)]
@@ -116,8 +116,8 @@ impl ExportedMetadata {
             title: summary.display_title_opt(),
             cwd: summary.info.cwd.clone(),
             model_id: Some(summary.current_model_id.0.to_string()),
-            created_at: Some(summary.created_at.to_rfc3339()),
-            updated_at: Some(summary.updated_at.to_rfc3339()),
+            created_at: Some(summary.created_at.to_string()),
+            updated_at: Some(summary.updated_at.to_string()),
             total_messages: Some(summary.num_messages),
             parent_session_id: summary.parent_session_id.clone(),
             agent_id: summary.agent_id.clone(),
@@ -184,7 +184,7 @@ mod from_summary_tests {
             id: acp::SessionId::new("export-title"),
             cwd: "/tmp".into(),
         };
-        let mut summary = Summary::new(&info, acp::ModelId::new("test-model")).unwrap();
+        let mut summary = Summary::new(&info, acp::SessionModeId::new("test-model")).unwrap();
         summary.session_summary = "stale auto title".into();
         summary.generated_title = Some("Manual rename".into());
         summary.title_is_manual = true;
@@ -203,7 +203,7 @@ mod from_summary_tests {
             id: acp::SessionId::new("export-auto"),
             cwd: "/tmp".into(),
         };
-        let mut summary = Summary::new(&info, acp::ModelId::new("test-model")).unwrap();
+        let mut summary = Summary::new(&info, acp::SessionModeId::new("test-model")).unwrap();
         summary.session_summary = "first prompt fallback".into();
         summary.generated_title = Some("Auto".into());
         summary.title_is_manual = false;
@@ -219,7 +219,7 @@ mod from_summary_tests {
             id: acp::SessionId::new("export-fallback"),
             cwd: "/tmp".into(),
         };
-        let mut summary = Summary::new(&info, acp::ModelId::new("test-model")).unwrap();
+        let mut summary = Summary::new(&info, acp::SessionModeId::new("test-model")).unwrap();
         summary.session_summary = "fallback".into();
         summary.generated_title = None;
         assert_eq!(
@@ -234,7 +234,7 @@ mod from_summary_tests {
             id: acp::SessionId::new("export-blank"),
             cwd: "/tmp".into(),
         };
-        let mut summary = Summary::new(&info, acp::ModelId::new("test-model")).unwrap();
+        let mut summary = Summary::new(&info, acp::SessionModeId::new("test-model")).unwrap();
         summary.session_summary = "  ".into();
         summary.generated_title = Some("".into());
         assert_eq!(ExportedMetadata::from_summary(&summary).title, None);
@@ -246,7 +246,7 @@ mod from_summary_tests {
             id: acp::SessionId::new("export-manual-flag"),
             cwd: "/tmp".into(),
         };
-        let mut summary = Summary::new(&info, acp::ModelId::new("test-model")).unwrap();
+        let mut summary = Summary::new(&info, acp::SessionModeId::new("test-model")).unwrap();
         summary.generated_title = Some("Pinned".into());
         summary.title_is_manual = true;
         assert_eq!(
@@ -261,7 +261,7 @@ mod from_summary_tests {
             id: acp::SessionId::new("export-stale-flag"),
             cwd: "/tmp".into(),
         };
-        let mut summary = Summary::new(&info, acp::ModelId::new("test-model")).unwrap();
+        let mut summary = Summary::new(&info, acp::SessionModeId::new("test-model")).unwrap();
         summary.session_summary = "auto first-prompt summary".into();
         summary.generated_title = Some("   ".into());
         summary.title_is_manual = true;
@@ -287,7 +287,7 @@ mod from_summary_tests {
             id: acp::SessionId::new("export-flag-omit"),
             cwd: "/tmp".into(),
         };
-        let mut summary = Summary::new(&info, acp::ModelId::new("test-model")).unwrap();
+        let mut summary = Summary::new(&info, acp::SessionModeId::new("test-model")).unwrap();
         summary.generated_title = Some("Auto".into());
         summary.title_is_manual = false;
         let meta = ExportedMetadata::from_summary(&summary);

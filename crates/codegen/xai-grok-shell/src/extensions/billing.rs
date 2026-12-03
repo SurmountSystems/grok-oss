@@ -3,7 +3,7 @@
 //! Fetches the authenticated user's Grok Build billing configuration (credit limit, usage, on-demand cap, billing period, history) from the backend.
 //! The pager and desktop use it to display credits and usage.
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use serde::{Deserialize, Serialize};
 
 use super::{ExtResult, to_raw_response};
@@ -1757,17 +1757,17 @@ mod tests {
         let mut map = xai_grok_login::model::AuthStore::new();
         let personal = GrokAuth {
             key: PERSONAL_SESSION.into(),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(2)),
+            expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(2)),
             ..sample_auth(PERSONAL_USER, None, None)
         };
         let other_personal = GrokAuth {
             key: "other-personal-session-not-this-store".into(),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(2)),
+            expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(2)),
             ..sample_auth(OTHER_PERSONAL_USER, None, None)
         };
         let business = GrokAuth {
             key: "business-session-not-this-store".into(),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(2)),
+            expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(2)),
             ..sample_auth("business-user", Some(BUSINESS_TEAM), Some("Team"))
         };
         crate::auth::upsert_supergrok_session(
@@ -1969,7 +1969,7 @@ mod tests {
         let mut map = xai_grok_login::model::AuthStore::new();
         let personal = GrokAuth {
             key: EXPIRED_ACCESS.into(),
-            expires_at: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+            expires_at: Some(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1)),
             refresh_token: Some("personal-refresh-token".into()),
             oidc_issuer: Some(issuer),
             oidc_client_id: Some("personal-limits-client".into()),
@@ -1977,7 +1977,7 @@ mod tests {
         };
         let business = GrokAuth {
             key: BUSINESS_ACCESS.into(),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(2)),
+            expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(2)),
             ..sample_auth("business-user", Some("business-team-kept"), Some("Team"))
         };
         crate::auth::upsert_supergrok_session(
@@ -2528,7 +2528,7 @@ mod tests {
         GrokAuth {
             key: "session-token-not-a-secret-for-tests".into(),
             auth_mode: crate::auth::AuthMode::Oidc,
-            create_time: chrono::Utc::now(),
+            create_time: jiff::Timestamp::now(),
             user_id: user_id.into(),
             email: None,
             first_name: None,

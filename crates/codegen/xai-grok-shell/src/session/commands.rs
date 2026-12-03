@@ -4,7 +4,7 @@ use super::acp_types::*;
 use super::plan_mode::PromptMode;
 use crate::extensions::notification::SessionNotification;
 use crate::session::signals::TurnDeltaSnapshot;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use tokio::sync::oneshot;
 use xai_grok_tools::types::skill_discovery_tracker::SkillUpdateKind;
 /// Structured context for a cancelled turn.
@@ -523,13 +523,13 @@ pub enum SessionCommand {
         /// Absolute token threshold when the user chose token-count mode;
         /// `None` keeps percent mode.
         auto_compact_threshold_tokens: Option<u64>,
-        responds_to: oneshot::Sender<Result<acp::ModelId, acp::Error>>,
+        responds_to: oneshot::Sender<Result<acp::SessionModeId, acp::Error>>,
     },
     /// Set only the reasoning effort on the session's live model. Carrying no
     /// model keeps a concurrent `SetSessionModel` from being reverted.
     SetReasoningEffort {
         effort: xai_grok_sampling_types::ReasoningEffort,
-        responds_to: oneshot::Sender<Result<acp::ModelId, acp::Error>>,
+        responds_to: oneshot::Sender<Result<acp::SessionModeId, acp::Error>>,
     },
     /// Zero-turn harness rebuild: build a brand-new `Agent` from the session's `AgentRebuildSpec` and the new `AgentDefinition`.
     /// Re-register MCP tools, swap the live `Agent`, and rewrite the system message in the conversation.

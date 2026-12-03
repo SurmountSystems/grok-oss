@@ -38,7 +38,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 use xai_grok_tools::implementations::grok_build::disable_ascii_scrub::DISABLE_ASCII_SCRUB_TOOL_NAME;
 use xai_grok_tools::util::ascii_scrub;
 
@@ -296,7 +296,7 @@ pub async fn request_agent_scrub_disable(
     session_id: acp::SessionId,
     tool_call_id: impl Into<String>,
 ) -> ScrubDisableFlowResult {
-    use agent_client_protocol::Client as _;
+    use xai_acp_lib::AcpClient as _;
 
     let tool_call_id = tool_call_id.into();
     let options = scrub_disable_acp_permission_options();

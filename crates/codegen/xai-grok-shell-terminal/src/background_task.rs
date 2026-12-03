@@ -2,7 +2,7 @@
 //! `StreamingLocalTerminalRunner` does the spawning and streaming; this registry answers queries by task_id.
 //! The in-memory `output` is truncated past `output_byte_limit`; `output_file` holds the full output on disk.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,8 +20,8 @@ pub struct TaskSnapshot {
     pub tool_call_id: String,
     pub command: String,
     pub cwd: String,
-    pub start_time: DateTime<Utc>,
-    pub end_time: Option<DateTime<Utc>>,
+    pub start_time: Timestamp,
+    pub end_time: Option<Timestamp>,
     /// In-memory output, truncated when it exceeds output_byte_limit
     pub output: String,
     /// Path to full output file on disk
@@ -40,8 +40,8 @@ pub struct TaskSnapshot {
 impl TaskSnapshot {
     /// Returns seconds since start while the task runs, or total runtime once it completes.
     pub fn duration_secs(&self) -> f64 {
-        let end = self.end_time.unwrap_or_else(Utc::now);
-        (end - self.start_time).num_milliseconds() as f64 / 1000.0
+        let end = self.end_time.unwrap_or_else(Timestamp::now);
+        (end - self.start_time).as_millis() as f64 / 1000.0
     }
 }
 
@@ -142,7 +142,7 @@ impl BackgroundTaskRegistry {
                 snapshot.completed = true;
                 snapshot.exit_code = exit_code;
                 snapshot.signal = signal;
-                snapshot.end_time = Some(Utc::now());
+                snapshot.end_time = Some(Timestamp::now());
             }
             entry.exit_notify.notify_waiters();
         }
@@ -311,7 +311,7 @@ mod tests {
             tool_call_id: format!("tc-{}", task_id),
             command: "echo hello".to_string(),
             cwd: "/tmp".to_string(),
-            start_time: Utc::now(),
+            start_time: Timestamp::now(),
             end_time: None,
             output: String::new(),
             output_file: PathBuf::from(format!("/tmp/{}.log", task_id)),

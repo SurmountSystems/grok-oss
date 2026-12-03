@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use xai_grok_config::grok_home;
@@ -353,7 +352,7 @@ pub fn trim_file(path: &std::path::Path) {
 
 /// Return a new timestamp string in the unified log format.
 fn now_ts() -> String {
-    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    format!("{:.3}", jiff::Timestamp::now())
 }
 
 /// Emit a log entry from shell itself.
@@ -473,7 +472,7 @@ mod tests {
 
     /// Pre-main, so no test in this binary can race the lazily-opened
     /// writer onto the developer's real `~/.grok/logs/unified.jsonl`.
-    #[ctor::ctor]
+    #[ctor::ctor(unsafe)]
     fn redirect_for_tests() {
         redirect_to_temp_for_tests();
     }

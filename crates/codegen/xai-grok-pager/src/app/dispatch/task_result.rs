@@ -66,7 +66,7 @@ use crate::app::command_catalog::CommandCatalogSource;
 use crate::app::dispatch::settings;
 use crate::scrollback::block::RenderBlock;
 use crate::scrollback::blocks::MemoryCommandKind;
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 pub(super) fn unregister_session_effect(session_id: Option<acp::SessionId>) -> Vec<Effect> {
     session_id
         .map(|sid| Effect::UnregisterActiveSession { session_id: sid })
@@ -1844,7 +1844,9 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                         agent.register_pending_trace_upload(submission_id);
                         effects.push(Effect::UploadFeedbackTrace {
                             agent_id,
-                            session_id: agent_client_protocol::SessionId::new(consent.session_id),
+                            session_id: agent_client_protocol::v1::schema::SessionId::new(
+                                consent.session_id,
+                            ),
                             submission_id: Some(submission_id),
                             intent: Some(consent.intent),
                             trace_upload_token: Some(trace_upload_token),

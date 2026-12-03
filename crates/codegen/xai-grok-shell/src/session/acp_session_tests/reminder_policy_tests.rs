@@ -241,9 +241,8 @@ fn todo_gate_active_predicate_matrix() {
         }
     }
 }
-use chrono::NaiveDate;
-fn ymd(y: i32, m: u32, d: u32) -> NaiveDate {
-    NaiveDate::from_ymd_opt(y, m, d).expect("valid test date")
+fn ymd(y: i16, m: i8, d: i8) -> jiff::civil::Date {
+    jiff::civil::date(y, m, d)
 }
 #[test]
 fn date_rollover_reminder_silent_when_same_day() {
@@ -284,7 +283,7 @@ async fn same_session_rolls_over_once_when_local_date_advances() {
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
             let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let actor = create_test_actor(50_000, 256_000, 85, gateway_tx, persistence_tx).await;
-            let today = chrono::Local::now().date_naive();
+            let today = jiff::ZonedDateTime::now().date();
             assert_eq!(actor.last_announced_local_date.get(), today);
             actor.maybe_inject_date_rollover_reminder().await;
             assert_eq!(
@@ -292,7 +291,7 @@ async fn same_session_rolls_over_once_when_local_date_advances() {
                 0,
                 "same-day turn must not inject a rollover reminder"
             );
-            let yesterday = today.pred_opt().expect("today is never the min date");
+            let yesterday = today.yesterday().expect("today is never the min date");
             actor.last_announced_local_date.set(yesterday);
             actor.maybe_inject_date_rollover_reminder().await;
             let conv = actor.chat_state_handle.get_conversation().await;
@@ -325,8 +324,8 @@ async fn rollover_reminder_follows_the_custom_template_date_intent() {
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
             let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let actor = create_test_actor(50_000, 256_000, 85, gateway_tx, persistence_tx).await;
-            let today = chrono::Local::now().date_naive();
-            let yesterday = today.pred_opt().expect("today is never the min date");
+            let today = jiff::ZonedDateTime::now().date();
+            let yesterday = today.yesterday().expect("today is never the min date");
             *actor.agent.borrow_mut() = test_agent_with_user_message_template(
                 xai_grok_agent::prompt::user_message::UserMessageTemplate::Custom(
                     "Workspace: ${{ workspace_path }}".to_string(),
@@ -371,8 +370,8 @@ async fn rollover_reminder_fires_when_fallback_stamps_a_date_free_template() {
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
             let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let actor = create_test_actor(50_000, 256_000, 85, gateway_tx, persistence_tx).await;
-            let today = chrono::Local::now().date_naive();
-            let yesterday = today.pred_opt().expect("today is never the min date");
+            let today = jiff::ZonedDateTime::now().date();
+            let yesterday = today.yesterday().expect("today is never the min date");
             *actor.agent.borrow_mut() = test_agent_with_user_message_template(
                 xai_grok_agent::prompt::user_message::UserMessageTemplate::Custom(
                     "Workspace: ${{ workspace_path }}".to_string(),

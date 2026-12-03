@@ -17,7 +17,8 @@ static DEFAULT_BUNDLE_STATE: BundleState = BundleState {
 
 fn model_with_reasoning() -> ModelState {
     let mut state = ModelState::default();
-    let id = agent_client_protocol::ModelId::new(std::sync::Arc::from("reasoning-x"));
+    let id =
+        agent_client_protocol::v1::schema::SessionModeId::new(std::sync::Arc::from("reasoning-x"));
     let meta = serde_json::json!({
         "supportsReasoningEffort": true,
         "reasoningEfforts": [
@@ -29,7 +30,8 @@ fn model_with_reasoning() -> ModelState {
     .as_object()
     .cloned();
     let info =
-        agent_client_protocol::ModelInfo::new(id.clone(), "Reasoning X".to_string()).meta(meta);
+        agent_client_protocol::v1::schema::SessionMode::new(id.clone(), "Reasoning X".to_string())
+            .meta(meta);
     state.available.insert(id.clone(), info);
     state.current = Some(id);
     state
@@ -569,7 +571,7 @@ fn exact_resume_verb_lists_paused_runs_not_saved_names() {
 
     let mut ctrl = SlashController::with_builtins(std::path::PathBuf::from("."));
     ctrl.set_workflows_available(true);
-    let wf = agent_client_protocol::AvailableCommand::new(
+    let wf = agent_client_protocol::v1::schema::AvailableCommand::new(
         "demo".to_string(),
         "Workflow: Demo workflow".to_string(),
     )
@@ -648,7 +650,7 @@ fn args_phase_lists_saved_workflows_from_acp_catalog() {
 
     let mut ctrl = SlashController::with_builtins(std::path::PathBuf::from("."));
     ctrl.set_workflows_available(true);
-    let wf = agent_client_protocol::AvailableCommand::new(
+    let wf = agent_client_protocol::v1::schema::AvailableCommand::new(
         "demo".to_string(),
         "Workflow: Demo workflow".to_string(),
     )
@@ -796,7 +798,7 @@ fn first_token_prefix_keeps_names_and_ops_open() {
 
     let mut ctrl = SlashController::with_builtins(std::path::PathBuf::from("."));
     ctrl.set_workflows_available(true);
-    let wf = agent_client_protocol::AvailableCommand::new(
+    let wf = agent_client_protocol::v1::schema::AvailableCommand::new(
         "demo".to_string(),
         "Workflow: Demo workflow".to_string(),
     )

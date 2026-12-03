@@ -373,7 +373,7 @@ async fn auth_recovery_refreshes_and_heals_missing_auth_json() {
                 auth_mode: AuthMode::Oidc,
                 oidc_issuer: Some(XAI_OAUTH2_ISSUER.to_string()),
                 refresh_token: Some("rt-rotated".into()),
-                expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
                 ..GrokAuth::test_default()
             }))
         }
@@ -388,7 +388,7 @@ async fn auth_recovery_refreshes_and_heals_missing_auth_json() {
         auth_mode: AuthMode::Oidc,
         oidc_issuer: Some(XAI_OAUTH2_ISSUER.to_string()),
         refresh_token: Some("rt-valid-unconsumed".into()),
-        expires_at: Some(chrono::Utc::now() - chrono::Duration::hours(14)),
+        expires_at: Some(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(14)),
         ..test_auth("expired-overnight")
     };
     am.hot_swap(expired_session.clone());
@@ -434,7 +434,7 @@ async fn attempt_auth_recovery_same_key_backs_off_without_cancel() {
         auth_mode: AuthMode::Oidc,
         oidc_issuer: Some(XAI_OAUTH2_ISSUER.to_string()),
         refresh_token: Some("rt-valid".into()),
-        expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
         ..test_auth("fresh-key")
     };
     am.hot_swap(fresh_session.clone());

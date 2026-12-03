@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use agent_client_protocol::v1::schema as acp;
 use xai_ratatui_textarea::ElementId;
 
 /// Tracing target for image-pipeline diagnostics.
@@ -1210,7 +1211,7 @@ pub fn persist_to_session(
 ///
 /// Returns `None` if session identity is not yet known.
 pub fn session_images_dir(
-    session_id: Option<&agent_client_protocol::SessionId>,
+    session_id: Option<&acp::SessionId>,
     cwd: &std::path::Path,
 ) -> Option<PathBuf> {
     let sid = session_id?;
@@ -1223,7 +1224,7 @@ pub fn session_images_dir(
 
 /// Session-owned, torn down with the session. `None` until session identity is known.
 pub fn session_mermaid_dir(
-    session_id: Option<&agent_client_protocol::SessionId>,
+    session_id: Option<&acp::SessionId>,
     cwd: &std::path::Path,
 ) -> Option<PathBuf> {
     let sid = session_id?;
@@ -1293,7 +1294,7 @@ pub fn load_for_send(img: &PastedImage) -> Option<(Vec<u8>, String)> {
 /// (`load_for_send` returned `None`). Their `[Image #N]` text stays in the text block.
 #[derive(Debug, Default)]
 pub struct ContentBlocksBuild {
-    pub blocks: Vec<agent_client_protocol::ContentBlock>,
+    pub blocks: Vec<acp::ContentBlock>,
     pub skipped_display_numbers: Vec<usize>,
 }
 
@@ -1303,7 +1304,7 @@ pub fn build_content_blocks_with_workspace(
     text: String,
     images: Vec<PastedImage>,
     workspace_cwd: Option<&std::path::Path>,
-) -> Vec<agent_client_protocol::ContentBlock> {
+) -> Vec<acp::ContentBlock> {
     build_content_blocks_with_workspace_report(text, images, workspace_cwd).blocks
 }
 
@@ -1322,7 +1323,7 @@ pub fn build_content_blocks_with_workspace_ref(
     text: String,
     images: &[PastedImage],
     workspace_cwd: Option<&std::path::Path>,
-) -> Vec<agent_client_protocol::ContentBlock> {
+) -> Vec<acp::ContentBlock> {
     build_content_blocks_with_workspace_report_ref(text, images, workspace_cwd).blocks
 }
 
@@ -1347,7 +1348,7 @@ pub fn build_content_blocks_with_prefixes(
     text: String,
     images: Vec<PastedImage>,
     allowed_prefixes: Option<&[std::path::PathBuf]>,
-) -> Vec<agent_client_protocol::ContentBlock> {
+) -> Vec<acp::ContentBlock> {
     build_content_blocks_with_prefixes_and_caps_ref(
         text,
         &images,
@@ -1363,7 +1364,7 @@ pub fn build_content_blocks_with_prefixes_and_caps(
     images: Vec<PastedImage>,
     allowed_prefixes: Option<&[std::path::PathBuf]>,
     aggregate_max: usize,
-) -> Vec<agent_client_protocol::ContentBlock> {
+) -> Vec<acp::ContentBlock> {
     build_content_blocks_with_prefixes_and_caps_ref(text, &images, allowed_prefixes, aggregate_max)
         .blocks
 }
@@ -1374,7 +1375,7 @@ fn build_content_blocks_with_prefixes_and_caps_ref(
     allowed_prefixes: Option<&[std::path::PathBuf]>,
     aggregate_max: usize,
 ) -> ContentBlocksBuild {
-    use agent_client_protocol::{ContentBlock, ImageContent, TextContent};
+    use acp::{ContentBlock, ImageContent, TextContent};
     use base64::Engine as _;
 
     // Phase 1: rewrite the text to strip failed-load placeholders and collect successfully-loaded orphan images
@@ -1438,8 +1439,8 @@ fn resolve_orphan_placeholders(
     images: &[PastedImage],
     allowed_prefixes: Option<&[std::path::PathBuf]>,
     aggregate_max: usize,
-) -> (String, Vec<agent_client_protocol::ImageContent>) {
-    use agent_client_protocol::ImageContent;
+) -> (String, Vec<acp::ImageContent>) {
+    use acp::ImageContent;
     use base64::Engine as _;
 
     let Some(allowed) = allowed_prefixes else {
@@ -1776,7 +1777,7 @@ mod tests {
     /// With `AgentSession.cwd` anchored to the origin cwd, pasted images land under that origin, not the process cwd.
     #[test]
     fn session_images_dir_keys_off_the_passed_cwd() {
-        let id = agent_client_protocol::SessionId::new("sid-xyz");
+        let id = acp::SessionId::new("sid-xyz");
         let a = session_images_dir(Some(&id), std::path::Path::new("/origin/a")).unwrap();
         let b = session_images_dir(Some(&id), std::path::Path::new("/origin/b")).unwrap();
         assert_ne!(
@@ -3668,10 +3669,7 @@ mod tests {
 
     // ----- build_content_blocks_with_workspace --------------------------------
 
-    fn build_blocks_no_workspace(
-        text: String,
-        images: Vec<PastedImage>,
-    ) -> Vec<agent_client_protocol::ContentBlock> {
+    fn build_blocks_no_workspace(text: String, images: Vec<PastedImage>) -> Vec<acp::ContentBlock> {
         build_content_blocks_with_workspace(text, images, None)
     }
 
@@ -3679,10 +3677,7 @@ mod tests {
     fn build_blocks_text_only() {
         let blocks = build_blocks_no_workspace("hello".into(), vec![]);
         assert_eq!(blocks.len(), 1);
-        assert!(matches!(
-            &nth(&blocks, 0),
-            agent_client_protocol::ContentBlock::Text(_)
-        ));
+        assert!(matches!(&nth(&blocks, 0), acp::ContentBlock::Text(_)));
     }
 
     #[test]
@@ -3690,7 +3685,7 @@ mod tests {
         let img = make_real_image(100, 80);
         let blocks = build_blocks_no_workspace("look at this [Image #1]".into(), vec![img]);
         assert_eq!(blocks.len(), 2);
-        if let agent_client_protocol::ContentBlock::Image(ic) = &nth(&blocks, 1) {
+        if let acp::ContentBlock::Image(ic) = &nth(&blocks, 1) {
             assert_eq!(ic.mime_type, "image/png");
             assert!(!ic.data.is_empty());
             assert!(ic.uri.is_none());
@@ -3720,7 +3715,7 @@ mod tests {
         };
         let blocks = build_blocks_no_workspace("text".into(), vec![img]);
         assert_eq!(blocks.len(), 2);
-        if let agent_client_protocol::ContentBlock::Image(ic) = &nth(&blocks, 1) {
+        if let acp::ContentBlock::Image(ic) = &nth(&blocks, 1) {
             assert!(!ic.data.is_empty());
             // The durable session copy goes out through `uri` even for clipboard pastes (no `source_path`)
             // This is the reference `image_edit` resolves `[Image #N]` against
@@ -3741,7 +3736,7 @@ mod tests {
         img.source_path = Some(PathBuf::from("/Users/test/logo.png"));
         let blocks = build_blocks_no_workspace("text".into(), vec![img]);
         assert_eq!(blocks.len(), 2);
-        if let agent_client_protocol::ContentBlock::Image(ic) = &nth(&blocks, 1) {
+        if let acp::ContentBlock::Image(ic) = &nth(&blocks, 1) {
             assert!(ic.uri.is_none());
             assert!(!ic.data.is_empty());
         } else {
@@ -3761,7 +3756,7 @@ mod tests {
         img.source_path = Some(visible.clone());
 
         let blocks = build_blocks_no_workspace("text".into(), vec![img]);
-        let agent_client_protocol::ContentBlock::Image(image) = &nth(&blocks, 1) else {
+        let acp::ContentBlock::Image(image) = &nth(&blocks, 1) else {
             panic!("expected image");
         };
         let canonical_target = dunce::canonicalize(&target).unwrap();
@@ -3778,7 +3773,7 @@ mod tests {
         img.display_number = 3;
         let blocks = build_blocks_no_workspace("text [Image #3]".into(), vec![img]);
         assert_eq!(blocks.len(), 2);
-        let agent_client_protocol::ContentBlock::Image(ic) = &nth(&blocks, 1) else {
+        let acp::ContentBlock::Image(ic) = &nth(&blocks, 1) else {
             panic!("expected Image block");
         };
         assert_eq!(
@@ -3795,7 +3790,7 @@ mod tests {
         img.session_image_path = Some(PathBuf::from("/Users/test/.grok/session/image.png"));
         let blocks = build_blocks_no_workspace("text".into(), vec![img]);
         assert_eq!(blocks.len(), 2);
-        if let agent_client_protocol::ContentBlock::Image(ic) = &nth(&blocks, 1) {
+        if let acp::ContentBlock::Image(ic) = &nth(&blocks, 1) {
             assert_eq!(
                 ic.uri.as_deref(),
                 Some("file:///Users/test/.grok/session/image.png"),
@@ -3843,7 +3838,7 @@ mod tests {
 
         // Text block plus 1 recovered image
         assert_eq!(blocks.len(), 2);
-        let agent_client_protocol::ContentBlock::Image(ic) = &nth(&blocks, 1) else {
+        let acp::ContentBlock::Image(ic) = &nth(&blocks, 1) else {
             panic!("expected recovered Image block");
         };
         assert_eq!(ic.mime_type, "image/png");
@@ -3862,7 +3857,7 @@ mod tests {
         // Placeholder anchor stays but the path is now stripped
         // The image is already attached inline, so the model has no reason to call `Read` on the path (and the path component would tempt it to)
         // The bracketed `[Image #N]` form preserves the positional anchor inside the prose
-        let agent_client_protocol::ContentBlock::Text(t) = &nth(&blocks, 0) else {
+        let acp::ContentBlock::Text(t) = &nth(&blocks, 0) else {
             panic!("first block must be text");
         };
         assert!(
@@ -3898,14 +3893,14 @@ mod tests {
         let blocks = build_content_blocks_with_prefixes(text, vec![img], Some(&[]));
 
         assert_eq!(blocks.len(), 2, "expected text + 1 inline image");
-        let agent_client_protocol::ContentBlock::Text(t) = &nth(&blocks, 0) else {
+        let acp::ContentBlock::Text(t) = &nth(&blocks, 0) else {
             panic!("first block must be text");
         };
         assert_eq!(
             t.text, "what is that?[Image #1] thanks",
             "placeholder path must be stripped while the anchor survives"
         );
-        let agent_client_protocol::ContentBlock::Image(ic) = &nth(&blocks, 1) else {
+        let acp::ContentBlock::Image(ic) = &nth(&blocks, 1) else {
             panic!("second block must be the inline image");
         };
         assert_eq!(ic.mime_type, "image/png");
@@ -3922,7 +3917,7 @@ mod tests {
         let blocks = build_content_blocks_with_prefixes(text, vec![], Some(&allowed));
         // No image attached, only text block.
         assert_eq!(blocks.len(), 1);
-        let agent_client_protocol::ContentBlock::Text(t) = &nth(&blocks, 0) else {
+        let acp::ContentBlock::Text(t) = &nth(&blocks, 0) else {
             panic!("expected text block");
         };
         // Pin the exact post-strip text: the strip seam (space before and after the placeholder) collapses to a single space
@@ -3945,14 +3940,11 @@ mod tests {
         assert_eq!(build.skipped_display_numbers, vec![2]);
         // Text plus the one loadable image; the unloadable one contributes no block
         assert_eq!(build.blocks.len(), 2);
-        let agent_client_protocol::ContentBlock::Text(t) = &nth(&build.blocks, 0) else {
+        let acp::ContentBlock::Text(t) = &nth(&build.blocks, 0) else {
             panic!("first block must be text");
         };
         assert_eq!(t.text, "see [Image #1] and [Image #2]");
-        assert!(matches!(
-            nth(&build.blocks, 1),
-            agent_client_protocol::ContentBlock::Image(_)
-        ));
+        assert!(matches!(nth(&build.blocks, 1), acp::ContentBlock::Image(_)));
     }
 
     #[test]
@@ -3987,7 +3979,7 @@ mod tests {
         let blocks = build_content_blocks_with_prefixes(text, vec![img], Some(&allowed));
         // Text plus the PastedImage's own block; no orphan recovery (skipped because `display_number` matches)
         assert_eq!(blocks.len(), 2);
-        let agent_client_protocol::ContentBlock::Text(t) = &nth(&blocks, 0) else {
+        let acp::ContentBlock::Text(t) = &nth(&blocks, 0) else {
             panic!("first block must be text");
         };
         // Phase 2 universal strip: the anchor `[Image #1]` survives so the model can place the inline image
@@ -4014,7 +4006,7 @@ mod tests {
         let blocks = build_content_blocks_with_workspace(text.into(), vec![], None);
         // Text block only; no recovery without a workspace
         assert_eq!(blocks.len(), 1);
-        let agent_client_protocol::ContentBlock::Text(t) = &nth(&blocks, 0) else {
+        let acp::ContentBlock::Text(t) = &nth(&blocks, 0) else {
             panic!("expected text block");
         };
         assert!(
@@ -4050,7 +4042,7 @@ mod tests {
             build_content_blocks_with_prefixes_and_caps(text, vec![], Some(&allowed), png.len());
         // Text plus 1 recovered image (not 2)
         assert_eq!(blocks.len(), 2);
-        let agent_client_protocol::ContentBlock::Image(ic) = &nth(&blocks, 1) else {
+        let acp::ContentBlock::Image(ic) = &nth(&blocks, 1) else {
             panic!("expected recovered Image block");
         };
         let attached_uri = ic.uri.as_deref().unwrap();
@@ -4059,7 +4051,7 @@ mod tests {
             "first placeholder must be the one kept, got: {attached_uri}"
         );
         // Cap-breach is `break`, not an Err-strip, so the anchor survives. The path is stripped so an unattached image does not tempt a Read.
-        let agent_client_protocol::ContentBlock::Text(t) = &nth(&blocks, 0) else {
+        let acp::ContentBlock::Text(t) = &nth(&blocks, 0) else {
             panic!("expected text block");
         };
         assert!(
@@ -4091,7 +4083,7 @@ mod tests {
         assert_eq!(blocks.len(), 2);
         // Symmetric to `build_blocks_orphan_placeholder_loaded_from_disk`
         // Decode the base64 data and assert byte-for-byte equality with the on-disk PNG so wrong bytes at the inclusive boundary are caught
-        let agent_client_protocol::ContentBlock::Image(ic) = &nth(&blocks, 1) else {
+        let acp::ContentBlock::Image(ic) = &nth(&blocks, 1) else {
             panic!("expected recovered Image block");
         };
         assert_eq!(ic.mime_type, "image/png");
@@ -4119,7 +4111,7 @@ mod tests {
         );
         // Cap below image size means no recovered image; only the text block remains
         assert_eq!(blocks.len(), 1);
-        let agent_client_protocol::ContentBlock::Text(t) = &nth(&blocks, 0) else {
+        let acp::ContentBlock::Text(t) = &nth(&blocks, 0) else {
             panic!("expected text block");
         };
         // Cap breach keeps the `[Image #N]` anchor and strips the path, so the position stays visible without tempting a Read.

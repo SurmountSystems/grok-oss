@@ -2,6 +2,7 @@
 //!
 //! A stub for the panel, with enough infrastructure to lift the question text and permission options directly off the parent agent.
 
+use agent_client_protocol::v1::schema as acp;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -235,9 +236,10 @@ pub fn compute_peek_fields(
                         })
                         .collect::<Vec<_>>();
                     // The `RejectOnce` option accepts free-text feedback.
-                    let reject = p.options.iter().position(|o| {
-                        o.kind == agent_client_protocol::PermissionOptionKind::RejectOnce
-                    });
+                    let reject = p
+                        .options
+                        .iter()
+                        .position(|o| o.kind == acp::PermissionOptionKind::RejectOnce);
                     (Some(q), opts, Some(p.id), reject)
                 } else if let Some((qv, q)) = agent.question_view.as_ref().and_then(|qv| {
                     // Ext (agent) ask whose questions are all single-select
@@ -894,8 +896,7 @@ pub fn peek_number_key(state: &super::state::DashboardState, n: usize) -> Option
     }
     let request_id = panel.request_id?;
     let (option_id, _) = panel.options.get(idx)?;
-    let id =
-        agent_client_protocol::PermissionOptionId::new(std::sync::Arc::from(option_id.as_str()));
+    let id = acp::PermissionOptionId::new(std::sync::Arc::from(option_id.as_str()));
     Some(Action::DashboardPermissionSelect {
         row: panel.row.clone(),
         request_id,

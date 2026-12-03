@@ -11,7 +11,7 @@ description = "Canonical tool-description types for the xAI platform"
 prompt-render = ["dep:minijinja"]
 
 [dependencies]
-minijinja = { workspace = true, features = ["custom_syntax"], optional = true }
+minijinja = { workspace = true, optional = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

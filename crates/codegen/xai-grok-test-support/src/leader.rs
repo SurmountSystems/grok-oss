@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use agent_client_protocol as acp;
+use agent_client_protocol::v1::schema as acp;
 
 use crate::acp_agent_connection::{AgentConnection, timed, timed_ok};
 use crate::acp_policy::ClientPolicy;
@@ -696,7 +696,7 @@ impl LeaderStdioClient {
         &self,
         session_id: &acp::SessionId,
         model_id: &str,
-    ) -> acp::Result<acp::SetSessionModelResponse> {
+    ) -> acp::Result<acp::SetSessionModeResponse> {
         timed(
             &self.process,
             &format!("session/set_model({model_id})"),

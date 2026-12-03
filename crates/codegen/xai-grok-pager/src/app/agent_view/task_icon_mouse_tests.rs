@@ -759,7 +759,7 @@ fn clicking_a_painted_session_board_row_on_prompt_focused_l1_opens_the_big_tasks
 /// When the figure is absent, do not print 0.
 #[test]
 fn an_l3_context_is_visible_when_that_l3_is_opened() {
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use std::sync::Arc;
     const L2: &str = "l2-session";
     const L3: &str = "l3-session";
@@ -1373,7 +1373,7 @@ fn clear_button_turns_from_yellow_to_white_on_hover() {
 /// A left click on `1 specialist` opens that running L3. Esc or q returns to the L2.
 #[test]
 fn clicking_the_specialist_count_opens_that_l3() {
-    use agent_client_protocol as acp;
+    use agent_client_protocol::v1::schema as acp;
     use std::sync::Arc;
     const L2: &str = "l2-session";
     const L3: &str = "l3-session";

@@ -1510,7 +1510,7 @@ fn dashboard_confirm_worktree_applies_pending_model_and_plan() {
     seed_model(&mut app, "grok-4.5", "Grok 4.5");
     open_dashboard(&mut app);
     app.cwd_has_git_ancestor = true;
-    let model_id = acp::ModelId::new(std::sync::Arc::from("grok-4.5"));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("grok-4.5"));
     if let Some(d) = app.dashboard.as_mut() {
         d.pending_model = Some(crate::views::dashboard::PendingDispatchModel {
             id: model_id.clone(),
@@ -3057,10 +3057,10 @@ fn dashboard_roster_switches_on_leader_mode() {
 }
 /// Seed a model into the app catalog for `/model` tests.
 fn seed_model(app: &mut AppView, id: &str, name: &str) {
-    let model_id = acp::ModelId::new(std::sync::Arc::from(id));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from(id));
     app.models.available.insert(
         model_id.clone(),
-        acp::ModelInfo::new(model_id, name.to_string()),
+        acp::SessionMode::new(model_id, name.to_string()),
     );
 }
 /// `/model <name>` on the dashboard stages the model for the next
@@ -3103,10 +3103,10 @@ fn dashboard_slash_model_stages_pending_model() {
 #[test]
 fn dashboard_slash_model_with_a_window_stages_the_model_and_explains_the_window() {
     let mut app = test_app();
-    let model_id = acp::ModelId::new(std::sync::Arc::from("grok-4.7"));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("grok-4.7"));
     app.models.available.insert(
         model_id.clone(),
-        acp::ModelInfo::new(model_id, "Grok 4.7".to_string()).meta(
+        acp::SessionMode::new(model_id, "Grok 4.7".to_string()).meta(
             serde_json::json!({
                 "totalContextTokens": 256_000,
                 "contextWindows": [256_000, 500_000],
@@ -3778,7 +3778,7 @@ fn dashboard_open_reseeds_pending_model_and_mode() {
     open_dashboard(&mut app);
     if let Some(d) = app.dashboard.as_mut() {
         d.pending_model = Some(crate::views::dashboard::PendingDispatchModel {
-            id: acp::ModelId::new(std::sync::Arc::from("grok-4.5")),
+            id: acp::SessionModeId::new(std::sync::Arc::from("grok-4.5")),
             effort: None,
             display: "Grok 4.5".to_string(),
         });
@@ -4051,7 +4051,7 @@ fn dashboard_dispatch_applies_pending_model_and_plan() {
     let mut app = test_app();
     seed_model(&mut app, "grok-4.5", "Grok 4.5");
     open_dashboard(&mut app);
-    let model_id = acp::ModelId::new(std::sync::Arc::from("grok-4.5"));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("grok-4.5"));
     if let Some(d) = app.dashboard.as_mut() {
         d.pending_model = Some(crate::views::dashboard::PendingDispatchModel {
             id: model_id.clone(),
@@ -4090,7 +4090,7 @@ fn dashboard_new_agent_button_applies_pending_model_and_plan() {
     let mut app = test_app();
     seed_model(&mut app, "grok-4.5", "Grok 4.5");
     open_dashboard(&mut app);
-    let model_id = acp::ModelId::new(std::sync::Arc::from("grok-4.5"));
+    let model_id = acp::SessionModeId::new(std::sync::Arc::from("grok-4.5"));
     if let Some(d) = app.dashboard.as_mut() {
         d.pending_model = Some(crate::views::dashboard::PendingDispatchModel {
             id: model_id.clone(),

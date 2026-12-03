@@ -610,7 +610,7 @@ mod tests {
     use crate::GrokAuth;
     use crate::GrokComConfig;
     use crate::manager::AuthManager;
-    use chrono::{Duration as ChronoDuration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use std::sync::Mutex;
     use xai_grok_auth::AuthCredentialProvider;
 
@@ -653,12 +653,12 @@ mod tests {
         }
     }
 
-    fn make_auth(key: &str, expires_in: ChronoDuration) -> GrokAuth {
+    fn make_auth(key: &str, expires_in: SignedDuration) -> GrokAuth {
         GrokAuth {
             key: key.to_string(),
             user_id: "test-user".to_string(),
-            create_time: Utc::now(),
-            expires_at: Some(Utc::now() + expires_in),
+            create_time: Timestamp::now(),
+            expires_at: Some(Timestamp::now() + expires_in),
             ..GrokAuth::test_default()
         }
     }
@@ -682,7 +682,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mgr = make_manager(
             &dir,
-            Some(make_auth("hard-expired-token", ChronoDuration::hours(-1))),
+            Some(make_auth(
+                "hard-expired-token",
+                SignedDuration::from_hours(-1),
+            )),
         );
         let resolver = WireValidBearerResolver(mgr.clone());
 
@@ -692,14 +695,17 @@ mod tests {
             "a hard-expired token must never ride the wire"
         );
 
-        mgr.hot_swap(make_auth("buffer-window-token", ChronoDuration::minutes(4)));
+        mgr.hot_swap(make_auth(
+            "buffer-window-token",
+            SignedDuration::from_mins(4),
+        ));
         assert_eq!(
             resolver.current_bearer().as_deref(),
             Some("buffer-window-token"),
             "inside the early-invalidation buffer the token is still wire-valid"
         );
 
-        mgr.hot_swap(make_auth("fresh-token", ChronoDuration::hours(1)));
+        mgr.hot_swap(make_auth("fresh-token", SignedDuration::from_hours(1)));
         assert_eq!(
             resolver.current_bearer().as_deref(),
             Some("fresh-token"),
@@ -720,7 +726,7 @@ mod tests {
             crate::refresh::RefreshOutcome::success(GrokAuth {
                 auth_mode: crate::AuthMode::Oidc,
                 refresh_token: Some("rt".into()),
-                ..make_auth("pre-send-minted", ChronoDuration::hours(1))
+                ..make_auth("pre-send-minted", SignedDuration::from_hours(1))
             })
         }
     }
@@ -738,7 +744,7 @@ mod tests {
             Some(GrokAuth {
                 auth_mode: crate::AuthMode::Oidc,
                 refresh_token: Some("rt".into()),
-                ..make_auth("dying-token", ChronoDuration::seconds(2))
+                ..make_auth("dying-token", SignedDuration::from_secs(2))
             }),
         );
         let refresher = Arc::new(MintingRefresher(std::sync::atomic::AtomicU32::new(0)));
@@ -777,7 +783,7 @@ mod tests {
             Some(GrokAuth {
                 auth_mode: crate::AuthMode::Oidc,
                 refresh_token: Some("rt".into()),
-                ..make_auth("hard-expired", ChronoDuration::hours(-1))
+                ..make_auth("hard-expired", SignedDuration::from_hours(-1))
             }),
         );
         let refresher = Arc::new(MintingRefresher(std::sync::atomic::AtomicU32::new(0)));
@@ -837,7 +843,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mgr = make_manager(
             &dir,
-            Some(make_auth("recovered-am-token", ChronoDuration::hours(1))),
+            Some(make_auth(
+                "recovered-am-token",
+                SignedDuration::from_hours(1),
+            )),
         );
         let resolver = InheritedSessionBearerResolver::shared(mgr, Some("live-parent-jwt".into()));
         assert_eq!(
@@ -859,7 +868,7 @@ mod tests {
             Some(GrokAuth {
                 auth_mode: crate::AuthMode::Oidc,
                 refresh_token: Some("rt".into()),
-                ..make_auth("hard-expired", ChronoDuration::hours(-1))
+                ..make_auth("hard-expired", SignedDuration::from_hours(-1))
             }),
         );
         let refresher = Arc::new(MintingRefresher(std::sync::atomic::AtomicU32::new(0)));
@@ -889,7 +898,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mgr = make_manager(
             &dir,
-            Some(make_auth("recovered-am-token", ChronoDuration::hours(1))),
+            Some(make_auth(
+                "recovered-am-token",
+                SignedDuration::from_hours(1),
+            )),
         );
         let resolver = InheritedSessionBearerResolver::shared(mgr, Some("live-parent-jwt".into()));
         let mut extra_headers = indexmap::IndexMap::new();
@@ -932,12 +944,15 @@ mod tests {
         let cfg = GrokComConfig::default();
         let scope = cfg.auth_scope();
         let mgr = AuthManager::new(dir.path(), cfg);
-        mgr.hot_swap(make_auth("expired-stale-jwt", ChronoDuration::hours(-1)));
+        mgr.hot_swap(make_auth(
+            "expired-stale-jwt",
+            SignedDuration::from_hours(-1),
+        ));
         let auth_path = dir.path().join("auth.json");
         let mut store = crate::read_auth_json(&auth_path).unwrap_or_default();
         store.insert(
             scope,
-            make_auth("sibling-login-jwt", ChronoDuration::hours(1)),
+            make_auth("sibling-login-jwt", SignedDuration::from_hours(1)),
         );
         crate::storage::write_auth_json(&auth_path, &store).unwrap();
         let recovered =
@@ -972,7 +987,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mgr = make_manager(
             &dir,
-            Some(make_auth("recovered-am-token", ChronoDuration::hours(1))),
+            Some(make_auth(
+                "recovered-am-token",
+                SignedDuration::from_hours(1),
+            )),
         );
         let resolver = InheritedSessionBearerResolver::shared(mgr, Some("spawn-time-jwt".into()));
         resolver.restamp_inherited_fallback(Some("recovered-parent-jwt".into()));
@@ -1029,7 +1047,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mgr = make_manager(
             &dir,
-            Some(make_auth("recovered-am-token", ChronoDuration::hours(1))),
+            Some(make_auth(
+                "recovered-am-token",
+                SignedDuration::from_hours(1),
+            )),
         );
         let resolver = InheritedSessionBearerResolver::shared(mgr, Some("spawn-time-jwt".into()));
         let mut extra_headers = indexmap::IndexMap::new();
@@ -1130,7 +1151,7 @@ mod tests {
             Some(GrokAuth {
                 auth_mode: crate::AuthMode::Oidc,
                 refresh_token: Some("rt".into()),
-                ..make_auth("dying-token", ChronoDuration::seconds(4))
+                ..make_auth("dying-token", SignedDuration::from_secs(4))
             }),
         );
         mgr.set_refresher(Arc::new(StallingRefresher));
@@ -1157,7 +1178,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mgr = make_manager(
             &dir,
-            Some(make_auth("live-token", ChronoDuration::hours(1))),
+            Some(make_auth("live-token", SignedDuration::from_hours(1))),
         );
         let provider = ShellAuthCredentialProvider::new(mgr, None, None);
 
@@ -1175,7 +1196,7 @@ mod tests {
         // The token expires in 4 minutes, inside the pinned 5-minute buffer, so `current()` returns None and `expired_auth()` returns Some
         let mgr = make_manager(
             &dir,
-            Some(make_auth("buffer-token", ChronoDuration::minutes(4))),
+            Some(make_auth("buffer-token", SignedDuration::from_mins(4))),
         );
         assert!(mgr.current().is_none(), "buffer-window precondition");
         assert!(mgr.expired_auth().is_some(), "buffer-window precondition");
@@ -1220,10 +1241,10 @@ mod tests {
         mgr.hot_swap(GrokAuth {
             key: "stale".into(),
             auth_mode: crate::AuthMode::Oidc,
-            create_time: chrono::Utc::now() - ChronoDuration::hours(2),
+            create_time: Timestamp::now() - SignedDuration::from_hours(2),
             user_id: "u".into(),
             refresh_token: Some("rt-stale".into()),
-            expires_at: Some(chrono::Utc::now() - ChronoDuration::hours(1)),
+            expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         });
 
@@ -1240,10 +1261,10 @@ mod tests {
                 crate::refresh::RefreshOutcome::Success(Box::new(GrokAuth {
                     key: "fresh".into(),
                     auth_mode: crate::AuthMode::Oidc,
-                    create_time: chrono::Utc::now(),
+                    create_time: Timestamp::now(),
                     user_id: "u".into(),
                     refresh_token: Some("rt-new".into()),
-                    expires_at: Some(chrono::Utc::now() + ChronoDuration::hours(1)),
+                    expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
                     ..GrokAuth::test_default()
                 }))
             }
@@ -1272,7 +1293,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mgr = make_manager(
             &dir,
-            Some(make_auth("xai-session-token", ChronoDuration::hours(1))),
+            Some(make_auth(
+                "xai-session-token",
+                SignedDuration::from_hours(1),
+            )),
         );
         let api_key_provider: xai_grok_tools::types::SharedApiKeyProvider =
             Arc::new(crate::side_call_bearer::SharedAuthKeyProvider(mgr.clone()));
@@ -1333,7 +1357,7 @@ mod tests {
         let api_auth = GrokAuth {
             key: "sk-apikey-xyz".into(),
             auth_mode: crate::AuthMode::ApiKey,
-            expires_at: Some(Utc::now() + ChronoDuration::hours(1)),
+            expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         };
         let api = ShellAuthCredentialProvider::new(make_manager(&dir, Some(api_auth)), None, None)
@@ -1352,7 +1376,7 @@ mod tests {
         let oidc = ShellAuthCredentialProvider::new(
             make_manager(
                 &dir,
-                Some(make_auth("oidc-token", ChronoDuration::hours(1))),
+                Some(make_auth("oidc-token", SignedDuration::from_hours(1))),
             ),
             None,
             None,
@@ -1371,12 +1395,12 @@ mod tests {
 
         let mgr = make_manager(
             &dir,
-            Some(make_auth("initial-token", ChronoDuration::hours(1))),
+            Some(make_auth("initial-token", SignedDuration::from_hours(1))),
         );
         let mut store = crate::read_auth_json(&auth_path).unwrap_or_default();
         store.insert(
             scope.clone(),
-            make_auth("initial-token", ChronoDuration::hours(1)),
+            make_auth("initial-token", SignedDuration::from_hours(1)),
         );
         crate::storage::write_auth_json(&auth_path, &store).unwrap();
 
@@ -1385,7 +1409,10 @@ mod tests {
 
         // Simulate sibling rotation on disk.
         let mut store = crate::read_auth_json(&auth_path).unwrap();
-        store.insert(scope, make_auth("rotated-token", ChronoDuration::hours(1)));
+        store.insert(
+            scope,
+            make_auth("rotated-token", SignedDuration::from_hours(1)),
+        );
         crate::storage::write_auth_json(&auth_path, &store).unwrap();
 
         assert_eq!(
@@ -1412,7 +1439,7 @@ mod tests {
         let live_dir = tempfile::tempdir().unwrap();
         let live_mgr = make_manager(
             &live_dir,
-            Some(make_auth("live-token", ChronoDuration::hours(1))),
+            Some(make_auth("live-token", SignedDuration::from_hours(1))),
         );
         provider.set_live(live_mgr.clone());
 
@@ -1424,7 +1451,7 @@ mod tests {
         );
 
         // Rotate the live manager's token (simulating proactive refresh).
-        live_mgr.hot_swap(make_auth("rotated-live", ChronoDuration::hours(1)));
+        live_mgr.hot_swap(make_auth("rotated-live", SignedDuration::from_hours(1)));
         assert_eq!(
             provider.snapshot().token.as_deref(),
             Some("rotated-live"),
@@ -1448,10 +1475,10 @@ mod tests {
         live_mgr.hot_swap(GrokAuth {
             key: "stale".into(),
             auth_mode: crate::AuthMode::Oidc,
-            create_time: chrono::Utc::now() - ChronoDuration::hours(2),
+            create_time: Timestamp::now() - SignedDuration::from_hours(2),
             user_id: "u".into(),
             refresh_token: Some("rt-stale".into()),
-            expires_at: Some(chrono::Utc::now() - ChronoDuration::hours(1)),
+            expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             ..GrokAuth::test_default()
         });
 
@@ -1465,10 +1492,10 @@ mod tests {
                 crate::refresh::RefreshOutcome::Success(Box::new(GrokAuth {
                     key: "refreshed".into(),
                     auth_mode: crate::AuthMode::Oidc,
-                    create_time: chrono::Utc::now(),
+                    create_time: Timestamp::now(),
                     user_id: "u".into(),
                     refresh_token: Some("rt-new".into()),
-                    expires_at: Some(chrono::Utc::now() + ChronoDuration::hours(1)),
+                    expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
                     ..GrokAuth::test_default()
                 }))
             }
@@ -1505,7 +1532,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mgr = make_manager(
             &dir,
-            Some(make_auth("oidc-token", ChronoDuration::hours(1))),
+            Some(make_auth("oidc-token", SignedDuration::from_hours(1))),
         );
         let provider = OtelAuthCredentialProvider::new(mgr);
         provider.set_deployment_key("deployment-key-123".to_string());
@@ -1524,7 +1551,7 @@ mod tests {
         let _guard = EarlyInvalidationGuard::pin_to_default();
 
         let dir = tempfile::tempdir().unwrap();
-        let mgr = make_manager(&dir, Some(make_auth("live", ChronoDuration::hours(1))));
+        let mgr = make_manager(&dir, Some(make_auth("live", SignedDuration::from_hours(1))));
         let provider = OtelAuthCredentialProvider::new(mgr);
         assert!(
             provider.has_usable_credential(),
@@ -1532,7 +1559,10 @@ mod tests {
         );
 
         let dir = tempfile::tempdir().unwrap();
-        let mgr = make_manager(&dir, Some(make_auth("stale", ChronoDuration::hours(-1))));
+        let mgr = make_manager(
+            &dir,
+            Some(make_auth("stale", SignedDuration::from_hours(-1))),
+        );
         let provider = OtelAuthCredentialProvider::new(mgr);
         assert!(
             !provider.has_usable_credential(),
@@ -1549,7 +1579,7 @@ mod tests {
         // A refresh verdict must not make a still wire-valid access token unusable
         // The gate keys on wire-validity, not the verdict, so a refresh failure doesn't pause uploads while the cached token is good
         let dir = tempfile::tempdir().unwrap();
-        let mgr = make_manager(&dir, Some(make_auth("live", ChronoDuration::hours(1))));
+        let mgr = make_manager(&dir, Some(make_auth("live", SignedDuration::from_hours(1))));
         mgr.record_permanent_failure(
             "live".into(),
             crate::error::RefreshTokenFailedReason::RefreshTokenRejected.into(),
@@ -1577,7 +1607,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mgr = make_manager(
             &dir,
-            Some(make_auth("buffered", ChronoDuration::minutes(4))),
+            Some(make_auth("buffered", SignedDuration::from_mins(4))),
         );
         assert!(
             mgr.current().is_none(),
@@ -1598,7 +1628,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mgr = make_manager(
             &dir,
-            Some(make_auth("user-token", ChronoDuration::hours(1))),
+            Some(make_auth("user-token", SignedDuration::from_hours(1))),
         );
         let provider =
             ShellAuthCredentialProvider::new(mgr, Some("deployment-key-12345".to_string()), None);

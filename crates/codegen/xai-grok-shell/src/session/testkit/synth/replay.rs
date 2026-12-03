@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use agent_client_protocol::{self as acp};
+use agent_client_protocol::v1::schema as acp;
 use xai_grok_workspace::session::file_state::{FileSnapshot, FlexiblePath, RewindPoint};
 
 use crate::session::info::Info;
@@ -213,7 +213,7 @@ pub async fn prepare_session(root: &Path, cwd: &Path, spec: &SessionSpec) -> (In
         cwd: cwd.to_string_lossy().to_string(),
     };
     adapter
-        .init_session(&info, acp::ModelId::new("test-model"))
+        .init_session(&info, acp::SessionModeId::new("test-model"))
         .await
         .expect("init_session");
     let dir = locate_session_dir(root, &id);
