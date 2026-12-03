@@ -305,12 +305,12 @@ async fn acquire_succeeds_over_leftover_lock_file_of_dead_process() {
     assert_eq!(pid, std::process::id());
 }
 
-/// Line printed to stdout once the subprocess holds the flock.
+/// Line printed to stdout once the subprocess holds the file lock.
 #[cfg(unix)]
 const LOCK_HOLDER_READY: &str = "__GROK_LOCK_HOLDER_READY__";
 
 /// Inert unless `GROK_TEST_LOCK_HOLDER` holds `"<lock_path>|<pid|dead_pid|empty>|<age_secs>"`:
-/// flocks with backdated info (or a dead recorded PID, or an empty file), prints ready, then blocks on stdin.
+/// takes the file lock with backdated info (or a dead recorded PID, or an empty file), prints ready, then blocks on stdin.
 #[cfg(unix)]
 #[test]
 #[ignore = "spawned as a subprocess by the cross-process lock tests"]
@@ -335,7 +335,8 @@ fn subprocess_lock_holder() {
         .truncate(false)
         .open(lock_path)
         .expect("open lock file");
-    file.lock_exclusive().expect("flock");
+    // Advisory file lock (`flock(2)` via fs2).
+    file.lock_exclusive().expect("file lock");
 
     match mode {
         "dead_pid" => {
@@ -368,7 +369,7 @@ fn subprocess_lock_holder() {
     let _ = io::stdin().read_line(&mut line);
 }
 
-/// Re-executes this test binary as a lock holder; returns once it holds the flock.
+/// Re-executes this test binary as a lock holder; returns once it holds the file lock.
 #[cfg(unix)]
 fn spawn_lock_holder_subprocess(
     lock_path: &std::path::Path,
@@ -432,7 +433,7 @@ async fn unopenable_lock_path_fails_fast_without_burning_the_budget() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn dead_recorded_pid_with_live_flock_is_never_broken() {
+async fn dead_recorded_pid_with_live_file_lock_is_never_broken() {
     let dir = TempDir::new().unwrap();
     let path = auth_json_path(&dir);
     let lock_path = path.with_file_name("auth.json.lock");
@@ -442,7 +443,7 @@ async fn dead_recorded_pid_with_live_flock_is_never_broken() {
 
     let got = try_lock_auth_file_async(&path, StdDuration::from_millis(500), Heartbeat::Skip).await;
     let LockAcquire::TimedOut { holder } = got else {
-        panic!("a live flock must never be broken, even with a dead recorded PID");
+        panic!("a live file lock must never be broken, even with a dead recorded PID");
     };
     assert_eq!(
         holder.map(|h| (h.state, h.pid)),
@@ -530,7 +531,10 @@ async fn wedged_live_holder_in_other_process_is_never_broken() {
     let lock = try_lock_auth_file_async(&path, StdDuration::from_secs(2), Heartbeat::Skip)
         .await
         .into_guard();
-    assert!(lock.is_some(), "flock must be free once the holder dies");
+    assert!(
+        lock.is_some(),
+        "the file lock must be free once the holder dies"
+    );
     assert_eq!(
         inode_of(&lock_path),
         inode_before,
@@ -647,14 +651,14 @@ async fn blocking_wait_wakes_promptly_when_holder_releases() {
         .into_guard();
     let elapsed = start.elapsed();
 
-    assert!(lock.is_some(), "should acquire via blocking flock");
+    assert!(lock.is_some(), "should acquire via blocking file lock");
     assert!(
         elapsed >= StdDuration::from_millis(800),
         "should have waited for child, took {elapsed:?}"
     );
     assert!(
         elapsed < StdDuration::from_secs(4),
-        "blocking flock should wake promptly, took {elapsed:?}"
+        "blocking file lock should wake promptly, took {elapsed:?}"
     );
 
     release_handle.join().unwrap();

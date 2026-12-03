@@ -84,12 +84,12 @@ pub enum DiskTokenDecline {
 /// Timeout for acquiring the advisory `auth.json.lock` file lock.
 /// Used by advisory (non-critical) lock sites: `flow.rs`, `enrichment.rs`, `recovery.rs`.
 pub const AUTH_LOCK_TIMEOUT: StdDuration = StdDuration::from_secs(10);
-/// Lock timeout for `refresh_chain`, held across the IdP call to prevent refresh-token reuse. It is sized against the OIDC exchange that actually holds the flock.
+/// Lock timeout for `refresh_chain`, held across the IdP call to prevent refresh-token reuse. It is sized against the OIDC exchange that actually holds the file lock.
 /// One refresh POST gets a 15s HTTP budget with up to two retries (`refresh_retry_policy` in `auth/oidc/protocol.rs`). Discovery and JWKS fetches add to that on a cold cache.
 /// A healthy single attempt fits with margin; a degraded IdP running the full retry ladder does not. A follower that cannot adopt a sibling's mint retries on its caller's backoff rather than pinning startup-path callers behind a slow leader.
 pub const REFRESH_LOCK_TIMEOUT: StdDuration = StdDuration::from_secs(25);
 /// Budget for [`AuthManager::refresh_chain_bounded`] at RPC-path call sites.
-/// It covers one full healthy OIDC token attempt (15s HTTP budget) plus flock acquisition margin, while staying below `REFRESH_LOCK_TIMEOUT`.
+/// It covers one full healthy OIDC token attempt (15s HTTP budget) plus file lock acquisition margin, while staying below `REFRESH_LOCK_TIMEOUT`.
 pub const BEST_EFFORT_REFRESH_TIMEOUT: StdDuration = StdDuration::from_secs(20);
 const _: () = assert!(
     BEST_EFFORT_REFRESH_TIMEOUT.as_millis() < REFRESH_LOCK_TIMEOUT.as_millis(),

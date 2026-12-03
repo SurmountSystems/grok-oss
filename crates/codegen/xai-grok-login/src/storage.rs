@@ -15,7 +15,7 @@ pub struct AuthFileLock {
 
 impl Drop for AuthFileLock {
     fn drop(&mut self) {
-        // Join the heartbeat while the flock is held; a late rewrite would stamp a sibling's lock.
+        // Join the heartbeat while the file lock is held; a late rewrite would stamp a sibling's lock.
         self.heartbeat.take();
     }
 }

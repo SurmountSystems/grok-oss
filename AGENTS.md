@@ -75,6 +75,14 @@ A tool return of Approve is Approve unless the Operator says the click was Revis
 
 Nested 401 `reason=no auth context` while the L1 session still talks does not paint Authentication required / Run /login. SuperGrok is a paid product. Never tell the Operator to /login. Named tests and detail: [`FORK.md`](FORK.md) same heading.
 
+### File lock
+
+Operator-facing language for the Unix lock on the login auth file is **file lock**. Do not say bare flock in chat, board titles, spawn descriptions, reports, residual, plans, user-guide, or comments humans read. Nextest names the Operator pastes must say file_lock / file lock. libc `flock(2)` wrapper identifiers may stay when they name the syscall, with a short comment that this is the file lock. Dual-pin: [`FORK.md`](FORK.md) and host `~/.grok/AGENTS.md` same headings.
+
+### A direct instruction is work
+
+When the Operator names what to call something, that is the name. Do not reinterpret as chat-only. Do not keep the old identifier as a weaker subset. Do not spend the turn only on tools with no reply. Refusing a direct instruction is unacceptable. Anger about that refusal is a same-turn pin-and-fix. Dual-pin: [`FORK.md`](FORK.md) and host `~/.grok/AGENTS.md` same headings.
+
 ## Reports and homes
 
 Reports live under `~/.agents/reports/` on this machine. They are not part of the git tree. Do not invent `docs/issues/` or `docs/dev/bugs/` as a reports home. Do not create project `.agents/reports/` or project-root `.grok/` for reports. Live plans live under `~/.agents/plans/`. This file and [`FORK.md`](FORK.md) stay short standing law. Do not append session reports here.

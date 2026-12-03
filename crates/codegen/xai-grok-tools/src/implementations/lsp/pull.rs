@@ -10,14 +10,14 @@
 //! apart is what lets the transport be tested without a server, and what keeps
 //! the one judgement call, [`CONFIRM_DELAY`], in one readable place.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use async_lsp::LanguageServer;
 use async_lsp::lsp_types::{
-    Diagnostic, DocumentDiagnosticParams, DocumentDiagnosticReport, DocumentDiagnosticReportResult,
-    TextDocumentIdentifier, Url,
+    Diagnostic, DidChangeTextDocumentParams, DidSaveTextDocumentParams, DocumentDiagnosticParams,
+    DocumentDiagnosticReport, DocumentDiagnosticReportResult, TextDocumentIdentifier, Url,
 };
 
 use super::DiagnosticsNotify;
@@ -36,6 +36,15 @@ const CONFIRM_DELAY: std::time::Duration = std::time::Duration::from_millis(600)
 // so confirming that a broken file is now clean cannot happen within it. Stated here so that shrinking it below the
 // budget — which would look like an optimisation — fails the build instead.
 const _: () = assert!(CONFIRM_DELAY.as_millis() > super::DIAGNOSTICS_DRAIN_TIMEOUT.as_millis());
+
+/// How long first discovery waits for a didOpen push before asking. A publisher
+/// skips the pull when that push lands (`notified`), so this is only the
+/// pull-only fallback. It must not be [`CONFIRM_DELAY`]: waiting that long
+/// before the first ask means a server that then announces it is ready is
+/// never pulled in time for a drain that has already spent its patience.
+const DISCOVERY_GRACE: std::time::Duration = std::time::Duration::from_millis(50);
+
+const _: () = assert!(DISCOVERY_GRACE.as_millis() < CONFIRM_DELAY.as_millis());
 
 /// Whether a server answers `textDocument/diagnostic`. The advertised capability is not enough on its own: Roslyn
 /// implements the handler but, depending on the build, advertises no diagnostic provider at all. So a server that did
@@ -119,12 +128,28 @@ pub struct PullDiagnostics {
     generation: Arc<AtomicU64>,
 }
 
-/// Which documents have a pull running, and which were edited again while it
-/// ran. Keeps one task per document instead of one per edit.
+/// Which documents have a pull running, which were edited again while it ran,
+/// and which `didChange`s wait until that leftover pull has left stdin.
+/// One lock so enqueue cannot race abandon into sending `didChange` in front
+/// of a pull that is about to be written, or leaving one queued forever.
 #[derive(Debug, Default)]
 struct InFlight {
     running: HashSet<String>,
     superseded: HashSet<String>,
+    queued: HashMap<String, Vec<AfterIdle>>,
+}
+
+/// A document notification that must not go on stdin until the leftover pull
+/// for the same document has been consumed. The mock (and real servers) read
+/// stdio in order: a `textDocument/diagnostic` sitting unread in front of
+/// `didChange` is answered first, and the push the drain is waiting for does
+/// not run until that pull is handled.
+#[derive(Debug)]
+pub(crate) enum AfterIdle {
+    Document {
+        change: DidChangeTextDocumentParams,
+        save: Option<DidSaveTextDocumentParams>,
+    },
 }
 
 impl PullDiagnostics {
@@ -172,8 +197,9 @@ impl PullDiagnostics {
             // the main loop write it before we submit a pull, so a publisher's
             // push is not sitting behind `textDocument/diagnostic` on stdio.
             tokio::task::yield_now().await;
+            let mut first_round = true;
             loop {
-                if !pull.worth_asking() {
+                if pull.should_stop(&key) {
                     // Revealed as a publisher (or wrote itself off) while this
                     // task was queued. Its own reports are the truth; do not
                     // ask again, and free the slot so a later pull-only server
@@ -181,8 +207,31 @@ impl PullDiagnostics {
                     pull.abandon(&key);
                     break;
                 }
+                // First discovery only: wait for a push, not a long timer. A
+                // leftover `textDocument/diagnostic` already on stdin is read
+                // before the next `didChange`, and the push the drain waits
+                // for never runs until that pull is handled. Pull-only servers
+                // never notify, so a short grace is the fallback rather than a
+                // stall. That timer is not how a publisher skips the pull;
+                // `notified` is. A refresh has already told us to ask again,
+                // so do not wait before the re-pull.
+                if first_round && pull.still_discovering() {
+                    let notified = pull.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    tokio::select! {
+                        biased;
+                        _ = notified => {}
+                        _ = tokio::time::sleep(DISCOVERY_GRACE) => {}
+                    }
+                    if pull.should_stop(&key) {
+                        pull.abandon(&key);
+                        break;
+                    }
+                }
+                first_round = false;
                 pull.resolve(&uri, &key).await;
-                if !pull.worth_asking() {
+                if pull.should_stop(&key) {
                     pull.abandon(&key);
                     break;
                 }
@@ -199,6 +248,19 @@ impl PullDiagnostics {
     /// pull may be only part of it. Both are one-way — once either is true it stays true — so this cannot oscillate.
     fn worth_asking(&self) -> bool {
         self.support.get() == PullSupport::Asking && !self.store.server_publishes()
+    }
+
+    /// First ask, and the server has not told us it publishes or that its
+    /// answers are stale. A refresh skips discovery: the re-pull is the point.
+    fn still_discovering(&self) -> bool {
+        !self.answered_a_pull.load(Ordering::Acquire)
+            && self.generation.load(Ordering::Acquire) == 0
+    }
+
+    /// Stop the in-flight pull without another round: the server publishes, or
+    /// a `didChange` is already waiting for stdin.
+    fn should_stop(&self, key: &str) -> bool {
+        !self.worth_asking() || self.has_queued(key)
     }
 
     /// Re-ask about every open document, for when the server says its answers have changed. Coalescing means a burst of these costs one pull per
@@ -232,6 +294,12 @@ impl PullDiagnostics {
             self.store.forget(&uri);
             asked = true;
         }
+        if asked {
+            // A drain sitting on silence has already spent its patience. The
+            // announcement is the server speaking; wake the drain so it
+            // re-opens the questions and waits for the re-pull.
+            self.notify.notify_waiters();
+        }
         asked
     }
 
@@ -264,14 +332,14 @@ impl PullDiagnostics {
             // queued and before the request goes out. Asking then occupies the
             // server's stdin with a pull it never needed, and what it returns
             // is only a slice of the picture it already pushed.
-            if !self.worth_asking() {
+            if self.should_stop(key) {
                 return;
             }
             // Read afresh each time round: the id is only worth sending while
             // it names what the store holds, and the wait below is long enough
             // for that to have changed.
             let previous_result_id = self.store.answer(key).and_then(|held| held.result_id);
-            match self.request(uri, previous_result_id).await {
+            match self.request(uri, key, previous_result_id).await {
                 PullOutcome::Reported { items, result_id } => {
                     self.note_answered();
                     tracing::debug!(
@@ -288,7 +356,7 @@ impl PullDiagnostics {
                     if self.store.confirm_unchanged(key, asked, result_id, || {
                         !self.disowned(key, generation)
                     }) {
-                        self.notify.notify_one();
+                        self.notify.notify_waiters();
                     }
                     return;
                 }
@@ -297,7 +365,7 @@ impl PullDiagnostics {
                     // Already a publisher: its push is the report. Do not sleep
                     // into a confirmation pull that would occupy stdin before
                     // the next didChange.
-                    if !self.worth_asking() {
+                    if self.should_stop(key) {
                         tracing::debug!(
                             server = %self.server_name, uri = %key,
                             "server published; not confirming with another pull"
@@ -306,10 +374,18 @@ impl PullDiagnostics {
                     }
                     if confirming {
                         confirming = false;
-                        tokio::time::sleep(CONFIRM_DELAY).await;
-                        // A publish during the wait is the full picture;
-                        // another pull only occupies the server.
-                        if !self.worth_asking() {
+                        let notified = self.notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        tokio::select! {
+                            biased;
+                            _ = notified => {}
+                            _ = tokio::time::sleep(CONFIRM_DELAY) => {}
+                        }
+                        // A publish or a queued didChange during the wait is
+                        // the full picture; another pull only occupies stdin
+                        // in front of the push the drain is waiting for.
+                        if self.should_stop(key) {
                             tracing::debug!(
                                 server = %self.server_name, uri = %key,
                                 "server published during confirmation wait; not asking again"
@@ -342,7 +418,12 @@ impl PullDiagnostics {
 
     /// One round trip. Updates the support flag from what the server does, but
     /// writes no diagnostics — that is [`Self::resolve`]'s job.
-    async fn request(&self, uri: &Url, previous_result_id: Option<String>) -> PullOutcome {
+    async fn request(
+        &self,
+        uri: &Url,
+        key: &str,
+        previous_result_id: Option<String>,
+    ) -> PullOutcome {
         let params = DocumentDiagnosticParams {
             text_document: TextDocumentIdentifier { uri: uri.clone() },
             // No identifier: servers that split diagnostics across several
@@ -352,6 +433,15 @@ impl PullDiagnostics {
             work_done_progress_params: Default::default(),
             partial_result_params: Default::default(),
         };
+
+        // Last chance before the write. A publish or a queued didChange
+        // landing in the few instructions above must not put a pull on
+        // stdin in front of the push the drain is waiting for. Do not
+        // wait on `notify.notified()` here: a pull-only server never
+        // publishes, and that wait would stall it.
+        if self.should_stop(key) {
+            return PullOutcome::Failed;
+        }
 
         let mut socket = self.socket.clone();
         let response = match tokio::time::timeout(
@@ -447,7 +537,7 @@ impl PullDiagnostics {
             .store
             .install_if(key, answer, || !self.disowned(key, generation))
         {
-            self.notify.notify_one();
+            self.notify.notify_waiters();
         } else {
             // The re-pull for the newer text is already queued: the edit that
             // overtook us went through `spawn`, which either marked this
@@ -457,6 +547,37 @@ impl PullDiagnostics {
                 "pull answered about text that has since been replaced; a newer answer stands"
             );
         }
+    }
+
+    fn has_queued(&self, key: &str) -> bool {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queued
+            .get(key)
+            .is_some_and(|jobs| !jobs.is_empty())
+    }
+
+    /// Queue `work` until the leftover pull for `key` has been consumed, so a
+    /// later push is not sitting unread behind `textDocument/diagnostic`.
+    /// `true` means this handle will send it when the slot is freed.
+    /// `false` means nothing was running; the caller should send it itself.
+    pub(crate) fn enqueue_after_idle(&self, key: &str, work: AfterIdle) -> bool {
+        let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if !in_flight.running.contains(key) {
+            return false;
+        }
+        in_flight
+            .queued
+            .entry(key.to_string())
+            .or_default()
+            .push(work);
+        drop(in_flight);
+        // Wake a discovery or confirmation wait so it can abandon and flush
+        // this didChange instead of putting another pull on stdin in front of
+        // it. `notify_waiters` so the drain sees it too.
+        self.notify.notify_waiters();
+        true
     }
 
     /// Claim the pull slot for `key`. `false` means one is already running, and
@@ -472,22 +593,56 @@ impl PullDiagnostics {
     }
 
     /// Release the pull slot. `true` means the document was edited again while
-    /// the pull ran, so it is worth one more round.
+    /// the pull ran, so it is worth one more round. Queued `didChange` is
+    /// flushed either way, so a leftover pull is not written in front of it.
     fn finish(&self, key: &str) -> bool {
-        let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-        if in_flight.superseded.remove(key) {
-            return true;
-        }
-        in_flight.running.remove(key);
-        false
+        let (again, jobs) = {
+            let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            let again = in_flight.superseded.remove(key);
+            if !again {
+                in_flight.running.remove(key);
+            }
+            let jobs = in_flight.queued.remove(key).unwrap_or_default();
+            (again, jobs)
+        };
+        self.send_after_idle(key, jobs);
+        again
     }
 
     /// Drop the pull slot without another round. Used when the server showed
     /// it publishes (or wrote itself off) while this task was in flight.
     fn abandon(&self, key: &str) {
-        let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-        in_flight.superseded.remove(key);
-        in_flight.running.remove(key);
+        let jobs = {
+            let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            in_flight.superseded.remove(key);
+            in_flight.running.remove(key);
+            in_flight.queued.remove(key).unwrap_or_default()
+        };
+        self.send_after_idle(key, jobs);
+    }
+
+    fn send_after_idle(&self, key: &str, jobs: Vec<AfterIdle>) {
+        for job in jobs {
+            match job {
+                AfterIdle::Document { change, save } => {
+                    let mut socket = self.socket.clone();
+                    if let Err(e) = socket.did_change(change) {
+                        tracing::debug!(
+                            server = %self.server_name, uri = %key, error = %e,
+                            "failed to send didChange deferred until leftover pull left stdin"
+                        );
+                    }
+                    if let Some(saved) = save
+                        && let Err(e) = socket.did_save(saved)
+                    {
+                        tracing::debug!(
+                            server = %self.server_name, uri = %key, error = %e,
+                            "failed to send didSave deferred until leftover pull left stdin"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -578,6 +733,117 @@ mod tests {
         assert!(
             pull.begin("file:///a.cs"),
             "abandon must drop both the running task and the queued round"
+        );
+    }
+
+    fn deferred_change(uri: &str, version: i32) -> AfterIdle {
+        AfterIdle::Document {
+            change: DidChangeTextDocumentParams {
+                text_document: async_lsp::lsp_types::VersionedTextDocumentIdentifier {
+                    uri: Url::parse(uri).unwrap(),
+                    version,
+                },
+                content_changes: vec![],
+            },
+            save: None,
+        }
+    }
+
+    #[test]
+    fn a_change_is_not_queued_when_no_pull_is_on_stdin() {
+        let pull = detached_pull();
+        assert!(
+            !pull.enqueue_after_idle("file:///a.rs", deferred_change("file:///a.rs", 2)),
+            "nothing to wait for; the caller sends didChange itself"
+        );
+    }
+
+    #[test]
+    fn a_change_queued_behind_a_running_pull_is_sent_when_the_slot_is_freed() {
+        let pull = detached_pull();
+        assert!(pull.begin("file:///a.rs"));
+        assert!(
+            pull.enqueue_after_idle("file:///a.rs", deferred_change("file:///a.rs", 2)),
+            "a leftover pull occupies stdin; didChange waits"
+        );
+        pull.abandon("file:///a.rs");
+        assert!(
+            !pull.enqueue_after_idle("file:///a.rs", deferred_change("file:///a.rs", 3)),
+            "abandon must flush the deferred didChange and free the slot"
+        );
+    }
+
+    #[test]
+    fn a_superseded_round_still_sends_the_queued_change_before_asking_again() {
+        let pull = detached_pull();
+        assert!(pull.begin("file:///a.rs"));
+        assert!(
+            !pull.begin("file:///a.rs"),
+            "the second caller is queued behind the first"
+        );
+        assert!(pull.enqueue_after_idle("file:///a.rs", deferred_change("file:///a.rs", 2)));
+        assert!(
+            pull.has_queued("file:///a.rs"),
+            "didChange waits for the leftover pull"
+        );
+        assert!(
+            pull.finish("file:///a.rs"),
+            "the superseded round still runs"
+        );
+        assert!(
+            !pull.has_queued("file:///a.rs"),
+            "queued didChange must be flushed before the next pull, so the next \
+             textDocument/diagnostic is not sitting in front of it"
+        );
+        assert!(
+            pull.enqueue_after_idle("file:///a.rs", deferred_change("file:///a.rs", 3)),
+            "the slot stays for the superseded round"
+        );
+    }
+
+    #[test]
+    fn a_queued_did_change_stops_the_in_flight_pull_before_another_request() {
+        let pull = detached_pull();
+        assert!(pull.begin("file:///a.rs"));
+        assert!(
+            !pull.should_stop("file:///a.rs"),
+            "a running discovery pull is still the way to learn a pull-only server"
+        );
+        assert!(pull.enqueue_after_idle("file:///a.rs", deferred_change("file:///a.rs", 2)));
+        assert!(
+            pull.should_stop("file:///a.rs"),
+            "a leftover pull must not write in front of the queued didChange"
+        );
+    }
+
+    #[test]
+    fn a_push_stops_an_in_flight_discovery_pull() {
+        let pull = detached_pull();
+        assert!(pull.begin("file:///a.rs"));
+        pull.store.record_push(
+            "file:///a.rs",
+            vec![Diagnostic::default()],
+            Some(1),
+            Some(1),
+        );
+        assert!(
+            pull.should_stop("file:///a.rs"),
+            "once the server publishes, the discovery wait must abandon instead of \
+             putting textDocument/diagnostic on stdin in front of the next didChange"
+        );
+    }
+
+    #[test]
+    fn a_refresh_is_not_a_first_discovery() {
+        let pull = detached_pull();
+        assert!(
+            pull.still_discovering(),
+            "until the server answers or asks for a refresh, we are still learning whether it publishes"
+        );
+        pull.generation.fetch_add(1, Ordering::AcqRel);
+        assert!(
+            !pull.still_discovering(),
+            "the server has said its answers are stale; the re-pull must not wait for a push"
         );
     }
 

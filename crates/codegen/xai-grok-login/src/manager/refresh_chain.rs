@@ -105,7 +105,7 @@ impl AuthManager {
                         RefreshStep::AdoptBeforeLock
                     }
                 }
-                // Adopting before the flock keeps waiters from queuing on the lock; this is safe only under the mutex, after the re-checks above
+                // Adopting before the file lock keeps waiters from queuing on the lock; this is safe only under the mutex, after the re-checks above
                 RefreshStep::AdoptBeforeLock => {
                     match self.try_adopt_disk_token(
                         reason,

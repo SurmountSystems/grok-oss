@@ -30,6 +30,8 @@ publication date. Pointer:
 - [Wasted human time](#wasted-human-time)
 - [What Grok OSS adds](#what-grok-oss-adds-divergence-inventory)
 - [Operator and Agent](#operator-and-agent)
+- [File lock](#file-lock)
+- [A direct instruction is work](#a-direct-instruction-is-work)
 - [Hierarchical subagents](#hierarchical-subagents-specification-0016)
 - [Process](#process)
 - [Land checklist](#land-checklist-after-put-history--onto--import--join)
@@ -2055,6 +2057,25 @@ This is what speaker-label sentences mean. Dual-pin:
 `~/.grok/AGENTS.md` same heading. This pin does not weaken Job / State
 / Operator / Next. It supersedes the 2026-09-01 line that left the
 composer named Human box.
+
+### File lock
+
+Operator-facing language for the Unix lock on the login auth file is
+**file lock**. Do not say bare flock in chat, board titles, spawn
+descriptions, reports, residual, plans, user-guide, or comments humans
+read. Nextest names the Operator pastes must say file_lock / file lock.
+libc `flock(2)` wrapper identifiers may stay when they name the syscall,
+with a short comment that this is the file lock. Dual-pin:
+[`AGENTS.md`](AGENTS.md) and host `~/.grok/AGENTS.md` same headings.
+
+### A direct instruction is work
+
+When the Operator names what to call something, that is the name. Do
+not reinterpret as chat-only. Do not keep the old identifier as a
+weaker subset. Do not spend the turn only on tools with no reply.
+Refusing a direct instruction is unacceptable. Anger about that
+refusal is a same-turn pin-and-fix. Dual-pin: [`AGENTS.md`](AGENTS.md)
+and host `~/.grok/AGENTS.md` same headings.
 
 ### Hierarchical subagents (specification 0016)
 

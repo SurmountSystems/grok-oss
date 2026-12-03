@@ -351,7 +351,7 @@ async fn auth_backend_contract_transient_failures_escalate_to_non_sticky_permane
 }
 
 /// Two `AuthManager`s sharing one auth.json stand in for two CLI processes.
-/// The auth.json flock must serialize their refreshes so the shared refresh token is spent at the IdP exactly once.
+/// The auth.json file lock must serialize their refreshes so the shared refresh token is spent at the IdP exactly once.
 /// The loser adopts the rotated token from disk instead of racing a second exchange (which the IdP could revoke as reuse).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auth_backend_contract_two_instances_share_one_idp_call() {
@@ -365,7 +365,7 @@ async fn auth_backend_contract_two_instances_share_one_idp_call() {
     .await;
     let dir = tempfile::tempdir().unwrap();
 
-    // Distinct managers, same on-disk auth.json: separate flock OFDs, so they genuinely contend like two processes
+    // Distinct managers, same on-disk auth.json: separate file lock OFDs, so they genuinely contend like two processes
     let new_instance = || {
         let m = Arc::new(
             AuthManager::new(dir.path(), GrokComConfig::default()).with_proxy_base_url(&url),

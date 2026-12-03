@@ -119,7 +119,7 @@ async fn error_deposit_backs_off_rejoins_fresh_and_still_acquires() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn freed_flock_at_the_deadline_is_acquired_through_the_public_api() {
+async fn freed_file_lock_at_the_deadline_is_acquired_through_the_public_api() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("auth.json");
     let lock_path = path.with_file_name("auth.json.lock");
@@ -145,7 +145,7 @@ async fn freed_flock_at_the_deadline_is_acquired_through_the_public_api() {
 
     assert!(
         got.into_guard().is_some(),
-        "the deadline salvage must acquire the freed flock"
+        "the deadline salvage must acquire the freed file lock"
     );
     assert!(
         elapsed >= budget,
@@ -195,7 +195,7 @@ fn ok_deposit_at_the_deadline_is_claimed_not_dropped() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn concurrent_waiters_share_one_parked_flock_wait() {
+async fn concurrent_waiters_share_one_parked_file_lock_wait() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("auth.json");
     let lock_path = path.with_file_name("auth.json.lock");
@@ -223,7 +223,7 @@ async fn concurrent_waiters_share_one_parked_flock_wait() {
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "both waiters must subscribe to one shared flock wait \
+            "both waiters must subscribe to one shared file lock wait \
              (deposit guard + two waiter tickets + this probe), saw {owners} owners"
         );
         tokio::time::sleep(StdDuration::from_millis(10)).await;
@@ -243,7 +243,7 @@ async fn concurrent_waiters_share_one_parked_flock_wait() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn timed_out_waiters_reuse_one_parked_flock_wait() {
+async fn timed_out_waiters_reuse_one_parked_file_lock_wait() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("auth.json");
     let lock_path = path.with_file_name("auth.json.lock");
@@ -284,6 +284,6 @@ async fn timed_out_waiters_reuse_one_parked_flock_wait() {
         .into_guard();
     assert!(
         lock.is_some(),
-        "flock must be free after the unclaimed acquisition is dropped"
+        "the file lock must be free after the unclaimed acquisition is dropped"
     );
 }

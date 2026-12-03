@@ -1,9 +1,9 @@
 //! Advisory `auth.json.lock` handling.
-//! The lock file is never deleted and a held flock is never broken: an unlinked lock lets two processes spend the same refresh token.
-//! Staleness resolves in place on the live lock, via [`flock_wait`].
+//! The lock file is never deleted and a held file lock is never broken: an unlinked lock lets two processes spend the same refresh token.
+//! Staleness resolves in place on the live lock, via [`file_lock_wait`].
 
-#[path = "lock/flock_wait.rs"]
-mod flock_wait;
+#[path = "lock/file_lock_wait.rs"]
+mod file_lock_wait;
 
 #[cfg(test)]
 #[path = "lock_tests.rs"]
@@ -235,6 +235,7 @@ fn try_acquire_once(lock_path: &Path) -> LockAttempt {
         }
     };
 
+    // Advisory file lock (`flock(2)` via fs2).
     match file.try_lock_exclusive() {
         Ok(()) => {
             let pid = std::process::id();
@@ -280,7 +281,7 @@ fn try_acquire_once(lock_path: &Path) -> LockAttempt {
 
         Err(e) => {
             unified_log::warn(
-                &format!("auth lock: flock failed: {e}"),
+                &format!("auth lock: file lock failed: {e}"),
                 /*sid*/ None,
                 /*ctx*/ None,
             );
@@ -289,7 +290,7 @@ fn try_acquire_once(lock_path: &Path) -> LockAttempt {
     }
 }
 
-/// Parks in the kernel until the flock is free; fails if the file was replaced meanwhile.
+/// Parks in the kernel until the file lock is free; fails if the file was replaced meanwhile.
 fn blocking_acquire(lock_path: &Path) -> io::Result<File> {
     let mut file = OpenOptions::new()
         .read(true)
@@ -299,12 +300,13 @@ fn blocking_acquire(lock_path: &Path) -> io::Result<File> {
         .open(lock_path)?;
 
     loop {
+        // Advisory file lock (`flock(2)` via fs2).
         match file.lock_exclusive() {
             Ok(()) => break,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => {
                 unified_log::warn(
-                    &format!("auth lock: blocking flock failed: {e}"),
+                    &format!("auth lock: blocking file lock failed: {e}"),
                     /*sid*/ None,
                     /*ctx*/ None,
                 );
@@ -325,22 +327,22 @@ fn blocking_acquire(lock_path: &Path) -> io::Result<File> {
     match inodes_match(&file, lock_path) {
         Ok(true) => {
             unified_log::debug(
-                &format!("auth lock: acquired via blocking flock (pid={pid})"),
+                &format!("auth lock: acquired via blocking file lock (pid={pid})"),
                 /*sid*/ None,
                 Some(serde_json::json!({ "pid": pid, "path": lock_path.display().to_string() })),
             );
             Ok(file)
         }
         Ok(false) => Err(io::Error::other(
-            "inode changed during blocking flock (concurrent unlink+recreate)",
+            "inode changed during blocking file lock (concurrent unlink+recreate)",
         )),
         Err(e) => Err(io::Error::other(format!(
-            "path gone after blocking flock: {e}"
+            "path gone after blocking file lock: {e}"
         ))),
     }
 }
 
-/// Takes the flock iff it is free right now; never waits.
+/// Takes the file lock iff it is free right now; never waits.
 pub fn try_lock_auth_file_nonblocking(auth_json_path: &Path) -> Option<AuthFileLock> {
     let lock_path = auth_json_path.with_file_name(LOCK_FILE_NAME);
     let mut file = OpenOptions::new()
@@ -395,11 +397,11 @@ fn lock_guard(file: File, heartbeat: Heartbeat) -> AuthFileLock {
 #[must_use]
 pub enum LockAcquire {
     Acquired(AuthFileLock),
-    /// Budget expired on a held flock; `holder` is the snapshot at the deadline.
+    /// Budget expired on a held file lock; `holder` is the snapshot at the deadline.
     TimedOut {
         holder: Option<LockHolder>,
     },
-    /// The lock file could not be opened or flocked at all; nothing was waited on.
+    /// The lock file could not be opened or locked at all; nothing was waited on.
     Failed {
         error: io::Error,
     },
@@ -415,7 +417,7 @@ impl LockAcquire {
     }
 }
 
-/// Instant non-blocking try, then the shared blocking wait bounded by `timeout`.
+/// Instant non-blocking try when no shared wait is live, then the shared blocking wait bounded by `timeout`.
 /// A timed-out waiter leaves the holder alone and reports it via `holder`.
 pub async fn try_lock_auth_file_async(
     auth_json_path: &Path,
@@ -435,12 +437,18 @@ pub async fn try_lock_auth_file_async(
         ),
     );
 
-    match try_acquire_once(&lock_path) {
-        LockAttempt::Acquired(file) => {
-            return LockAcquire::Acquired(lock_guard(file, heartbeat));
+    // A live shared wait is already the acquire path. Do not steal the file lock
+    // with a side try while that round is in flight; finish the round, including
+    // deadline salvage, instead.
+    let mut pending = file_lock_wait::join_if_waiting(&lock_path);
+    if pending.is_none() {
+        match try_acquire_once(&lock_path) {
+            LockAttempt::Acquired(file) => {
+                return LockAcquire::Acquired(lock_guard(file, heartbeat));
+            }
+            LockAttempt::Failed(error) => return LockAcquire::Failed { error },
+            LockAttempt::InodeChanged | LockAttempt::Busy => {}
         }
-        LockAttempt::Failed(error) => return LockAcquire::Failed { error },
-        LockAttempt::InodeChanged | LockAttempt::Busy => {}
     }
 
     let deadline = tokio::time::Instant::now() + timeout;
@@ -448,10 +456,14 @@ pub async fn try_lock_auth_file_async(
     let late_ticket = loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining == StdDuration::ZERO {
-            break None;
+            break pending
+                .take()
+                .or_else(|| file_lock_wait::join_if_waiting(&lock_path));
         }
 
-        let ticket = flock_wait::join(&lock_path);
+        let ticket = pending
+            .take()
+            .unwrap_or_else(|| file_lock_wait::join(&lock_path));
         match tokio::time::timeout(remaining, ticket.claim()).await {
             Ok(Some(Ok(file))) => {
                 log_event(AuthLockWait {
@@ -526,30 +538,25 @@ pub async fn try_lock_auth_file_async(
 }
 
 /// One last claim-or-acquire pass at the deadline; a deposited failure surfaces, not a timeout.
+/// Claim then acquire runs twice so a file lock that becomes free in this same tick is taken
+/// instead of reported as a timeout.
 fn salvage_at_deadline(
-    ticket: Option<&flock_wait::Ticket>,
+    ticket: Option<&file_lock_wait::Ticket>,
     lock_path: &Path,
 ) -> Result<Option<File>, io::Error> {
     let mut deposit_error = None;
-    if let Some(ticket) = ticket {
-        match ticket.try_claim() {
-            Some(Ok(file)) => return Ok(Some(file)),
-            Some(Err(e)) => deposit_error = Some(e),
-            None => {}
-        }
-    }
-    match try_acquire_once(lock_path) {
-        LockAttempt::Acquired(file) => return Ok(Some(file)),
-        LockAttempt::Busy => {
-            if let Some(ticket) = ticket {
-                match ticket.try_claim() {
-                    Some(Ok(file)) => return Ok(Some(file)),
-                    Some(Err(e)) => deposit_error = Some(e),
-                    None => {}
-                }
+    for _ in 0..2 {
+        if let Some(ticket) = ticket {
+            match ticket.try_claim() {
+                Some(Ok(file)) => return Ok(Some(file)),
+                Some(Err(e)) => deposit_error = Some(e),
+                None => {}
             }
         }
-        LockAttempt::InodeChanged | LockAttempt::Failed(_) => {}
+        match try_acquire_once(lock_path) {
+            LockAttempt::Acquired(file) => return Ok(Some(file)),
+            LockAttempt::Busy | LockAttempt::InodeChanged | LockAttempt::Failed(_) => {}
+        }
     }
     match deposit_error {
         Some(e) => Err(e),
@@ -581,7 +588,7 @@ pub mod test_support {
             .open(lock_path)
             .expect("create auth.json.lock");
         file.try_lock_exclusive()
-            .expect("uncontended flock in test");
+            .expect("uncontended file lock in test");
         let backdated = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()

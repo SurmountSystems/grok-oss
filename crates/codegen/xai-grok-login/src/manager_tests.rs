@@ -988,10 +988,10 @@ fn record_permanent_failure(
         .unwrap_or_default();
     auth_manager.record_permanent_failure(key, reason.into());
 }
-/// A process whose sibling already rotated the token must adopt it BEFORE contending the flock.
-/// With the flock held elsewhere for the whole call, `refresh_chain` still returns the sibling token promptly, with no IdP call.
+/// A process whose sibling already rotated the token must adopt it BEFORE contending the file lock.
+/// With the file lock held elsewhere for the whole call, `refresh_chain` still returns the sibling token promptly, with no IdP call.
 #[tokio::test]
-async fn refresh_chain_adopts_sibling_pre_lock_without_flock() {
+async fn refresh_chain_adopts_sibling_pre_lock_without_file_lock() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = GrokComConfig::default();
     let scope = cfg.auth_scope();
@@ -1032,7 +1032,7 @@ async fn refresh_chain_adopts_sibling_pre_lock_without_flock() {
         ),
     )
     .await
-    .expect("pre-lock adoption must not wait on the held flock")
+    .expect("pre-lock adoption must not wait on the held file lock")
     .expect("adoption returns the sibling token");
     assert_eq!(adopted.key, "fresh-key-from-sibling");
     assert_eq!(mgr.current().unwrap().key, "fresh-key-from-sibling");
@@ -1078,10 +1078,10 @@ async fn refresh_chain_server_rejected_same_key_skips_pre_lock_adopt() {
     assert_eq!(
         calls.load(Ordering::SeqCst),
         1,
-        "a same-key disk token must mint under the flock"
+        "a same-key disk token must mint under the file lock"
     );
 }
-/// A sibling token inside the expiry buffer is not adoptable: the pre-lock check declines and the chain mints under the flock.
+/// A sibling token inside the expiry buffer is not adoptable: the pre-lock check declines and the chain mints under the file lock.
 /// Adoption can then never hand back a token the next request would immediately re-refresh.
 #[tokio::test]
 async fn refresh_chain_pre_lock_adopt_ignores_expired_disk_token() {
@@ -1176,7 +1176,7 @@ async fn refresh_chain_pre_lock_adopt_skips_disk_token_older_than_memory() {
 }
 /// Same lagging-disk guard on the only path that reaches it with a live mint.
 /// With a valid in-memory token `PreRequest` short-circuits at the recheck, so only `ServerRejected` carries a live mint into `AdoptBeforeLock`.
-/// A different-key disk token minted well before the rejected one must not be adopted; the chain mints under the flock instead.
+/// A different-key disk token minted well before the rejected one must not be adopted; the chain mints under the file lock instead.
 #[tokio::test]
 async fn refresh_chain_server_rejected_skips_lagging_disk_token_pre_lock() {
     let dir = tempfile::tempdir().unwrap();

@@ -32,7 +32,7 @@ use super::capabilities::ServerPolicy;
 use super::config::{LspServerConfig, LspTransport};
 use super::diagnostics::DiagnosticsStore;
 use super::documents::{Documents, Update, end_position};
-use super::pull::PullDiagnostics;
+use super::pull::{AfterIdle, PullDiagnostics};
 use super::refresh::{ProjectInitializationComplete, RefreshTarget};
 use super::watched_files::{self, WatchedFiles};
 use super::{DiagnosticsNotify, LspError, LspMainLoop, file_uri, workspace_open};
@@ -129,7 +129,11 @@ fn create_client_main_loop(
                         params.version,
                         documents.version(uri),
                     );
-                    notify.notify_one();
+                    // Drain and an in-flight discovery wait both sit on this
+                    // notify. `notify_one` would wake only one, and the other
+                    // would keep a leftover pull on stdin in front of the next
+                    // didChange.
+                    notify.notify_waiters();
                     ControlFlow::Continue(())
                 },
             );
@@ -665,6 +669,7 @@ impl LspClient {
         let update = self.documents.plan(&uri_str);
         let version = update.version();
 
+        let mut save_now = true;
         let sent = match update {
             Update::Open { version } => {
                 tracing::debug!(server = %self.server_name, uri = %uri, language_id, "didOpen");
@@ -689,7 +694,7 @@ impl LspClient {
                     server = %self.server_name, uri = %uri, version, ranged = range.is_some(),
                     "didChange"
                 );
-                self.socket.did_change(DidChangeTextDocumentParams {
+                let params = DidChangeTextDocumentParams {
                     text_document: VersionedTextDocumentIdentifier {
                         uri: uri.clone(),
                         version,
@@ -699,7 +704,26 @@ impl LspClient {
                         range_length: None,
                         text: content.to_string(),
                     }],
-                })
+                };
+                // A first-open discovery pull already on stdin would be read
+                // before this didChange. The drain is waiting for the push
+                // this notification causes; do not put that pull in front of it.
+                // Pull-only servers never publish, so this path is not taken
+                // for them and their didChange is not delayed.
+                if self.diagnostics.server_publishes()
+                    && self.pull.enqueue_after_idle(
+                        &uri_str,
+                        AfterIdle::Document {
+                            change: params.clone(),
+                            save: self.policy.did_save(uri.clone(), content),
+                        },
+                    )
+                {
+                    save_now = false;
+                    Ok(())
+                } else {
+                    self.socket.did_change(params)
+                }
             }
         };
 
@@ -711,13 +735,17 @@ impl LspClient {
         // Only now, with the notification actually on the wire, does our record of the server's copy advance. It describes the
         // text the *server* has; advancing it after a send that failed would compute every later incremental range against a
         // revision the server never received — the same protocol violation the range exists to avoid.
+        // A deferred didChange is assigned this version here so a later edit
+        // plans against it; flush sends that same version once the leftover
+        // pull has left stdin.
         self.documents
             .commit(&uri_str, version, language_id, new_end);
 
         // Some servers only emit diagnostics on save, not change — but only
         // notify the ones that asked, and only include the text when they said
-        // they want it.
-        if let Some(saved) = self.policy.did_save(uri.clone(), content)
+        // they want it. A deferred didChange takes its didSave with it.
+        if save_now
+            && let Some(saved) = self.policy.did_save(uri.clone(), content)
             && let Err(e) = self.socket.did_save(saved)
         {
             tracing::debug!(server = %self.server_name, error = %e, "failed to send didSave");

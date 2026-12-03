@@ -653,7 +653,7 @@ pub async fn drain_lsp_diagnostics(
             return None;
         }
 
-        // Register the waiter before dropping the lock so a notify_one() that
+        // Register the waiter before dropping the lock so a notify that
         // lands in between is not lost.
         let notify = lsp.diagnostics_ready.clone();
         let notified = notify.notified();

@@ -1975,7 +1975,7 @@ mod tests {
             .unwrap();
         assert!(
             fs2::FileExt::try_lock_exclusive(&probe).is_err(),
-            "the flock must still be held exclusively after the bounded refresh"
+            "the file lock must still be held exclusively after the bounded refresh"
         );
     }
     mod login_config {
