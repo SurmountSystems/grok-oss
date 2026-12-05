@@ -1409,6 +1409,13 @@ impl SessionActor {
                 } => {
                     let progress_len = self.goal_plan.lock().progress_items().len();
                     let pauses_for_this_miss = match &research_runtime_message {
+                        Some(message)
+                            if crate::session::goal_planner::research_role_auth_recovery_still_rejected(
+                                message,
+                            ) =>
+                        {
+                            false
+                        }
                         Some(message) => {
                             crate::session::goal_planner::research_window_miss_pauses_goal(
                                 message,

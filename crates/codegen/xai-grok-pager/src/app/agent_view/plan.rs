@@ -33,6 +33,20 @@ pub(crate) fn capped_kept_plan_body(text: String) -> Option<String> {
     let len = u64::try_from(text.len()).ok()?;
     (len <= MAX_KEPT_PLAN_FILE_BYTES && !text.trim().is_empty()).then_some(text)
 }
+
+/// First ATX h1 in a plan body. Isolated Preview chrome uses this as the
+/// visible title instead of a hardcoded `plan.md`.
+fn plan_heading_title(body: &str) -> Option<String> {
+    body.lines().find_map(|line| {
+        let trimmed = line.trim();
+        trimmed
+            .strip_prefix("# ")
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_string)
+    })
+}
+
 fn read_kept_plan_file(path: &std::path::Path) -> Option<String> {
     let file = std::fs::File::open(path).ok()?;
     let mut limited = file.take(MAX_KEPT_PLAN_FILE_BYTES.saturating_add(1));
@@ -315,12 +329,13 @@ impl AgentView {
         }
         self.latest_inline_plan_content = Some(disk.clone());
         self.persist_session_plan_body(&disk);
+        let title = plan_heading_title(&disk).unwrap_or_else(|| "plan.md".to_string());
         let Some(mut viewer) = LineViewerState::open_markdown_content("plan.md", disk, None) else {
             self.show_plan_preview();
             return;
         };
         viewer.kind = crate::views::file_search::line_viewer::LineViewerKind::PlanPreview;
-        viewer.title_override = Some("plan.md".to_string());
+        viewer.title_override = Some(title);
         viewer.fullscreen = crate::appearance::cache::load_plan_approval_force_modal();
         {
             let recorded = self.recorded_plan_choice_for_paint();
@@ -854,10 +869,12 @@ impl AgentView {
             .filter(|s| !s.trim().is_empty())
     }
     /// Resolve the plan body for the line-viewer preview.
-    /// A mounted approval snapshot wins. With no snapshot, SQL wins over an
-    /// older leftover `plan.md`, and a `plan.md` rewritten after that SQL row
-    /// wins. `latest_inline_plan_content` covers `/view-plan` after Approve
-    /// when this session has no file.
+    /// File-backed open re-reads disk first (`refresh_file_backed_plan_from_live_file`),
+    /// so a parked snapshot and a newer SQL row do not freeze the title.
+    /// After that refresh, the mounted snapshot is the disk body. With no
+    /// snapshot, SQL wins over an older leftover `plan.md`, and a `plan.md`
+    /// rewritten after that SQL row wins. `latest_inline_plan_content` covers
+    /// `/view-plan` after Approve when this session has no file.
     pub(crate) fn plan_body_for_preview(&self) -> Option<String> {
         if let Some(content) = self
             .plan_approval_view
@@ -900,6 +917,8 @@ impl AgentView {
 
     /// File-backed Isolated Preview re-reads session `plan.md` so a frozen
     /// snapshot is not painted. Inline source stays as the request body.
+    /// Opening re-reads the file. A parked snapshot and a SQL row do not
+    /// freeze the visible title or body.
     pub(crate) fn refresh_file_backed_plan_from_live_file(&mut self) {
         let file_backed = self.plan_approval_view.as_ref().is_some_and(|pav| {
             pav.source == PlanReviewSource::FileBacked || pav.is_local_idle_decision
@@ -916,17 +935,14 @@ impl AgentView {
         if disk.trim().is_empty() {
             return;
         }
-        // Older leftover disk must not replace a newer SQL body. A file
-        // rewritten after the SQL row is the live plan.
-        let live = self.sql_then_disk_plan_body().unwrap_or(disk);
         let Some(pav) = self.plan_approval_view.as_mut() else {
             return;
         };
         if pav.source == PlanReviewSource::Inline && !pav.is_local_idle_decision {
             return;
         }
-        if pav.plan_content.as_deref() != Some(live.as_str()) {
-            pav.plan_content = Some(live);
+        if pav.plan_content.as_deref() != Some(disk.as_str()) {
+            pav.plan_content = Some(disk);
             pav.has_plan = true;
         }
     }
@@ -1206,6 +1222,21 @@ impl AgentView {
         } else {
             self.plan_body_for_preview()
         };
+        let rewrite_wait = matches!(
+            self.plan_feedback_in_flight,
+            Some(PlanFeedbackInFlight::Updating | PlanFeedbackInFlight::Revising)
+        );
+        let preview_title = if rewrite_wait {
+            crate::views::plan_approval_view::PLAN_REWRITE_WAIT_HEADING.to_string()
+        } else if approval_empty {
+            "plan.md (empty)".to_string()
+        } else if self.isolated_preview_shows_secondary_plan {
+            xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY.to_string()
+        } else {
+            body.as_deref()
+                .and_then(plan_heading_title)
+                .unwrap_or_else(|| "plan.md".to_string())
+        };
         let Some(mut viewer) = (if let Some(content) = body {
             LineViewerState::open_markdown_content("plan.md", content, None)
         } else if approval_empty {
@@ -1223,17 +1254,7 @@ impl AgentView {
             return;
         };
         viewer.kind = crate::views::file_search::line_viewer::LineViewerKind::PlanPreview;
-        let rewrite_wait = matches!(
-            self.plan_feedback_in_flight,
-            Some(PlanFeedbackInFlight::Updating | PlanFeedbackInFlight::Revising)
-        );
-        viewer.title_override = Some(if rewrite_wait {
-            crate::views::plan_approval_view::PLAN_REWRITE_WAIT_HEADING.to_string()
-        } else if approval_empty {
-            "plan.md (empty)".to_string()
-        } else {
-            "plan.md".to_string()
-        });
+        viewer.title_override = Some(preview_title);
         viewer.fullscreen = crate::appearance::cache::load_plan_approval_force_modal();
         {
             let recorded = self.recorded_plan_choice_for_paint();

@@ -4114,6 +4114,38 @@ impl SessionActor {
                             };
                         }
                     }
+                    // Nested same-key does not reset. Charged Sent 401s still
+                    // exhaust after MAX_RETRIES. While the live L1 sampler JWT
+                    // is present, resume with that JWT. Empty live_api_key()
+                    // and mailbox current_api_key() keep give-up after 3 retries.
+                    if matches!(decision, AuthRetryDecision::Exhausted)
+                        && self.startup_hints.is_subagent
+                    {
+                        let live_nested_jwt = match self.sampler_handle.live_api_key() {
+                            Some(key) => Some(key),
+                            None => self
+                                .sampler_handle
+                                .current_api_key()
+                                .await
+                                .filter(|key| !key.trim().is_empty()),
+                        };
+                        if live_nested_jwt.is_some() {
+                            tracing::info!(
+                                "auth 401 retry: nested live L1 sampler JWT is still available; \
+                                 resume instead of giving up"
+                            );
+                            xai_grok_telemetry::unified_log::info(
+                                "shell.turn.auth_retry_nested_live_jwt_resume",
+                                Some(self.session_info.id.0.as_ref()),
+                                Some(serde_json::json!({ "loop_index": loop_index })),
+                            );
+                            self.prepare_sampler_for_turn().await;
+                            decision = AuthRetryDecision::Backoff {
+                                attempt: 1,
+                                delay: std::time::Duration::from_secs(1),
+                            };
+                        }
+                    }
                     match decision {
                         AuthRetryDecision::UnchargedResubmit { resubmit, delay } => {
                             tracing::warn!(

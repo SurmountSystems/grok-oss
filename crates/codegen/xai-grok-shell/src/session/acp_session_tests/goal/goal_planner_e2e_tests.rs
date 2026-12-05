@@ -1242,21 +1242,32 @@ async fn when_only_the_research_role_stops_and_the_plan_writer_never_runs_the_go
 
             actor.maybe_run_goal_planner("now run just deploy-dry-run and solve everything.").await;
 
-            assert_eq!(spawn_count.load(SeqOrd::SeqCst), 1);
+            assert_eq!(
+                spawn_count.load(SeqOrd::SeqCst),
+                2,
+                "the research coordinator is replaced with a new research session; the plan writer still does not run"
+            );
             let descriptions = capture.descriptions.lock().unwrap().clone();
             assert_eq!(
                 descriptions,
-                vec!["goal research specialist".to_string()],
-                "the only creation role is research; the plan writer never runs: {descriptions:?}"
+                vec![
+                    "goal research specialist".to_string(),
+                    "goal research specialist".to_string(),
+                ],
+                "both spawns are the research role; the plan writer never runs: {descriptions:?}"
             );
             let prompts = capture.prompts.lock().unwrap().clone();
-            assert_eq!(prompts.len(), 1);
+            assert_eq!(prompts.len(), 2);
             assert!(
-                prompts[0].contains("ROLE: research."),
-                "the only spawn must be the research role"
+                prompts
+                    .iter()
+                    .all(|prompt| prompt.contains("ROLE: research.")),
+                "each spawn must be the research role: {prompts:?}"
             );
             assert!(
-                !prompts[0].contains("ROLE: plan writer."),
+                prompts
+                    .iter()
+                    .all(|prompt| !prompt.contains("ROLE: plan writer.")),
                 "the plan writer must not run when research stops first"
             );
             let snap = actor.goal_tracker.lock().snapshot().cloned().unwrap();
@@ -1285,6 +1296,132 @@ async fn when_only_the_research_role_stops_and_the_plan_writer_never_runs_the_go
                 snap.status,
                 snap.pause_message,
                 actor.goal_plan.lock().progress_items(),
+            );
+            assert_ne!(
+                snap.status,
+                crate::session::goal_tracker::GoalStatus::InfraPaused,
+                "Auth recovery succeeded but 4 authenticated inference requests were still rejected (401); giving up after 3 retries. Turn ran 8s wall-clock. must not InfraPause the goal"
+            );
+            assert_eq!(
+                snap.status,
+                crate::session::goal_tracker::GoalStatus::Active,
+                "the goal stays running"
+            );
+        })
+        .await;
+}
+
+/// The research role stopped after auth recovery with this exact sentence.
+/// That is not `reason=no auth context`. The goal must stay running.
+/// A second `goal research specialist` spawn is the replacement coordinator.
+#[tokio::test(flavor = "current_thread")]
+async fn research_role_auth_recovery_still_rejected_does_not_infra_pause_and_replaces_the_research_coordinator()
+ {
+    const RESEARCH_STOP_SENTENCE: &str = "Auth recovery succeeded but 4 authenticated inference requests were still rejected (401); giving up after 3 retries. Turn ran 8s wall-clock.";
+    let research_stop = format!(
+        "Session error: Internal error: {{\n  \"message\": \"{RESEARCH_STOP_SENTENCE}\",\n  \"http_status\": 401\n}}"
+    );
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            assert!(
+                research_stop.contains(RESEARCH_STOP_SENTENCE),
+                "the research role stop quotes the give-up sentence"
+            );
+            let (tx, spawn_count, capture) =
+                spawn_planner_coordinator_capturing(SpawnBehaviour::Runtime {
+                    message: research_stop,
+                    cancelled: false,
+                });
+            let (actor, _tmp) = make_planner_actor(Some(tx), true).await;
+            create_test_goal(&actor);
+
+            actor
+                .maybe_run_goal_planner("now run just deploy-dry-run and solve everything.")
+                .await;
+
+            assert_eq!(
+                spawn_count.load(SeqOrd::SeqCst),
+                2,
+                "replace the research coordinator; do not leave the dead research session as the only spawn"
+            );
+            let descriptions = capture.descriptions.lock().unwrap().clone();
+            assert_eq!(
+                descriptions,
+                vec![
+                    "goal research specialist".to_string(),
+                    "goal research specialist".to_string(),
+                ],
+                "the replacement is another research coordinator, not the plan writer: {descriptions:?}"
+            );
+            let snap = actor.goal_tracker.lock().snapshot().cloned().unwrap();
+            assert_ne!(
+                snap.status,
+                crate::session::goal_tracker::GoalStatus::InfraPaused,
+                "Auth recovery succeeded but 4 authenticated inference requests were still rejected (401); giving up after 3 retries. Turn ran 8s wall-clock. must not InfraPause the goal. status={:?} pause={:?}",
+                snap.status,
+                snap.pause_message,
+            );
+            assert_eq!(
+                snap.status,
+                crate::session::goal_tracker::GoalStatus::Active,
+                "the goal stays running"
+            );
+            assert!(
+                snap.pause_message.is_none(),
+                "that give-up sentence must not be stored as the pause message, got {:?}",
+                snap.pause_message
+            );
+            let note = snap.research_session_replaced_note.as_deref().unwrap_or("");
+            assert!(
+                note.contains("research role"),
+                "the replacement note names the research role, got {note:?}"
+            );
+            assert!(
+                !note.contains("/login"),
+                "must not tell the Operator to /login, got {note}"
+            );
+            assert!(
+                !note.contains("Run /login"),
+                "must not paint Run /login, got {note}"
+            );
+        })
+        .await;
+}
+
+/// A research-role 401 that is not the auth-recovery give-up still pauses.
+#[tokio::test(flavor = "current_thread")]
+async fn unrelated_research_role_401_still_infra_pauses() {
+    let research_stop = "Session error: Unauthorized (401) from https://cli-chat-proxy.grok.com/v1/responses: Invalid or expired credentials";
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (tx, spawn_count, capture) =
+                spawn_planner_coordinator_capturing(SpawnBehaviour::Runtime {
+                    message: research_stop.to_string(),
+                    cancelled: false,
+                });
+            let (actor, _tmp) = make_planner_actor(Some(tx), true).await;
+            create_test_goal(&actor);
+
+            actor.maybe_run_goal_planner("do X").await;
+
+            assert_eq!(
+                spawn_count.load(SeqOrd::SeqCst),
+                1,
+                "an unrelated 401 does not replace the research coordinator"
+            );
+            let descriptions = capture.descriptions.lock().unwrap().clone();
+            assert_eq!(
+                descriptions,
+                vec!["goal research specialist".to_string()],
+                "the unrelated 401 stays on the one research spawn: {descriptions:?}"
+            );
+            let snap = actor.goal_tracker.lock().snapshot().cloned().unwrap();
+            assert_eq!(
+                snap.status,
+                crate::session::goal_tracker::GoalStatus::InfraPaused,
+                "an unrelated research-role 401 must still infra-pause"
             );
         })
         .await;

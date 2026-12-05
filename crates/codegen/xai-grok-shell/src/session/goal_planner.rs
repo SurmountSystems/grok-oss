@@ -192,6 +192,7 @@ pub(crate) fn goal_creation_artifact(plan_file: &Path, role_stem: &str) -> PathB
 /// `Planned` carries the path the planner wrote (always the input `plan_file`).
 /// `FailClosed` pauses the goal at the call site.
 /// `ResearchSessionReplaced` does not pause and does not compact the main session.
+/// Sampling-window overflow and an auth-recovery give-up both use it.
 #[derive(Debug, Clone)]
 #[expect(dead_code, reason = "`latency_ms` is consumed by future telemetry")]
 pub(crate) enum GoalPlannerOutcome {
@@ -210,7 +211,8 @@ pub(crate) enum GoalPlannerOutcome {
         /// `None` keeps the generic planner pause: a bare runtime string, a cancelled stop, or a plan-writer runtime stop.
         research_runtime_message: Option<String>,
     },
-    /// Research role filled its own sampling window. A new research session was started.
+    /// Research role filled its own sampling window, or stopped after auth recovery
+    /// while authenticated requests were still rejected. A new research session was started.
     /// The main session is not compacted, and the goal stays active.
     ResearchSessionReplaced {
         /// Host sentence for the main transcript. Names the research role.
@@ -505,13 +507,15 @@ pub(crate) async fn run_goal_planner(
         spawn_goal_creation_role(&spawner, GoalCreationRole::Research, research_prompt).await;
     // A research session error with no plan names that role. A bare runtime string stays on the generic pause.
     // A nested sampling-window overflow is the research session, not the main session.
-    // Start a new research session. Do not pause, and do not compact the main session.
+    // An auth-recovery give-up is the same class of stop: replace the research coordinator.
+    // Do not pause, and do not compact the main session.
     let first_session_error = match &research_result {
         Err(SpawnError::Runtime {
             message,
             cancelled: false,
-        }) if spawn_error_is_session_error(message)
-            && !spawn_error_is_repeating_sentence_stop(message) =>
+        }) if !spawn_error_is_repeating_sentence_stop(message)
+            && (spawn_error_is_session_error(message)
+                || research_role_auth_recovery_still_rejected(message)) =>
         {
             Some(message.clone())
         }
@@ -561,6 +565,59 @@ pub(crate) async fn run_goal_planner(
                     // sessions must not pause the goal for a missing plan.
                     return GoalPlannerOutcome::ResearchSessionReplaced {
                         note: RESEARCH_ROLE_SAMPLING_WINDOW_HOST_NOTE.to_string(),
+                    };
+                }
+                tracing::warn!(
+                    error = %message,
+                    "goal planner: research role runtime error and the plan file is missing or empty",
+                );
+                return record_fail_closed_with_research_runtime(
+                    GoalPlannerFailClosedReason::Runtime,
+                    Some(message.clone()),
+                    inputs.attempt,
+                    started,
+                    emit_event,
+                );
+            }
+        } else if research_role_auth_recovery_still_rejected(&message) {
+            // Same replacement as a sampling-window stop: a new research session.
+            // The goal stays active. Do not store this sentence as a pause.
+            tracing::info!(
+                "goal planner: research role auth recovery give-up; starting a new research session"
+            );
+            let replacement_rendered = goal_creation_prompt(
+                GOAL_RESEARCH_PROMPT_TEMPLATE,
+                &[("{RESEARCH_FILE}", research_file_str.as_ref())],
+                inputs.tool_names,
+                inputs.inherit_tool_names,
+                inputs.objective,
+                inputs.context,
+            );
+            let Some(replacement_prompt) =
+                fit_role_rendered_research_prompt(replacement_rendered, inputs.objective)
+            else {
+                tracing::info!(
+                    "goal planner: replacement research request is not under the research role's 200000-token window; not sending"
+                );
+                return GoalPlannerOutcome::ResearchSessionReplaced {
+                    note: RESEARCH_ROLE_AUTH_RECOVERY_NOT_SENT_NOTE.to_string(),
+                };
+            };
+            research_result =
+                spawn_goal_creation_role(&spawner, GoalCreationRole::Research, replacement_prompt)
+                    .await;
+            if let Err(SpawnError::Runtime {
+                message,
+                cancelled: false,
+            }) = &research_result
+                && !spawn_error_is_repeating_sentence_stop(message)
+                && !non_empty_plan_file(inputs.plan_file).await
+                && (spawn_error_is_session_error(message)
+                    || research_role_auth_recovery_still_rejected(message))
+            {
+                if research_role_auth_recovery_still_rejected(message) {
+                    return GoalPlannerOutcome::ResearchSessionReplaced {
+                        note: RESEARCH_ROLE_AUTH_RECOVERY_HOST_NOTE.to_string(),
                     };
                 }
                 tracing::warn!(
@@ -930,6 +987,25 @@ async fn non_empty_plan_file(path: &Path) -> bool {
 fn spawn_error_is_session_error(message: &str) -> bool {
     message.contains("Session error:")
 }
+
+/// Auth recovery claimed success and authenticated inference requests were still rejected.
+/// A bare 401, a runaway guard, or `reason=no auth context` is not this sentence.
+pub(crate) fn research_role_auth_recovery_still_rejected(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("auth recovery succeeded but ")
+        && lower.contains(
+            " authenticated inference requests were still rejected (401); giving up after ",
+        )
+        && lower.contains(" retries.")
+        && lower.contains("wall-clock")
+}
+
+/// Main-transcript sentence after that give-up. Names the research role.
+/// Does not include session JSON.
+const RESEARCH_ROLE_AUTH_RECOVERY_HOST_NOTE: &str = "The research role stopped after authenticated requests were still rejected. A new research session was started.";
+
+/// Same stop when the replacement request does not fit the research window.
+const RESEARCH_ROLE_AUTH_RECOVERY_NOT_SENT_NOTE: &str = "The research role stopped after authenticated requests were still rejected. The replacement request was not sent.";
 
 /// Research-session overflow (`used/200000`). That window is not the main session.
 fn research_role_sampling_window_overflow(message: &str) -> bool {

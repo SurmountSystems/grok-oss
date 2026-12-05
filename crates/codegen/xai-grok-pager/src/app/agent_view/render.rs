@@ -34,6 +34,29 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use std::collections::HashSet;
 use std::time::Instant;
+
+/// Idle plan chrome shortcut row. Clarify is not an idle CTA.
+const PLAN_IDLE_SHORTCUT_ROW: &str = "Enter:revise | Tab:plan | Esc:back";
+
+fn paint_idle_plan_shortcut_row(area: Rect, buf: &mut Buffer, theme: &Theme) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let style = Style::default().bg(theme.bg_base).fg(theme.gray);
+    for x in area.x..area.x.saturating_add(area.width) {
+        if let Some(cell) = buf.cell_mut((x, area.y)) {
+            cell.reset();
+            cell.set_style(style);
+        }
+    }
+    buf.set_span_safe(
+        area.x,
+        area.y,
+        &Span::styled(PLAN_IDLE_SHORTCUT_ROW, style),
+        area.width,
+    );
+}
+
 /// Prompt box height. Focus does not change it. The box grows with the
 /// prompt and stops at the window height.
 /// Model wait and retry chrome for leftover rows under the last prompt.
@@ -808,6 +831,7 @@ impl AgentView {
     /// Shortcut hints for the plan-approval prompt/comment focus states.
     /// Shared by `draw` and the cheatsheet Current section.
     /// `Tab:plan` is omitted when there is nothing to open (empty approval and no line viewer) so the footer never advertises a dead key.
+    /// Idle Preview and an empty Prompt already include `Enter:revise`.
     fn plan_approval_shortcut_hints(
         &self,
         pav: &crate::views::plan_approval_view::PlanApprovalViewState,
@@ -820,35 +844,27 @@ impl AgentView {
                 ]
             }
             PlanApprovalFocus::Prompt => {
-                let has_content = !pav.comments.is_empty() || !self.prompt.text().trim().is_empty();
-                if has_content {
-                    let enter_label = match pav.prompt_intent {
-                        crate::views::plan_approval_view::PlanPromptIntent::ApproveNotes => {
-                            "approve w/ notes"
-                        }
-                        crate::views::plan_approval_view::PlanPromptIntent::Questions => "clarify",
-                        crate::views::plan_approval_view::PlanPromptIntent::Revise => "revise",
-                        crate::views::plan_approval_view::PlanPromptIntent::Comment => {
-                            "choose Approve, Clarify, or Revise"
-                        }
-                    };
-                    vec![
-                        HintItem::new(key!(Enter), enter_label),
-                        HintItem::new(key!(Tab), "plan"),
-                        HintItem::new(key!(Esc), "back"),
-                    ]
-                } else {
-                    // Empty planning composer: `a` is the letter a, not Approve.
-                    vec![
-                        HintItem::new(key!(Tab), "plan"),
-                        HintItem::new(key!(Esc), "back"),
-                    ]
-                }
+                let enter_label = match pav.prompt_intent {
+                    crate::views::plan_approval_view::PlanPromptIntent::ApproveNotes => {
+                        "approve w/ notes"
+                    }
+                    crate::views::plan_approval_view::PlanPromptIntent::Questions => "clarify",
+                    crate::views::plan_approval_view::PlanPromptIntent::Revise => "revise",
+                    crate::views::plan_approval_view::PlanPromptIntent::Comment => {
+                        "choose Approve, Clarify, or Revise"
+                    }
+                };
+                vec![
+                    HintItem::new(key!(Enter), enter_label),
+                    HintItem::new(key!(Tab), "plan"),
+                    HintItem::new(key!(Esc), "back"),
+                ]
             }
             PlanApprovalFocus::Preview => {
                 vec![
-                    HintItem::new(key!('y'), "copy plan"),
-                    HintItem::new(key!(Tab), "prompt"),
+                    HintItem::new(key!(Enter), "revise"),
+                    HintItem::new(key!(Tab), "plan"),
+                    HintItem::new(key!(Esc), "back"),
                 ]
             }
         }
@@ -1011,7 +1027,9 @@ impl AgentView {
         }
     }
     /// An open line viewer paints its own hints over this row further down `draw`, so the bar is silent.
-    /// The two exceptions, where the viewer defers: the plan-approval prompt, whose keys the viewer's intercept forwards, and a casual comment draft.
+    /// Prompt and Commenting defer to `plan_approval_bar`. Idle Preview stays
+    /// silent here; `draw` paints `Enter:revise | Tab:plan | Esc:back`.
+    /// Casual comment drafts also own this row.
     fn line_viewer_bar(&self) -> ShortcutsBarContent {
         use crate::views::shortcuts_bar::HintItem;
         if let Some(pav) = self
@@ -1481,9 +1499,18 @@ impl AgentView {
                     .plan_approval_view
                     .as_ref()
                     .is_some_and(|pav| pav.source == PlanReviewSource::FileBacked);
-                // File-backed approval must not paint a second titled
-                // Grok OSS composer under the pane.
-                if plan_pane_open && caption == "Grok Build" && !file_backed_approval {
+                let file_backed_idle_preview =
+                    self.plan_approval_view.as_ref().is_some_and(|pav| {
+                        pav.source == PlanReviewSource::FileBacked
+                            && pav.focus == PlanApprovalFocus::Preview
+                    });
+                // Idle FileBacked Preview paints the Grok OSS composer.
+                // After Tab (Prompt focus) that title stays off so a second
+                // titled box is not painted under the pane.
+                if plan_pane_open
+                    && caption == "Grok Build"
+                    && (!file_backed_approval || file_backed_idle_preview)
+                {
                     "Grok OSS".to_string()
                 } else {
                     caption
@@ -3900,9 +3927,9 @@ impl AgentView {
                 None
             };
             // File-backed Isolated Preview skips the main composer on
-            // idle Preview and on Comment (in-panel note box). After
-            // Revise the L1 composer paints the white stroke, including
-            // the top-left `┌`. Inline CreatePlan still paints it.
+            // Comment (in-panel note box). Idle Preview and Revise paint
+            // the L1 composer, including the top-left `┌`. Inline
+            // CreatePlan still paints it.
             let file_backed_preview = self
                 .plan_approval_view
                 .as_ref()
@@ -3916,7 +3943,11 @@ impl AgentView {
                     && pav.prompt_intent
                         != crate::views::plan_approval_view::PlanPromptIntent::Comment
             });
-            let hide_main_composer = file_backed_preview && !l1_revision_composer;
+            let idle_preview = self
+                .plan_approval_view
+                .as_ref()
+                .is_some_and(|pav| pav.focus == PlanApprovalFocus::Preview);
+            let hide_main_composer = file_backed_preview && !l1_revision_composer && !idle_preview;
             if hide_main_composer {
                 self.set_composer_copy_button(None);
                 if let Some((s, ovr)) = saved_scroll {
@@ -4492,79 +4523,58 @@ impl AgentView {
                 }
             }
             let in_plan_approval = self.plan_approval_view.is_some();
-            let on_comment = in_plan_approval
-                && viewer
-                    .list_state
-                    .selected_index()
-                    .and_then(|vi| {
-                        let pi = viewer.list_state.to_physical(vi);
-                        viewer.lines.get(pi)
-                    })
-                    .is_some_and(|item| item.comment_id().is_some());
-            let viewer_hints = if in_plan_approval && on_comment {
-                vec![
-                    HintItem::new(key!(Enter), "edit"),
-                    HintItem::new(key!('x'), "delete"),
-                    HintItem::new(key!('?'), "clarify"),
-                    HintItem::new(key!('y'), "copy"),
-                    HintItem::new(key!(Tab), "prompt"),
-                ]
-            } else if in_plan_approval {
-                let mut h = vec![
-                    HintItem::new(key!('?'), "clarify"),
-                    HintItem::new(key!('y'), "copy"),
-                ];
-                if self.vim_mode {
-                    h.push(HintItem::paired(key!('j'), key!('k'), "nav"));
-                }
-                h.push(HintItem::new(key!(Tab), "prompt"));
-                h
-            } else if is_plan_viewer {
-                let on_casual_comment = viewer
-                    .list_state
-                    .selected_index()
-                    .and_then(|vi| {
-                        let pi = viewer.list_state.to_physical(vi);
-                        viewer.lines.get(pi)
-                    })
-                    .is_some_and(|item| item.comment_id().is_some());
-                let mut h = if on_casual_comment {
-                    vec![
-                        HintItem::new(key!(Enter), "edit"),
-                        HintItem::new(key!('x'), "delete"),
-                        HintItem::new(key!('y'), "copy plan"),
-                    ]
-                } else {
-                    vec![HintItem::new(key!('y'), "copy plan")]
-                };
-                if self.vim_mode {
-                    h.push(HintItem::paired(key!('j'), key!('k'), "nav"));
-                }
-                h.push(HintItem::new(key!('v'), "select"));
-                h.push(HintItem::new(key!('f', CONTROL), "fullscreen"));
-                h.push(HintItem::new(key!('/'), "search"));
-                h.push(HintItem::new(key!(Esc), "close"));
-                h
-            } else {
-                let mut h = vec![HintItem::new(key!(Enter), "confirm")];
-                if self.vim_mode {
-                    h.push(HintItem::paired(key!('j'), key!('k'), "nav"));
-                }
-                h.push(HintItem::new(key!('v'), "select"));
-                h.push(HintItem::new(key!('x'), "clear"));
-                if self.vim_mode {
-                    h.push(HintItem::new(key!('y'), "copy"));
-                    h.push(HintItem::new(key!('Y'), "filename"));
-                }
-                h.push(HintItem::new(key!(':'), "goto"));
-                h.push(HintItem::new(key!('/'), "search"));
-                h.push(HintItem::new(key!(Esc), "cancel"));
-                h
-            };
             let input_bar_active = viewer.list_state.input_mode().is_some();
             if !(plan_prompt_focused || casual_commenting || viewer.fullscreen && input_bar_active)
             {
-                ShortcutsBar::new(&viewer_hints).render(layout.shortcuts, buf);
+                // Idle Preview always paints Enter:revise | Tab:plan | Esc:back.
+                // Clarify is not an idle CTA, including when a comment line is selected.
+                if in_plan_approval {
+                    paint_idle_plan_shortcut_row(layout.shortcuts, buf, &theme);
+                } else {
+                    let viewer_hints = if is_plan_viewer {
+                        let on_casual_comment = viewer
+                            .list_state
+                            .selected_index()
+                            .and_then(|vi| {
+                                let pi = viewer.list_state.to_physical(vi);
+                                viewer.lines.get(pi)
+                            })
+                            .is_some_and(|item| item.comment_id().is_some());
+                        let mut h = if on_casual_comment {
+                            vec![
+                                HintItem::new(key!(Enter), "edit"),
+                                HintItem::new(key!('x'), "delete"),
+                                HintItem::new(key!('y'), "copy plan"),
+                            ]
+                        } else {
+                            vec![HintItem::new(key!('y'), "copy plan")]
+                        };
+                        if self.vim_mode {
+                            h.push(HintItem::paired(key!('j'), key!('k'), "nav"));
+                        }
+                        h.push(HintItem::new(key!('v'), "select"));
+                        h.push(HintItem::new(key!('f', CONTROL), "fullscreen"));
+                        h.push(HintItem::new(key!('/'), "search"));
+                        h.push(HintItem::new(key!(Esc), "close"));
+                        h
+                    } else {
+                        let mut h = vec![HintItem::new(key!(Enter), "confirm")];
+                        if self.vim_mode {
+                            h.push(HintItem::paired(key!('j'), key!('k'), "nav"));
+                        }
+                        h.push(HintItem::new(key!('v'), "select"));
+                        h.push(HintItem::new(key!('x'), "clear"));
+                        if self.vim_mode {
+                            h.push(HintItem::new(key!('y'), "copy"));
+                            h.push(HintItem::new(key!('Y'), "filename"));
+                        }
+                        h.push(HintItem::new(key!(':'), "goto"));
+                        h.push(HintItem::new(key!('/'), "search"));
+                        h.push(HintItem::new(key!(Esc), "cancel"));
+                        h
+                    };
+                    ShortcutsBar::new(&viewer_hints).render(layout.shortcuts, buf);
+                }
             }
             self.pane_areas = layout.pane_areas();
             // `casual_commenting` was read before `line_viewer` was borrowed.
@@ -4574,11 +4584,12 @@ impl AgentView {
             } else {
                 None
             };
-            // Idle FileBacked Isolated Preview does not re-paint a composer
-            // caret under the panel. After Revise that path types in the
-            // L1 composer, already painted before this overlay. The focused
-            // Inline plan editor still re-paints after the pane so a right
-            // dock cannot hide the Operator-green plate on a letter.
+            // Idle FileBacked Isolated Preview already painted the L1
+            // composer before this overlay. The overlay stops at the
+            // prompt row, so that frame stays. After Revise the same
+            // composer takes typed notes. The focused Inline plan editor
+            // still re-paints after the pane so a right dock cannot hide
+            // the Operator-green plate on a letter.
             let focused_inline_plan_editor = self.plan_approval_view.as_ref().is_some_and(|p| {
                 p.source == PlanReviewSource::Inline && p.focus == PlanApprovalFocus::Prompt
             });
@@ -6513,7 +6524,7 @@ mod plan_approval_draw_contract_tests {
             .as_ref()
             .and_then(|v| v.last_modal_area)
             .expect("idle park must paint a plan modal");
-        // Modal footer only. The composer hint row may still say `?:clarify`.
+        // Modal footer only. Idle chrome no longer paints `?:clarify`.
         let footer = text
             .lines()
             .nth((modal.y + modal.height.saturating_sub(1)) as usize)
@@ -7404,9 +7415,11 @@ mod plan_approval_draw_contract_tests {
         );
     }
 
-    /// Idle plan approval (four CTAs, focus Preview) must not paint a
-    /// titled Grok OSS composer under the plan panel. Today's paint remaps
-    /// Grok Build to Grok OSS on that lower box.
+    /// Idle plan approval (four CTAs, focus Preview) paints the titled
+    /// Grok OSS composer. It still must not paint `Type a revision...`.
+    /// That placeholder is only after Revise. Named leftover: this test
+    /// used to forbid the composer. `plan_panel_shows_the_composer_and_enter_tab_esc_before_the_first_character`
+    /// is the idle chrome contract.
     #[test]
     fn plan_approval_does_not_paint_the_main_grok_oss_composer_under_the_plan_panel() {
         let mut agent = make_agent();
@@ -7452,8 +7465,8 @@ mod plan_approval_draw_contract_tests {
             );
         }
         assert!(
-            !text.contains("Grok OSS"),
-            "idle Preview must not paint a titled Grok OSS composer under the plan panel:\n{text}"
+            text.contains("Grok OSS"),
+            "idle Preview paints the titled Grok OSS composer:\n{text}"
         );
         assert!(
             !text.contains("Type a revision"),
@@ -7613,6 +7626,130 @@ mod plan_approval_draw_contract_tests {
         agent.display_name = Some("Grok Build".into());
         agent.show_plan_preview_if_available();
         agent
+    }
+
+    /// Zero characters typed: the Grok OSS composer frame and
+    /// `Enter:revise | Tab:plan | Esc:back` are already present.
+    /// `?:clarify | y:copy | Tab:prompt` is not the finished footer.
+    /// Clarify appears only after Comment.
+    #[test]
+    fn plan_panel_shows_the_composer_and_enter_tab_esc_before_the_first_character() {
+        let mut agent = open_file_backed_plan();
+        assert_eq!(
+            agent.plan_approval_view.as_ref().map(|pav| pav.focus),
+            Some(crate::views::plan_approval_view::PlanApprovalFocus::Preview),
+            "idle plan chrome starts on Preview"
+        );
+        assert!(
+            agent.prompt.text().is_empty(),
+            "fixture: zero characters typed; do not type a first character to complete the paint"
+        );
+
+        let (_buf, text) = draw_buf(&mut agent);
+        assert!(
+            agent.prompt.text().is_empty(),
+            "draw must not insert a first character; prompt was {:?}",
+            agent.prompt.text()
+        );
+        assert!(
+            text.contains("Plan ready. Side panel open"),
+            "this is idle plan chrome:\n{text}"
+        );
+        assert!(
+            text.contains("Grok OSS"),
+            "with zero characters typed the paint already includes the Grok OSS composer frame:\n{text}"
+        );
+        let prompt = agent.pane_areas.prompt;
+        assert!(
+            prompt.width > 4 && prompt.height > 2,
+            "Grok OSS composer frame must be on screen before the first character; got {prompt:?}"
+        );
+        assert!(
+            text.contains("Enter:revise | Tab:plan | Esc:back"),
+            "with zero characters typed the paint already includes Enter:revise | Tab:plan | Esc:back:\n{text}"
+        );
+        assert!(
+            !text.contains("?:clarify | y:copy | Tab:prompt"),
+            "?:clarify | y:copy | Tab:prompt is not the finished footer:\n{text}"
+        );
+        assert!(
+            !text.contains("?:clarify"),
+            "Clarify is not an idle CTA; ?:clarify is absent until after Comment:\n{text}"
+        );
+    }
+
+    /// Opening the plan panel re-reads disk plan.md. The shown title is
+    /// exactly Goal stays running after research-role 401 following auth
+    /// recovery. It must not keep a frozen snapshot titled leftover crate
+    /// upgrades after cargo update --aggressive.
+    #[serial_test::serial(GROK_HOME)]
+    #[test]
+    fn plan_panel_rereads_disk_plan_and_shows_goal_stays_running_title() {
+        const LIVE_TITLE: &str =
+            "Goal stays running after research-role 401 following auth recovery";
+        const FROZEN_TITLE: &str = "leftover crate upgrades after cargo update --aggressive";
+        let mut fx = crate::test_util::GrokHomeFixture::new();
+        let cwd = fx.cwd_str();
+        let session_id = "goal-stays-running-plan-title";
+        fx.write_summary(&cwd, session_id, serde_json::json!({}));
+        let encoded = urlencoding::encode(&cwd);
+        let plan_md = xai_grok_shell::util::grok_home::grok_home()
+            .join("sessions")
+            .join(encoded.as_ref())
+            .join(session_id)
+            .join("plan.md");
+        std::fs::create_dir_all(plan_md.parent().unwrap()).unwrap();
+        let live_body = format!("# {LIVE_TITLE}\nlive disk plan.md\n");
+        std::fs::write(&plan_md, &live_body).unwrap();
+        let frozen_body = format!("# {FROZEN_TITLE}\nfrozen snapshot the panel must not keep\n");
+        let db = xai_grok_shell::util::grok_home::grok_home().join("grok_oss.db");
+        let store = xai_grok_shell::grok_oss::open_at(&db).unwrap();
+        store
+            .upsert_session_plan(
+                session_id,
+                xai_grok_shell::grok_oss::SESSION_PLAN_IDENTITY,
+                Some(FROZEN_TITLE),
+                &frozen_body,
+                true,
+                "[]",
+            )
+            .unwrap();
+
+        let mut agent = crate::app::agent_view::test_agent_view(
+            Some(session_id),
+            std::path::PathBuf::from(&cwd),
+        );
+        agent.plan_mode_active = true;
+        let mut pav = crate::views::plan_approval_view::PlanApprovalViewState::for_idle_decision(
+            Some(frozen_body),
+        );
+        pav.source = crate::views::plan_approval_view::PlanReviewSource::FileBacked;
+        agent.plan_approval_view = Some(pav);
+        agent.show_plan_preview();
+
+        let text = render_text_at(&mut agent, false, 200);
+        let shown_title = agent
+            .line_viewer
+            .as_ref()
+            .and_then(|viewer| viewer.title_override.as_deref());
+        assert_eq!(
+            shown_title,
+            Some(LIVE_TITLE),
+            "opening the panel re-reads disk plan.md; visible title must be exactly {LIVE_TITLE}, not {shown_title:?}"
+        );
+        assert!(
+            text.contains(LIVE_TITLE),
+            "opening the panel must show title {LIVE_TITLE}:\n{text}"
+        );
+        assert!(
+            !text.contains(FROZEN_TITLE),
+            "must not keep a frozen snapshot titled {FROZEN_TITLE}:\n{text}"
+        );
+        assert_ne!(
+            shown_title,
+            Some(FROZEN_TITLE),
+            "visible title must not stay the frozen leftover crate upgrades snapshot"
+        );
     }
 
     fn click_plan_comment(agent: &mut AgentView) -> crate::app::app_view::InputOutcome {
