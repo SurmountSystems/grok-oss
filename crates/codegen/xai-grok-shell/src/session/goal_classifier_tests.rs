@@ -59,6 +59,7 @@ async fn channel_spawner_request_is_harness_internal() {
         trace_sink: None,
         skeptic_overrides: Vec::new(),
         events: None,
+        cancel_token: tokio_util::sync::CancellationToken::new(),
     };
     let handle = tokio::spawn(async move {
         let _ = spawner
@@ -115,6 +116,7 @@ async fn channel_spawner_applies_per_index_model_to_request() {
             RoleSpawnOverride::default(),
         ],
         events: None,
+        cancel_token: tokio_util::sync::CancellationToken::new(),
     };
     let handle = tokio::spawn(async move {
         // Skeptic 0 with a resume id: even on the cold path it carries skeptic_overrides[0]
@@ -174,6 +176,7 @@ async fn channel_spawner_inherit_index_leaves_model_none() {
         trace_sink: None,
         skeptic_overrides: vec![RoleSpawnOverride::default()],
         events: None,
+        cancel_token: tokio_util::sync::CancellationToken::new(),
     };
     let handle = tokio::spawn(async move {
         let _ = spawner
@@ -2981,6 +2984,7 @@ async fn cold_fallback_after_resume_failure_carries_pool0_model_on_request() {
             RoleSpawnOverride::default(),
         ],
         events: None,
+        cancel_token: tokio_util::sync::CancellationToken::new(),
     });
 
     let (_log, emit) = collect_events();
@@ -3339,6 +3343,7 @@ async fn channel_spawner_blocks_until_subagent_result() {
         trace_sink: None,
         skeptic_overrides: Vec::new(),
         events: None,
+        cancel_token: tokio_util::sync::CancellationToken::new(),
     };
     let spawn_task = tokio::spawn(async move {
         spawner

@@ -15,7 +15,7 @@ use crate::session::goal_role_tools::RoleToolNames;
 use std::path::Path;
 use std::sync::Arc;
 use xai_grok_session_events::EventWriter;
-use xai_grok_tools::implementations::grok_build::task::backend::ChannelBackend;
+use xai_grok_tools::implementations::grok_build::task::backend::{ChannelBackend, SubagentBackend};
 use xai_grok_tools::implementations::grok_build::task::types::{
     SubagentOwner, SubagentRequest, SubagentRuntimeOverrides,
 };
@@ -86,6 +86,8 @@ pub(crate) struct ChannelSpawner {
     pub(crate) trace_sink: Option<(xai_chat_state::ChatStateHandle, String)>,
     /// Event sink for the spawn-and-retry-once fail-open telemetry; `None` in tests or when no event log is wired.
     pub(crate) events: Option<EventWriter>,
+    /// Cancelled when Goal reaches Complete. Not a throwaway token.
+    pub(crate) cancel_token: tokio_util::sync::CancellationToken,
 }
 
 #[async_trait::async_trait]
@@ -167,15 +169,29 @@ impl ChannelSpawner {
             fork_context: false,
             owner: SubagentOwner::Task,
             implement_loop_effort: None,
-            cancel_token: tokio_util::sync::CancellationToken::new(),
+            cancel_token: self.cancel_token.clone(),
             spawn_root: Default::default(),
             tool_call_id: None,
         };
         let backend = ChannelBackend::new(self.event_tx.clone());
-        let result = backend
-            .spawn_with_foreground_wait(request, self.foreground_wait.as_ref())
-            .await
-            .map_err(|error| SpawnError::Transport(error.to_string()))?;
+        let cancel = self.cancel_token.clone();
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    backend.cancel(id),
+                )
+                .await;
+                return Err(SpawnError::Runtime {
+                    message: "goal summarizer cancelled because Goal is Done".into(),
+                    cancelled: true,
+                });
+            }
+            result = backend.spawn_with_foreground_wait(request, self.foreground_wait.as_ref()) => {
+                result.map_err(|error| SpawnError::Transport(error.to_string()))?
+            }
+        };
         if result.backgrounded {
             return Err(SpawnError::Runtime {
                 message: "engine bug: goal role subagent was auto-backgrounded despite await_to_completion".into(),
@@ -620,6 +636,7 @@ mod tests {
             cwd: None,
             trace_sink: None,
             events: None,
+            cancel_token: tokio_util::sync::CancellationToken::new(),
         };
         let handle = tokio::spawn(async move {
             let _ = spawner

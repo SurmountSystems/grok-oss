@@ -567,6 +567,10 @@ pub struct GoalTracker {
     session_dir: PathBuf,
     active_since: Option<Instant>,
     planner_run: Option<GoalPlannerRunState>,
+    /// Host cancel for live `goal achievement skeptic` and `goal summarizer` children.
+    /// Those ChannelSpawners clone this token. Goal Complete cancels it.
+    /// Do not mint a throwaway token that Complete never cancels.
+    goal_role_cancel: tokio_util::sync::CancellationToken,
 }
 
 #[derive(Debug)]
@@ -582,6 +586,7 @@ impl GoalTracker {
             session_dir,
             active_since: None,
             planner_run: None,
+            goal_role_cancel: tokio_util::sync::CancellationToken::new(),
         }
     }
 
@@ -641,11 +646,19 @@ impl GoalTracker {
         } else {
             None
         };
+        let goal_role_cancel = tokio_util::sync::CancellationToken::new();
+        if matches!(
+            snapshot.status,
+            GoalStatus::Complete | GoalStatus::BudgetLimited
+        ) {
+            goal_role_cancel.cancel();
+        }
         Self {
             orchestration: Some(snapshot),
             session_dir,
             active_since,
             planner_run: None,
+            goal_role_cancel,
         }
     }
 
@@ -658,6 +671,16 @@ impl GoalTracker {
             cancel,
             steering: Vec::new(),
         });
+    }
+
+    /// Clone for skeptic and summarizer ChannelSpawner. Complete cancels the source.
+    pub(crate) fn goal_role_cancel_token(&self) -> tokio_util::sync::CancellationToken {
+        self.goal_role_cancel.clone()
+    }
+
+    fn reset_goal_role_cancel(&mut self) {
+        self.goal_role_cancel.cancel();
+        self.goal_role_cancel = tokio_util::sync::CancellationToken::new();
     }
 
     pub(crate) fn take_planner_run(&mut self) -> Option<GoalPlannerRunState> {
@@ -786,6 +809,7 @@ impl GoalTracker {
             self.rescue_classifier_details();
             self.remove_scratch_root();
         }
+        self.reset_goal_role_cancel();
         // Private per-goal scratch: the implementer dir is created up front (the goal model writes throwaway artifacts here from its first round)
         // Each `skeptic-<idx>` dir is created lazily when that skeptic spawns
         // Best-effort: a creation failure degrades to the model's own fallback, never blocks goal setup
@@ -962,6 +986,8 @@ impl GoalTracker {
             self.rescue_classifier_details();
             self.remove_scratch_root();
             self.record_event(GoalEvent::GoalCompleted, None);
+            // Cancels live `goal achievement skeptic` and `goal summarizer` host children.
+            self.goal_role_cancel.cancel();
             return true;
         }
         false

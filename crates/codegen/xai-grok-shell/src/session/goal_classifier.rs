@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use xai_grok_session_events::EventWriter;
-use xai_grok_tools::implementations::grok_build::task::backend::ChannelBackend;
+use xai_grok_tools::implementations::grok_build::task::backend::{ChannelBackend, SubagentBackend};
 use xai_grok_tools::implementations::grok_build::task::types::{
     SubagentOwner, SubagentRequest, SubagentRuntimeOverrides,
 };
@@ -61,6 +61,9 @@ pub(crate) const GOAL_CLASSIFIER_CHANGES_PATH_TEMPLATE: &str =
 
 /// Wall-clock budget for the best-effort `git rev-parse HEAD` capture during goal creation.
 const GIT_BASELINE_CAPTURE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Wait this long for coordinator `cancel` after the Goal Complete token fires.
+const GOAL_ROLE_CANCEL_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Subagent type used for each verifier-skeptic spawn.
 /// `general-purpose` gives the subagent the full read/grep/file tool inventory needed to corroborate diff hunks against the workspace;.
@@ -423,6 +426,8 @@ pub(crate) struct ChannelSpawner {
     pub(crate) skeptic_overrides: Vec<RoleSpawnOverride>,
     /// Event sink for the spawn-and-retry-once fail-open telemetry; `None` in tests or when no event log is wired.
     pub(crate) events: Option<EventWriter>,
+    /// Cancelled when Goal reaches Complete. Not a throwaway token.
+    pub(crate) cancel_token: tokio_util::sync::CancellationToken,
 }
 
 #[async_trait::async_trait]
@@ -509,15 +514,29 @@ impl ChannelSpawner {
             fork_context: false,
             owner: SubagentOwner::Task,
             implement_loop_effort: None,
-            cancel_token: tokio_util::sync::CancellationToken::new(),
+            cancel_token: self.cancel_token.clone(),
             spawn_root: Default::default(),
             tool_call_id: None,
         };
         let backend = ChannelBackend::new(self.event_tx.clone());
-        let result = backend
-            .spawn_with_foreground_wait(request, self.foreground_wait.as_ref())
-            .await
-            .map_err(|error| SpawnError::Transport(error.to_string()))?;
+        let cancel = self.cancel_token.clone();
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                let _ = tokio::time::timeout(
+                    GOAL_ROLE_CANCEL_ACK_TIMEOUT,
+                    backend.cancel(id),
+                )
+                .await;
+                return Err(SpawnError::Runtime {
+                    message: "goal achievement skeptic cancelled because Goal is Done".into(),
+                    cancelled: true,
+                });
+            }
+            result = backend.spawn_with_foreground_wait(request, self.foreground_wait.as_ref()) => {
+                result.map_err(|error| SpawnError::Transport(error.to_string()))?
+            }
+        };
         if result.backgrounded {
             return Err(SpawnError::Runtime {
                 message: "engine bug: goal role subagent was auto-backgrounded despite await_to_completion".into(),
@@ -1580,6 +1599,7 @@ impl From<GoalClassifierOutcome> for VerificationStageResult {
 /// Always emits a `GoalClassifierFired` for dashboard symmetry with the legacy single classifier.
 /// Verification runs inside the turn's `handle_prompt` (the abortable running task), so a turn-cancel (`Cmd+C`) drops this future.
 /// Merely dropping it does NOT notify the coordinator (it does not poll `result_tx.is_closed()`).
+/// Goal Complete cancels the tracker goal-role token those skeptic spawns hold, which does cancel the coordinator children.
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn run_verification_stage(
     spawner: Arc<dyn GoalClassifierSpawner>,

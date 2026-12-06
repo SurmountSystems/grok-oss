@@ -202,7 +202,8 @@ pub(crate) enum GoalPlannerOutcome {
     },
     /// Produced only by the planner's [`ChannelSpawner`], whose `cancel_token` is wired to user steering / Send Now through `start_planner_run`.
     /// When that token fires mid-spawn the attempt returns `Interrupted` so the loop replans.
-    /// The strategist and summarizer spawners pass a fresh, never-cancelled token, so their equivalent cancel arms are unreachable in practice.
+    /// The summarizer ChannelSpawner clones the GoalTracker goal-role token that Complete cancels.
+    /// The strategist still passes a fresh token; steering does not cancel it.
     Interrupted,
     FailClosed {
         reason: GoalPlannerFailClosedReason,

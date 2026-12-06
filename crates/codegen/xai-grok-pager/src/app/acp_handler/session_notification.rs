@@ -1,3 +1,6 @@
+use super::goal_role_stop::{
+    stop_goal_role_row_if_goal_already_complete, stop_live_goal_role_nested_rows,
+};
 use super::*;
 use xai_grok_shell::extensions::notification::HookAnnotationKind;
 use xai_grok_shell::sampling::error::format_rate_limited_user_message;
@@ -1031,6 +1034,7 @@ pub(super) fn handle_session_notification_with_origin(
             if is_l3 {
                 // L3 specialists stay in the registry for the L2 count. They
                 // do not get an L1 scrollback lifecycle row.
+                stop_goal_role_row_if_goal_already_complete(agent, &child_session_id);
                 return true;
             }
             if workflow_run_id.is_none() {
@@ -1055,6 +1059,7 @@ pub(super) fn handle_session_notification_with_origin(
             pending_finish_for_spawn = retained_terminal_finish
                 .or(pending_finish)
                 .map(|payload| (payload, LifecycleOrigin::Reconciliation));
+            stop_goal_role_row_if_goal_already_complete(agent, &child_session_id);
             true
         }
         XaiSessionUpdate::SubagentProgress {
@@ -1725,6 +1730,9 @@ pub(super) fn handle_session_notification_with_origin(
                     progress_items,
                     session_todos_at_goal_create,
                 });
+                if new_status == GoalDisplayStatus::Complete {
+                    stop_live_goal_role_nested_rows(agent);
+                }
                 true
             }
         }

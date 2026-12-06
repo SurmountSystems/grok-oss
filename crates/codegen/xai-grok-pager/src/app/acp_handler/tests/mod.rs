@@ -2348,6 +2348,7 @@ mod plugins;
 mod subagents;
 mod subagent_attempt_lifecycle;
 mod goals;
+mod goal_skeptic_accumulates_tests;
 mod interactions;
 mod background_tasks;
 mod models;

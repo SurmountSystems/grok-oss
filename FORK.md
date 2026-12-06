@@ -222,6 +222,7 @@ identifier that has no matching `fn`.
   `interjection_echo_does_not_duplicate_last_human_prompt`,
   `image_interject_leaves_one_prompt_and_empty_queue`,
   `after_rebuild_or_resume_plus_plan_exit_follow_up_must_not_wait_for_the_model_with_no_sampler`.
+  When Goal status is Done (`[Goal: Done]`), live `goal achievement skeptic` nested rows (and `goal summarizer` on the same spawn or stop path) must stop instead of staying Responding with a running timer, and a second skeptic or summarizer must not spawn while one is already live (`goal_done_stops_live_goal_achievement_skeptics`, `second_goal_achievement_skeptic_is_not_spawned_while_one_is_live`, `goal_done_does_not_leave_live_goal_summarizer_started_after_complete`). Pager `GoalUpdated` with status `complete` applies the host-exit nested stop to those rows, a `goal summarizer` SubagentSpawned after Complete gets that same stop, coordinator spawn rejects a second live `goal achievement skeptic` or `goal summarizer`, and Goal Complete cancels the host goal-role tokens those children hold so they actually end.
 - [x] **Soft process-rule reminders (I)**: `/settings` process-rule strings
   inject as **soft** `<system-reminder>` text on nested spawn (same family as
   `write_paths`). Spawn still succeeds. A third implementor L2 still spawns.

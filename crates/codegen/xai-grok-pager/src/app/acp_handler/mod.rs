@@ -31,6 +31,7 @@ mod background;
 mod follow_ups;
 mod interactions;
 pub(crate) use interactions::flush_pending_exit_plan_mode;
+mod goal_role_stop;
 mod mcp;
 mod permissions;
 mod prompt_origin;

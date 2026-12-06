@@ -12,6 +12,8 @@ use crate::implementations::grok_build::task::types::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[path = "goal_skeptic_spawn_uniqueness_tests.rs"]
+mod goal_skeptic_spawn_uniqueness_tests;
 #[path = "l2_compact_resume_l3_tests.rs"]
 mod l2_compact_resume_l3_tests;
 #[path = "l2_not_finished_until_own_report_tests.rs"]
@@ -4860,29 +4862,47 @@ async fn task_spawn_rejects_or_replaces_second_live_same_description() {
     harness.actor.abort();
 }
 
-/// Harness classifier seats three auditors with one description
-/// (`goal achievement skeptic`). Duplicate-job uniqueness must not reject
-/// the second or third live copy of that reserved description.
+/// Operator 2026-12-05: uniqueness is the intended contract. A later
+/// `goal achievement skeptic` must not stack on an earlier live one.
+/// This fixture used to admit three live copies of that reserved
+/// description. It now rejects the second and third while the first stays.
 #[tokio::test]
-async fn task_spawn_admits_three_live_goal_achievement_skeptics() {
+async fn task_spawn_rejects_second_and_third_live_goal_achievement_skeptics() {
     let harness = harness(false, std::time::Duration::from_secs(60));
     let desc = "goal achievement skeptic";
-    let ids = ["sk-0", "sk-1", "sk-2"];
-    let mut joins = Vec::new();
-    for id in ids {
+    let mut first = request("sk-0", true);
+    first.description = desc.to_owned();
+    let _first_spawn = tokio::spawn({
+        let backend = harness.backend.clone();
+        async move { backend.spawn(first, None).await }
+    });
+    for _ in 0..64 {
+        if harness
+            .backend
+            .query("sk-0", false, None)
+            .await
+            .is_some_and(|s| s.is_running())
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        harness
+            .backend
+            .query("sk-0", false, None)
+            .await
+            .is_some_and(|s| s.is_running() && s.description == desc),
+        "first goal achievement skeptic must be live before later spawns"
+    );
+
+    let mut later_joins = Vec::new();
+    for id in ["sk-1", "sk-2"] {
         let mut req = request(id, true);
         req.description = desc.to_owned();
         let backend = harness.backend.clone();
-        joins.push(tokio::spawn(async move { backend.spawn(req, None).await }));
+        later_joins.push(tokio::spawn(async move { backend.spawn(req, None).await }));
         for _ in 0..64 {
-            if harness
-                .backend
-                .query(id, false, None)
-                .await
-                .is_some_and(|s| s.is_running())
-            {
-                break;
-            }
             tokio::task::yield_now().await;
         }
         assert!(
@@ -4890,11 +4910,11 @@ async fn task_spawn_admits_three_live_goal_achievement_skeptics() {
                 .backend
                 .query(id, false, None)
                 .await
-                .is_some_and(|s| s.is_running() && s.description == desc),
-            "reserved panel skeptic {id} must be admitted while siblings are live"
+                .is_none_or(|s| !s.is_running()),
+            "later reserved skeptic {id} must not stay live on top of the first"
         );
     }
-    let live = ids
+    let live = ["sk-0", "sk-1", "sk-2"]
         .iter()
         .map(|id| harness.backend.query(id, false, None))
         .collect::<Vec<_>>();
@@ -4908,10 +4928,18 @@ async fn task_spawn_admits_three_live_goal_achievement_skeptics() {
         }
     }
     assert_eq!(
-        live_count, 3,
-        "three concurrent reserved panel skeptics must all stay live"
+        live_count, 1,
+        "accumulation of more than one live skeptic row is the bug"
     );
-    drop(joins);
+    for join in later_joins {
+        let later_result = tokio::time::timeout(std::time::Duration::from_millis(200), join)
+            .await
+            .expect("rejected later skeptic spawn must reply without waiting for the first child")
+            .expect("join")
+            .expect("lifecycle result");
+        assert!(!later_result.success);
+        assert!(later_result.error.is_some());
+    }
     let _ = harness.finish.send(());
     harness.actor.abort();
 }

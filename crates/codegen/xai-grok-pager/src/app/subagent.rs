@@ -575,7 +575,8 @@ pub(crate) fn mark_finished_from_meta_if_host_exited(
     apply_host_exit(info, meta.status.trim(), meta.duration_ms);
 }
 
-fn apply_host_exit(info: &mut SubagentInfo, status: &str, duration_ms: Option<u64>) {
+/// Host-exit stop used by occupancy restore and by Goal Done leftover rows.
+pub(crate) fn apply_host_exit(info: &mut SubagentInfo, status: &str, duration_ms: Option<u64>) {
     info.finished = true;
     info.status = Some(Arc::from(status));
     info.attempt.status = Some(Arc::from(status));

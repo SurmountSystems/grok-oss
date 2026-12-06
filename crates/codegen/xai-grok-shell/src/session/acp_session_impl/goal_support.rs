@@ -1813,7 +1813,7 @@ impl SessionActor {
         };
 
         // Snapshot inputs under one scoped lock, dropped before the awaits.
-        let (objective, plan_file, details_file) = {
+        let (objective, plan_file, details_file, cancel_token) = {
             let tracker = self.goal_tracker.lock();
             let Some(o) = tracker.snapshot() else {
                 return;
@@ -1822,6 +1822,7 @@ impl SessionActor {
                 o.objective.clone(),
                 tracker.plan_path(),
                 o.last_classifier_details_path.clone(),
+                tracker.goal_role_cancel_token(),
             )
         };
 
@@ -1852,6 +1853,7 @@ impl SessionActor {
                 cwd: Some(self.tool_context.cwd.as_str().to_owned()),
                 trace_sink: Some((self.chat_state_handle.clone(), task_tool_name)),
                 events: Some(self.events.writer()),
+                cancel_token,
             });
 
         let outcome = crate::session::goal_summarizer::run_goal_summarizer(

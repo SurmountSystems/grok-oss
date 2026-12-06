@@ -62,11 +62,12 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         }
         let id = request.id.clone();
         // Identical ordinary descriptions stay live together: a peer and a
-        // nested child often share fixture text. Review-row text is the
-        // duplicate-job gate (`Review implementation` must not double).
+        // nested child often share fixture text. Review-row text,
+        // `goal achievement skeptic`, and `goal summarizer` are the
+        // duplicate-job gate. Operator 2026-12-05: a later skeptic or
+        // summarizer must not stack on an earlier live one.
         if !request.owner.is_workflow()
-            && request.description != "goal achievement skeptic"
-            && is_implement_loop_review_description(&request.description)
+            && unique_while_live_task_description(&request.description)
             && self.live_same_description(&request)
         {
             self.reject_queries_waiting_for_spawn(&id);
@@ -265,7 +266,6 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
     }
 
     /// Another live task-owned child on this parent already has this description.
-    /// The reserved panel description is exempt at the call site.
     fn live_same_description(&self, request: &SubagentRequest) -> bool {
         let matches = |other: &SubagentRequest| {
             !other.owner.is_workflow()
@@ -482,6 +482,13 @@ fn reply_rejected(
 ) {
     reply_admitted_err(admitted_tx, &result);
     let _ = result_tx.send(result);
+}
+
+/// Review-row text, `goal achievement skeptic`, and `goal summarizer` must not pile while live.
+fn unique_while_live_task_description(description: &str) -> bool {
+    description == "goal achievement skeptic"
+        || description == "goal summarizer"
+        || is_implement_loop_review_description(description)
 }
 
 /// A spawn refused before it ever became a child record.
