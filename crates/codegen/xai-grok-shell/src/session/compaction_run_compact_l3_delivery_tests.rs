@@ -45,6 +45,7 @@ impl ChildControl for DeliveryControl {
             context_usage_pct: 0,
             tools_used: Vec::new(),
             error_count: 0,
+            ..Default::default()
         })
     }
 

@@ -170,6 +170,7 @@ impl AcpAgent for MvpAgent {
             "startup.acp_initialize.handler",
         );
         self.start_subagent_coordinator();
+        self.start_coordinator_refresh_restamp_watcher();
         if self.cfg.borrow().remote_settings.is_none() {
             self.spawn_settings_reapply();
         }

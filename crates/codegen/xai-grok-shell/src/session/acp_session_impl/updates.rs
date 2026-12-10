@@ -1,6 +1,8 @@
 //! Outbound updates for `SessionActor`: `send_update` and its buffered/transient/direct variants.
 //! Also xAI-notification handling and the gateway-bridge dispatch shims.
 use super::*;
+use xai_tool_types::ChildRetryState;
+
 /// Hook / image-intake diagnostics and background_tasks snapshots leave the no-output rewind window open; every other variant closes it.
 /// `HookRunStarted` fires for the prompt gate before any output, so a Ctrl+C during a slow gate must still rewind the prompt.
 pub(super) fn closes_cancel_rewind_window(update: &XaiSessionUpdate) -> bool {
@@ -13,6 +15,61 @@ pub(super) fn closes_cancel_rewind_window(update: &XaiSessionUpdate) -> bool {
             | XaiSessionUpdate::BackgroundTasks { .. }
     )
 }
+
+/// Coordinator-visible retry_state. `from_parts` strips `/login` CTAs.
+/// Never tokens. SuperGrok is a paid product.
+fn child_retry_state_from_xai(retry: &RetryState) -> ChildRetryState {
+    match retry {
+        RetryState::Retrying {
+            attempt,
+            max_retries,
+            reason,
+            error_type,
+        } => {
+            let kind = match error_type.as_deref() {
+                None | Some("") => None,
+                Some(raw) if raw.to_ascii_lowercase().contains("auth") => Some(raw.to_string()),
+                Some(_) => Some("model-retry".to_string()),
+            };
+            ChildRetryState::from_parts(
+                Some("retrying".to_string()),
+                kind,
+                Some(*attempt),
+                Some(*max_retries),
+                Some(reason.clone()),
+            )
+        }
+        RetryState::StreamResumed => ChildRetryState::from_parts(
+            Some("stream_resumed".to_string()),
+            None::<String>,
+            None,
+            None,
+            None::<String>,
+        ),
+        RetryState::Exhausted {
+            attempts,
+            reason,
+            is_rate_limited,
+        } => ChildRetryState::from_parts(
+            Some("exhausted".to_string()),
+            is_rate_limited.then(|| "model-retry".to_string()),
+            Some(*attempts),
+            None,
+            Some(reason.clone()),
+        ),
+        RetryState::Failed {
+            error_type,
+            message,
+        } => ChildRetryState::from_parts(
+            Some("failed".to_string()),
+            Some(error_type.clone()),
+            None,
+            None,
+            Some(message.clone()),
+        ),
+    }
+}
+
 fn scrub_inbound_session_summary(
     notification: &mut crate::extensions::notification::SessionNotification,
 ) {
@@ -1024,6 +1081,10 @@ impl SessionActor {
         extra_meta: Option<serde_json::Map<String, serde_json::Value>>,
         durability: crate::session::storage::jsonl::AppendDurability,
     ) {
+        if let XaiSessionUpdate::RetryState(retry) = &update {
+            self.signals_handle()
+                .record_retry_state(child_retry_state_from_xai(retry));
+        }
         if closes_cancel_rewind_window(&update) {
             self.close_rewind_window().await;
         }

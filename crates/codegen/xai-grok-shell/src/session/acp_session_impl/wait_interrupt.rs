@@ -212,9 +212,10 @@ pub(super) fn interrupted_wait_tool_result(
         truncated: false,
         truncation_hint: String::new(),
         raw_output_bytes: msg.len(),
+        ..Default::default()
     };
     ToolRunResult {
-        output: ToolsToolOutput::TaskOutput(TaskOutputOutput::Result(result)),
+        output: ToolsToolOutput::TaskOutput(TaskOutputOutput::Result(Box::new(result))),
         prompt_text: msg,
         effective_tool_name: None,
     }

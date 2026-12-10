@@ -4114,10 +4114,8 @@ impl SessionActor {
                             };
                         }
                     }
-                    // Nested same-key does not reset. Charged Sent 401s still
-                    // exhaust after MAX_RETRIES. While the live L1 sampler JWT
-                    // is present, resume with that JWT. Empty live_api_key()
-                    // and mailbox current_api_key() keep give-up after 3 retries.
+                    // Nested same-key does not rebuild delays. Live L1 JWT
+                    // resumes are capped and time-bounded on AuthRetrySchedule.
                     if matches!(decision, AuthRetryDecision::Exhausted)
                         && self.startup_hints.is_subagent
                     {
@@ -4129,7 +4127,12 @@ impl SessionActor {
                                 .await
                                 .filter(|key| !key.trim().is_empty()),
                         };
-                        if live_nested_jwt.is_some() {
+                        decision = auth_retry_schedule.maybe_nested_exhausted_live_jwt_resume(
+                            decision,
+                            true,
+                            live_nested_jwt.is_some(),
+                        );
+                        if matches!(decision, AuthRetryDecision::Backoff { .. }) {
                             tracing::info!(
                                 "auth 401 retry: nested live L1 sampler JWT is still available; \
                                  resume instead of giving up"
@@ -4140,10 +4143,6 @@ impl SessionActor {
                                 Some(serde_json::json!({ "loop_index": loop_index })),
                             );
                             self.prepare_sampler_for_turn().await;
-                            decision = AuthRetryDecision::Backoff {
-                                attempt: 1,
-                                delay: std::time::Duration::from_secs(1),
-                            };
                         }
                     }
                     match decision {

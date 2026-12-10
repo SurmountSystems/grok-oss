@@ -2188,7 +2188,10 @@ impl AgentView {
                 "tasks",
                 Line::from(Span::styled(
                     label,
-                    Style::default().fg(theme.gray).bg(theme.bg_base),
+                    hover_or(
+                        self.hit_tasks.hovered,
+                        Style::default().fg(theme.gray).bg(theme.bg_base),
+                    ),
                 )),
             );
         }
@@ -2241,6 +2244,7 @@ impl AgentView {
         }
         let areas = status.render(buf, layout.status_bar);
         self.hit_bg_status.rect = areas.get("bg_tasks").copied();
+        self.hit_tasks.rect = areas.get("tasks").copied();
         self.hit_goal_status.rect = areas.get("goal").copied();
         self.hit_context.rect = areas.get("context").copied();
         self.hit_credits.rect = areas.get("credits").copied();

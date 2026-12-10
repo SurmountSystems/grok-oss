@@ -948,6 +948,8 @@ async fn run_shell_child_body(
         child_depth,
         ctx.subagents_max_depth,
     );
+    // 0016 4.5: L2 coordinators, including general-purpose, drop grep/read/edit/write
+    // unless capability_mode is All. L3 (allow_nested_subagents false) keeps implement tools.
     xai_grok_subagent_resolution::apply_child_tool_policy(
         &mut definition,
         effective_runtime.capability_mode,

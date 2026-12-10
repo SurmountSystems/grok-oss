@@ -1483,15 +1483,34 @@
             saved_too_little: false,
         };
         assert!(apply_session_event(&update, &mut session, &mut scrollback, false));
+        match last_session_event(&scrollback) {
+            Some(SessionEvent::CompactionCompleted {
+                tokens_before,
+                tokens_after,
+                ..
+            }) => {
+                assert_eq!(tokens_before, Some(858_000));
+                assert_eq!(
+                    tokens_after, 66_000,
+                    "live compact completion must push the compact remainder, not wait for finish_turn"
+                );
+            }
+            other => panic!("expected CompactionCompleted on auto compact completed, got {other:?}"),
+        }
+        let n = scrollback.len();
+        session.note_context_used(43_000);
         assert_eq!(
-            scrollback.len(),
-            0,
-            "live compaction completion must be deferred, not pushed immediately"
+            session.tracker.compact_occupancy_ceiling(),
+            Some(43_000),
+            "note_context_used occupancy ceiling still tracks confirmed occupancy"
         );
 
-        session.note_context_used(43_000);
-
         session.finish_turn(&mut scrollback,
+        );
+        assert_eq!(
+            scrollback.len(),
+            n,
+            "finish_turn must not push a second CompactionCompleted"
         );
         match last_session_event(&scrollback) {
             Some(SessionEvent::CompactionCompleted {
@@ -1501,11 +1520,11 @@
             }) => {
                 assert_eq!(tokens_before, Some(858_000));
                 assert_eq!(
-                    tokens_after, 43_000,
-                    "must flush the model-confirmed count, not the 66k estimate"
+                    tokens_after, 66_000,
+                    "banner keeps trigger remainder, not a later occupancy note"
                 );
             }
-            other => panic!("expected deferred CompactionCompleted, got {other:?}"),
+            other => panic!("expected CompactionCompleted, got {other:?}"),
         }
     }
 
@@ -1521,17 +1540,19 @@
             saved_too_little: false,
         };
         assert!(apply_session_event(&update, &mut session, &mut scrollback, false));
-        session.finish_turn(&mut scrollback,
-        );
         match last_session_event(&scrollback) {
             Some(SessionEvent::CompactionCompleted { tokens_after, .. }) => {
                 assert_eq!(
                     tokens_after, 20_000,
-                    "fallback to estimate when unconfirmed"
+                    "completed banner uses compact tokens_after immediately"
                 );
             }
-            other => panic!("expected fallback CompactionCompleted, got {other:?}"),
+            other => panic!("expected CompactionCompleted, got {other:?}"),
         }
+        let n = scrollback.len();
+        session.finish_turn(&mut scrollback,
+        );
+        assert_eq!(scrollback.len(), n, "finish_turn must not duplicate the banner");
     }
 
     #[test]
@@ -1577,11 +1598,6 @@
             &mut agent.session,
             &mut agent.scrollback, false));
 
-        refresh_context_used(&mut agent, 66_000);
-        confirm_context_used(&mut agent, 43_000);
-
-        agent.session.finish_turn(&mut agent.scrollback,
-        );
         match last_session_event(&agent.scrollback) {
             Some(SessionEvent::CompactionCompleted {
                 tokens_before,
@@ -1590,12 +1606,39 @@
             }) => {
                 assert_eq!(tokens_before, Some(858_000));
                 assert_eq!(
-                    tokens_after, 43_000,
-                    "deferred line must flush the confirmed 43k, not the 66k \
-                     estimate refresh that updated the bar first"
+                    tokens_after, 66_000,
+                    "banner uses compact tokens_after, not a later occupancy confirm"
                 );
             }
-            other => panic!("expected deferred CompactionCompleted, got {other:?}"),
+            other => panic!("expected CompactionCompleted on auto compact completed, got {other:?}"),
+        }
+
+        refresh_context_used(&mut agent, 66_000);
+        confirm_context_used(&mut agent, 43_000);
+        assert_eq!(
+            agent.session.tracker.compact_occupancy_ceiling(),
+            Some(43_000),
+            "occupancy ceiling still takes the confirmed count"
+        );
+
+        let n = agent.scrollback.len();
+        agent.session.finish_turn(&mut agent.scrollback,
+        );
+        assert_eq!(
+            agent.scrollback.len(),
+            n,
+            "finish_turn must not push a second CompactionCompleted"
+        );
+        match last_session_event(&agent.scrollback) {
+            Some(SessionEvent::CompactionCompleted {
+                tokens_before,
+                tokens_after,
+                ..
+            }) => {
+                assert_eq!(tokens_before, Some(858_000));
+                assert_eq!(tokens_after, 66_000);
+            }
+            other => panic!("expected CompactionCompleted, got {other:?}"),
         }
     }
 
@@ -1649,10 +1692,6 @@
             "stale pre-compact totalTokens 474k must not raise the chip after compact to 422.1k"
         );
 
-        {
-            let agent = app.agents.get_mut(&AgentId(0)).unwrap();
-            agent.session.finish_turn(&mut agent.scrollback);
-        }
         match last_session_event(&app.agents[&AgentId(0)].scrollback) {
             Some(SessionEvent::CompactionCompleted { tokens_after, .. }) => {
                 assert_eq!(
@@ -1660,8 +1699,18 @@
                     "transcript must keep compact tokens_after, not the stale 474k estimate"
                 );
             }
-            other => panic!("expected CompactionCompleted, got {other:?}"),
+            other => panic!("expected CompactionCompleted on auto compact completed, got {other:?}"),
         }
+        let n = app.agents[&AgentId(0)].scrollback.len();
+        {
+            let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+            agent.session.finish_turn(&mut agent.scrollback);
+        }
+        assert_eq!(
+            app.agents[&AgentId(0)].scrollback.len(),
+            n,
+            "finish_turn must not push a second CompactionCompleted"
+        );
     }
 
     /// Named contract: AUTO compact must not re-enqueue the occupancy

@@ -2509,7 +2509,7 @@ pub(super) fn apply_session_event(
             threshold_tokens,
             reason,
             context_window,
-            ..
+            tokens_used,
         } => {
             tracing::info!(
                 "Auto-compact started: {percentage}% context used (threshold {threshold_percent:?}/{threshold_tokens:?})"
@@ -2522,6 +2522,7 @@ pub(super) fn apply_session_event(
             scrollback.push_block(RenderBlock::session_event(
                 SessionEvent::CompactionStarted {
                     percentage: *percentage,
+                    trigger_tokens: Some(*tokens_used),
                     threshold_percent: *threshold_percent,
                     threshold_tokens: *threshold_tokens,
                     reason: reason.clone(),
@@ -2543,17 +2544,12 @@ pub(super) fn apply_session_event(
             tracing::info!("Auto-compact completed: {tokens_after} tokens after");
             session.set_compaction_activity(None);
             session.compact_held_prompt = None;
-            if session.loading_replay || session.state.is_switch_model_compact() {
-                scrollback.push_block(RenderBlock::session_event(
-                    SessionEvent::CompactionCompleted {
-                        tokens_before: *tokens_before,
-                        tokens_after: *tokens_after,
-                        elapsed_ms: *elapsed_ms,
-                        saved_too_little: *saved_too_little,
-                    },
-                ));
-            } else if !manual_compact_in_flight(session) {
-                session.defer_compaction(
+            if session.loading_replay
+                || session.state.is_switch_model_compact()
+                || !manual_compact_in_flight(session)
+            {
+                session.complete_compaction(
+                    scrollback,
                     *tokens_before,
                     *tokens_after,
                     *elapsed_ms,

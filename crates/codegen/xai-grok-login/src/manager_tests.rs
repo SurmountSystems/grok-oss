@@ -1508,6 +1508,61 @@ async fn auth_concurrent_refresh_deduplicates() {
         "refresher must be called exactly once despite 4 concurrent callers"
     );
 }
+/// Concurrent 401 reauth on one manager shares a single refresh and must not deadlock.
+/// Callers serialize on `refresh_lock`; the leader records the rotated bearer before releasing, so `RefreshStep::Recheck` short-circuits every follower on `ServerRejected`.
+/// The join bound is well below the auth.json file lock waits (`AUTH_LOCK_TIMEOUT`, `REFRESH_LOCK_TIMEOUT`) so a hang is an in-process deadlock, not a slow file lock.
+#[tokio::test]
+async fn concurrent_reauth_shares_one_refresh_without_deadlock() {
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = Arc::new(AuthManager::new(dir.path(), GrokComConfig::default()));
+    let expired = GrokAuth {
+        key: "expired-key".into(),
+        auth_mode: AuthMode::Oidc,
+        refresh_token: Some("rt-old".into()),
+        expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
+        create_time: Timestamp::now() - SignedDuration::from_hours(2),
+        ..GrokAuth::test_default()
+    };
+    mgr.hot_swap(expired);
+    let call_count = Arc::new(AtomicU32::new(0));
+    // The delay lets every caller pass the pre-lock Recheck and queue on `refresh_lock` before the leader records the rotated bearer.
+    mgr.set_refresher(Arc::new(CountingRefresher {
+        call_count: call_count.clone(),
+        delay: StdDuration::from_millis(100),
+    }));
+    let rejected = mgr.current_or_expired();
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let m = mgr.clone();
+        let rejected = rejected.clone();
+        handles.push(tokio::spawn(async move {
+            m.unauthorized_recovery(rejected, crate::recovery::RecoverySource::Turn)
+                .next()
+                .await
+        }));
+    }
+    let results = tokio::time::timeout(StdDuration::from_secs(5), async {
+        let mut results = Vec::new();
+        for h in handles {
+            results.push(h.await.unwrap());
+        }
+        results
+    })
+    .await
+    .expect("concurrent reauth must finish without deadlock");
+    for r in &results {
+        assert_eq!(
+            r.as_ref().unwrap().key,
+            "fresh-token",
+            "all reauth callers must get the fresh token"
+        );
+    }
+    assert_eq!(
+        call_count.load(Ordering::SeqCst),
+        1,
+        "concurrent reauth must share one refresh despite 4 callers"
+    );
+}
 #[tokio::test]
 async fn auth_permanent_failure_stops_retries() {
     let dir = tempfile::tempdir().unwrap();

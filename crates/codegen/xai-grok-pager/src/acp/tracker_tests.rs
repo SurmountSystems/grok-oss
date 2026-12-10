@@ -1,4 +1,5 @@
 use super::*;
+use crate::scrollback::blocks::SessionEvent;
 use crate::scrollback::blocks::tool::VerbGroupKind;
 use std::sync::Arc;
 /// Default meta with no timestamps (simulates old grok-shell or tests that don't care about timing).
@@ -6213,5 +6214,57 @@ fn empty_agent_chunk_after_thinking_does_not_drop_the_reply() {
             .iter()
             .any(|b| b.contains("Here is the answer")),
         "a later real assistant chunk must still become the reply, got {agent_bodies:?}"
+    );
+}
+
+#[test]
+fn compaction_completed_block_pushed_on_auto_compact_completed_not_finish_turn() {
+    let mut sb = ScrollbackState::new();
+    let mut tracker = AcpUpdateTracker::new();
+    tracker.complete_compaction(&mut sb, Some(250_900), 88_538, Some(1_500), false);
+    let events = sb.session_events();
+    match events.last() {
+        Some(SessionEvent::CompactionCompleted {
+            tokens_before,
+            tokens_after,
+            elapsed_ms,
+            saved_too_little,
+        }) => {
+            assert_eq!(*tokens_before, Some(250_900));
+            assert_eq!(*tokens_after, 88_538);
+            assert_eq!(*elapsed_ms, Some(1_500));
+            assert!(!*saved_too_little);
+        }
+        other => panic!(
+            "auto compact completed must push CompactionCompleted before finish_turn, got {other:?}"
+        ),
+    }
+    let n = sb.len();
+    assert_eq!(
+        tracker.compact_occupancy_ceiling(),
+        Some(88_538),
+        "note_context_used occupancy ceiling stays after the banner push"
+    );
+    tracker.note_context_used(250_900);
+    assert_eq!(
+        tracker.compact_occupancy_ceiling(),
+        Some(88_538),
+        "pre-compact occupancy must not raise the ceiling"
+    );
+    tracker.note_context_used(80_000);
+    assert_eq!(tracker.compact_occupancy_ceiling(), Some(80_000));
+    tracker.finish_turn(&mut sb);
+    assert_eq!(
+        sb.len(),
+        n,
+        "finish_turn must not push a second CompactionCompleted"
+    );
+    assert_eq!(
+        sb.session_events()
+            .iter()
+            .filter(|e| matches!(e, SessionEvent::CompactionCompleted { .. }))
+            .count(),
+        1,
+        "exactly one CompactionCompleted after finish_turn"
     );
 }

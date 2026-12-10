@@ -5,7 +5,8 @@
 //! stays up while that rewrite runs. The secondary plan must not rewrite
 //! the primary `plan.md`. A screenshot paste stays an image chip. A click
 //! on the session directory opens the system file manager and shows a
-//! brief toast.
+//! brief toast. A click on the header `tasks N/N` chip opens the Subagents
+//! list without dismissing Isolated Preview.
 //!
 //! Red before the helpers existed: `park_isolated_preview_revise_decision`
 //! and `isolated_preview_revise_notes_from_comments` were missing (compile
@@ -13,12 +14,18 @@
 //! send", and `send_plan_feedback` told the nested implementer to update
 //! `plan.md` even while Isolated Preview showed the secondary plan.
 
-use super::super::AgentView;
 use super::super::test_fixtures::make_agent;
+use super::super::{AgentPane, AgentView, AppRenderParams, BannerSlotParams};
+use crate::actions::ActionRegistry;
 use crate::app::app_view::InputOutcome;
+use crate::scrollback::render::ScratchBuffer;
 use crate::views::file_search::line_viewer::{LineViewerKind, LineViewerState, SelectedPlanCta};
 use crate::views::plan_approval_view::{PLAN_REWRITE_WAIT_STATUS, PlanFeedbackInFlight};
+use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
 use xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY;
+use xai_grok_shell::tools::{TodoItem, TodoStatus};
 
 fn docked_isolated_preview() -> AgentView {
     let mut view = make_agent();
@@ -254,5 +261,102 @@ fn isolated_preview_cwd_directory_click_opens_file_manager_with_toast() {
     assert!(
         toasts.contains("Opened the session directory."),
         "cwd click must toast that the session directory opened, got: {toasts}"
+    );
+}
+
+fn click(column: u16, row: u16) -> Event {
+    Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::empty(),
+    })
+}
+
+fn draw_header(view: &mut AgentView) -> Buffer {
+    let (width, height) = view.last_terminal_size;
+    let area = Rect::new(0, 0, width, height);
+    let mut buf = Buffer::empty(area);
+    let mut scratch = ScratchBuffer::new();
+    view.draw(
+        area,
+        &mut buf,
+        &ActionRegistry::defaults(),
+        &mut scratch,
+        None,
+        false,
+        BannerSlotParams::none(),
+        false,
+        false,
+        &mut Vec::new(),
+        AppRenderParams::default(),
+    );
+    buf
+}
+
+/// Operator: a click on the header `tasks N/N` chip opens the Subagents list.
+/// Isolated Preview stays docked. The line viewer must not treat that chip
+/// as an outside-frame dismiss.
+#[test]
+fn isolated_preview_tasks_chip_click_opens_the_tasks_list() {
+    let _theme = crate::theme::cache::pin_theme();
+    crate::appearance::cache::set_hide_header(false);
+    let registry = ActionRegistry::defaults();
+    let mut view = docked_isolated_preview();
+    view.last_terminal_size = (180, 30);
+    view.set_dashboard_visible(true);
+    view.todo.update_todos(vec![TodoItem {
+        content: "isolated-preview-tasks-chip-row".into(),
+        priority: Default::default(),
+        status: TodoStatus::InProgress,
+        meta: None,
+        size: None,
+    }]);
+    view.todo.overlay.visible = false;
+    view.tasks.overlay.visible = false;
+    view.tasks.overlay.focused = false;
+    if let Some(viewer) = view.line_viewer.as_mut() {
+        viewer.fullscreen = false;
+    }
+    assert!(
+        view.line_viewer.is_some(),
+        "setup: Isolated Preview is docked"
+    );
+    let buf = draw_header(&mut view);
+    let rect = view.hit_tasks.rect.expect(
+        "owed: docked Isolated Preview still paints a live `tasks N/N` hit so a click can open the Subagents list",
+    );
+    let row: String = (0..buf.area.width)
+        .filter_map(|x| buf.cell((x, rect.y)).map(|c| c.symbol().to_string()))
+        .collect();
+    assert!(
+        row.contains("tasks 1/1"),
+        "owed: the painted header still shows `tasks 1/1` while Isolated Preview is docked. row={row:?}"
+    );
+    let tasks_x = rect.x;
+    let tasks_y = rect.y;
+    let outcome = view.handle_input(&click(tasks_x, tasks_y), &registry);
+    assert!(
+        matches!(outcome, InputOutcome::Changed),
+        "owed: a left click on the painted `tasks N/N` chip fires the tasks-list action while Isolated Preview is docked. got {outcome:?}"
+    );
+    assert!(
+        view.tasks.overlay.visible && view.tasks.overlay.focused,
+        "owed: tasks chip click opens the Subagents / tasks list. visible={} focused={}",
+        view.tasks.overlay.visible,
+        view.tasks.overlay.focused
+    );
+    assert_eq!(
+        view.active_pane,
+        AgentPane::Tasks,
+        "owed: tasks chip click focuses the tasks pane"
+    );
+    assert!(
+        view.line_viewer.is_some(),
+        "owed: Isolated Preview stays docked; the tasks chip click must not dismiss the viewer"
+    );
+    assert!(
+        view.isolated_preview_shows_secondary_plan,
+        "owed: Isolated Preview still shows the secondary plan after the tasks chip click"
     );
 }

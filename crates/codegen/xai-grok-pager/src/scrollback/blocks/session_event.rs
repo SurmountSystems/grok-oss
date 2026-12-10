@@ -81,7 +81,11 @@ pub enum SessionEvent {
     /// Auto-compaction started (context window threshold reached).
     CompactionStarted {
         /// Percentage of the sampling window used (e.g., 85).
+        /// Used when `trigger_tokens` is missing (older payloads).
         percentage: u8,
+        /// Token count AUTO fired on. Banner percent is this over the sampling
+        /// window, not a later occupancy chip.
+        trigger_tokens: Option<u64>,
         /// Configured auto-compact threshold percent (live session).
         /// `None` when the shell did not send it (older payloads).
         threshold_percent: Option<u8>,
@@ -407,6 +411,23 @@ pub(crate) fn parse_sampling_window_death_counts(message: &str) -> (Option<u64>,
     (used, live)
 }
 
+/// Banner percent for [`SessionEvent::CompactionStarted`].
+///
+/// When the trigger count and sampling window are present, percent follows
+/// those trigger tokens. A later occupancy figure must not win.
+fn compaction_banner_percent(
+    percentage: u8,
+    trigger_tokens: Option<u64>,
+    sampling_window: Option<u64>,
+) -> u8 {
+    match (trigger_tokens, sampling_window) {
+        (Some(tokens), Some(window)) if window > 0 => {
+            xai_token_estimation::usage_percentage_u8(tokens, window)
+        }
+        _ => percentage,
+    }
+}
+
 impl SessionEvent {
     /// Terminal overflow from the shell over-window death line.
     /// Parses used/live counts when the message names them (`47689/12800`).
@@ -463,6 +484,7 @@ impl SessionEvent {
             }
             SessionEvent::CompactionStarted {
                 percentage,
+                trigger_tokens,
                 threshold_percent,
                 threshold_tokens,
                 reason,
@@ -485,6 +507,8 @@ impl SessionEvent {
                         "The sampling window is {label} tokens (catalog window differs). Compacting…"
                     );
                 }
+                let percentage =
+                    compaction_banner_percent(*percentage, *trigger_tokens, *sampling_window);
                 match (threshold_tokens, threshold_percent) {
                     (Some(t), _) => {
                         let label = if *t >= 1000 {
@@ -917,6 +941,7 @@ mod tests {
     fn compaction_started_banner_includes_threshold() {
         let with_threshold = SessionEvent::CompactionStarted {
             percentage: 81,
+            trigger_tokens: None,
             threshold_percent: Some(80),
             threshold_tokens: None,
             reason: String::new(),
@@ -930,6 +955,7 @@ mod tests {
 
         let at_product_default = SessionEvent::CompactionStarted {
             percentage: 95,
+            trigger_tokens: None,
             threshold_percent: Some(95),
             threshold_tokens: None,
             reason: String::new(),
@@ -943,6 +969,7 @@ mod tests {
 
         let tokens_mode = SessionEvent::CompactionStarted {
             percentage: 80,
+            trigger_tokens: None,
             threshold_percent: None,
             threshold_tokens: Some(200_000),
             reason: String::new(),
@@ -956,6 +983,7 @@ mod tests {
 
         let legacy = SessionEvent::CompactionStarted {
             percentage: 81,
+            trigger_tokens: None,
             threshold_percent: None,
             threshold_tokens: None,
             reason: String::new(),
@@ -1203,6 +1231,7 @@ mod tests {
     fn compaction_started_switch_reason_renders_reason() {
         let event = SessionEvent::CompactionStarted {
             percentage: 9,
+            trigger_tokens: None,
             threshold_percent: None,
             threshold_tokens: None,
             reason: MODEL_FAMILY_SWITCH_COMPACT_BANNER.into(),
@@ -1217,6 +1246,7 @@ mod tests {
         for reason in ["Context window 9% full", ""] {
             let event = SessionEvent::CompactionStarted {
                 percentage: 9,
+                trigger_tokens: None,
                 threshold_percent: None,
                 threshold_tokens: None,
                 reason: reason.into(),
@@ -1314,6 +1344,7 @@ mod tests {
     fn compaction_started_names_sampling_window_when_catalog_differs() {
         let event = SessionEvent::CompactionStarted {
             percentage: 100,
+            trigger_tokens: None,
             threshold_percent: None,
             threshold_tokens: None,
             reason: String::new(),
@@ -1348,6 +1379,7 @@ mod tests {
     fn compaction_started_keeps_legacy_copy_when_windows_match() {
         let event = SessionEvent::CompactionStarted {
             percentage: 95,
+            trigger_tokens: None,
             threshold_percent: None,
             threshold_tokens: None,
             reason: String::new(),
@@ -1355,6 +1387,39 @@ mod tests {
             catalog_window: Some(500_000),
         };
         assert_eq!(event.message(), "Context 95% full. Compacting…");
+    }
+
+    #[test]
+    fn banner_percent_matches_trigger_tokens() {
+        let trigger_tokens = 250_900;
+        let sampling_window = 256_000;
+        let later_occupancy = 88_538;
+        let trigger_pct =
+            xai_token_estimation::usage_percentage_u8(trigger_tokens, sampling_window);
+        let occupancy_pct =
+            xai_token_estimation::usage_percentage_u8(later_occupancy, sampling_window);
+        assert_ne!(
+            trigger_pct, occupancy_pct,
+            "fixture must distinguish trigger percent from later occupancy"
+        );
+        let event = SessionEvent::CompactionStarted {
+            percentage: occupancy_pct,
+            trigger_tokens: Some(trigger_tokens),
+            threshold_percent: None,
+            threshold_tokens: None,
+            reason: String::new(),
+            sampling_window: Some(sampling_window),
+            catalog_window: Some(sampling_window),
+        };
+        let msg = event.message();
+        assert!(
+            msg.contains(&format!("Context {trigger_pct}% full")),
+            "banner percent must match trigger tokens ({trigger_tokens}/{sampling_window} = {trigger_pct}%), got {msg}"
+        );
+        assert!(
+            !msg.contains(&format!("Context {occupancy_pct}% full")),
+            "banner must not use later occupancy percent {occupancy_pct}: {msg}"
+        );
     }
 
     #[test]

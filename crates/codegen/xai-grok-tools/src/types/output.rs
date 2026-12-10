@@ -1015,7 +1015,9 @@ impl ToolOutput {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TodoWriteSuccess {
+    /// Changed items plus board progress. Not the full list.
     pub summary_for_prompt: String,
+    /// Items new or modified by this write. Full board is `state`.
     pub todos: Vec<TodoItem>,
     /// Full state snapshot for consumer persistence/restoration.
     #[schemars(skip)]
@@ -2000,7 +2002,7 @@ mod tests {
     #[test]
     fn task_output_result_json() {
         let json = to_json(
-            TaskOutputOutput::Result(TaskOutputResult {
+            TaskOutputOutput::Result(Box::new(TaskOutputResult {
                 task_id: "task-1".into(),
                 command: "sleep 10".into(),
                 status: "running".into(),
@@ -2013,7 +2015,8 @@ mod tests {
                 truncated: false,
                 truncation_hint: String::new(),
                 raw_output_bytes: 5,
-            })
+                ..Default::default()
+            }))
             .into(),
         );
         assert_eq!(
@@ -2034,7 +2037,7 @@ mod tests {
     /// `ended` instants stay on the wire struct but must not reach the prompt.
     #[test]
     fn task_output_prompt_is_duration_only() {
-        let out = ToolOutput::TaskOutput(TaskOutputOutput::Result(TaskOutputResult {
+        let out = ToolOutput::TaskOutput(TaskOutputOutput::Result(Box::new(TaskOutputResult {
             task_id: "task-1".into(),
             command: "sleep 10".into(),
             status: "completed".into(),
@@ -2047,7 +2050,8 @@ mod tests {
             truncated: false,
             truncation_hint: String::new(),
             raw_output_bytes: 5,
-        }));
+            ..Default::default()
+        })));
         let prompt = out.to_prompt_format();
         assert!(prompt.contains("Duration: 5.00s"), "{prompt}");
         assert!(prompt.contains("Output File: /tmp/task-1.log"), "{prompt}");
@@ -2062,7 +2066,7 @@ mod tests {
     }
     #[test]
     fn task_output_prompt_omits_empty_output_file() {
-        let out = ToolOutput::TaskOutput(TaskOutputOutput::Result(TaskOutputResult {
+        let out = ToolOutput::TaskOutput(TaskOutputOutput::Result(Box::new(TaskOutputResult {
             task_id: "task-2".into(),
             command: "true".into(),
             status: "completed".into(),
@@ -2075,7 +2079,8 @@ mod tests {
             truncated: false,
             truncation_hint: String::new(),
             raw_output_bytes: 4,
-        }));
+            ..Default::default()
+        })));
         let prompt = out.to_prompt_format();
         assert!(!prompt.contains("Output File"), "{prompt}");
     }
@@ -2084,7 +2089,7 @@ mod tests {
     /// this is the header `to_prompt_format` always sends as prompt_text.
     #[test]
     fn task_output_prompt_long_wait_uses_minutes_not_raw_seconds() {
-        let out = ToolOutput::TaskOutput(TaskOutputOutput::Result(TaskOutputResult {
+        let out = ToolOutput::TaskOutput(TaskOutputOutput::Result(Box::new(TaskOutputResult {
             task_id: "task-wait".into(),
             command: "wait".into(),
             status: "running".into(),
@@ -2097,7 +2102,8 @@ mod tests {
             truncated: false,
             truncation_hint: String::new(),
             raw_output_bytes: 0,
-        }));
+            ..Default::default()
+        })));
         let prompt = out.to_prompt_format();
         assert!(
             prompt.contains("Duration: 15m43s"),
@@ -2126,6 +2132,7 @@ mod tests {
                     truncated: false,
                     truncation_hint: String::new(),
                     raw_output_bytes: 0,
+                    ..Default::default()
                 }],
                 summary: "1/1 still running".into(),
             },
@@ -2156,6 +2163,7 @@ mod tests {
             truncated: raw_output_bytes > 100,
             truncation_hint: String::new(),
             raw_output_bytes,
+            ..Default::default()
         }
     }
     /// Identical status + raw_output_bytes → same signature.
@@ -2196,7 +2204,7 @@ mod tests {
     #[test]
     fn task_output_result_raw_output_bytes_in_json() {
         let json = to_json(
-            TaskOutputOutput::Result(TaskOutputResult {
+            TaskOutputOutput::Result(Box::new(TaskOutputResult {
                 task_id: "t2".into(),
                 command: "cmd".into(),
                 status: "running".into(),
@@ -2209,7 +2217,8 @@ mod tests {
                 truncated: false,
                 truncation_hint: String::new(),
                 raw_output_bytes: 11,
-            })
+                ..Default::default()
+            }))
             .into(),
         );
         assert_eq!(
@@ -3280,8 +3289,10 @@ mod tests {
             truncated: false,
             truncation_hint: String::new(),
             raw_output_bytes: pretty_len,
+            ..Default::default()
         };
-        let prompt = ToolOutput::TaskOutput(TaskOutputOutput::Result(result)).to_prompt_format();
+        let prompt =
+            ToolOutput::TaskOutput(TaskOutputOutput::Result(Box::new(result))).to_prompt_format();
         assert!(
             prompt.contains("=== Output ==="),
             "headers preserved: {prompt}"
@@ -3309,8 +3320,10 @@ mod tests {
             truncated: false,
             truncation_hint: String::new(),
             raw_output_bytes: 22,
+            ..Default::default()
         };
-        let free_prompt = ToolOutput::TaskOutput(TaskOutputOutput::Result(free)).to_prompt_format();
+        let free_prompt =
+            ToolOutput::TaskOutput(TaskOutputOutput::Result(Box::new(free))).to_prompt_format();
         assert!(
             free_prompt.contains("plain free text handoff"),
             "free text handoff unchanged: {free_prompt}"

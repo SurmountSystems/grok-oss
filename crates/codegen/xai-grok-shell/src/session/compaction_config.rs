@@ -52,18 +52,30 @@ pub(crate) struct AsyncCompactionCache {
 /// Holder count (not a bool): prefire and compact can overlap.
 /// The first `enter` installs a token; nested enters reuse it; `in_flight` stays true until the last scope drops.
 /// A normal turn stop is a no-op when idle.
+/// `compact_in_progress` is the exclusive AUTO/manual compact slot. Prefire cancel
+/// holders must not count as a compact already running.
 #[derive(Default)]
 pub(crate) struct CompactCancelGate {
     token: RefCell<tokio_util::sync::CancellationToken>,
     holders: AtomicUsize,
+    compact_in_progress: AtomicBool,
 }
 
 /// Decrements the holder count when a compact/prefire scope ends.
 pub(crate) struct CompactCancelScope<'a>(&'a CompactCancelGate);
 
+/// Clears the exclusive compact slot when the owning `run_compact` / `run_compact_only` returns.
+pub(crate) struct CompactInProgressScope<'a>(&'a CompactCancelGate);
+
 impl Drop for CompactCancelScope<'_> {
     fn drop(&mut self) {
         self.0.end();
+    }
+}
+
+impl Drop for CompactInProgressScope<'_> {
+    fn drop(&mut self) {
+        self.0.compact_in_progress.store(false, Ordering::Release);
     }
 }
 
@@ -95,6 +107,18 @@ impl CompactCancelGate {
 
     pub(crate) fn is_cancelled(&self) -> bool {
         self.holders.load(Ordering::Acquire) > 0 && self.token.borrow().is_cancelled()
+    }
+
+    /// Claim the exclusive compact slot. `None` means a compact is already running.
+    pub(crate) fn try_begin_compact(&self) -> Option<CompactInProgressScope<'_>> {
+        self.compact_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .ok()
+            .map(|_| CompactInProgressScope(self))
+    }
+
+    pub(crate) fn is_compact_in_progress(&self) -> bool {
+        self.compact_in_progress.load(Ordering::Acquire)
     }
 }
 
@@ -324,5 +348,21 @@ mod compact_cancel_gate_tests {
             !next.is_cancelled(),
             "fresh enter after scopes drain must not inherit the prior stop"
         );
+    }
+
+    #[test]
+    fn try_begin_compact_blocks_second_holder() {
+        let gate = CompactCancelGate::default();
+        let first = gate
+            .try_begin_compact()
+            .expect("first compact owns the slot");
+        assert!(gate.is_compact_in_progress());
+        assert!(
+            gate.try_begin_compact().is_none(),
+            "a second compact must not start while the first is in progress"
+        );
+        drop(first);
+        assert!(!gate.is_compact_in_progress());
+        assert!(gate.try_begin_compact().is_some());
     }
 }

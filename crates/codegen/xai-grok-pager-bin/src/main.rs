@@ -2139,7 +2139,10 @@ fn main() {
         release: env!("VERSION_WITH_COMMIT"),
         disabled: xai_grok_shell::agent::config::is_error_reporting_disabled_sync(),
     });
-    xai_grok_pager::docs::extract_user_guide_docs(&xai_grok_shell::util::grok_home::grok_home());
+    xai_grok_pager::docs::extract_user_guide_docs_for_command(
+        &xai_grok_shell::util::grok_home::grok_home(),
+        args.command.as_ref(),
+    );
     xai_crash_handler::install_terminal_restore_only();
     if xai_grok_shell::util::config::load_crash_handler_enabled_sync() {
         let crash_dir = crash_dir_for(&args);
@@ -2991,6 +2994,39 @@ async fn signal_leaders_to_relaunch(installed_version: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("../version_stamp.rs");
+
+    /// Dirty tree: `VERSION_WITH_COMMIT` contains `-dirty`.
+    /// Clean tree keeps `{version} ({sha})`.
+    #[test]
+    fn version_with_commit_marks_dirty_when_git_tree_is_dirty() {
+        let build_rs = include_str!("../build.rs");
+        assert!(
+            build_rs.contains("include!(\"version_stamp.rs\")"),
+            "build.rs must use the shared version stamp helper"
+        );
+        assert!(
+            build_rs.contains("\"status\", \"--porcelain\"")
+                || build_rs.contains("status --porcelain"),
+            "build.rs must consult git status --porcelain"
+        );
+
+        let dirty = version_with_commit("1.0.45", "c37ac0b8c46b", " M src/main.rs\n");
+        assert!(
+            dirty.contains("-dirty"),
+            "VERSION_WITH_COMMIT must contain -dirty when git status --porcelain is non-empty: {dirty}"
+        );
+        assert_eq!(
+            version_with_commit("1.0.45", "c37ac0b8c46b", ""),
+            "1.0.45 (c37ac0b8c46b)",
+            "clean tree keeps {{version}} ({{sha}})"
+        );
+        assert_eq!(
+            version_with_commit("1.0.45", "abcdefabcdef", "\n  \n"),
+            "1.0.45 (abcdefabcdef)",
+            "whitespace-only porcelain is a clean tree"
+        );
+    }
 
     /// `grok-oss version --json` is compact JSON, not pretty and not TOON.
     #[test]

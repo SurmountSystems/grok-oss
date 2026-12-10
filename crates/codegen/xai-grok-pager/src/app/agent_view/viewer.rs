@@ -1134,6 +1134,20 @@ impl AgentView {
             self.open_path(&cwd);
             return InputOutcome::Changed;
         }
+        // Header `tasks N/N` and diamond bg-tasks stay live the same way.
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && (self.hit_bg_status.contains(mouse.column, mouse.row)
+                || self.hit_tasks.contains(mouse.column, mouse.row))
+        {
+            self.tasks.overlay.toggle();
+            self.tasks.on_state_change();
+            if self.tasks.overlay.focused {
+                self.set_active_pane(AgentPane::Tasks, false);
+            } else if self.active_pane == AgentPane::Tasks {
+                self.set_active_pane(AgentPane::Scrollback, false);
+            }
+            return InputOutcome::Changed;
+        }
 
         let Some(ref mut viewer) = self.line_viewer else {
             return InputOutcome::Changed;

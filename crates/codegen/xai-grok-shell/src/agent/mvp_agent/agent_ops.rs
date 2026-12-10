@@ -2535,6 +2535,7 @@ impl MvpAgent {
             announcements_gen: std::cell::Cell::new(0),
             last_emitted_announcements: RefCell::new(Vec::new()),
             announcements_refresh_started: std::cell::Cell::new(false),
+            coordinator_refresh_restamp_started: std::cell::Cell::new(false),
             heap_profile_monitor: RefCell::new(
                 crate::heap_profile::HeapProfileMonitor::new(),
             ),

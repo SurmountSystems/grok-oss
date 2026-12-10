@@ -333,16 +333,10 @@ pub fn apply_child_tool_policy(
                 .tools
                 .push(native_spawn_subagent_tool());
         }
-        if capability_mode.is_none()
-            && definition.is_builtin_grok_build()
-            && definition
-                .tool_config
-                .tools
-                .iter()
-                .any(|tool| tool.kind == Some(ToolKind::Edit))
-        {
-            // Only the stock Grok Build parent, when it may still spawn, drops
-            // read, search, and edit. general-purpose keeps those tools and only loses workflow.
+        // 0016 Clause 4.5: an L2 coordinator must not grep, read, edit, or write.
+        // general-purpose is a coordinator L2, not an exception.
+        // SubagentCapabilityMode::All is the explicit full-tool escape.
+        if !matches!(capability_mode, Some(SubagentCapabilityMode::All)) {
             definition.tool_config.tools.retain(|tool| {
                 !matches!(
                     tool.kind,
@@ -813,6 +807,131 @@ mod tests {
         );
     }
 
+    /// Named contract: a coordinator L2 whose definition is general-purpose
+    /// still must not Grep, ReadFile, SearchReplace, or Write. 0016 Clause 4.5
+    /// is not grok-build-only. Keep spawn_subagent, wait, and kill.
+    #[test]
+    fn l2_general_purpose_coordinator_capability_none_strips_grep_and_read_file() {
+        let mut definition = AgentDefinition::general_purpose();
+        assert!(
+            definition
+                .tool_config
+                .tools
+                .iter()
+                .any(|tool| tool.kind == Some(ToolKind::Search)),
+            "premise: general-purpose ships Grep (Search)"
+        );
+        assert!(
+            definition
+                .tool_config
+                .tools
+                .iter()
+                .any(|tool| tool.kind == Some(ToolKind::Read)),
+            "premise: general-purpose ships ReadFile (Read)"
+        );
+        assert!(
+            definition
+                .tool_config
+                .tools
+                .iter()
+                .any(|tool| tool.kind == Some(ToolKind::Edit)),
+            "premise: general-purpose ships SearchReplace (Edit)"
+        );
+        apply_child_tool_policy(&mut definition, None, true);
+        let ids: Vec<&str> = definition
+            .tool_config
+            .tools
+            .iter()
+            .map(|tool| tool.id.as_str())
+            .collect();
+        assert!(
+            !definition
+                .tool_config
+                .tools
+                .iter()
+                .any(|tool| tool.kind == Some(ToolKind::Search)),
+            "L2 general-purpose coordinator must not Grep; spawn L3; ids={ids:?}"
+        );
+        assert!(
+            !definition
+                .tool_config
+                .tools
+                .iter()
+                .any(|tool| tool.kind == Some(ToolKind::Read)),
+            "L2 general-purpose coordinator must not ReadFile; spawn L3; ids={ids:?}"
+        );
+        assert!(
+            !definition
+                .tool_config
+                .tools
+                .iter()
+                .any(|tool| tool.kind == Some(ToolKind::Edit)),
+            "L2 general-purpose coordinator must not SearchReplace; spawn L3; ids={ids:?}"
+        );
+        assert!(
+            !definition
+                .tool_config
+                .tools
+                .iter()
+                .any(|tool| tool.kind == Some(ToolKind::Write)),
+            "L2 general-purpose coordinator must not Write; spawn L3; ids={ids:?}"
+        );
+        assert!(
+            definition
+                .tool_config
+                .tools
+                .iter()
+                .any(|tool| tool.kind == Some(ToolKind::Task)),
+            "L2 general-purpose coordinator must keep spawn_subagent (Task); ids={ids:?}"
+        );
+        assert!(
+            ids.iter()
+                .any(|id| id.ends_with(":get_task_output") || id.ends_with(":wait_tasks")),
+            "L2 general-purpose coordinator must keep wait; ids={ids:?}"
+        );
+        assert!(
+            definition
+                .tool_config
+                .tools
+                .iter()
+                .any(|tool| tool.kind == Some(ToolKind::KillTaskAction))
+                || ids.iter().any(|id| id.ends_with(":kill_task")),
+            "L2 general-purpose coordinator must keep kill; ids={ids:?}"
+        );
+    }
+
+    /// Named contract: SubagentCapabilityMode::All is the explicit full-tool
+    /// escape for a general-purpose L2, same as for grok-build.
+    #[test]
+    fn l2_general_purpose_capability_mode_all_keeps_edit_grep_read() {
+        let mut definition = AgentDefinition::general_purpose();
+        apply_child_tool_policy(&mut definition, Some(SubagentCapabilityMode::All), true);
+        assert!(
+            definition
+                .tool_config
+                .tools
+                .iter()
+                .any(|tool| tool.kind == Some(ToolKind::Edit)),
+            "L2 general-purpose with SubagentCapabilityMode::All must keep SearchReplace (Edit)"
+        );
+        assert!(
+            definition
+                .tool_config
+                .tools
+                .iter()
+                .any(|tool| tool.kind == Some(ToolKind::Search)),
+            "L2 general-purpose with SubagentCapabilityMode::All must keep Grep (Search)"
+        );
+        assert!(
+            definition
+                .tool_config
+                .tools
+                .iter()
+                .any(|tool| tool.kind == Some(ToolKind::Read)),
+            "L2 general-purpose with SubagentCapabilityMode::All must keep ReadFile (Read)"
+        );
+    }
+
     /// Named contract: stripping implement tools must not take spawn_subagent,
     /// wait, or kill away from the L2 coordinator.
     #[test]
@@ -968,7 +1087,7 @@ mod tests {
             .iter()
             .map(|tool| tool.id.clone())
             .collect();
-        apply_child_tool_policy(&mut definition, None, true);
+        apply_child_tool_policy(&mut definition, Some(SubagentCapabilityMode::All), true);
         let after: Vec<String> = definition
             .tool_config
             .tools
@@ -999,7 +1118,7 @@ mod tests {
                 .tool_config
                 .tools
                 .iter()
-                .any(|tool| tool.kind == Some(ToolKind::Read)),
+                .any(|tool| tool.kind == Some(ToolKind::Execute)),
             "unrelated tools must remain"
         );
         assert!(

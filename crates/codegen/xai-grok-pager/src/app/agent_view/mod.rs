@@ -1179,6 +1179,8 @@ pub struct AgentView {
     pub hit_bg_close: HitArea,
     pub hit_subagent_close: HitArea,
     pub hit_bg_status: HitArea,
+    /// Header `tasks N/N` chip. Click opens the Subagents / tasks list.
+    pub hit_tasks: HitArea,
     pub hit_goal_status: HitArea,
     pub hit_goal_close: HitArea,
     pub hit_goal_resume: HitArea,
@@ -1195,7 +1197,7 @@ pub struct AgentView {
     /// ▲ jump-to-response-top indicator in the sticky header's gap row
     /// (click snaps the answer's first line to the top, same as `K`).
     pub hit_response_top_indicator: HitArea,
-    /// CWD / worktree path in the status bar (click to copy).
+    /// CWD / worktree path in the status bar (click opens the session folder).
     pub hit_cwd: HitArea,
     /// `[Dashboard]` on the header row: opens the dashboard, or returns to it when this view is the dashboard's session overlay.
     pub hit_dashboard: HitArea,

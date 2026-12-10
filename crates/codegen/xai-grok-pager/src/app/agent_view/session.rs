@@ -874,6 +874,7 @@ impl AgentView {
             hit_bg_close: Default::default(),
             hit_subagent_close: Default::default(),
             hit_bg_status: Default::default(),
+            hit_tasks: Default::default(),
             hit_goal_status: Default::default(),
             hit_goal_close: Default::default(),
             hit_goal_resume: Default::default(),

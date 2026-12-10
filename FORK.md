@@ -1266,6 +1266,7 @@ is quiet secondary, not neon green and not magenta. Default theme is **DOGE**.
 External role map:
 [0001_DOGE.md](https://github.com/SurmountSystems/specs/blob/main/0001_DOGE.md).
 User-guide [`06-theming`](crates/codegen/xai-grok-pager/docs/user-guide/06-theming.md).
+Header workspace-path click opens the session folder (`open_path`); header `tasks N/N` click opens the Subagents list; Goal, token, limits, and plan chrome must not cover those hits (`header_workspace_path_click_fires_the_path_action`, `header_tasks_chip_click_opens_the_tasks_list`, `header_mouse_hit_map_keeps_path_and_tasks_live_under_goal_chrome`).
 
 - [x] **Unset theme is DOGE**: `xai-grok-pager-render` `theme/cache.rs`,
   `theme/system_appearance.rs`. Tests: `default_theme_is_doge`,

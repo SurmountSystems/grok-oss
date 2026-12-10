@@ -1,0 +1,347 @@
+//! Request-copy tool-result prune: age by newer assistant steps (assistant
+//! messages and backend tool-call steps), keep latest N tool results verbatim,
+//! hard-clear or soft-trim older results. The latest session `plan.md` write
+//! is never dropped or hard-cleared.
+
+use xai_grok_sampling_types::{ConversationItem, ToolCall};
+
+use crate::types::PruningConfig;
+
+/// Placeholder inserted when a tool result is hard-cleared.
+/// Shared with retained-conversation prune in `mutations.rs`.
+pub(crate) const HARD_CLEAR_PLACEHOLDER: &str = "[Tool result omitted — too old]";
+
+/// Separator inserted between head and tail in soft-trimmed results.
+const SOFT_TRIM_SEPARATOR: &str = "\n\n[…trimmed…]\n\n";
+
+/// Check whether pruning should run based on context utilization.
+///
+/// Returns `true` when `total_tokens` exceeds 50% of `context_window`.
+pub(crate) fn should_prune(total_tokens: u64, context_window: std::num::NonZeroU64) -> bool {
+    total_tokens > context_window.get() / 2
+}
+
+/// Prune old, large tool results from the conversation in place.
+///
+/// Age is the count of newer assistant steps (`Assistant` and `BackendToolCall`),
+/// not `User` items, so a single user turn that spans many tool steps still ages.
+/// `keep_last_n_turns` is the number of newest tool results left verbatim.
+pub(crate) fn prune_conversation(conversation: &mut [ConversationItem], config: &PruningConfig) {
+    if !config.enabled {
+        return;
+    }
+
+    let latest_plan_write_id =
+        latest_session_plan_md_write_tool_call_id(conversation).map(std::sync::Arc::<str>::from);
+
+    let mut assistant_step_age: usize = 0;
+    let mut tool_results_from_end: usize = 0;
+
+    for item in conversation.iter_mut().rev() {
+        if is_assistant_step(item) {
+            assistant_step_age += 1;
+            continue;
+        }
+
+        let ConversationItem::ToolResult(tool_result) = item else {
+            continue;
+        };
+
+        tool_results_from_end += 1;
+
+        // Keep the latest N tool results verbatim.
+        if tool_results_from_end <= config.keep_last_n_turns {
+            continue;
+        }
+
+        // Latest session plan.md write stays, even outside keep-N.
+        if latest_plan_write_id
+            .as_deref()
+            .is_some_and(|id| id == tool_result.tool_call_id)
+        {
+            continue;
+        }
+
+        // Hard clear: assistant-step age reached the threshold inside this turn.
+        if assistant_step_age >= config.hard_clear_age_turns {
+            if tool_result.content.as_ref() != HARD_CLEAR_PLACEHOLDER {
+                tool_result.content = std::sync::Arc::<str>::from(HARD_CLEAR_PLACEHOLDER);
+            }
+            continue;
+        }
+
+        // Soft trim: large tool results → keep head + tail.
+        let content_len = tool_result.content.chars().count();
+        if content_len > config.soft_trim_threshold {
+            let head = safe_char_slice(&tool_result.content, 0, config.soft_trim_head);
+            let tail = safe_char_slice_tail(&tool_result.content, config.soft_trim_tail);
+            tool_result.content =
+                std::sync::Arc::<str>::from(format!("{head}{SOFT_TRIM_SEPARATOR}{tail}"));
+        }
+    }
+}
+
+fn is_assistant_step(item: &ConversationItem) -> bool {
+    matches!(
+        item,
+        ConversationItem::Assistant(_) | ConversationItem::BackendToolCall(_)
+    )
+}
+
+fn latest_session_plan_md_write_tool_call_id(conversation: &[ConversationItem]) -> Option<&str> {
+    conversation.iter().rev().find_map(|item| {
+        let ConversationItem::Assistant(asst) = item else {
+            return None;
+        };
+        asst.tool_calls
+            .iter()
+            .rev()
+            .find_map(|call| is_session_plan_md_write(call).then_some(call.id.as_ref()))
+    })
+}
+
+fn is_session_plan_md_write(call: &ToolCall) -> bool {
+    if call.name != "write" && call.name != "search_replace" {
+        return false;
+    }
+    session_plan_md_path_in_arguments(&call.arguments)
+}
+
+fn session_plan_md_path_in_arguments(arguments: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(arguments) else {
+        return false;
+    };
+    ["file_path", "path", "filePath"].iter().any(|key| {
+        value
+            .get(key)
+            .and_then(|v| v.as_str())
+            .is_some_and(path_is_session_plan_md)
+    })
+}
+
+fn path_is_session_plan_md(path: &str) -> bool {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        == Some("plan.md")
+}
+
+fn safe_char_slice(s: &str, start: usize, count: usize) -> String {
+    s.chars().skip(start).take(count).collect()
+}
+
+fn safe_char_slice_tail(s: &str, count: usize) -> String {
+    let total = s.chars().count();
+    if count >= total {
+        return s.to_string();
+    }
+    s.chars().skip(total - count).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_prune_gating() {
+        use std::num::NonZeroU64;
+        let cw = NonZeroU64::new(10000).unwrap();
+        assert!(!should_prune(1000, cw)); // 10%
+        assert!(should_prune(6000, cw)); // 60%
+        assert!(!should_prune(5000, cw)); // 50% exact (> not >=)
+    }
+
+    #[test]
+    fn prune_disabled_is_noop() {
+        let mut conv = vec![ConversationItem::tool_result("c1", "x".repeat(10_000))];
+        let config = PruningConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        prune_conversation(&mut conv, &config);
+        let [ConversationItem::ToolResult(tr)] = conv.as_slice() else {
+            panic!("expected one tool result: {conv:?}")
+        };
+        assert_eq!(tr.content.len(), 10_000);
+    }
+
+    fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
+        ToolCall {
+            id: std::sync::Arc::<str>::from(id),
+            name: name.to_string(),
+            arguments: std::sync::Arc::<str>::from(arguments),
+        }
+    }
+
+    fn assistant_read(id: &str) -> ConversationItem {
+        ConversationItem::assistant_tool_calls(vec![tool_call(
+            id,
+            "read_file",
+            r#"{"file_path":"x"}"#,
+        )])
+    }
+
+    fn assistant_plan_write(id: &str) -> ConversationItem {
+        ConversationItem::assistant_tool_calls(vec![tool_call(
+            id,
+            "write",
+            r##"{"file_path":"/tmp/session/plan.md","content":"# plan"}"##,
+        )])
+    }
+
+    /// One user prompt, then `count` assistant-step / tool-result pairs.
+    fn one_user_turn_read_results(count: usize, content: &str) -> Vec<ConversationItem> {
+        let mut conv = vec![ConversationItem::user("revise the plan")];
+        for i in 0..count {
+            let id = format!("call_{i}");
+            conv.push(assistant_read(&id));
+            conv.push(ConversationItem::tool_result(&id, content.to_string()));
+        }
+        conv
+    }
+
+    fn tool_contents(conv: &[ConversationItem]) -> Vec<&str> {
+        conv.iter()
+            .filter_map(|item| match item {
+                ConversationItem::ToolResult(tr) => Some(tr.content.as_ref()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Age is newer assistant steps, not User items: one user turn still prunes old results.
+    #[test]
+    fn prune_ages_tool_results_by_position_when_one_user_turn_spans_session() {
+        let payload = "y".repeat(500);
+        let mut conv = one_user_turn_read_results(8, &payload);
+        let config = PruningConfig {
+            enabled: true,
+            keep_last_n_turns: 3,
+            soft_trim_threshold: 100,
+            soft_trim_head: 10,
+            soft_trim_tail: 10,
+            hard_clear_age_turns: 10,
+        };
+        prune_conversation(&mut conv, &config);
+        let contents = tool_contents(&conv);
+        assert_eq!(contents.len(), 8);
+        let oldest = contents.first().copied().expect("oldest tool result");
+        assert_ne!(
+            oldest,
+            payload.as_str(),
+            "one user turn spanning many assistant steps must age the oldest tool result; User-item age 0 must not protect it"
+        );
+        assert!(
+            oldest == HARD_CLEAR_PLACEHOLDER || oldest.contains("[…trimmed…]"),
+            "oldest result must be hard-cleared or soft-trimmed, got {oldest:?}"
+        );
+    }
+
+    /// Latest `keep_last_n_turns` tool results stay verbatim; the next older one does not.
+    #[test]
+    fn prune_keeps_latest_n_tool_results_verbatim() {
+        let payload = "z".repeat(500);
+        let mut conv = one_user_turn_read_results(8, &payload);
+        let config = PruningConfig {
+            enabled: true,
+            keep_last_n_turns: 3,
+            soft_trim_threshold: 100,
+            soft_trim_head: 10,
+            soft_trim_tail: 10,
+            hard_clear_age_turns: 10,
+        };
+        prune_conversation(&mut conv, &config);
+        let contents = tool_contents(&conv);
+        assert_eq!(contents.len(), 8);
+        for kept in contents.iter().rev().take(3) {
+            assert_eq!(
+                *kept,
+                payload.as_str(),
+                "latest 3 tool results must stay verbatim"
+            );
+        }
+        let fourth_from_end = contents
+            .iter()
+            .rev()
+            .nth(3)
+            .copied()
+            .expect("4th-newest tool result");
+        assert_ne!(
+            fourth_from_end,
+            payload.as_str(),
+            "the 4th-newest tool result is outside keep-N=3 and must not stay verbatim"
+        );
+    }
+
+    /// Assistant-step age reaching `hard_clear_age_turns` hard-clears inside one user turn.
+    #[test]
+    fn prune_hard_clears_old_results_inside_single_turn() {
+        let payload = "w".repeat(500);
+        let mut conv = one_user_turn_read_results(12, &payload);
+        let config = PruningConfig {
+            enabled: true,
+            keep_last_n_turns: 3,
+            soft_trim_threshold: 100,
+            soft_trim_head: 10,
+            soft_trim_tail: 10,
+            hard_clear_age_turns: 5,
+        };
+        prune_conversation(&mut conv, &config);
+        let contents = tool_contents(&conv);
+        assert_eq!(contents.len(), 12);
+        assert_eq!(
+            contents.first().copied(),
+            Some(HARD_CLEAR_PLACEHOLDER),
+            "oldest result inside one user turn must hard-clear once assistant-step age reaches hard_clear_age_turns"
+        );
+        for kept in contents.iter().rev().take(3) {
+            assert_eq!(
+                *kept,
+                payload.as_str(),
+                "keep-N=3 must still leave the latest 3 results verbatim"
+            );
+        }
+    }
+
+    /// Latest session `plan.md` write is not hard-cleared even when older than keep-N.
+    #[test]
+    fn prune_keeps_latest_session_plan_md_write() {
+        let payload = "p".repeat(500);
+        let old_plan = "old-plan-body".repeat(40);
+        let latest_plan = "latest-plan-body".repeat(40);
+        let mut conv = vec![ConversationItem::user("stay in plan mode")];
+        conv.push(assistant_plan_write("plan_old"));
+        conv.push(ConversationItem::tool_result("plan_old", old_plan.clone()));
+        conv.push(assistant_plan_write("plan_latest"));
+        conv.push(ConversationItem::tool_result(
+            "plan_latest",
+            latest_plan.clone(),
+        ));
+        for i in 0..12 {
+            let id = format!("call_{i}");
+            conv.push(assistant_read(&id));
+            conv.push(ConversationItem::tool_result(&id, payload.clone()));
+        }
+        let config = PruningConfig {
+            enabled: true,
+            keep_last_n_turns: 3,
+            soft_trim_threshold: 100,
+            soft_trim_head: 10,
+            soft_trim_tail: 10,
+            hard_clear_age_turns: 5,
+        };
+        prune_conversation(&mut conv, &config);
+        let contents = tool_contents(&conv);
+        assert_eq!(contents.len(), 14);
+        assert_eq!(
+            contents.first().copied(),
+            Some(HARD_CLEAR_PLACEHOLDER),
+            "superseded plan.md write must hard-clear when assistant-step age is past the threshold"
+        );
+        assert_eq!(
+            contents.get(1).copied(),
+            Some(latest_plan.as_str()),
+            "latest session plan.md write must stay verbatim"
+        );
+    }
+}

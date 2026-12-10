@@ -33,6 +33,7 @@ impl ChildControl for ShellChildRuntime {
     fn progress(&self) -> Self::ProgressFuture {
         let signals = self.child_signals.clone();
         Box::pin(async move {
+            let retry_state = signals.retry_state().await;
             signals
                 .snapshot()
                 .await
@@ -44,6 +45,7 @@ impl ChildControl for ShellChildRuntime {
                     context_usage_pct: snapshot.context_window_usage,
                     tools_used: snapshot.tools_used,
                     error_count: snapshot.error_count,
+                    retry_state,
                 })
                 .unwrap_or_default()
         })

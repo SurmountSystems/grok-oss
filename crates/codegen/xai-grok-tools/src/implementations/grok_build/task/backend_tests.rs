@@ -424,6 +424,7 @@ async fn channel_backend_query_found() {
                 started_at_epoch_ms: 1000,
                 duration_ms: 200,
                 persona: Some("reviewer".to_string()),
+                retry_state: None,
             }))
             .unwrap();
     });

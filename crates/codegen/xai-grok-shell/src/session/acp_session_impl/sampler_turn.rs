@@ -1438,7 +1438,9 @@ impl SessionActor {
     /// credentials. Please run grok-oss /login to re-authenticate).
     /// Called from `handle_sampling_failure` before compact / EndChildWithoutCompact.
     /// Nested skips AuthManager `try_recover_unauthorized` (Unlock/Prompt) and auth_transient.
-    /// Parent same-key (no login restamp) still returns None so WebLogin / OIDC stay.
+    /// Same live JWT already on chat credentials is the string that 401'd: do not
+    /// stamp it again as a fresh resume. Parent keeps WebLogin / OIDC. Nested
+    /// does not loop. A later restamp (different `live_api_key`) may resume once.
     /// `current_api_key()` mailbox can be empty on current_thread before the actor
     /// runs; stamp the spawn / last-restamp JWT in that case.
     async fn try_resume_nested_401_with_live_sampler_jwt(
@@ -1454,8 +1456,7 @@ impl SessionActor {
                 .filter(|key| !key.trim().is_empty())?
         };
         let already = self.chat_state_handle.get_credentials().await.api_key;
-        if !self.startup_hints.is_subagent && already.as_deref() == Some(key.as_str()) {
-            // Parent same-key: login did not restamp a new JWT. Keep WebLogin / OIDC.
+        if already.as_deref() == Some(key.as_str()) {
             return None;
         }
         tracing::info!(
@@ -1660,7 +1661,8 @@ impl SessionActor {
         // with the live sampler JWT BEFORE compact / EndChildWithoutCompact.
         // Nested skips Unlock. After login restamp, that JWT is the login JWT
         // the waiting parent conversation POSTs with, not spawn-time xai-grok-cli.
-        // Parent same-key still returns None inside the helper so Unlock / OIDC stay.
+        // Same live JWT already on chat credentials returns None inside the
+        // helper: parent keeps Unlock / OIDC, nested does not resume forever.
         if (matches!(error.kind, SamplingErrorKind::Auth) || error.status_code == Some(401))
             && let Some(recovery) = self
                 .try_resume_nested_401_with_live_sampler_jwt(error.credential)

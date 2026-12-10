@@ -238,6 +238,17 @@ pub fn default_howto_entries() -> Vec<DocEntry> {
         .collect()
 }
 
+/// Extract user-guide docs to `<grok_home>/docs/user-guide/` when this process
+/// is the interactive TUI or Dashboard. Subcommands must not rewrite that tree.
+pub fn extract_user_guide_docs_for_command(
+    grok_home: &std::path::Path,
+    command: Option<&crate::app::cli::Command>,
+) {
+    if crate::app::cli::should_extract_user_guide_docs(command) {
+        extract_user_guide_docs(grok_home);
+    }
+}
+
 /// Extract user-guide docs to `<grok_home>/docs/user-guide/`.
 ///
 /// Called from the pager binary startup so the model can read them from disk.
@@ -373,6 +384,135 @@ mod tests {
         assert!(
             docs_dir.join("notes.md").exists(),
             "User file should not be deleted"
+        );
+    }
+
+    fn managed_guide_files(home: &std::path::Path) -> Vec<String> {
+        let dir = home.join("docs").join("user-guide");
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let bytes = name.as_bytes();
+                let is_managed = name.len() > 3
+                    && bytes.first().is_some_and(|b| b.is_ascii_digit())
+                    && bytes.get(1).is_some_and(|b| b.is_ascii_digit())
+                    && bytes.get(2) == Some(&b'-')
+                    && name.ends_with(".md");
+                is_managed.then_some(name)
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Subcommands must not rewrite `NN-*.md` under a grok home.
+    /// Interactive TUI and Dashboard still extract.
+    #[test]
+    fn extract_user_guide_docs_is_skipped_for_running_subcommand() {
+        use crate::app::cli::{Command, PagerArgs};
+        use clap::Parser;
+
+        fn command_of(argv: &[&str]) -> Option<Command> {
+            PagerArgs::try_parse_from(argv)
+                .unwrap_or_else(|e| panic!("{argv:?} must parse: {e}"))
+                .command
+        }
+
+        let running_home = tempfile::tempdir().unwrap();
+        extract_user_guide_docs_for_command(
+            running_home.path(),
+            command_of(&["grok-oss", "running"]).as_ref(),
+        );
+        assert!(
+            managed_guide_files(running_home.path()).is_empty(),
+            "Command::Running must not write NN-*.md under the grok home"
+        );
+
+        let limits_home = tempfile::tempdir().unwrap();
+        extract_user_guide_docs_for_command(
+            limits_home.path(),
+            command_of(&["grok-oss", "limits"]).as_ref(),
+        );
+        assert!(
+            managed_guide_files(limits_home.path()).is_empty(),
+            "Command::Limits must not write NN-*.md under the grok home"
+        );
+
+        let sessions_home = tempfile::tempdir().unwrap();
+        extract_user_guide_docs_for_command(
+            sessions_home.path(),
+            command_of(&["grok-oss", "sessions", "list"]).as_ref(),
+        );
+        assert!(
+            managed_guide_files(sessions_home.path()).is_empty(),
+            "Command::Sessions must not write NN-*.md under the grok home"
+        );
+
+        let tui_home = tempfile::tempdir().unwrap();
+        extract_user_guide_docs_for_command(tui_home.path(), command_of(&["grok-oss"]).as_ref());
+        assert!(
+            managed_guide_files(tui_home.path())
+                .iter()
+                .any(|name| name == "17-sessions.md"),
+            "interactive TUI must extract user-guide docs"
+        );
+
+        let dashboard_home = tempfile::tempdir().unwrap();
+        extract_user_guide_docs_for_command(
+            dashboard_home.path(),
+            command_of(&["grok-oss", "dashboard"]).as_ref(),
+        );
+        assert!(
+            managed_guide_files(dashboard_home.path())
+                .iter()
+                .any(|name| name == "17-sessions.md"),
+            "Dashboard must extract user-guide docs"
+        );
+    }
+
+    /// Until the session bus exists, 17-sessions.md must describe live.json /
+    /// leader.sock, not a first-verb PTY that does not attach.
+    #[test]
+    fn user_guide_sessions_eyes_does_not_say_first_verb_starts_a_pty_and_does_not_attach() {
+        let sessions = USER_GUIDE
+            .iter()
+            .find(|d| d.filename == "17-sessions.md")
+            .expect("17-sessions.md is embedded");
+        let content = sessions.content;
+        assert!(
+            !content.contains("The first verb starts a pseudoterminal")
+                && !content.contains("The first verb starts a PTY"),
+            "17-sessions.md must not say the first verb starts a PTY"
+        );
+        assert!(
+            !content.contains("do not attach to a grok-oss window that is already open")
+                && !content.contains("does not attach to an already-open window")
+                && !content.contains(
+                    "The session does not attach to the window the Operator already has open"
+                ),
+            "17-sessions.md must not say eyes does not attach"
+        );
+        assert!(
+            !content.contains("grok-oss eyes touch approve"),
+            "17-sessions.md must not list grok-oss eyes touch approve"
+        );
+        assert!(
+            content.contains("leader.sock") && content.contains("live.json"),
+            "17-sessions.md must state live.json / leader.sock behavior"
+        );
+        assert!(
+            content.contains("type and key do not reach the TUI except composer text"),
+            "17-sessions.md must say type/key do not reach the TUI except composer text"
+        );
+        assert!(
+            content.contains("touch revise")
+                && content.contains("touch comment")
+                && content.contains("touch exit"),
+            "17-sessions.md touch list must be revise, comment, exit"
         );
     }
 

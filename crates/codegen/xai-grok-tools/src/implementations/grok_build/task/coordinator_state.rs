@@ -32,6 +32,9 @@ pub struct SubagentProgress {
     pub context_usage_pct: u8,
     pub tools_used: Vec<String>,
     pub error_count: u32,
+    /// Nested child retry loop, when the live child has one.
+    /// Fake auth / fake child retry_state in tests only. Never tokens.
+    pub retry_state: Option<xai_tool_types::ChildRetryState>,
 }
 
 pub use super::active_message::ActiveMessageAdmission;
@@ -1016,6 +1019,7 @@ pub(super) fn running_inspection(
             started_at_epoch_ms: seed.started_at_epoch_ms,
             duration_ms: seed.duration_ms,
             persona: seed.persona,
+            retry_state: progress.retry_state,
         },
         parent_session_id: seed.parent_session_id,
         child_session_id: seed.child_session_id,
@@ -1033,6 +1037,7 @@ pub(super) fn pending_snapshot(child: &PendingChild) -> SubagentSnapshot {
         started_at_epoch_ms: instant_to_epoch_ms(child.started_at),
         duration_ms: child.started_at.elapsed().as_millis() as u64,
         persona: child.request.runtime_overrides.persona.clone(),
+        retry_state: None,
     }
 }
 
@@ -1062,6 +1067,7 @@ pub(super) fn queued_snapshot(
         started_at_epoch_ms: instant_to_epoch_ms(queued_at),
         duration_ms: queued_at.elapsed().as_millis() as u64,
         persona: request.runtime_overrides.persona.clone(),
+        retry_state: None,
     }
 }
 
@@ -1115,6 +1121,7 @@ pub fn terminal_snapshot(
         started_at_epoch_ms,
         duration_ms: result.duration_ms,
         persona,
+        retry_state: None,
     }
 }
 
@@ -1190,6 +1197,7 @@ pub fn completion_summary(
             started_at_epoch_ms: snapshot.started_at_epoch_ms,
             duration_ms: snapshot.duration_ms,
             persona: snapshot.persona.clone(),
+            retry_state: snapshot.retry_state.clone(),
         },
         loop_task_id: request.runtime_overrides.loop_task_id.clone(),
         tool_calls: result.tool_calls,

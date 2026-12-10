@@ -99,6 +99,30 @@ pub async fn to_system_reminder(
     )
 }
 
+/// After compact, keep this many skill rows in the reminder. The rest collapse
+/// to a count so a long catalog is not re-injected in full.
+pub const POST_COMPACT_SKILLS_CAP: usize = 8;
+
+fn capped_compaction_skill_listing(
+    skills: &[xai_grok_tools::implementations::skills::types::SkillInfo],
+) -> Option<String> {
+    if skills.is_empty() {
+        return None;
+    }
+    let keep_len = skills.len().min(POST_COMPACT_SKILLS_CAP);
+    let kept = skills.get(..keep_len).unwrap_or(&[]);
+    let listing =
+        xai_grok_tools::types::skill_discovery_tracker::format_compaction_skill_listing(kept)?;
+    let omitted = skills.len().saturating_sub(keep_len);
+    if omitted == 0 {
+        Some(listing)
+    } else {
+        Some(format!(
+            "{listing}\n... and {omitted} more skills omitted after compact"
+        ))
+    }
+}
+
 /// Surmount standing law for the first post-compaction model screen.
 ///
 /// Injected into the existing `<system-reminder>` (not AGENTS.md, not `/recap`).
@@ -157,9 +181,8 @@ fn to_system_reminder_inner(
     // Available skills (startup and dynamically discovered, from SkillManager)
     // Reuse the standard listing renderer so the post-compaction listing matches the startup `<system-reminder>`
     // The shared renderer has no hard-coded tool name and includes `Use when:` triggers and `Absolute path:`
-    if let Some(listing) =
-        xai_grok_tools::types::skill_discovery_tracker::format_compaction_skill_listing(skills)
-    {
+    // After compact, keep a capped prefix so the reminder does not dump the full catalog.
+    if let Some(listing) = capped_compaction_skill_listing(skills) {
         before_active.push(format!("## Available Skills\n{listing}"));
     }
 

@@ -532,6 +532,10 @@ check-local:
 check-remote:
 	#!/usr/bin/env bash
 	set -euo pipefail
+	if [[ -z "${GROK_CHECK_REMOTE_OUTER_NICE:-}" ]]; then
+	  export GROK_CHECK_REMOTE_OUTER_NICE=1
+	  exec nice -n 19 /usr/bin/env bash "${BASH_SOURCE[0]}" "$@"
+	fi
 	export GROK_NIX_FORCE_REMOTE=1
 	just require_system
 	just require_remote_builder
@@ -1055,7 +1059,7 @@ dev-ci:
 test: test-fmt test-clippy test-unit test-doc
     @echo "just test passed"
 
-test-extra: test-clippy-targets test-clippy-all-targets test-ensure-working-nix-path test-nix-retry-smoke test-nix-retry-does-not-require-helper-binary test-nix-retry-hard-remote-miss-fail-fast test-nix-retry-missing-system-features-fail-fast test-nix-retry-rustfmt-diff-fail-fast test-nix-retry-clippy-compile-fail-fast test-nix-retry-linker-sigkill-retries test-nix-retry-locked-lockfile-fail-fast test-nix-retry-fixed-output-hash-mismatch-fail-fast test-nix-retry-nextest-fail-fast test-nix-retry-force-remote-argv-is-nix test-nix-retry-force-remote-ssh-ng-max-connections test-check-remote-builders-file-smoke test-check-remote-cargo-is-remote-nix-derivation test-check-remote-vendor-unpacks-not-blocked-by-max-jobs-zero test-check-remote-uses-builder-cores test-check-remote-clippy-uses-many-workers test-check-remote-deps-omit-git-sha test-check-remote-omits-local-big-parallel test-check-remote-workspace-rustc-not-local-eligible test-check-remote-preflight-same-path-as-nix-ssh test-check-remote-preflight-remote-daemon-features test-test-remote-workspace-rustc-not-local-eligible test-test-remote-requires-filter test-test-remote-filter-skips-helper
+test-extra: test-clippy-targets test-clippy-all-targets test-ensure-working-nix-path test-nix-retry-smoke test-nix-retry-does-not-require-helper-binary test-nix-retry-hard-remote-miss-fail-fast test-nix-retry-missing-system-features-fail-fast test-nix-retry-rustfmt-diff-fail-fast test-nix-retry-clippy-compile-fail-fast test-nix-retry-linker-sigkill-retries test-nix-retry-locked-lockfile-fail-fast test-nix-retry-fixed-output-hash-mismatch-fail-fast test-nix-retry-nextest-fail-fast test-nix-retry-force-remote-argv-is-nix test-nix-retry-force-remote-ssh-ng-max-connections test-check-remote-builders-file-smoke test-check-remote-cargo-is-remote-nix-derivation test-check-remote-vendor-unpacks-not-blocked-by-max-jobs-zero test-check-remote-uses-builder-cores test-check-remote-outer-recipe-is-nice-19 test-check-remote-clippy-uses-many-workers test-check-remote-deps-omit-git-sha test-check-remote-omits-local-big-parallel test-check-remote-workspace-rustc-not-local-eligible test-check-remote-preflight-same-path-as-nix-ssh test-check-remote-preflight-remote-daemon-features test-test-remote-workspace-rustc-not-local-eligible test-test-remote-requires-filter test-test-remote-filter-skips-helper
     @echo "just test-extra passed"
 
 test-fmt:
@@ -1385,6 +1389,49 @@ test-check-remote-uses-builder-cores:
       exit 1
     fi
     echo "test-check-remote-uses-builder-cores: ok (--cores 64; workspace cargo jobs 64 from cores on argv; nice -n 19; CARGO_PROFILE=dev; package sandbox still 2)"
+
+# 0016 Clause 4.10: the long-build job itself runs at nice 19, including
+# outer rsync/ssh/quality launch, not only inner cargo fmt/nextest.
+test-check-remote-outer-recipe-is-nice-19:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    root="{{ justfile_directory() }}"
+    justfile="${root}/justfile"
+    recipe="$(awk '
+      $0 ~ /^check-remote:/ { p=1 }
+      p && $0 ~ /^[a-zA-Z0-9_.-]+[ \t]*:/ && $0 !~ /^check-remote:/ { exit }
+      p { print }
+    ' "${justfile}")"
+    outer="$(awk '
+      /GROK_CHECK_REMOTE_QUALITY/ { exit }
+      { print }
+    ' <<<"${recipe}")"
+    if [[ -z "${outer}" ]]; then
+      echo "test-check-remote-outer-recipe-is-nice-19: could not extract the check-remote: recipe outer body." >&2
+      exit 1
+    fi
+    if ! grep -qE -- 'rsync' <<<"${outer}"; then
+      echo "test-check-remote-outer-recipe-is-nice-19: outer check-remote recipe must still rsync." >&2
+      echo "${outer}" >&2
+      exit 1
+    fi
+    if ! grep -qE -- 'ssh' <<<"${outer}"; then
+      echo "test-check-remote-outer-recipe-is-nice-19: outer check-remote recipe must still ssh." >&2
+      echo "${outer}" >&2
+      exit 1
+    fi
+    nice_lines="$(grep -E -- 'nice[[:space:]]+-n[[:space:]]+19' <<<"${outer}" || true)"
+    if [[ -z "${nice_lines}" ]]; then
+      echo "test-check-remote-outer-recipe-is-nice-19: check-remote: recipe must invoke nice -n 19 for outer rsync/ssh/quality, not only inner cargo." >&2
+      echo "${outer}" >&2
+      exit 1
+    fi
+    if ! grep -qvE -- 'nice[[:space:]]+-n[[:space:]]+19[[:space:]]+cargo' <<<"${nice_lines}"; then
+      echo "test-check-remote-outer-recipe-is-nice-19: outer nice -n 19 is only cargo; rsync/ssh/quality launch must run at nice 19." >&2
+      echo "${outer}" >&2
+      exit 1
+    fi
+    echo "test-check-remote-outer-recipe-is-nice-19: ok (check-remote: outer recipe invokes nice -n 19 for rsync/ssh/quality)"
 
 test-check-remote-clippy-uses-many-workers:
     #!/usr/bin/env bash

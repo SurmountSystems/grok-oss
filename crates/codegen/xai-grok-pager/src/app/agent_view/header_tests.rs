@@ -1,6 +1,8 @@
 //! The session header row: `branch worktree path` on the left, `◆ N │ 421K / 1.0M │ ‹ i/n › │ [Dashboard]` on the right.
 //! Inside the dashboard overlay the agent's title leads the row (`title │ branch …`); there is no separate title band.
-use super::{AgentView, AppRenderParams, BannerSlotParams, OverlayHeader, test_fixtures};
+use super::{
+    AgentPane, AgentView, AppRenderParams, BannerSlotParams, OverlayHeader, test_fixtures,
+};
 use crate::actions::ActionRegistry;
 use crate::app::actions::Action;
 use crate::app::app_view::InputOutcome;
@@ -8,7 +10,12 @@ use crate::scrollback::render::ScratchBuffer;
 use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use xai_grok_shell::tools::{TodoItem, TodoStatus};
 const PATH: &str = "/grok-header-marker";
+/// Unique session folder for header path-click tests. Isolated from `/grok-header-marker`
+/// so a leftover file-manager test slot cannot satisfy `last_opened_path_for_test`.
+const PATH_CLICK_CWD: &str = "/hdr-cwd-click";
+const TASKS_CHIP: &str = "tasks 1/1";
 /// `/dashboard` is pinned visible so the plain-session `[Dashboard]` gate does not read `GROK_AGENT_DASHBOARD` or the
 /// developer's config. `draw` re-measures the terminal from its area, so the width lives only in `last_terminal_size`.
 fn agent_at(width: u16) -> AgentView {
@@ -622,5 +629,277 @@ fn photographed_status_row_keeps_projects_and_the_context_figure() {
     assert_projects_and_context(
         &row,
         "With the plan side pane open (plan preview, fullscreen off), the header still paints `~/Projects/surmount/grok-build` and the context figure stays on the row.",
+    );
+}
+
+/// Header with a painted workspace path, a `tasks 1/1` chip, Goal chrome, and the
+/// context figure. Todo overlay stays closed so a session-board row cannot steal
+/// the header click. Tasks overlay starts closed so the chip click is what opens it.
+fn header_with_path_tasks_goal_and_context(width: u16) -> AgentView {
+    crate::appearance::cache::set_hide_header(false);
+    let mut agent = agent_at(width);
+    agent.session.cwd = std::path::PathBuf::from(PATH_CLICK_CWD);
+    agent.goal_state = Some(crate::app::agent::GoalDisplayState::test_stub());
+    agent.show_goal_detail = false;
+    agent.todo.update_todos(vec![TodoItem {
+        content: "header-tasks-chip-row".into(),
+        priority: Default::default(),
+        status: TodoStatus::InProgress,
+        meta: None,
+        size: None,
+    }]);
+    agent.todo.overlay.visible = false;
+    agent.tasks.overlay.visible = false;
+    agent.tasks.overlay.focused = false;
+    agent.context_state = Some(xai_grok_shell::session::ContextInfo {
+        used: 120_000,
+        ..xai_grok_shell::session::ContextInfo::default()
+    });
+    agent.session.models.override_context_window(500_000);
+    agent.session_sampling_window = Some(500_000);
+    agent
+}
+
+/// Column of `needle` on a painted header row. Each cell is one column for ASCII.
+fn find_on_header_row(buf: &Buffer, y: u16, needle: &str) -> Option<u16> {
+    let chars: Vec<char> = needle.chars().collect();
+    let n = chars.len();
+    if n == 0 {
+        return None;
+    }
+    let width = buf.area.width as usize;
+    if width < n {
+        return None;
+    }
+    for x in 0..=width - n {
+        let mut ok = true;
+        for (i, ch) in chars.iter().enumerate() {
+            let mut tmp = [0u8; 4];
+            let expected = ch.encode_utf8(&mut tmp);
+            if !buf
+                .cell((x as u16 + i as u16, y))
+                .is_some_and(|c| c.symbol() == expected)
+            {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return Some(x as u16);
+        }
+    }
+    None
+}
+
+fn header_y(agent: &AgentView) -> u16 {
+    agent
+        .hit_dashboard
+        .rect
+        .expect("header row: [L0] stays painted so the path and tasks chip have a row")
+        .y
+}
+
+fn toast_text(agent: &AgentView) -> String {
+    agent
+        .toast
+        .as_ref()
+        .map(|(msg, _)| msg.clone())
+        .unwrap_or_default()
+}
+
+/// Former path action (quote, do not invent): Isolated Preview still opens the
+/// session folder in the file manager (`viewer.rs` header directory click calls
+/// `open_path`; `mouse.rs` `open_path` toasts `Opened the session directory.`
+/// and records the path in tests). Clipboard copy is not the click
+/// (`open_path` comment in `mouse.rs`). Main `handle_mouse` currently copies
+/// `location_path` instead. This test clicks the painted path cell and asserts
+/// the former open-folder action.
+#[test]
+#[serial_test::serial]
+fn header_workspace_path_click_fires_the_path_action() {
+    let _theme = crate::theme::cache::pin_theme();
+    let registry = ActionRegistry::defaults();
+    let mut agent = header_with_path_tasks_goal_and_context(180);
+    let buf = draw(&mut agent, &registry, false, OverlayHeader::default());
+    let y = header_y(&agent);
+    let path_x = find_on_header_row(&buf, y, PATH_CLICK_CWD).unwrap_or_else(|| {
+        panic!(
+            "owed: the title-bar workspace path is painted so a click can target it. row={:?}",
+            header_row(&agent, &buf)
+        )
+    });
+    let cwd = agent.session.cwd.clone();
+    let outcome = agent.handle_input(&click(path_x, y), &registry);
+    assert!(
+        matches!(outcome, InputOutcome::Changed),
+        "owed: a left click on the painted workspace path fires the path action. got {outcome:?}"
+    );
+    let opened = crate::app::mouse::last_opened_path_for_test();
+    assert_eq!(
+        opened.as_deref(),
+        Some(cwd.as_path()),
+        "owed: path click opens or reveals the workspace folder in the file manager (same as Isolated Preview `open_path`). clipboard copy is not the click. opened={opened:?}"
+    );
+    let toast = toast_text(&agent);
+    assert!(
+        toast.contains("Opened the session directory."),
+        "owed: path click toasts that the session directory opened. toast={toast:?}"
+    );
+    assert!(
+        !toast.contains("Copied"),
+        "owed: clipboard copy is not the header path click. toast={toast:?}"
+    );
+}
+
+/// Former tasks action (quote, do not invent): `hit_bg_status` in `mouse.rs`
+/// toggles `tasks.overlay` and focuses `AgentPane::Tasks` (the Subagents /
+/// tasks list, same as the watching-cue click / Ctrl+G). The header paints
+/// `tasks N/N` under status key `"tasks"` (`render.rs`) but does not assign
+/// that area to a hit target (`hit_bg_status` reads `"bg_tasks"`). This test
+/// clicks the painted `tasks N/N` cell and asserts that former list-open
+/// action. A paint of `tasks 1/1` is not the contract.
+#[test]
+#[serial_test::serial]
+fn header_tasks_chip_click_opens_the_tasks_list() {
+    let _theme = crate::theme::cache::pin_theme();
+    let registry = ActionRegistry::defaults();
+    let mut agent = header_with_path_tasks_goal_and_context(180);
+    let buf = draw(&mut agent, &registry, false, OverlayHeader::default());
+    let y = header_y(&agent);
+    let row = header_row(&agent, &buf);
+    let tasks_x = find_on_header_row(&buf, y, TASKS_CHIP).unwrap_or_else(|| {
+        panic!("owed: the header paints `{TASKS_CHIP}` so a click can target the chip. row={row:?}")
+    });
+    assert!(
+        !agent.tasks.overlay.visible && !agent.tasks.overlay.focused,
+        "setup: tasks list starts closed"
+    );
+    let outcome = agent.handle_input(&click(tasks_x, y), &registry);
+    assert!(
+        matches!(outcome, InputOutcome::Changed),
+        "owed: a left click on the painted `tasks N/N` chip fires the tasks-list action. got {outcome:?} row={row:?}"
+    );
+    assert!(
+        agent.tasks.overlay.visible && agent.tasks.overlay.focused,
+        "owed: tasks chip click opens the Subagents / tasks list. visible={} focused={}",
+        agent.tasks.overlay.visible,
+        agent.tasks.overlay.focused
+    );
+    assert_eq!(
+        agent.active_pane,
+        AgentPane::Tasks,
+        "owed: tasks chip click focuses the tasks pane"
+    );
+    assert!(
+        !agent.show_goal_detail,
+        "owed: the Goal chip must not eat the tasks chip click"
+    );
+}
+
+/// Header mouse-hit map. Goal chrome, token counts, and the tasks chip share
+/// one status row. A later Goal or plan overlay must not cover the path or
+/// the `tasks N/N` chip, must not zero those hits, and must not delete the
+/// handlers. This test clicks both cells while Goal is on screen.
+#[test]
+#[serial_test::serial]
+fn header_mouse_hit_map_keeps_path_and_tasks_live_under_goal_chrome() {
+    let _theme = crate::theme::cache::pin_theme();
+    let registry = ActionRegistry::defaults();
+    let mut agent = header_with_path_tasks_goal_and_context(180);
+    let buf = draw(&mut agent, &registry, false, OverlayHeader::default());
+    let y = header_y(&agent);
+    let row = header_row(&agent, &buf);
+    let path_x = find_on_header_row(&buf, y, PATH_CLICK_CWD).unwrap_or_else(|| {
+        panic!("owed: workspace path stays painted under Goal chrome. row={row:?}")
+    });
+    let tasks_x = find_on_header_row(&buf, y, TASKS_CHIP).unwrap_or_else(|| {
+        panic!("owed: `{TASKS_CHIP}` stays painted under Goal chrome. row={row:?}")
+    });
+    let path_w = PATH_CLICK_CWD.chars().count() as u16;
+    let tasks_w = TASKS_CHIP.chars().count() as u16;
+    let path_hit = Rect {
+        x: path_x,
+        y,
+        width: path_w,
+        height: 1,
+    };
+    let tasks_hit = Rect {
+        x: tasks_x,
+        y,
+        width: tasks_w,
+        height: 1,
+    };
+    assert!(
+        path_x + path_w <= buf.area.width && tasks_x + tasks_w <= buf.area.width,
+        "owed: zero-rect: path and tasks labels occupy a non-zero cell range on the header row. path={path_hit:?} tasks={tasks_hit:?} row={row:?}"
+    );
+    assert!(
+        agent
+            .hit_cwd
+            .rect
+            .is_some_and(|r| r.width > 0 && r.height > 0),
+        "owed: zero-rect: hit_cwd must stay a non-zero rectangle while Goal chrome is on screen. hit_cwd={:?}",
+        agent.hit_cwd.rect
+    );
+    let goal = agent.hit_goal_status.rect.expect(
+        "owed: Goal chip is on screen so this hit-map can prove it does not cover path or tasks",
+    );
+    assert!(
+        !goal.intersects(path_hit),
+        "owed: covered-by-Goal-chip: Goal rect {goal:?} must not cover the workspace path {path_hit:?}. row={row:?}"
+    );
+    assert!(
+        !goal.intersects(tasks_hit),
+        "owed: covered-by-Goal-chip: Goal rect {goal:?} must not cover the tasks chip {tasks_hit:?}. row={row:?}"
+    );
+    assert!(
+        !agent.hit_plan_button.contains(path_x, y) && !agent.hit_plan_button.contains(tasks_x, y),
+        "owed: plan chrome must not cover the path or tasks hits. plan={:?}",
+        agent.hit_plan_button.rect
+    );
+    assert!(
+        !agent.hit_credits.contains(path_x, y) && !agent.hit_context.contains(path_x, y),
+        "owed: credits and context chips must not cover the workspace path"
+    );
+
+    let cwd = agent.session.cwd.clone();
+    crate::app::mouse::clear_last_opened_path_for_test();
+    assert!(
+        crate::app::mouse::last_opened_path_for_test().is_none(),
+        "setup: LAST_OPENED_PATH starts empty so a leftover path-click cannot satisfy this assert"
+    );
+    let path_outcome = agent.handle_input(&click(path_x, y), &registry);
+    assert!(
+        matches!(path_outcome, InputOutcome::Changed),
+        "owed: handler-deleted: path click still fires under Goal chrome. got {path_outcome:?}"
+    );
+    assert_eq!(
+        crate::app::mouse::last_opened_path_for_test().as_deref(),
+        Some(cwd.as_path()),
+        "owed: handler-deleted: path click still opens the workspace folder while Goal is on screen"
+    );
+    let toast = toast_text(&agent);
+    assert!(
+        toast.contains("Opened the session directory."),
+        "owed: handler-deleted: path click still toasts that the session directory opened. toast={toast:?}"
+    );
+
+    let mut agent = header_with_path_tasks_goal_and_context(180);
+    let buf = draw(&mut agent, &registry, false, OverlayHeader::default());
+    let y = header_y(&agent);
+    let tasks_x = find_on_header_row(&buf, y, TASKS_CHIP).expect("tasks chip after redraw");
+    let tasks_outcome = agent.handle_input(&click(tasks_x, y), &registry);
+    assert!(
+        matches!(tasks_outcome, InputOutcome::Changed),
+        "owed: handler-deleted: tasks chip click still fires under Goal chrome. got {tasks_outcome:?}"
+    );
+    assert!(
+        agent.tasks.overlay.visible && agent.tasks.overlay.focused,
+        "owed: handler-deleted: tasks chip still opens the Subagents / tasks list while Goal is on screen"
+    );
+    assert_eq!(agent.active_pane, AgentPane::Tasks);
+    assert!(
+        !agent.show_goal_detail,
+        "owed: covered-by-Goal-chip: the tasks click must not open Goal detail"
     );
 }

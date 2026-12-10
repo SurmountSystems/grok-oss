@@ -4284,6 +4284,33 @@ mod plan_mode_edit_gate_tests {
         );
     }
 
+    /// Extra 0016 Clause 4.8 coverage: presenting is not a hole for a fresh
+    /// explore start, and follow-up to a still-running L2 is not a start.
+    /// Keep `nested_explore_and_implement_are_not_started_while_plan_mode_active_is_writing_or_presenting`.
+    #[test]
+    fn follow_up_to_a_running_l2_is_not_refused_while_plan_mode_is_presenting() {
+        let mut presenting_only =
+            PlanModeTracker::new(std::path::PathBuf::from("/tmp/gate-session"));
+        presenting_only.set_awaiting_plan_approval(true);
+        assert_eq!(
+            gate(&presenting_only, &task("explore", None)),
+            PlanEditGate::RejectExploreOrImplementUntilApprove,
+            "fresh explore must not start while plan mode is presenting"
+        );
+        assert_eq!(
+            gate(&presenting_only, &task("general-purpose", None)),
+            PlanEditGate::RejectExploreOrImplementUntilApprove,
+            "fresh general-purpose must not start while plan mode is presenting"
+        );
+        for kind in ["explore", "general-purpose", "implement"] {
+            assert_eq!(
+                gate(&presenting_only, &task(kind, Some("running-l2-id"))),
+                PlanEditGate::Allow,
+                "{kind} follow-up to a still-running L2 is not starting a job while presenting"
+            );
+        }
+    }
+
     /// GitHub #224 / FORK.md agent-depth: Hierarchical fast path on L1 is not
     /// spawn. Default accomplishment is still L1 spawn of an L2 coordinator.
     /// The exceptions stay listed in the refuse text.

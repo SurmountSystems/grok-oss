@@ -787,6 +787,10 @@ impl SessionActor {
         )
     )]
     pub(crate) async fn run_compact(self: &Arc<Self>) -> Result<(), acp::Error> {
+        let Some(_compact_guard) = self.compaction.cancel.try_begin_compact() else {
+            tracing::debug!("manual compact skipped: compaction already in progress");
+            return Ok(());
+        };
         let (_cancel, _cancel_scope) = self.compaction.cancel.enter();
         self.record_compaction_variant();
         let total_tokens = self.chat_state_handle.get_total_tokens().await;
@@ -2385,6 +2389,9 @@ impl SessionActor {
         if self.compaction.is_suppressed() {
             return false;
         }
+        if self.compaction.cancel.is_compact_in_progress() {
+            return false;
+        }
         // No model metadata: still compact when tracked tokens are over the
         // session sampling window. `estimate_exceeds_error_context_window`
         // uses that window and does not treat missing metadata as false.
@@ -2554,6 +2561,9 @@ impl SessionActor {
         {
             return None;
         }
+        if self.compaction.cancel.is_compact_in_progress() {
+            return None;
+        }
         let sampling_cfg = self.chat_state_handle.get_sampling_config().await;
         let stored_window = sampling_cfg.as_ref().map(|c| c.context_window)?;
         let effective_tokens = crate::util::config::session_sampling_window(
@@ -2615,6 +2625,9 @@ impl SessionActor {
             return None;
         }
         if self.compaction.is_suppressed() {
+            return None;
+        }
+        if self.compaction.cancel.is_compact_in_progress() {
             return None;
         }
         let estimated_total = self.chat_state_handle.get_estimated_total_tokens().await;
@@ -2731,6 +2744,10 @@ impl SessionActor {
         lossy_input: bool,
     ) -> Result<(), acp::Error> {
         use crate::extensions::notification::SessionUpdate as XaiSessionUpdate;
+        let Some(_compact_guard) = self.compaction.cancel.try_begin_compact() else {
+            tracing::debug!("auto-compact skipped: compaction already in progress");
+            return Ok(());
+        };
         let (_cancel, _cancel_scope) = self.compaction.cancel.enter();
         let _compaction_phase = self.turn_phases.begin_compaction();
         self.record_compaction_variant();
@@ -2983,6 +3000,9 @@ impl SessionActor {
         );
     }
 }
+#[cfg(test)]
+#[path = "compaction_auto_compact_regression_lock_tests.rs"]
+mod compaction_auto_compact_regression_lock_tests;
 #[cfg(test)]
 #[path = "compaction_run_compact_l3_delivery_tests.rs"]
 mod compaction_run_compact_l3_delivery_tests;

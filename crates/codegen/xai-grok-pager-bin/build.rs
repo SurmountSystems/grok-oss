@@ -15,12 +15,15 @@ fn git_stdout(args: &[&str]) -> Option<String> {
     }
 }
 
+include!("version_stamp.rs");
+
 fn main() {
     println!("cargo:rerun-if-env-changed=GROK_VERSION");
     println!("cargo:rerun-if-env-changed=GROK_GIT_SHA");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
     let mut watch_paths = Vec::new();
     watch_paths.extend(git_stdout(&["rev-parse", "--git-path", "HEAD"]));
+    watch_paths.extend(git_stdout(&["rev-parse", "--git-path", "index"]));
     watch_paths.extend(git_stdout(&["rev-parse", "--git-path", "logs/HEAD"]));
     if let Some(head_ref) = git_stdout(&["symbolic-ref", "-q", "HEAD"]) {
         watch_paths.extend(git_stdout(&["rev-parse", "--git-path", &head_ref]));
@@ -42,8 +45,10 @@ fn main() {
     let version = std::env::var("GROK_VERSION")
         .or_else(|_| std::env::var("CARGO_PKG_VERSION"))
         .unwrap_or_else(|_| "0.0.0".to_string());
+    let porcelain = git_stdout(&["status", "--porcelain"]).unwrap_or_default();
+    let version_with_commit = version_with_commit(&version, &commit, &porcelain);
     println!("cargo:rustc-env=GROK_GIT_SHA={commit}");
-    println!("cargo:rustc-env=VERSION_WITH_COMMIT={version} ({commit})");
+    println!("cargo:rustc-env=VERSION_WITH_COMMIT={version_with_commit}");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
         && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
     {

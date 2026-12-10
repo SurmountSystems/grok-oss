@@ -703,6 +703,8 @@ impl AcpUpdateTracker {
     pub fn set_compaction_activity(&mut self, activity: Option<TurnActivity>) {
         self.compaction_activity = activity;
     }
+    /// Store compact remainder for the occupancy ceiling. Does not push a banner.
+    /// Live AUTO completion uses [`Self::complete_compaction`].
     pub fn defer_compaction(
         &mut self,
         tokens_before: Option<u64>,
@@ -717,6 +719,31 @@ impl AcpUpdateTracker {
             last_used: None,
             saved_too_little,
         });
+    }
+
+    /// Push `CompactionCompleted` when AUTO compact finishes, not at `finish_turn`.
+    ///
+    /// Plan mode never ends the turn, so deferring the banner to `close_turn`
+    /// left "Context N% full. Compacting…" in scrollback after occupancy dropped.
+    /// `pending_compaction` still holds the occupancy ceiling for
+    /// [`Self::note_context_used`].
+    pub fn complete_compaction(
+        &mut self,
+        scrollback: &mut ScrollbackState,
+        tokens_before: Option<u64>,
+        estimate_after: u64,
+        elapsed_ms: Option<i64>,
+        saved_too_little: bool,
+    ) {
+        self.defer_compaction(tokens_before, estimate_after, elapsed_ms, saved_too_little);
+        scrollback.push_block(RenderBlock::session_event(
+            SessionEvent::CompactionCompleted {
+                tokens_before,
+                tokens_after: estimate_after,
+                elapsed_ms,
+                saved_too_little,
+            },
+        ));
     }
     pub fn note_context_used(&mut self, used: u64) {
         let Some(pending) = self.pending_compaction.as_mut() else {
@@ -1217,16 +1244,9 @@ impl AcpUpdateTracker {
                 scrollback.finish_running(entry_id);
             }
         }
-        if let Some(pending) = self.pending_compaction.take() {
-            scrollback.push_block(RenderBlock::session_event(
-                SessionEvent::CompactionCompleted {
-                    tokens_before: pending.tokens_before,
-                    tokens_after: pending.last_used.unwrap_or(pending.estimate_after),
-                    elapsed_ms: pending.elapsed_ms,
-                    saved_too_little: pending.saved_too_little,
-                },
-            ));
-        }
+        // Banner already pushed from [`Self::complete_compaction`]. Drop the
+        // occupancy ceiling; do not emit a second CompactionCompleted.
+        let _ = self.pending_compaction.take();
         self.last_thinking_elapsed_ms = None;
         self.last_stream_start_ms = None;
         self.compaction_activity = None;

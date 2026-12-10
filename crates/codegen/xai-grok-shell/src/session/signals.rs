@@ -564,6 +564,9 @@ pub enum SignalEvent {
     /// Preferred over SeedCounts when a signals.json file exists.
     RestoreSignals(SessionSignals),
     GetSnapshot(oneshot::Sender<SessionSignals>),
+    /// Last nested/session retry_state for coordinator wait. Not analytics.
+    RecordRetryState(xai_tool_types::ChildRetryState),
+    GetRetryState(oneshot::Sender<Option<xai_tool_types::ChildRetryState>>),
     CheckAndMarkSync(oneshot::Sender<bool>),
     Shutdown,
 }
@@ -897,6 +900,19 @@ impl SessionSignalsHandle {
         rx.await.ok()
     }
 
+    /// Record the latest session `retry_state` (auth / model-retry). Never tokens.
+    /// Never a `/login` instruction. SuperGrok is a paid product.
+    pub fn record_retry_state(&self, state: xai_tool_types::ChildRetryState) {
+        let _ = self.tx.send(SignalEvent::RecordRetryState(state));
+    }
+
+    /// Latest child/session retry_state for coordinator wait. `None` if none yet.
+    pub async fn retry_state(&self) -> Option<xai_tool_types::ChildRetryState> {
+        let (tx, rx) = oneshot::channel();
+        self.tx.send(SignalEvent::GetRetryState(tx)).ok()?;
+        rx.await.ok().flatten()
+    }
+
     /// Tool outcomes from the last completed turn (preserved across turn resets).
     pub(crate) async fn last_turn_tool_outcomes(&self) -> Vec<ToolOutcome> {
         let (tx, rx) = oneshot::channel();
@@ -1010,6 +1026,8 @@ pub struct SessionSignalsActor {
     prs_created_this_turn: Vec<PrCreatedSignal>,
     /// Preserved across turn resets for feedback notifications.
     last_completed_turn_tool_outcomes: Vec<ToolOutcome>,
+    /// Last `retry_state` notification. Not part of analytics SessionSignals.
+    last_retry_state: Option<xai_tool_types::ChildRetryState>,
 
     // === LOC Attribution state ===
     /// Distinct files touched by agent (for dedup)
@@ -1061,6 +1079,7 @@ impl SessionSignalsActor {
             turn_thinking_tokens: None,
             prs_created_this_turn: Vec::new(),
             last_completed_turn_tool_outcomes: Vec::new(),
+            last_retry_state: None,
             agent_files_set: HashSet::new(),
             human_files_set: HashSet::new(),
         };
@@ -1611,6 +1630,12 @@ impl SessionSignalsActor {
                     }
 
                     let _ = respond_to.send(self.signals.clone());
+                }
+                SignalEvent::RecordRetryState(state) => {
+                    self.last_retry_state = Some(state);
+                }
+                SignalEvent::GetRetryState(respond_to) => {
+                    let _ = respond_to.send(self.last_retry_state.clone());
                 }
                 SignalEvent::CheckAndMarkSync(respond_to) => {
                     let should_sync = match self.last_sync {

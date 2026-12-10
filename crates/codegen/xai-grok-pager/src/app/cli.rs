@@ -14,6 +14,8 @@ const PERMISSION_MODE_CLI_VALUES: &[&str] = &[
     "ask",
     "context-only",
 ];
+/// Plan-panel touch labels remaining on `grok-oss eyes touch`. There is no `approve`.
+const EYES_TOUCH_LABELS: &[&str] = &["revise", "comment", "exit"];
 use clap_complete::Shell;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -212,6 +214,13 @@ See ~/.grok/README.md for more information.
     /// Disabled when `[dashboard].enabled = false` in `~/.grok/config.toml` or when the `GROK_AGENT_DASHBOARD=0` env var is set.
     Dashboard,
 }
+
+/// Interactive TUI (no subcommand) and Dashboard write the embedded user-guide.
+/// Other subcommands must not rewrite `~/.grok/docs/user-guide/`.
+pub fn should_extract_user_guide_docs(command: Option<&Command>) -> bool {
+    matches!(command, None | Some(Command::Dashboard))
+}
+
 /// `grok-oss eyes` verbs. They share the already-open leader session when one is running.
 #[derive(Debug, clap::Args, Clone)]
 pub struct EyesArgs {
@@ -243,8 +252,11 @@ pub enum EyesCommand {
     },
     /// Activate one control by its visible label.
     Touch {
-        /// Visible label. `approve`, `comment`, `revise`, and `exit` are the plan targets.
-        #[arg(value_name = "LABEL")]
+        /// Visible label. `revise`, `comment`, and `exit` are the plan targets.
+        #[arg(
+            value_name = "LABEL",
+            value_parser = clap::builder::PossibleValuesParser::new(EYES_TOUCH_LABELS)
+        )]
         label: String,
     },
     /// Move the plan body or the transcript by a signed line count.
@@ -1912,5 +1924,43 @@ mod tests {
             err.contains("does not write the laptop l0-enqueue drop"),
             "{err}"
         );
+    }
+
+    /// `grok-oss eyes touch approve` fails. The CLI does not list approve.
+    #[test]
+    fn eyes_touch_approve_is_rejected() {
+        use clap::CommandFactory;
+
+        let error = PagerArgs::try_parse_from(["grok-oss", "eyes", "touch", "approve"])
+            .expect_err("grok-oss eyes touch approve must fail");
+        assert_ne!(
+            error.kind(),
+            clap::error::ErrorKind::DisplayHelp,
+            "touch approve must be a value reject, not help: {error}"
+        );
+
+        let comment = PagerArgs::try_parse_from(["grok-oss", "eyes", "touch", "comment"])
+            .expect("touch comment must still parse");
+        match comment.command {
+            Some(Command::Eyes(eyes)) => match eyes.command {
+                EyesCommand::Touch { label } => assert_eq!(label, "comment"),
+                other => panic!("expected Touch, got {other:?}"),
+            },
+            other => panic!("expected Eyes, got {other:?}"),
+        }
+
+        let mut cmd = PagerArgs::command();
+        let eyes = cmd.find_subcommand_mut("eyes").expect("eyes subcommand");
+        let touch = eyes.find_subcommand_mut("touch").expect("touch subcommand");
+        let mut help = Vec::new();
+        touch.write_long_help(&mut help).expect("touch help");
+        let help = String::from_utf8(help).expect("utf8 help");
+        assert!(
+            !help.contains("approve"),
+            "CLI must not list approve as a touch label: {help}"
+        );
+        for label in EYES_TOUCH_LABELS {
+            assert!(help.contains(label), "touch help must list {label}: {help}");
+        }
     }
 }

@@ -978,11 +978,65 @@ pub fn task_output_waits_from_json(args: &serde_json::Value) -> bool {
 }
 
 /// Output from the `get_task_output` tool.
+///
+/// `Result` is boxed so `clippy::large_enum_variant` stays quiet after R5
+/// `retry_state` / `stalled` grew [`TaskOutputResult`].
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub enum TaskOutputOutput {
-    Result(TaskOutputResult),
+    Result(Box<TaskOutputResult>),
     TaskNotFound(String),
     MultiResult(MultiTaskOutputResult),
+}
+
+/// Nested child `retry_state` as seen by `get_command_or_subagent_output`.
+///
+/// Fake auth / fake child retry_state in tests only. Never carries tokens.
+/// Never a `/login` instruction. SuperGrok is a paid product.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct ChildRetryState {
+    /// 1-indexed attempt when the child retry loop reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    /// Advertised retry cap when the child retry loop reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<u32>,
+    /// `auth`, `model-retry`, or another typed loop name. Not a login CTA.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Child retry reason. Must not tell anyone to `/login`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// `retrying`, `exhausted`, `failed`, or `stream_resumed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+}
+
+impl ChildRetryState {
+    /// Build a coordinator-visible retry_state. Strips `/login` from `reason`.
+    /// Never tokens. SuperGrok is a paid product.
+    pub fn from_parts(
+        phase: impl Into<Option<String>>,
+        kind: impl Into<Option<String>>,
+        attempt: Option<u32>,
+        max_retries: Option<u32>,
+        reason: impl Into<Option<String>>,
+    ) -> Self {
+        let reason = reason.into().map(|raw| {
+            let mut out = raw.replace("/login", "").replace("/Login", "");
+            while out.contains("  ") {
+                out = out.replace("  ", " ");
+            }
+            out.trim().to_string()
+        });
+        let reason = reason.filter(|s| !s.is_empty());
+        Self {
+            attempt,
+            max_retries,
+            kind: kind.into().filter(|s| !s.is_empty()),
+            reason,
+            phase: phase.into().filter(|s| !s.is_empty()),
+        }
+    }
 }
 
 /// Successful result from the `get_task_output` tool.
@@ -1015,6 +1069,15 @@ pub struct TaskOutputResult {
     /// stagnation.
     #[serde(default)]
     pub raw_output_bytes: usize,
+    /// Child model-retry / auth retry loop, when the nested agent has one.
+    /// Absent on bash tasks and on healthy subagents with no retry loop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_state: Option<ChildRetryState>,
+    /// True after a wait deadline when that child is stalled in model-retry
+    /// or auth retry. False for a healthy still-running wait, including a
+    /// healthy `just check-remote` wait.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stalled: bool,
 }
 
 impl TaskOutputOutput {
@@ -1050,14 +1113,15 @@ impl TaskOutputResult {
     /// state has not changed between polls.  Used by the doom-loop detector to
     /// distinguish legitimate waiting (progress) from a true polling stall.
     ///
-    /// Included fields: `status`, `exit_code`, `ended` (presence), and
-    /// `raw_output_bytes`.
+    /// Included fields: `status`, `exit_code`, `ended` (presence),
+    /// `raw_output_bytes`, `retry_state`, and `stalled`.
     ///
     /// `raw_output_bytes` is used instead of `output.len()` because when the
     /// output is truncated the formatted `output` string stays roughly the
     /// same length even as the underlying task output grows.  `raw_output_bytes`
     /// always reflects the true task output size, so it correctly detects
     /// progress for long-running tasks whose output exceeds the truncation limit.
+    /// `retry_state` so a nested retry loop is not mistaken for a frozen poll.
     pub fn progress_signature(&self) -> u64 {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
@@ -1066,6 +1130,8 @@ impl TaskOutputResult {
         self.exit_code.hash(&mut hasher);
         self.ended.is_some().hash(&mut hasher);
         self.raw_output_bytes.hash(&mut hasher);
+        self.retry_state.hash(&mut hasher);
+        self.stalled.hash(&mut hasher);
         hasher.finish()
     }
 }
@@ -1706,11 +1772,11 @@ mod tests {
     use super::*;
 
     fn result_with_status(status: &str) -> TaskOutputOutput {
-        TaskOutputOutput::Result(TaskOutputResult {
+        TaskOutputOutput::Result(Box::new(TaskOutputResult {
             task_id: "t".into(),
             status: status.into(),
             ..Default::default()
-        })
+        }))
     }
 
     #[test]
@@ -1771,6 +1837,52 @@ mod tests {
     }
 
     #[test]
+    fn child_retry_state_from_parts_strips_login_cta() {
+        let retry = ChildRetryState::from_parts(
+            Some("retrying".to_string()),
+            Some("auth".to_string()),
+            Some(1),
+            Some(3),
+            Some("Run /login to re-authenticate, then resend".to_string()),
+        );
+        assert_eq!(retry.kind.as_deref(), Some("auth"));
+        assert_eq!(retry.phase.as_deref(), Some("retrying"));
+        assert_eq!(retry.attempt, Some(1));
+        assert_eq!(retry.max_retries, Some(3));
+        let reason = retry.reason.expect("reason remains after stripping");
+        assert!(
+            !reason.to_ascii_lowercase().contains("/login"),
+            "from_parts must not leave a /login CTA: {reason}"
+        );
+        assert!(!reason.is_empty());
+    }
+
+    #[test]
+    fn progress_signature_changes_when_child_is_stalled() {
+        let running = TaskOutputResult {
+            status: "running".into(),
+            ..Default::default()
+        };
+        let stalled = TaskOutputResult {
+            status: "running".into(),
+            stalled: true,
+            retry_state: Some(ChildRetryState::from_parts(
+                Some("retrying".to_string()),
+                Some("auth".to_string()),
+                Some(1),
+                Some(3),
+                None::<String>,
+            )),
+            ..Default::default()
+        };
+        assert_ne!(
+            running.progress_signature(),
+            stalled.progress_signature(),
+            "stall plus retry_state must change the wait progress signature"
+        );
+    }
+
+    #[test]
     fn is_terminal_by_status() {
         assert!(!result_with_status("running").is_terminal());
         assert!(!result_with_status("pending").is_terminal());
@@ -1781,6 +1893,29 @@ mod tests {
         assert!(result_with_status("failed").is_terminal());
         assert!(result_with_status("cancelled").is_terminal());
         assert!(result_with_status("timed_out").is_terminal());
+    }
+
+    /// clippy::large_enum_variant (check-43): `Result` must stay boxed.
+    /// Unboxed [`TaskOutputResult`] is the large variant after R5 retry_state + stalled.
+    #[test]
+    fn task_output_output_result_variant_is_boxed() {
+        let unboxed = std::mem::size_of::<TaskOutputResult>();
+        let output = std::mem::size_of::<TaskOutputOutput>();
+        let second =
+            std::mem::size_of::<MultiTaskOutputResult>().max(std::mem::size_of::<String>());
+        assert!(
+            unboxed > second + 200,
+            "TaskOutputResult ({unboxed}) must stay large enough that an unboxed Result variant would trip clippy::large_enum_variant versus MultiResult/String ({second})"
+        );
+        assert!(
+            output < unboxed,
+            "TaskOutputOutput ({output}) must not store an unboxed TaskOutputResult ({unboxed})"
+        );
+        let gap = output.saturating_sub(second);
+        assert!(
+            gap < 200,
+            "TaskOutputOutput ({output}) vs second-largest payload ({second}) gap {gap} must stay under clippy large_enum_variant 200"
+        );
     }
 
     #[test]

@@ -251,17 +251,35 @@ pub fn section_running_subagents(
     ))
 }
 
+/// After compact, keep only the latest completed nested agents in the reminder.
+/// Older ids are omitted so a long session does not dump the full history.
+pub const POST_COMPACT_COMPLETED_SUBAGENTS_CAP: usize = 3;
+
 /// `## Completed Subagents`, or `None` when empty. Compact of an L2 keeps
 /// these ids so `resume_from` still works after history is replaced.
 pub fn section_completed_subagents(subagents: &[RunningSubagent<'_>]) -> Option<String> {
     if subagents.is_empty() {
         return None;
     }
-    let lines = subagents
+    let omitted = subagents
+        .len()
+        .saturating_sub(POST_COMPACT_COMPLETED_SUBAGENTS_CAP);
+    let kept = subagents
+        .len()
+        .checked_sub(POST_COMPACT_COMPLETED_SUBAGENTS_CAP)
+        .and_then(|start| subagents.get(start..))
+        .unwrap_or(subagents);
+    let mut lines = kept
         .iter()
         .map(format_subagent_line)
         .collect::<Vec<_>>()
         .join("\n");
+    if omitted > 0 {
+        lines.push('\n');
+        lines.push_str(&format!(
+            "... and {omitted} earlier completed nested agents omitted after compact"
+        ));
+    }
     Some(format!(
         "## Completed Subagents\n\
          These nested specialists finished before this compaction. Their ids are still valid. \

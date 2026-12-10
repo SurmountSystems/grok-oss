@@ -1062,6 +1062,7 @@ pub(crate) fn subagent_summary(id: &str) -> SubagentCompletionSummary {
             started_at_epoch_ms: 0,
             duration_ms: 1000,
             persona: None,
+            retry_state: None,
         },
         loop_task_id: None,
         tool_calls: 3,
