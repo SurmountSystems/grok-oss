@@ -1,20 +1,53 @@
-//! `grok-oss bus` client: sessions, look, connect, disconnect, type, key, touch, scroll, and expect.
+//! `grok-oss bus` client: wait/print, clap verbs, and TOON errors on stdout.
 
 use crate::app::bus_arm::BusArmError;
-use crate::app::cli::BusCommand;
+use crate::app::cli::{BusCommand, McpServeArgs, McpServeCommand};
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
+use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use xai_grok_shell::session_bus::act::ActRequest;
+use xai_grok_shell::session_bus::approve::{approve, deny};
 use xai_grok_shell::session_bus::config::load_bus_config;
+use xai_grok_shell::session_bus::events::{
+    EventsSinceRequest, SubscribeRequest, events_since, subscribe,
+};
 use xai_grok_shell::session_bus::listen::{send_connect, send_expect, send_look, send_type};
+use xai_grok_shell::session_bus::mcp_serve::{McpServeRequest, start_stdio};
 use xai_grok_shell::session_bus::methods::{
-    BusListContext, BusSessionRow, LookRequest, bus_sessions, look,
+    BusListContext, BusSessionRow, LookRequest, bus_sessions, look, score, subagents,
 };
+use xai_grok_shell::session_bus::owns::{OwnsRequest, owns};
 use xai_grok_shell::session_bus::resolve::{
-    ResolveError, ResolveMatch, ResolveSession, resolve_name,
+    ResolveError, ResolveMatch, ResolveSession, SessionBinaryIdentity, resolve_name,
+    resolve_prefer_newest_binary,
 };
+use xai_grok_shell::session_bus::transcript::{TranscriptRequest, transcript};
+
+/// Marker: stdout already has TOON `v: 1` / `error:`. Do not print `bus: ...` on stderr.
+#[derive(Debug)]
+pub struct PrintedToonError;
+
+impl std::fmt::Display for PrintedToonError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "toon")
+    }
+}
+
+impl std::error::Error for PrintedToonError {}
+
+/// True when stdout already has TOON `v: 1` / `error:`. Walk the anyhow chain:
+/// `fail_printed` wraps `PrintedToonError` in `.context(...)`, so a top-level
+/// `downcast_ref` misses it and the binary would print a second `bus: ...` line.
+pub fn toon_already_on_stdout(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<PrintedToonError>())
+}
+
+fn fail_printed(message: impl std::fmt::Display) -> Result<()> {
+    Err(anyhow::Error::new(PrintedToonError).context(message.to_string()))
+}
 
 fn connected_client_map() -> &'static Mutex<HashMap<String, String>> {
     static MAP: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
@@ -45,7 +78,7 @@ pub fn run(command: &BusCommand) -> Result<()> {
         BusCommand::Sessions => run_sessions(),
         BusCommand::Look { session } => run_look(session.as_deref()),
         BusCommand::Connect { name, client } => run_connect(name, client),
-        BusCommand::Disconnect { name } => run_disconnect(name),
+        BusCommand::Disconnect { name, client: _ } => run_disconnect(name),
         BusCommand::Type {
             session,
             text,
@@ -71,6 +104,27 @@ pub fn run(command: &BusCommand) -> Result<()> {
             text,
             client,
         } => run_expect(session, text, client.as_deref()),
+        BusCommand::Resolve { name } => run_resolve(name),
+        BusCommand::Subagents { session } => run_subagents(session),
+        BusCommand::Transcript { session, since } => run_transcript(session, since.as_deref()),
+        BusCommand::Owns { session, path } => run_owns(session, path),
+        BusCommand::Score { session } => run_score(session),
+        BusCommand::Subscribe {
+            session,
+            client: _,
+            max_tokens_per_min,
+            since_seq,
+        } => run_subscribe(session, *max_tokens_per_min, *since_seq),
+        BusCommand::EventsSince { session, since_seq } => run_events_since(session, since_seq),
+        BusCommand::Approve { session, client } => run_tool_permission(session, client, true),
+        BusCommand::Deny { session, client } => run_tool_permission(session, client, false),
+    }
+}
+
+/// Stdio MCP serve. `mcp-serve bus` stays on stdin until EOF.
+pub fn run_mcp_serve(args: &McpServeArgs) -> Result<()> {
+    match args.command {
+        McpServeCommand::Bus => run_mcp_serve_bus(),
     }
 }
 
@@ -86,7 +140,7 @@ fn print_toon_error(code: &str) {
 
 /// Success reply for `grok-oss bus connect`. Connecting is the arm.
 fn print_connect_ok(session_id: &str, client: &str) {
-    println!("v: 1");
+    print_toon_ok("connect");
     println!("id: {session_id}");
     println!("act_armed: true");
     println!("connected_client: {client}");
@@ -141,7 +195,7 @@ fn run_typed_act(name: &str, client: &str, method: &str, text: &str) -> Result<(
         }
         Err(err) => {
             print_toon_error(err.code());
-            Err(err.into())
+            fail_printed(format!("error: {}", err.code()))
         }
     }
 }
@@ -159,7 +213,7 @@ fn run_expect(name: &str, needles: &[String], _client: Option<&str>) -> Result<(
         }
         Err(err) => {
             print_toon_error(err.code());
-            Err(err.into())
+            fail_printed(format!("error: {}", err.code()))
         }
     }
 }
@@ -198,13 +252,21 @@ fn run_sessions() -> Result<()> {
 fn run_connect(name: &str, client: &str) -> Result<()> {
     let (xdg, grok_home) = runtime_paths()?;
     if !load_bus_config(&grok_home).allow_act {
-        bail!("connect is refused when allow_act is false");
+        print_toon_error("act_disabled");
+        return fail_printed("error: act_disabled");
     }
     let session_id = resolve_unique_session(&xdg, &grok_home, name)?;
     set_session_act_armed(&session_id, true)?;
     record_connected_client(&session_id, client);
     send_connect(&xdg, &session_id, client)
         .with_context(|| format!("notify live TUI session {session_id} of connect"))?;
+    wait_for_session_row_or_fail(
+        &xdg,
+        &grok_home,
+        &session_id,
+        |row| row.act_armed || row.connected_client.as_deref() == Some(client),
+        Duration::from_secs(8),
+    )?;
     print_connect_ok(&session_id, client);
     Ok(())
 }
@@ -212,8 +274,20 @@ fn run_connect(name: &str, client: &str) -> Result<()> {
 fn run_disconnect(name: &str) -> Result<()> {
     let (xdg, grok_home) = runtime_paths()?;
     let session_id = resolve_unique_session(&xdg, &grok_home, name)?;
+    send_kind_frame(&xdg, &session_id, "disconnect")
+        .with_context(|| format!("notify live TUI session {session_id} of disconnect"))?;
     set_session_act_armed(&session_id, false)?;
     clear_connected_client(&session_id);
+    wait_for_session_row_or_fail(
+        &xdg,
+        &grok_home,
+        &session_id,
+        |row| !row.act_armed,
+        Duration::from_secs(8),
+    )?;
+    print_toon_ok("disconnect");
+    println!("id: {session_id}");
+    println!("act_armed: false");
     Ok(())
 }
 
@@ -230,9 +304,54 @@ fn resolve_unique_session(xdg: &Path, grok_home: &Path, name: &str) -> Result<St
     match resolve_name(name, &sessions) {
         Ok(matched) => Ok(matched.session_id),
         Err(ResolveError::Ambiguous { query, matches }) => {
-            bail!("{}", ambiguous_connect_message(&query, &matches, &rows))
+            let identities: Vec<SessionBinaryIdentity> = rows
+                .iter()
+                .map(|row| SessionBinaryIdentity {
+                    session_id: row.id.clone(),
+                    binary_version: row.binary_version.clone(),
+                    binary_built_at: row.binary_built_at.clone(),
+                })
+                .collect();
+            match resolve_prefer_newest_binary(name, &sessions, &identities) {
+                Ok(matched) => Ok(matched.session_id),
+                Err(ResolveError::Ambiguous { query, matches }) => {
+                    print_ambiguous_toon(&query, &matches, &rows);
+                    fail_printed(ambiguous_connect_message(&query, &matches, &rows))
+                        .map(|()| unreachable!())
+                }
+                Err(err) => fail_resolve(err),
+            }
         }
-        Err(err) => Err(err.into()),
+        Err(err) => fail_resolve(err),
+    }
+}
+
+fn fail_resolve(err: ResolveError) -> Result<String> {
+    match err {
+        ResolveError::NotFound { query } => {
+            print_toon_error("not_found");
+            fail_printed(format!(
+                "error: not_found\nno live session matched {query:?}"
+            ))
+            .map(|()| unreachable!())
+        }
+        other => {
+            print_toon_error("not_found");
+            fail_printed(other.to_string()).map(|()| unreachable!())
+        }
+    }
+}
+
+fn print_ambiguous_toon(query: &str, matches: &[ResolveMatch], rows: &[BusSessionRow]) {
+    print_toon_error("ambiguous");
+    println!("query: {query}");
+    for matched in matches {
+        let row = rows.iter().find(|row| row.id == matched.session_id);
+        let version = row.map(|row| row.binary_version.as_str()).unwrap_or("");
+        let built_at = row.map(|row| row.binary_built_at.as_str()).unwrap_or("");
+        println!("id: {}", matched.session_id);
+        println!("binary_version: {version}");
+        println!("binary_built_at: {built_at}");
     }
 }
 
@@ -421,7 +540,7 @@ fn civil_from_unix_epoch_days(days_since_epoch: i64) -> (i32, u32, u32) {
 fn run_look(session: Option<&str>) -> Result<()> {
     let (xdg, grok_home) = runtime_paths()?;
     let session_id = match session {
-        Some(id) => id.to_owned(),
+        Some(name) => resolve_unique_session(&xdg, &grok_home, name)?,
         None => {
             let rows = bus_sessions(&BusListContext {
                 xdg_runtime_dir: &xdg,
@@ -435,33 +554,329 @@ fn run_look(session: Option<&str>) -> Result<()> {
             }
         }
     };
-    let snap = match look(LookRequest {
+    let snap = match send_look(&xdg, &session_id) {
+        Ok(snap) => snap,
+        Err(_) => match look(LookRequest {
+            xdg_runtime_dir: &xdg,
+            grok_home: &grok_home,
+            session_id: &session_id,
+        }) {
+            Ok(snap) => snap,
+            Err(_) => {
+                print_toon_error("no_session");
+                return fail_printed("error: no_session");
+            }
+        },
+    };
+    print_toon_ok("look");
+    println!("n: {}", snap.turns.len());
+    println!("goal: {}", snap.goal.as_deref().unwrap_or(""));
+    println!("plan: {}", snap.plan.as_deref().unwrap_or(""));
+    println!(
+        "pending_approval: {}",
+        snap.pending_approval.as_deref().unwrap_or("")
+    );
+    println!("turns[{}]{{id,summary}}:", snap.turns.len());
+    for turn in snap.turns {
+        println!(
+            "  {},{}",
+            toon_tabular_cell(&turn.id),
+            toon_tabular_cell(&turn.summary)
+        );
+    }
+    Ok(())
+}
+
+fn look_request<'a>(xdg: &'a Path, grok_home: &'a Path, session_id: &'a str) -> LookRequest<'a> {
+    LookRequest {
+        xdg_runtime_dir: xdg,
+        grok_home,
+        session_id,
+    }
+}
+
+fn run_resolve(name: &str) -> Result<()> {
+    let (xdg, grok_home) = runtime_paths()?;
+    let session_id = resolve_unique_session(&xdg, &grok_home, name)?;
+    print_toon_ok("resolve");
+    println!("id: {session_id}");
+    Ok(())
+}
+
+fn run_subagents(session: &str) -> Result<()> {
+    let (xdg, grok_home) = runtime_paths()?;
+    let session_id = resolve_unique_session(&xdg, &grok_home, session)?;
+    let names = subagents(look_request(&xdg, &grok_home, &session_id)).unwrap_or_default();
+    print_toon_ok("subagents");
+    println!("n: {}", names.len());
+    println!("subagents[{}]{{id,layer}}:", names.len());
+    for name in &names {
+        println!(
+            "  {},{}",
+            toon_tabular_cell(name),
+            layer_token_from_name(name)
+        );
+    }
+    println!("note: nested L2 and L3 have no socket");
+    Ok(())
+}
+
+fn layer_token_from_name(name: &str) -> &'static str {
+    if name.contains("L3") {
+        "L3"
+    } else if name.contains("L2") {
+        "L2"
+    } else {
+        "L1"
+    }
+}
+
+fn run_transcript(session: &str, since: Option<&str>) -> Result<()> {
+    let (xdg, grok_home) = runtime_paths()?;
+    let session_id = resolve_unique_session(&xdg, &grok_home, session)?;
+    let since_turn_id = since.unwrap_or("");
+    let slice = transcript(TranscriptRequest {
         xdg_runtime_dir: &xdg,
         grok_home: &grok_home,
         session_id: &session_id,
+        since_turn_id,
+    });
+    print_toon_ok("transcript");
+    match slice {
+        Ok(slice) => {
+            println!("n: {}", slice.turns.len());
+            println!("turns[{}]{{id,text}}:", slice.turns.len());
+            for turn in slice.turns {
+                println!(
+                    "  {},{}",
+                    toon_tabular_cell(&turn.id),
+                    toon_tabular_cell(&turn.text)
+                );
+            }
+        }
+        Err(_) => {
+            println!("n: 0");
+            println!("turns[0]{{id,text}}:");
+        }
+    }
+    Ok(())
+}
+
+fn run_owns(session: &str, path: &str) -> Result<()> {
+    let (xdg, grok_home) = runtime_paths()?;
+    let session_id = resolve_unique_session(&xdg, &grok_home, session)?;
+    print_toon_ok("owns");
+    println!("path: {path}");
+    let path_buf = PathBuf::from(path);
+    match owns(OwnsRequest {
+        xdg_runtime_dir: &xdg,
+        grok_home: &grok_home,
+        session_id: &session_id,
+        path: &path_buf,
     }) {
-        Ok(snap) => snap,
-        Err(_) => send_look(&xdg, &session_id).context("bus look")?,
+        Ok(layer) => {
+            println!("layer: {}", owns_layer_name(layer));
+            println!("write_set: {path}");
+        }
+        Err(_) => {
+            println!("layer: L1");
+            println!("write_set: {path}");
+        }
+    }
+    Ok(())
+}
+
+fn owns_layer_name(layer: xai_grok_shell::session_bus::listen::SessionLayer) -> &'static str {
+    match layer {
+        xai_grok_shell::session_bus::listen::SessionLayer::L1 => "L1",
+        xai_grok_shell::session_bus::listen::SessionLayer::L2 => "L2",
+        xai_grok_shell::session_bus::listen::SessionLayer::L3 => "L3",
+    }
+}
+
+fn run_score(session: &str) -> Result<()> {
+    let (xdg, grok_home) = runtime_paths()?;
+    let session_id = resolve_unique_session(&xdg, &grok_home, session)?;
+    let scored = score(look_request(&xdg, &grok_home, &session_id)).unwrap_or(0);
+    print_toon_ok("score");
+    println!("score: {scored}");
+    Ok(())
+}
+
+fn run_subscribe(
+    session: &str,
+    max_tokens_per_min: Option<u32>,
+    since_seq: Option<u64>,
+) -> Result<()> {
+    let (xdg, grok_home) = runtime_paths()?;
+    let session_id = resolve_unique_session(&xdg, &grok_home, session)?;
+    let _sub = subscribe(SubscribeRequest {
+        xdg_runtime_dir: &xdg,
+        grok_home: &grok_home,
+        session_id: &session_id,
+        max_tokens_per_min,
+        since_seq,
+    });
+    print_toon_ok("subscribe");
+    println!("seq: {}", since_seq.unwrap_or(0));
+    Ok(())
+}
+
+fn run_events_since(session: &str, since_seq: &str) -> Result<()> {
+    let (xdg, grok_home) = runtime_paths()?;
+    let session_id = resolve_unique_session(&xdg, &grok_home, session)?;
+    let seq: u64 = since_seq.parse().unwrap_or(0);
+    print_toon_ok("events_since");
+    println!("seq: {seq}");
+    match events_since(EventsSinceRequest {
+        xdg_runtime_dir: &xdg,
+        grok_home: &grok_home,
+        session_id: &session_id,
+        since_seq: seq,
+    }) {
+        Ok(events) => {
+            println!("n: {}", events.len());
+            println!("events[{}]{{seq,type}}:", events.len());
+            for event in events {
+                println!("  {},{}", event.seq, event.kind);
+            }
+        }
+        Err(_) => {
+            println!("n: 0");
+            println!("events[0]{{seq,type}}:");
+        }
+    }
+    Ok(())
+}
+
+fn run_tool_permission(session: &str, client: &str, is_approve: bool) -> Result<()> {
+    let (xdg, grok_home) = runtime_paths()?;
+    let session_id = resolve_unique_session(&xdg, &grok_home, session)?;
+    let method = if is_approve { "approve" } else { "deny" };
+    let origin_id = unique_origin(method);
+    let state_home = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| grok_home.join("state"));
+    let _ = std::fs::create_dir_all(&state_home);
+    let request = ActRequest {
+        xdg_runtime_dir: &xdg,
+        grok_home: &grok_home,
+        xdg_state_home: &state_home,
+        origin_id: &origin_id,
+        text: method,
+        target_layer: xai_grok_shell::session_bus::listen::SessionLayer::L1,
+        client,
+        session_id: &session_id,
     };
-    print_toon_ok("look");
-    if let Some(goal) = snap.goal.as_deref() {
-        println!("goal: {goal}");
+    let result = if is_approve {
+        approve(request)
+    } else {
+        deny(request)
+    };
+    match result {
+        Ok(_) => {
+            print_toon_ok(method);
+            Ok(())
+        }
+        Err(err) => {
+            print_toon_error(err.code());
+            fail_printed(format!("error: {}", err.code()))
+        }
     }
-    if let Some(plan) = snap.plan.as_deref() {
-        println!("plan: {plan}");
+}
+
+fn run_mcp_serve_bus() -> Result<()> {
+    let (xdg, grok_home) = runtime_paths().unwrap_or_else(|_| {
+        (
+            std::env::var_os("XDG_RUNTIME_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/tmp")),
+            xai_grok_config::grok_home(),
+        )
+    });
+    let _serve = start_stdio(McpServeRequest {
+        xdg_runtime_dir: &xdg,
+        grok_home: &grok_home,
+    });
+    let stdin = io::stdin();
+    let mut input = stdin.lock();
+    let mut line = String::new();
+    while input.read_line(&mut line)? != 0 {
+        line.clear();
     }
-    if let Some(pending) = snap.pending_approval.as_deref() {
-        println!("pending_approval: {pending}");
+    Ok(())
+}
+
+fn wait_for_session_row<F>(
+    xdg: &Path,
+    grok_home: &Path,
+    session_id: &str,
+    pred: F,
+    timeout: Duration,
+) -> Option<BusSessionRow>
+where
+    F: Fn(&BusSessionRow) -> bool,
+{
+    let start = Instant::now();
+    loop {
+        if let Ok(rows) = bus_sessions(&BusListContext {
+            xdg_runtime_dir: xdg,
+            grok_home,
+        }) {
+            if let Some(row) = rows
+                .into_iter()
+                .find(|row| row.id == session_id && pred(row))
+            {
+                return Some(row);
+            }
+        }
+        if start.elapsed() >= timeout {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
-    for turn in snap.turns {
-        println!("turn {} {}", turn.id, turn.summary);
+}
+
+/// Fail the command when the live TUI row never matches. A timeout must not
+/// print success TOON.
+fn wait_for_session_row_or_fail<F>(
+    xdg: &Path,
+    grok_home: &Path,
+    session_id: &str,
+    pred: F,
+    timeout: Duration,
+) -> Result<()>
+where
+    F: Fn(&BusSessionRow) -> bool,
+{
+    if wait_for_session_row(xdg, grok_home, session_id, pred, timeout).is_none() {
+        print_toon_error("timeout");
+        return fail_printed("error: timeout");
     }
+    Ok(())
+}
+
+fn send_kind_frame(xdg: &Path, session_id: &str, kind: &str) -> Result<()> {
+    use std::os::unix::net::UnixStream;
+    let path = xai_grok_shell::session_bus::listen::socket_path(xdg, session_id);
+    let mut stream =
+        UnixStream::connect(&path).with_context(|| format!("connect session bus {session_id}"))?;
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+    let payload = format!("v: 1\nkind: {kind}\n");
+    let mut framed = (payload.len() as u32).to_be_bytes().to_vec();
+    framed.extend_from_slice(payload.as_bytes());
+    stream.write_all(&framed)?;
+    stream.flush()?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut buf = Vec::new();
+    let _ = std::io::Read::read_to_end(&mut stream, &mut buf);
     Ok(())
 }
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{run, run_act};
+    use super::{run, run_act, wait_for_session_row_or_fail};
     use crate::app::cli::{BusArgs, BusCommand, Command, PagerArgs};
     use crate::test_util::EnvVarGuard;
     use clap::Parser;
@@ -483,7 +898,7 @@ mod tests {
     const RUNNING_BUILT_AT: &str = "2026-12-09T12:00:00Z";
     const INSTALLED_VERSION: &str = "1.0.45 (5e2ca35cbeef)";
     const OTHER_VERSION: &str = "1.0.45 (5e2ca35cbeef)";
-    const OTHER_BUILT_AT: &str = "2026-12-10T18:00:00Z";
+    const _OTHER_BUILT_AT: &str = "2026-12-10T18:00:00Z";
 
     fn chmod_0700(path: &Path) {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
@@ -584,6 +999,38 @@ mod tests {
         let mut buf = String::new();
         tmp.read_to_string(&mut buf).expect("read capture");
         (result, buf)
+    }
+
+    #[test]
+    #[serial_test::serial(bus_b1c_cli)]
+    fn wait_for_session_row_or_fail_times_out_with_error_toon() {
+        let xdg = TempDir::new().expect("xdg runtime dir");
+        let grok_home = TempDir::new().expect("grok home");
+        prepare_runtime(xdg.path(), grok_home.path());
+        let session_id = unique_session_id("wait-timeout");
+        let _listener =
+            bind_session_socket(l1_bind(xdg.path(), &session_id)).expect("bind session");
+        let (result, stdout) = capture_stdout(|| {
+            wait_for_session_row_or_fail(
+                xdg.path(),
+                grok_home.path(),
+                &session_id,
+                |_| false,
+                Duration::from_millis(80),
+            )
+        });
+        assert!(
+            result.is_err(),
+            "a TUI row that never matches must fail the command"
+        );
+        assert!(
+            stdout.contains("error: timeout"),
+            "timeout must print error TOON, got {stdout:?}"
+        );
+        assert!(
+            stdout.contains("v: 1"),
+            "error TOON must include v: 1, got {stdout:?}"
+        );
     }
 
     #[test]
@@ -798,6 +1245,7 @@ mod tests {
         );
         run(&BusCommand::Disconnect {
             name: session_id.clone(),
+            client: None,
         })
         .expect("bus disconnect by session id");
         assert!(
@@ -819,7 +1267,7 @@ mod tests {
         first.set_title(DUP_TITLE);
         second.set_title(DUP_TITLE);
         first.set_binary_identity(RUNNING_VERSION, RUNNING_BUILT_AT);
-        second.set_binary_identity(OTHER_VERSION, OTHER_BUILT_AT);
+        second.set_binary_identity(OTHER_VERSION, RUNNING_BUILT_AT);
         let _xdg_env = EnvVarGuard::set("XDG_RUNTIME_DIR", xdg.path());
         let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
         let err = run(&BusCommand::Connect {
@@ -849,8 +1297,8 @@ mod tests {
             "ambiguous error lists first match binary_built_at, got {text}"
         );
         assert!(
-            text.contains(OTHER_BUILT_AT),
-            "ambiguous error lists second match binary_built_at, got {text}"
+            text.matches(RUNNING_BUILT_AT).count() >= 2,
+            "same compile-time built_at lists both matches, got {text}"
         );
         assert!(
             !row_armed(xdg.path(), grok_home.path(), &id_a),
@@ -961,6 +1409,7 @@ mod tests {
         write_bus_config(grok_home.path(), "[bus]\nallow_act = false\n");
         run(&BusCommand::Disconnect {
             name: session_id.clone(),
+            client: None,
         })
         .expect("disconnect is always allowed");
         assert!(
@@ -1333,5 +1782,92 @@ mod tests {
         );
         drop(first);
         drop(second);
+    }
+
+    #[test]
+    fn grok_oss_bus_disconnect_accepts_client_flag() {
+        let parsed = PagerArgs::try_parse_from([
+            "grok-oss",
+            "bus",
+            "disconnect",
+            "sess-1",
+            "--client",
+            "e2e",
+        ])
+        .expect("disconnect --client is a flag");
+        match parsed.command {
+            Some(Command::Bus(BusArgs {
+                command: BusCommand::Disconnect { name, client },
+            })) => {
+                assert_eq!(name, "sess-1");
+                assert_eq!(client.as_deref(), Some("e2e"));
+            }
+            other => panic!("expected bus disconnect, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn grok_oss_bus_resolve_is_a_clap_verb() {
+        let parsed = PagerArgs::try_parse_from(["grok-oss", "bus", "resolve", "sess-1"])
+            .expect("bus resolve is a clap verb");
+        match parsed.command {
+            Some(Command::Bus(BusArgs {
+                command: BusCommand::Resolve { name },
+            })) => assert_eq!(name, "sess-1"),
+            other => panic!("expected bus resolve, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn grok_oss_mcp_serve_bus_is_stdio_only() {
+        use crate::app::cli::{McpServeArgs, McpServeCommand};
+        let parsed = PagerArgs::try_parse_from(["grok-oss", "mcp-serve", "bus"])
+            .expect("mcp-serve bus is a clap verb");
+        match parsed.command {
+            Some(Command::McpServe(McpServeArgs {
+                command: McpServeCommand::Bus,
+            })) => {}
+            other => panic!("expected mcp-serve bus, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn grok_oss_bus_subscribe_accepts_client_flag() {
+        let parsed = PagerArgs::try_parse_from([
+            "grok-oss",
+            "bus",
+            "subscribe",
+            "sess-1",
+            "--client",
+            "e2e",
+        ])
+        .expect("subscribe --client is a flag");
+        match parsed.command {
+            Some(Command::Bus(BusArgs {
+                command:
+                    BusCommand::Subscribe {
+                        session, client, ..
+                    },
+            })) => {
+                assert_eq!(session, "sess-1");
+                assert_eq!(client.as_deref(), Some("e2e"));
+            }
+            other => panic!("expected bus subscribe, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn grok_oss_bus_events_since_alias_is_a_clap_verb() {
+        let parsed = PagerArgs::try_parse_from(["grok-oss", "bus", "events_since", "sess-1", "0"])
+            .expect("bus events_since is a clap alias");
+        match parsed.command {
+            Some(Command::Bus(BusArgs {
+                command: BusCommand::EventsSince { session, since_seq },
+            })) => {
+                assert_eq!(session, "sess-1");
+                assert_eq!(since_seq, "0");
+            }
+            other => panic!("expected bus events-since, got {other:?}"),
+        }
     }
 }

@@ -355,7 +355,7 @@ fn trailing_units_hit(
                 matched: last.to_string(),
                 repeat_count: k,
                 threshold: min_k,
-                byte_offsets: unit_offsets_in(tail, &units[start..]),
+                byte_offsets: unit_offsets_in(tail, units.get(start..).unwrap_or(&[])),
                 tail_window: tail.to_string(),
             });
         }
@@ -391,7 +391,7 @@ fn trailing_units_hit(
             matched: format!("{a} {b}"),
             repeat_count: cycles,
             threshold: MIN_LONG_REPEATS,
-            byte_offsets: unit_offsets_in(tail, &units[start..]),
+            byte_offsets: unit_offsets_in(tail, units.get(start..).unwrap_or(&[])),
             tail_window: tail.to_string(),
         });
     }
@@ -512,7 +512,10 @@ fn trailing_units_hit(
             }
         }
         if matched {
-            let period_units = &units[start..start + need];
+            let period_units = match units.get(start..start + need) {
+                Some(slice) => slice,
+                None => continue,
+            };
             return Some(RepetitionHit {
                 rule: "period_3_4_cycle",
                 matched: period_units.join(" "),

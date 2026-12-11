@@ -85,7 +85,8 @@ fn process_identity(command: Option<&Command>, is_interactive: bool) -> Option<P
             | Command::DiskUsage(_)
             | Command::Workspace(_)
             | Command::Eyes(_)
-            | Command::Bus(_),
+            | Command::Bus(_)
+            | Command::McpServe(_),
         ) => (Entrypoint::Cli, Interactivity::Unattended),
         None if is_interactive => return None,
         None => (Entrypoint::Headless, Interactivity::Unattended),
@@ -130,7 +131,8 @@ fn command_needs_pre_sandbox_policy_heal(command: Option<&Command>) -> bool {
             | Command::DiskUsage(_)
             | Command::Workspace(_)
             | Command::Eyes(_)
-            | Command::Bus(_),
+            | Command::Bus(_)
+            | Command::McpServe(_),
         ) => false,
     }
 }
@@ -2083,7 +2085,20 @@ fn dispatch_bus_if_requested(args: &PagerArgs) -> bool {
         return false;
     };
     if let Err(error) = xai_grok_pager::app::bus_cmd::run(&bus.command) {
-        eprintln!("bus: {error}");
+        if !xai_grok_pager::app::bus_cmd::toon_already_on_stdout(&error) {
+            eprintln!("bus: {error}");
+        }
+        std::process::exit(1);
+    }
+    true
+}
+/// `grok-oss mcp-serve bus` before sandbox, tokio, or the TUI. Stdio only.
+fn dispatch_mcp_serve_if_requested(args: &PagerArgs) -> bool {
+    let Some(Command::McpServe(mcp)) = &args.command else {
+        return false;
+    };
+    if let Err(error) = xai_grok_pager::app::bus_cmd::run_mcp_serve(mcp) {
+        eprintln!("mcp-serve: {error}");
         std::process::exit(1);
     }
     true
@@ -2120,6 +2135,7 @@ fn main() {
         || dispatch_doctor_if_requested(&args)
         || dispatch_eyes_if_requested(&args)
         || dispatch_bus_if_requested(&args)
+        || dispatch_mcp_serve_if_requested(&args)
     {
         return;
     }
@@ -2322,6 +2338,9 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
             }
             Command::Bus(_) => {
                 unreachable!("bus was consumed before runtime startup")
+            }
+            Command::McpServe(_) => {
+                unreachable!("mcp-serve was consumed before runtime startup")
             }
             Command::DiskUsage(du_args) => {
                 init_tracing_simple("cli");

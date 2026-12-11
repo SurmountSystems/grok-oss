@@ -1,8 +1,9 @@
-//! Bind the live L1 session-bus socket and publish title plus look state.
+//! Bind the live L1 session-bus socket and publish title, look, transcript, and owns.
 //!
 //! `LiveMeta` title is in-process. A second `grok-oss bus` process lists
 //! sockets under `$XDG_RUNTIME_DIR/grok-oss` and fills titles from disk.
 //! CLI `look` reads `look.ok` from listener-held `SessionLookState`.
+//! CLI `transcript` / `owns` read listener-held turns and write-paths.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -14,8 +15,9 @@ use xai_grok_shell::session_bus::act::{self, ActRequest};
 use xai_grok_shell::session_bus::config::load_bus_config;
 use xai_grok_shell::session_bus::listen::{
     AcceptedBus, BindRequest, PendingSocketAct, PendingSocketExpect, SessionLayer, SessionListener,
-    SessionLookState, TurnSummary, bind_session_socket, set_session_act_armed,
+    SessionLookState, TranscriptTurn, TurnSummary, bind_session_socket, set_session_act_armed,
 };
+use xai_grok_tools::implementations::editor_infra::format_soft_assignment_reminder;
 
 use super::agent_view::AgentView;
 use super::app_view::AppView;
@@ -65,6 +67,8 @@ pub(crate) fn publish_live_sessions(app: &AppView) {
                     listener.set_title(title);
                 }
                 listener.set_look_state(look_state_from_agent(agent));
+                listener.set_transcript_turns(transcript_turns_from_agent(agent));
+                publish_write_paths(listener, agent);
             }
         }
     });
@@ -179,7 +183,9 @@ fn handle_socket_expect(app: &AppView, session_id: &str, pending: PendingSocketE
     }
 }
 
-/// Latest look text for `bus expect`: titles, last-turn summary, and searchable scrollback.
+/// Latest look text for `bus expect`: titles, last-turn summary, last three
+/// allowed user turns, goal, plan, pending, and searchable non-user-prompt
+/// scrollback (agent messages). Connecting is the arm. Expect is a read.
 fn look_haystack(app: &AppView, session_id: &str) -> Option<String> {
     let agent = app.agents.values().find(|agent| {
         agent
@@ -191,8 +197,9 @@ fn look_haystack(app: &AppView, session_id: &str) -> Option<String> {
     Some(look_haystack_from_agent(agent))
 }
 
-/// Look body from the live TUI. Last three allowed turns, goal, plan,
-/// pending approval. `<withheld:CLASS>` markers stay intact.
+/// Look body from the live TUI. Last three allowed user turns, goal, plan,
+/// pending approval, plus agent-message searchable text. `<withheld:CLASS>`
+/// markers stay intact. Older user turns stay out of the last-three window.
 pub(crate) fn look_haystack_from_agent(agent: &AgentView) -> String {
     let mut hay = String::new();
     for value in [
@@ -223,7 +230,28 @@ pub(crate) fn look_haystack_from_agent(agent: &AgentView) -> String {
         hay.push_str(pending);
         hay.push('\n');
     }
+    append_non_user_prompt_searchable(agent, &mut hay);
     hay
+}
+
+/// Agent messages and other non-user-prompt blocks. Last-three user turns
+/// stay the only UserPrompt text in the haystack. The goldfish e2e needle
+/// `MOCKRESPONSE` lives in the assistant body, not in the user prompt.
+fn append_non_user_prompt_searchable(agent: &AgentView, hay: &mut String) {
+    use crate::scrollback::block::RenderBlock;
+    for (_, entry) in agent.scrollback.iter_entries() {
+        if matches!(entry.block, RenderBlock::UserPrompt(_)) {
+            continue;
+        }
+        if let Some(text) = entry.block.searchable_text() {
+            hay.push_str(&text);
+            hay.push('\n');
+        }
+        if let Some(text) = entry.block.copy_text(true) {
+            hay.push_str(&text);
+            hay.push('\n');
+        }
+    }
 }
 
 /// Same last-three-turns, goal, plan, and pending sources as
@@ -262,6 +290,104 @@ fn look_state_from_agent(agent: &AgentView) -> SessionLookState {
             .map(|pending| pending.title.clone()),
         ..SessionLookState::default()
     }
+}
+
+/// All allowed UserPrompt turns, not look's last three. `<withheld:CLASS>` stays intact.
+fn transcript_turns_from_agent(agent: &AgentView) -> Vec<TranscriptTurn> {
+    use crate::scrollback::block::RenderBlock;
+    agent
+        .scrollback
+        .iter_entries()
+        .filter_map(|(id, entry)| {
+            if !matches!(&entry.block, RenderBlock::UserPrompt(_)) {
+                return None;
+            }
+            let text = entry
+                .block
+                .copy_text(true)
+                .or_else(|| entry.block.searchable_text())?;
+            Some(TranscriptTurn {
+                id: id.value().to_string(),
+                text,
+            })
+        })
+        .collect()
+}
+
+/// Spawn-time assignment from the live lock table, not look `dirty_files`.
+fn publish_write_paths(listener: &mut SessionListener, agent: &AgentView) {
+    let (l1, l2, l3) = write_paths_by_layer(agent);
+    let l1_refs: Vec<&str> = l1.iter().map(String::as_str).collect();
+    let l2_refs: Vec<&str> = l2.iter().map(String::as_str).collect();
+    let l3_refs: Vec<&str> = l3.iter().map(String::as_str).collect();
+    listener.set_write_paths(SessionLayer::L1, &l1_refs);
+    listener.set_write_paths(SessionLayer::L2, &l2_refs);
+    listener.set_write_paths(SessionLayer::L3, &l3_refs);
+}
+
+fn write_paths_by_layer(agent: &AgentView) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let Some(note) = format_soft_assignment_reminder(None) else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    let mut l1 = Vec::new();
+    let mut l2 = Vec::new();
+    let mut l3 = Vec::new();
+    for line in note.lines() {
+        let Some(rest) = line.strip_prefix("L2 ") else {
+            continue;
+        };
+        let Some((holder, rest)) = rest.split_once(" is assigned these paths: ") else {
+            continue;
+        };
+        if !holder_belongs_to_agent(agent, holder) {
+            continue;
+        }
+        let listed = rest
+            .rsplit_once(". Share is allowed")
+            .map(|(listed, _)| listed)
+            .unwrap_or(rest)
+            .trim();
+        let dest = match layer_for_holder(agent, holder) {
+            SessionLayer::L1 => &mut l1,
+            SessionLayer::L2 => &mut l2,
+            SessionLayer::L3 => &mut l3,
+        };
+        for path in listed.split(", ") {
+            let path = path.trim();
+            if !path.is_empty() {
+                dest.push(path.to_owned());
+            }
+        }
+    }
+    (l1, l2, l3)
+}
+
+fn holder_belongs_to_agent(agent: &AgentView, holder: &str) -> bool {
+    if agent
+        .session
+        .session_id
+        .as_ref()
+        .is_some_and(|id| id.to_string() == holder)
+    {
+        return true;
+    }
+    agent
+        .subagent_sessions
+        .values()
+        .any(|info| info.subagent_id.as_ref() == holder || info.child_session_id.as_ref() == holder)
+}
+
+fn layer_for_holder(agent: &AgentView, holder: &str) -> SessionLayer {
+    for info in agent.subagent_sessions.values() {
+        if info.subagent_id.as_ref() == holder || info.child_session_id.as_ref() == holder {
+            return if info.attempt.depth.is_some_and(|d| d >= 2) {
+                SessionLayer::L3
+            } else {
+                SessionLayer::L2
+            };
+        }
+    }
+    SessionLayer::L1
 }
 
 /// Unknown live-socket methods must report `unknown_method`, not `not_armed`.
@@ -351,7 +477,7 @@ fn query_ok_has_connected_client(socket_path: &Path) -> Option<bool> {
 }
 
 fn query_ok_connected_client(buf: &[u8]) -> Option<bool> {
-    let payload = buf.get(4..)?;
+    let payload = complete_query_ok_payload(buf)?;
     let text = std::str::from_utf8(payload).ok()?;
     if !text.contains("kind: query.ok") {
         return None;
@@ -360,6 +486,14 @@ fn query_ok_connected_client(buf: &[u8]) -> Option<bool> {
         line.strip_prefix("connected_client:")
             .is_some_and(|value| !value.trim().is_empty())
     }))
+}
+
+/// Wait for the length-prefixed payload. A split read that only has
+/// `kind: query.ok` is not a disconnect.
+fn complete_query_ok_payload(buf: &[u8]) -> Option<&[u8]> {
+    let header: [u8; 4] = buf.get(..4)?.try_into().ok()?;
+    let len = u32::from_be_bytes(header) as usize;
+    buf.get(4..4 + len)
 }
 
 fn handle_socket_act(app: &AppView, session_id: &str, pending: PendingSocketAct) {
@@ -446,7 +580,7 @@ pub(crate) fn unbind_live_session(session_id: &str) {
 mod wave1_look_disconnect_tests {
     use super::{
         apply_bus_disconnect, look_haystack_from_agent, look_state_from_agent,
-        query_ok_connected_client, unknown_socket_method_code,
+        query_ok_connected_client, transcript_turns_from_agent, unknown_socket_method_code,
     };
     use crate::app::agent::GoalDisplayState;
     use crate::app::agent_view::test_fixtures::{
@@ -546,6 +680,39 @@ mod wave1_look_disconnect_tests {
     }
 
     #[test]
+    fn look_haystack_includes_agent_message_searchable_text() {
+        let mut agent = make_agent();
+        agent
+            .scrollback
+            .push_block(RenderBlock::user_prompt("older-wave1-turn"));
+        agent
+            .scrollback
+            .push_block(RenderBlock::user_prompt("keep-1"));
+        agent
+            .scrollback
+            .push_block(RenderBlock::user_prompt("keep-2"));
+        agent
+            .scrollback
+            .push_block(RenderBlock::user_prompt("e2e probe turn"));
+        agent
+            .scrollback
+            .push_block(RenderBlock::agent_message("SCROLL_TOP\nMOCKRESPONSE"));
+        let hay = look_haystack_from_agent(&agent);
+        assert!(
+            hay.contains("MOCKRESPONSE"),
+            "expect haystack must include the assistant mock response, got {hay:?}"
+        );
+        assert!(
+            hay.contains("e2e probe turn"),
+            "expect haystack must still include the last user prompt, got {hay:?}"
+        );
+        assert!(
+            !hay.contains("older-wave1-turn"),
+            "older user turns stay out of the last-three window, got {hay:?}"
+        );
+    }
+
+    #[test]
     fn look_state_from_agent_copies_haystack_turns_goal_plan_pending() {
         let mut agent = make_agent();
         agent
@@ -596,6 +763,39 @@ mod wave1_look_disconnect_tests {
     }
 
     #[test]
+    fn transcript_turns_include_all_allowed_turns_and_withheld() {
+        let mut agent = make_agent();
+        agent
+            .scrollback
+            .push_block(RenderBlock::user_prompt("older-wave1-turn"));
+        agent
+            .scrollback
+            .push_block(RenderBlock::user_prompt("keep-1"));
+        agent
+            .scrollback
+            .push_block(RenderBlock::user_prompt("keep-2"));
+        agent
+            .scrollback
+            .push_block(RenderBlock::user_prompt("keep-3 <withheld:SECRET>"));
+
+        let turns = transcript_turns_from_agent(&agent);
+        let texts: Vec<&str> = turns.iter().map(|turn| turn.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "older-wave1-turn",
+                "keep-1",
+                "keep-2",
+                "keep-3 <withheld:SECRET>"
+            ]
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("<withheld:SECRET>")),
+            "<withheld:CLASS> must stay intact in transcript turns"
+        );
+    }
+
+    #[test]
     fn query_ok_without_connected_client_means_disconnect_was_accepted() {
         let payload = b"v: 1\nkind: query.ok\nact_armed: false\n";
         let mut buf = (payload.len() as u32).to_be_bytes().to_vec();
@@ -609,5 +809,13 @@ mod wave1_look_disconnect_tests {
         let mut buf = (payload.len() as u32).to_be_bytes().to_vec();
         buf.extend_from_slice(payload);
         assert_eq!(query_ok_connected_client(&buf), Some(true));
+    }
+
+    #[test]
+    fn query_ok_incomplete_frame_does_not_mean_disconnect() {
+        let payload = b"v: 1\nkind: query.ok\nact_armed: true\nconnected_client: e2e\n";
+        let mut buf = (payload.len() as u32).to_be_bytes().to_vec();
+        buf.extend_from_slice(payload.get(..21).expect("kind: query.ok prefix"));
+        assert_eq!(query_ok_connected_client(&buf), None);
     }
 }

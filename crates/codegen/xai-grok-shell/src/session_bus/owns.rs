@@ -1,6 +1,6 @@
 //! `grok-oss bus owns PATH`: the layer that holds the write set for that path.
 
-use super::listen::{live_meta, owns_over_socket, socket_path, SessionLayer};
+use super::listen::{SessionLayer, live_meta, owns_over_socket, socket_path};
 use std::path::Path;
 
 /// Inputs for `owns`. Write-set lookup, not look `dirty_files`.

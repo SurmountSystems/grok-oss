@@ -209,8 +209,11 @@ See ~/.grok/README.md for more information.
     /// Later eyes verbs use that same session. A pseudoterminal starts only when no session is open.
     /// This does not call the model.
     Eyes(EyesArgs),
-    /// Session bus client: sessions, look, connect, disconnect, type, key, touch, scroll, expect.
+    /// Session bus client: sessions, look, connect, disconnect, type, key, touch, scroll, expect, resolve, subagents, transcript, owns, score, subscribe, events-since, approve, deny.
     Bus(BusArgs),
+    /// Stdio MCP serve over the live L1 session bus.
+    #[command(name = "mcp-serve")]
+    McpServe(McpServeArgs),
     /// Open the Agent Dashboard view at startup.
     /// The dashboard shows every session, top-level and subagents.
     /// Disabled when `[dashboard].enabled = false` in `~/.grok/config.toml` or when the `GROK_AGENT_DASHBOARD=0` env var is set.
@@ -238,17 +241,31 @@ pub struct BusArgs {
     pub command: BusCommand,
 }
 
+/// `grok-oss mcp-serve` subcommands. Bus is stdio JSON-RPC only.
+#[derive(Debug, clap::Args, Clone)]
+pub struct McpServeArgs {
+    #[command(subcommand)]
+    pub command: McpServeCommand,
+}
+
+/// Stdio MCP serve verbs. Bus stays on stdin and stdout.
+#[derive(Debug, Subcommand, Clone)]
+pub enum McpServeCommand {
+    /// Stdio JSON-RPC over stdin and stdout. Does not bind a network port.
+    Bus,
+}
+
 /// Session-bus verbs. Plan-panel Approve has no bus path.
 #[derive(Debug, Subcommand, Clone)]
 pub enum BusCommand {
-    /// List live L1 session ids (same ids as grok-oss running).
+    /// Print live L1 sockets: id, title, act_armed, binary_version, binary_built_at. Use resolve to pick one live id.
     Sessions,
     /// Print last three turns, goal, plan, and pending approval.
     Look {
         /// Session id. Optional when exactly one L1 is live.
         session: Option<String>,
     },
-    /// Attach to a named live L1 (wired in B1c).
+    /// Attach to a named live L1. Connecting is the arm. Waits for TUI TOON with act_armed true.
     Connect {
         /// Live L1 name or session id.
         name: String,
@@ -256,10 +273,13 @@ pub enum BusCommand {
         #[arg(long, env = "GROK_BUS_CLIENT")]
         client: String,
     },
-    /// Detach a named client (wired in B1c).
+    /// Detach a named client. Sends the disconnect frame and prints act_armed false.
     Disconnect {
         /// Live L1 name or session id.
         name: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`. Optional on disconnect.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: Option<String>,
     },
     /// Insert text into the live composer. Does not press Enter.
     Type {
@@ -324,6 +344,74 @@ pub enum BusCommand {
         /// Not a trailing vararg: `--client` after the text must stay a flag.
         #[arg(required = true, num_args = 1.., value_name = "TEXT")]
         text: Vec<String>,
+    },
+    /// Resolve a live L1 name to one session id. Exact session id always wins.
+    Resolve {
+        /// Live L1 name or session id.
+        name: String,
+    },
+    /// List nested L2 and L3 agents for a live L1.
+    Subagents {
+        /// Live L1 name or session id.
+        session: String,
+    },
+    /// Transcript deltas after a turn id.
+    Transcript {
+        /// Live L1 name or session id.
+        session: String,
+        /// Turn id to start after.
+        #[arg(long)]
+        since: Option<String>,
+    },
+    /// Report which layer owns a write-set path.
+    Owns {
+        /// Live L1 name or session id.
+        session: String,
+        /// Path in the write set.
+        path: String,
+    },
+    /// Judge the latest look and change nothing.
+    Score {
+        /// Live L1 name or session id.
+        session: String,
+    },
+    /// Subscribe to session-bus events.
+    Subscribe {
+        /// Live L1 name or session id.
+        session: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`. Optional on subscribe.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: Option<String>,
+        /// Token budget per minute.
+        #[arg(long)]
+        max_tokens_per_min: Option<u32>,
+        /// Start after this sequence number.
+        #[arg(long)]
+        since_seq: Option<u64>,
+    },
+    /// Events after a sequence number.
+    #[command(name = "events-since", alias = "events_since")]
+    EventsSince {
+        /// Live L1 name or session id.
+        session: String,
+        /// Sequence number to start after.
+        since_seq: String,
+    },
+    /// Tool-permission approve over the live socket.
+    Approve {
+        /// Live L1 name or session id.
+        session: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+    },
+    /// Tool-permission deny over the live socket.
+    Deny {
+        /// Live L1 name or session id.
+        session: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
     },
 }
 

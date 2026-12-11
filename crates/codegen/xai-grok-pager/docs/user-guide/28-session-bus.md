@@ -19,6 +19,7 @@ Example TOON reply after a successful connect by id:
 
 ```
 v: 1
+ok: connect
 id: 01JFNEWSESSION00000000000000
 act_armed: true
 connected_client: elephant
@@ -41,6 +42,7 @@ Example TOON reply:
 
 ```
 v: 1
+ok: disconnect
 id: 01JFNEWSESSION00000000000000
 act_armed: false
 ```
@@ -63,7 +65,7 @@ Every verb takes the session as a name or id, or reads `GROK_BUS_SESSION`. Repli
 | `subagents` | `grok-oss bus subagents SESSION` | Nested L2 and L3 roster for that L1. |
 | `transcript` | `grok-oss bus transcript SESSION --since TURN_ID` | Deltas after that turn id, not the full session text. |
 | `owns` | `grok-oss bus owns SESSION PATH` | The layer that holds the write set for that path. |
-| `subscribe` | `grok-oss bus subscribe SESSION` | Attach to the session event ring (1024 events). |
+| `subscribe` | `grok-oss bus subscribe SESSION [--client NAME]` | Attach to the session event ring (1024 events). `--client` falls back to `GROK_BUS_CLIENT`. |
 | `events_since` | `grok-oss bus events_since SESSION SEQ` | Events after that sequence number. A missing seq emits `gap`. |
 | `bus_wait` | `grok-oss bus bus_wait SESSION` | Block until the next matching event. |
 
@@ -71,6 +73,8 @@ Example `look` TOON reply:
 
 ```
 v: 1
+ok: look
+n: 1
 goal: land the TOON command reference
 plan: write 28-session-bus.md then enroll USER_GUIDE
 pending_approval:
@@ -99,6 +103,97 @@ Act verbs need a connected session (`allow_act`, then `bus connect`). They send 
 | `deny` | `grok-oss bus deny SESSION --client NAME` | Same gates as `approve`. |
 
 Plan-panel Approve has no bus path. The Operator still clicks Approve in the plan panel.
+
+`grok-oss bus` also has `resolve`, `subagents`, `transcript --since`, `owns`, `score`, `subscribe`, `events-since` (also `events_since`), `approve`, and `deny`. Connecting is the arm. Plan-panel Approve has no bus path: `touch approve` is rejected. Tool-permission `approve` and `deny` go over the live socket. `grok-oss mcp-serve bus` is stdio JSON-RPC only.
+
+Exact session id always wins. Two same-titled sessions use compile-time `binary_built_at` for the title tie. Ambiguous names print TOON `v: 1` / `error: ambiguous` and list both ids. `allow_act = false` prints `v: 1` / `error: act_disabled` on stdout and exits nonzero. TOON errors do not duplicate `bus: ...` on stderr.
+
+```text
+grok-oss bus resolve SESSION
+v: 1
+ok: resolve
+id: sess-1
+```
+
+```text
+grok-oss bus look SESSION
+v: 1
+ok: look
+n: 1
+goal: ...
+plan: ...
+pending_approval: ...
+turns[1]{id,summary}:
+  turn-1,summary
+```
+
+```text
+grok-oss bus disconnect SESSION --client e2e
+v: 1
+ok: disconnect
+id: sess-1
+act_armed: false
+```
+
+```text
+grok-oss bus subagents SESSION
+v: 1
+ok: subagents
+n: 0
+subagents[0]{id,layer}:
+note: nested L2 and L3 have no socket
+```
+
+```text
+grok-oss bus transcript SESSION --since TURN
+v: 1
+ok: transcript
+n: 0
+turns[0]{id,text}:
+```
+
+```text
+grok-oss bus owns SESSION PATH
+v: 1
+ok: owns
+path: crates/foo.rs
+layer: L1
+write_set: crates/foo.rs
+```
+
+```text
+grok-oss bus score SESSION
+v: 1
+ok: score
+score: 0
+```
+
+```text
+grok-oss bus subscribe SESSION --max-tokens-per-min 60
+v: 1
+ok: subscribe
+seq: 0
+```
+
+```text
+grok-oss bus events-since SESSION 0
+v: 1
+ok: events_since
+seq: 0
+n: 0
+events[0]{seq,type}:
+```
+
+```text
+grok-oss bus approve SESSION --client e2e
+v: 1
+ok: approve
+```
+
+```text
+grok-oss mcp-serve bus
+# stdio JSON-RPC over stdin and stdout
+```
 
 ---
 

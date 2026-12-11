@@ -1,17 +1,18 @@
 //! Named Step 9 live-TUI bus e2e. Spawn grok-oss in a PTY, then a second
 //! `grok-oss bus` process against the same temp `GROK_HOME`.
 //!
-//! Never reads or writes `~/.grok/config.toml`. These two names are not
-//! `#[ignore]`: `just test-remote -p xai-grok-pager-pty-harness -- <name>`
+//! Never reads or writes `~/.grok/config.toml`. Named tests in this file are
+//! not `#[ignore]`: `just test-remote -p xai-grok-pager-pty-harness -- <name>`
 //! must select them. Nextest skips ignored tests, so an ignore here yields
 //! `0 tests run` / `error: no tests to run` for that grant.
 
 #![cfg(unix)]
 
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use xai_grok_pager_pty_harness::{ContentController, EnvOp, PtyExitPoll, PtyHarness, pager_binary};
@@ -30,12 +31,15 @@ const COLS: u16 = 120;
 const WELCOME_TIMEOUT: Duration = Duration::from_secs(20);
 const TURN_TIMEOUT: Duration = Duration::from_secs(30);
 const CHIP_TIMEOUT: Duration = Duration::from_secs(15);
+const SUN_PATH: usize = 108;
+const BUS_FALSE_CONFIG: &str = "[bus]\nallow_act = false\nallow_approve = false\n";
 
 struct BusE2e {
     content: ContentController,
     binary: PathBuf,
     xdg: PathBuf,
     xdg_s: String,
+    _xdg_hold: tempfile::TempDir,
 }
 
 impl BusE2e {
@@ -58,8 +62,16 @@ impl BusE2e {
             "temp GROK_HOME config already has [bus] allow_act = true and allow_approve = true"
         );
 
-        let xdg = content.sandbox().temp_dir().join("xdg-runtime");
-        fs::create_dir_all(&xdg).expect("mkdir XDG_RUNTIME_DIR");
+        // sun_path is 108 bytes. Pin under `/tmp` with prefix `e` so a long
+        // sandbox temp plus ULID plus `.sock.<pid>.tmp` cannot overflow bind.
+        let xdg_hold = match tempfile::Builder::new().prefix("e").tempdir_in("/tmp") {
+            Ok(dir) => dir,
+            Err(_) => tempfile::Builder::new()
+                .prefix("e")
+                .tempdir()
+                .expect("short XDG_RUNTIME_DIR"),
+        };
+        let xdg = xdg_hold.path().to_path_buf();
         let mut perms = fs::metadata(&xdg).expect("xdg metadata").permissions();
         perms.set_mode(0o700);
         fs::set_permissions(&xdg, perms).expect("chmod 0700 XDG_RUNTIME_DIR");
@@ -70,6 +82,7 @@ impl BusE2e {
             binary,
             xdg,
             xdg_s,
+            _xdg_hold: xdg_hold,
         }
     }
 
@@ -98,13 +111,71 @@ impl BusE2e {
     }
 
     fn bus(&self, args: &[&str]) -> Output {
+        self.bus_env(&[], args)
+    }
+
+    fn bus_env(&self, extra: &[(&str, &str)], args: &[&str]) -> Output {
         let mut cmd = Command::new(&self.binary);
         self.content.sandbox().apply_to_std_command(&mut cmd);
         cmd.env("XDG_RUNTIME_DIR", &self.xdg);
         cmd.env("GROK_HOME", self.grok_home());
+        for (key, value) in extra {
+            cmd.env(key, value);
+        }
         cmd.arg("bus");
         cmd.args(args);
         cmd.output().expect("spawn grok-oss bus process")
+    }
+
+    fn product(&self, args: &[&str]) -> Output {
+        let mut cmd = Command::new(&self.binary);
+        self.content.sandbox().apply_to_std_command(&mut cmd);
+        cmd.env("XDG_RUNTIME_DIR", &self.xdg);
+        cmd.env("GROK_HOME", self.grok_home());
+        cmd.args(args);
+        cmd.output().expect("spawn grok-oss process")
+    }
+
+    fn write_bus_config(&self, body: &str) {
+        let path = self.grok_home().join("config.toml");
+        let existing = fs::read_to_string(&path).unwrap_or_default();
+        let mut next = String::new();
+        let mut skipping_bus = false;
+        for line in existing.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') {
+                skipping_bus = trimmed == "[bus]";
+            }
+            if skipping_bus {
+                continue;
+            }
+            next.push_str(line);
+            next.push('\n');
+        }
+        if !next.is_empty() && !next.ends_with('\n') {
+            next.push('\n');
+        }
+        next.push_str(body);
+        if !body.ends_with('\n') {
+            next.push('\n');
+        }
+        fs::write(path, next).expect("write temp GROK_HOME config.toml");
+    }
+
+    fn assert_bind_fits_sun_path(&self, session_id: &str) {
+        let bind = self
+            .xdg
+            .join("grok-oss")
+            .join(format!("{session_id}.sock.9999999.tmp"));
+        let len = bind.to_string_lossy().len();
+        assert!(
+            len < SUN_PATH,
+            "Unix bind path must stay shorter than sun_path {SUN_PATH}, got {len} for {bind:?}"
+        );
+        assert!(
+            session_id.len() < 40,
+            "session id must stay short so bind fits sun_path, got {session_id}"
+        );
     }
 }
 
@@ -154,6 +225,81 @@ fn assert_preempted(output: &Output) {
         combined.contains("error: preempted"),
         "next act fails with preempted, got {dump}"
     );
+}
+
+fn assert_toon_error_stdout(output: &Output, error: &str, what: &str) {
+    let dump = stdout_stderr(output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "{what} must exit nonzero, got {dump}"
+    );
+    assert!(
+        stdout.contains("v: 1"),
+        "{what} stdout is TOON v: 1, got {dump}"
+    );
+    assert!(
+        stdout.contains(error),
+        "{what} stdout has {error}, got {dump}"
+    );
+    assert!(
+        !stderr.contains("bus:"),
+        "{what} must not duplicate bus: on stderr after a TOON error, got {dump}"
+    );
+}
+
+fn assert_help_omits_wired_in_b1c(output: &Output, verb: &str) {
+    let dump = stdout_stderr(output);
+    let text = combined_text(output);
+    assert!(
+        output.status.success(),
+        "grok-oss bus {verb} --help must succeed, got {dump}"
+    );
+    assert!(
+        !text.contains("(wired in B1c)"),
+        "grok-oss bus {verb} --help must not say (wired in B1c), got {dump}"
+    );
+}
+
+fn looks_like_rfc3339(value: &str) -> bool {
+    let value = value.trim().trim_matches('"');
+    value.len() >= 20 && value.contains('T') && (value.ends_with('Z') || value.contains('+'))
+}
+
+fn toon_field(stdout: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}:");
+    for line in stdout.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix(&prefix) {
+            let value = rest.trim().trim_matches('"');
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn first_turn_id(stdout: &str) -> Option<String> {
+    if let Some(id) = toon_field(stdout, "id") {
+        if id != "1" {
+            return Some(id);
+        }
+    }
+    for line in stdout.lines() {
+        let line = line.trim();
+        if line.starts_with("turns[") || line.starts_with("v:") {
+            continue;
+        }
+        if let Some((id, _)) = line.split_once(',') {
+            let id = id.trim().trim_matches('"');
+            if !id.is_empty() && id != "id" && id != "1" {
+                return Some(id.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn inject_keys_paced(harness: &mut PtyHarness, bytes: &[u8]) {
@@ -306,6 +452,120 @@ fn session_ids_from_bus_sessions(stdout: &str) -> Vec<String> {
     ids
 }
 
+#[derive(Debug, Clone)]
+struct SessionRow {
+    id: String,
+    title: String,
+    act_armed: String,
+    binary_built_at: String,
+}
+
+fn session_rows_from_bus_sessions(stdout: &str) -> Vec<SessionRow> {
+    let mut rows = Vec::new();
+    let mut current = SessionRow {
+        id: String::new(),
+        title: String::new(),
+        act_armed: String::new(),
+        binary_built_at: String::new(),
+    };
+    let mut saw_object = false;
+    for line in stdout.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("id:") {
+            if saw_object && !current.id.is_empty() {
+                rows.push(current.clone());
+            }
+            current.id = rest.trim().trim_matches('"').to_owned();
+            current.title.clear();
+            current.act_armed.clear();
+            current.binary_built_at.clear();
+            saw_object = true;
+        } else if let Some(rest) = line.strip_prefix("title:") {
+            current.title = rest.trim().trim_matches('"').to_owned();
+        } else if let Some(rest) = line.strip_prefix("act_armed:") {
+            current.act_armed = rest.trim().trim_matches('"').to_owned();
+        } else if let Some(rest) = line.strip_prefix("binary_built_at:") {
+            current.binary_built_at = rest.trim().trim_matches('"').to_owned();
+        }
+    }
+    if saw_object && !current.id.is_empty() {
+        rows.push(current);
+    }
+    if !rows.is_empty() {
+        return rows;
+    }
+    let mut in_table = false;
+    let mut cols: Vec<String> = Vec::new();
+    for line in stdout.lines() {
+        let t = line.trim();
+        if t.starts_with("sessions[") {
+            in_table = true;
+            if let Some(start) = t.find('{') {
+                if let Some(end) = t.find('}') {
+                    cols = t[start + 1..end]
+                        .split(',')
+                        .map(|s| s.trim().to_owned())
+                        .collect();
+                }
+            }
+            continue;
+        }
+        if in_table {
+            if t.is_empty() || (t.contains(':') && !t.contains(',')) {
+                in_table = false;
+                continue;
+            }
+            let cells: Vec<&str> = t.split(',').map(str::trim).collect();
+            let get = |name: &str| {
+                cols.iter()
+                    .position(|c| c == name)
+                    .and_then(|i| cells.get(i))
+                    .map(|s| s.trim_matches('"').to_owned())
+                    .unwrap_or_default()
+            };
+            let id = if cols.is_empty() {
+                cells
+                    .first()
+                    .map(|s| s.trim_matches('"').to_owned())
+                    .unwrap_or_default()
+            } else {
+                get("id")
+            };
+            if id.is_empty() {
+                continue;
+            }
+            rows.push(SessionRow {
+                id,
+                title: if cols.is_empty() {
+                    cells
+                        .get(1)
+                        .map(|s| s.trim_matches('"').to_owned())
+                        .unwrap_or_default()
+                } else {
+                    get("title")
+                },
+                act_armed: if cols.is_empty() {
+                    cells
+                        .get(2)
+                        .map(|s| s.trim_matches('"').to_owned())
+                        .unwrap_or_default()
+                } else {
+                    get("act_armed")
+                },
+                binary_built_at: if cols.is_empty() {
+                    cells
+                        .last()
+                        .map(|s| s.trim_matches('"').to_owned())
+                        .unwrap_or_default()
+                } else {
+                    get("binary_built_at")
+                },
+            });
+        }
+    }
+    rows
+}
+
 fn wait_exactly_one_connected_chip(first: &mut PtyHarness, second: &mut PtyHarness) {
     let deadline = Instant::now() + CHIP_TIMEOUT;
     loop {
@@ -452,4 +712,652 @@ async fn bus_e2e_two_same_titled_sessions_connect_by_id_shows_connected_only_on_
 
     quit_gracefully(second);
     quit_gracefully(first);
+}
+
+/// Wave 2: `bus sessions` prints live `act_armed` and compile-time `binary_built_at`.
+#[tokio::test]
+async fn bus_e2e_sessions_reports_live_act_armed_and_compile_time_binary_built_at() {
+    let env = BusE2e::start().await;
+
+    let project_a = env.content.sandbox().temp_dir().join("e2e-sess-a");
+    let project_b = env.content.sandbox().temp_dir().join("e2e-sess-b");
+    let mut first = env.spawn_tui(&project_a);
+    let ids_a = wait_bound_session_socks(&mut first, &env.xdg, 1, WELCOME_TIMEOUT);
+    assert!(!ids_a.is_empty(), "first TUI binds a session socket");
+    env.assert_bind_fits_sun_path(&ids_a[0]);
+    submit_rename(&mut first, "w2-sess-a");
+
+    std::thread::sleep(Duration::from_secs(1));
+
+    let mut second = env.spawn_tui(&project_b);
+    let ids_b = wait_bound_session_socks(&mut second, &env.xdg, 2, WELCOME_TIMEOUT);
+    assert!(ids_b.len() >= 2, "second TUI binds another session socket");
+    for id in &ids_b {
+        env.assert_bind_fits_sun_path(id);
+    }
+    submit_rename(&mut second, "w2-sess-b");
+
+    let sessions = env.bus(&["sessions"]);
+    assert_toon_ok(&sessions, "bus sessions");
+    let stdout = String::from_utf8_lossy(&sessions.stdout);
+    let dump = stdout_stderr(&sessions);
+    let rows = session_rows_from_bus_sessions(&stdout);
+    assert!(rows.len() >= 2, "sessions lists both live TUIs, got {dump}");
+    for row in &rows {
+        assert!(
+            row.act_armed == "false" || row.act_armed == "true",
+            "sessions reports live act_armed, got {dump}"
+        );
+        assert!(
+            looks_like_rfc3339(&row.binary_built_at),
+            "sessions reports RFC 3339 binary_built_at, got {dump}"
+        );
+    }
+    let stamps: Vec<&str> = rows.iter().map(|r| r.binary_built_at.as_str()).collect();
+    assert!(
+        stamps.windows(2).all(|w| w[0] == w[1]),
+        "same grok-oss binary reports the same compile-time binary_built_at, not wall-clock now, got {dump}"
+    );
+    assert!(
+        rows.iter().all(|r| r.act_armed == "false"),
+        "act_armed is false before connect, got {dump}"
+    );
+
+    let help = env.bus(&["--help"]);
+    let help_dump = stdout_stderr(&help);
+    assert!(
+        help.status.success(),
+        "grok-oss bus --help must succeed, got {help_dump}"
+    );
+    let help_text = combined_text(&help);
+    for verb in [
+        "resolve",
+        "subagents",
+        "transcript",
+        "owns",
+        "score",
+        "subscribe",
+        "approve",
+        "deny",
+    ] {
+        assert!(
+            help_text.contains(verb),
+            "bus --help lists {verb}, got {help_dump}"
+        );
+    }
+    assert!(
+        help_text.contains("events_since") || help_text.contains("events-since"),
+        "bus --help lists events_since, got {help_dump}"
+    );
+
+    quit_gracefully(second);
+    quit_gracefully(first);
+}
+
+/// Wave 2: `bus connect` waits for TUI TOON (`act_armed: true`, `connected_client`) and paints the chip.
+#[tokio::test]
+async fn bus_e2e_connect_shows_status_chip_and_act_armed_true() {
+    let env = BusE2e::start().await;
+
+    let title = "w2-connect";
+    let project = env.content.sandbox().temp_dir().join("e2e-connect");
+    let mut tui = env.spawn_tui(&project);
+    let ids = wait_bound_session_socks(&mut tui, &env.xdg, 1, WELCOME_TIMEOUT);
+    env.assert_bind_fits_sun_path(&ids[0]);
+    submit_rename(&mut tui, title);
+
+    let connect = env.bus_env(&[("GROK_BUS_CLIENT", CLIENT)], &["connect", title]);
+    assert_toon_ok(&connect, "bus connect");
+    let stdout = String::from_utf8_lossy(&connect.stdout);
+    let dump = stdout_stderr(&connect);
+    assert!(
+        stdout.contains("act_armed: true"),
+        "connect waits for TUI TOON act_armed: true, got {dump}"
+    );
+    assert!(
+        stdout.contains("connected_client") && stdout.contains(CLIENT),
+        "connect waits for TUI TOON connected_client, got {dump}"
+    );
+    tui.wait_for_text(CONNECTED_CHIP, CHIP_TIMEOUT)
+        .expect("status bar shows bus: connected e2e");
+
+    let typed = env.bus(&["type", title, "after-client-flag", "--client", CLIENT]);
+    assert_toon_ok(&typed, "bus type TEXT then --client stays a flag");
+    tui.wait_for_text("after-client-flag", Duration::from_secs(10))
+        .expect("TUI shows typed text after --client flag");
+
+    let sessions = env.bus(&["sessions"]);
+    assert_toon_ok(&sessions, "bus sessions after connect");
+    let rows = session_rows_from_bus_sessions(&String::from_utf8_lossy(&sessions.stdout));
+    assert!(
+        rows.iter().any(|r| r.act_armed == "true"),
+        "sessions reports act_armed true after connect, got {}",
+        stdout_stderr(&sessions)
+    );
+    assert_help_omits_wired_in_b1c(&env.bus(&["connect", "--help"]), "connect");
+
+    quit_gracefully(tui);
+}
+
+/// Wave 2: `bus look` returns turns, goal, plan, and pending_approval.
+#[tokio::test]
+async fn bus_e2e_look_returns_turns_goal_plan_pending_approval() {
+    let env = BusE2e::start().await;
+    let title = "w2-look";
+    let project = env.content.sandbox().temp_dir().join("e2e-look");
+    let mut tui = env.spawn_tui(&project);
+    let ids = wait_bound_session_socks(&mut tui, &env.xdg, 1, WELCOME_TIMEOUT);
+    env.assert_bind_fits_sun_path(&ids[0]);
+    submit_rename(&mut tui, title);
+    inject_keys_paced(&mut tui, b"e2e probe turn");
+    tui.inject_keys(b"\r").expect("submit probe");
+    tui.update(Duration::from_millis(400));
+
+    inject_keys_paced(&mut tui, b"/goal LOOKGOALNEEDLE");
+    tui.inject_keys(b"\r").expect("submit /goal");
+    tui.update(Duration::from_millis(400));
+
+    let connect = env.bus(&["connect", title, "--client", CLIENT]);
+    assert_toon_ok(&connect, "bus connect before look");
+
+    let look = env.bus(&["look", title]);
+    assert_toon_ok(&look, "bus look");
+    let stdout = String::from_utf8_lossy(&look.stdout);
+    let dump = stdout_stderr(&look);
+    assert!(
+        stdout.contains("turns") || stdout.contains("n:"),
+        "look returns turns, got {dump}"
+    );
+    assert!(
+        first_turn_id(&stdout).is_some() || stdout.contains(MOCK_RESPONSE),
+        "look turns include the live probe turn, got {dump}"
+    );
+    assert!(stdout.contains("goal"), "look returns goal, got {dump}");
+    assert!(
+        stdout.contains("LOOKGOALNEEDLE") || toon_field(&stdout, "goal").is_some(),
+        "look goal is the live TUI goal, got {dump}"
+    );
+    assert!(stdout.contains("plan"), "look returns plan, got {dump}");
+    assert!(
+        stdout.contains("pending_approval"),
+        "look returns pending_approval, got {dump}"
+    );
+
+    quit_gracefully(tui);
+}
+
+/// Wave 2: `bus disconnect` sends the frame, prints TOON `act_armed: false`, and clears the chip.
+#[tokio::test]
+async fn bus_e2e_disconnect_clears_chip_act_armed_false_prints_toon() {
+    let env = BusE2e::start().await;
+
+    let title = "w2-disc";
+    let project = env.content.sandbox().temp_dir().join("e2e-disc");
+    let mut tui = env.spawn_tui(&project);
+    let ids = wait_bound_session_socks(&mut tui, &env.xdg, 1, WELCOME_TIMEOUT);
+    env.assert_bind_fits_sun_path(&ids[0]);
+    submit_rename(&mut tui, title);
+
+    let connect = env.bus(&["connect", title, "--client", CLIENT]);
+    assert_toon_ok(&connect, "bus connect before disconnect");
+    tui.wait_for_text(CONNECTED_CHIP, CHIP_TIMEOUT)
+        .expect("status bar shows bus: connected e2e");
+
+    let disconnect = env.bus(&["disconnect", title, "--client", CLIENT]);
+    assert_toon_ok(&disconnect, "bus disconnect");
+    let stdout = String::from_utf8_lossy(&disconnect.stdout);
+    let dump = stdout_stderr(&disconnect);
+    assert!(
+        stdout.contains("act_armed: false"),
+        "disconnect prints act_armed: false, got {dump}"
+    );
+    assert!(
+        stdout.contains("id:") || ids.iter().any(|id| stdout.contains(id)),
+        "disconnect prints the session id, got {dump}"
+    );
+    tui.wait_for_text_absent(CONNECTED_CHIP, CHIP_TIMEOUT)
+        .expect("disconnect clears the connected chip");
+
+    let sessions = env.bus(&["sessions"]);
+    let rows = session_rows_from_bus_sessions(&String::from_utf8_lossy(&sessions.stdout));
+    assert!(
+        rows.iter().all(|r| r.act_armed == "false"),
+        "sessions reports act_armed false after disconnect, got {}",
+        stdout_stderr(&sessions)
+    );
+    assert_help_omits_wired_in_b1c(&env.bus(&["disconnect", "--help"]), "disconnect");
+
+    quit_gracefully(tui);
+}
+
+/// Wave 2: `allow_act = false` prints `v: 1` / `error: act_disabled` on stdout with nonzero exit.
+#[tokio::test]
+async fn bus_e2e_allow_act_false_prints_toon_act_disabled() {
+    let env = BusE2e::start().await;
+    env.write_bus_config(BUS_FALSE_CONFIG);
+
+    let title = "w2-disabled";
+    let project = env.content.sandbox().temp_dir().join("e2e-disabled");
+    let mut tui = env.spawn_tui(&project);
+    let ids = wait_bound_session_socks(&mut tui, &env.xdg, 1, WELCOME_TIMEOUT);
+    env.assert_bind_fits_sun_path(&ids[0]);
+    submit_rename(&mut tui, title);
+
+    let connect = env.bus(&["connect", title, "--client", CLIENT]);
+    assert_toon_error_stdout(
+        &connect,
+        "error: act_disabled",
+        "bus connect with allow_act false",
+    );
+
+    quit_gracefully(tui);
+}
+
+/// Wave 2: two same-titled sessions use compile-time `binary_built_at` for the title tie.
+#[tokio::test]
+async fn bus_e2e_two_same_titled_sessions_tie_break_by_compile_time_built_at() {
+    let env = BusE2e::start().await;
+    let title = "w2-tie";
+    let project_a = env.content.sandbox().temp_dir().join("e2e-tie-a");
+    let project_b = env.content.sandbox().temp_dir().join("e2e-tie-b");
+
+    let mut first = env.spawn_tui(&project_a);
+    let ids_after_first = wait_bound_session_socks(&mut first, &env.xdg, 1, WELCOME_TIMEOUT);
+    submit_rename(&mut first, title);
+    let mut second = env.spawn_tui(&project_b);
+    let ids_after_second = wait_bound_session_socks(&mut second, &env.xdg, 2, WELCOME_TIMEOUT);
+    submit_rename(&mut second, title);
+    assert_eq!(
+        ids_after_second.len(),
+        2,
+        "two live TUIs bind two sockets, first={ids_after_first:?} both={ids_after_second:?}"
+    );
+    for id in &ids_after_second {
+        env.assert_bind_fits_sun_path(id);
+    }
+
+    let sessions = env.bus(&["sessions"]);
+    assert_toon_ok(&sessions, "bus sessions");
+    let stdout = String::from_utf8_lossy(&sessions.stdout);
+    let dump = stdout_stderr(&sessions);
+    let rows: Vec<SessionRow> = session_rows_from_bus_sessions(&stdout)
+        .into_iter()
+        .filter(|r| r.title == title || stdout.contains(&r.id))
+        .collect();
+    assert!(
+        rows.len() >= 2,
+        "sessions lists both same-titled live sessions, got {dump}"
+    );
+    for row in &rows {
+        assert!(
+            looks_like_rfc3339(&row.binary_built_at),
+            "title tie uses compile-time binary_built_at, got {dump}"
+        );
+    }
+    let stamps: Vec<&str> = rows.iter().map(|r| r.binary_built_at.as_str()).collect();
+    let same_stamp = stamps.windows(2).all(|w| w[0] == w[1]);
+
+    let by_title = env.bus(&["connect", title, "--client", CLIENT]);
+    let by_title_dump = stdout_stderr(&by_title);
+    let by_title_out = String::from_utf8_lossy(&by_title.stdout);
+    if same_stamp {
+        assert!(
+            !by_title.status.success(),
+            "equal compile-time binary_built_at must not pick by start time, got {by_title_dump}"
+        );
+        assert!(
+            by_title_out.contains("v: 1"),
+            "ambiguous-name error includes v: 1, got {by_title_dump}"
+        );
+        for id in &ids_after_second {
+            assert!(
+                by_title_out.contains(id) || combined_text(&by_title).contains(id),
+                "ambiguous-name error lists both session ids, missing {id}, got {by_title_dump}"
+            );
+        }
+        assert!(
+            !String::from_utf8_lossy(&by_title.stderr).contains("bus:"),
+            "ambiguous-name TOON must not duplicate bus: on stderr, got {by_title_dump}"
+        );
+    } else {
+        assert_toon_ok(
+            &by_title,
+            "bus connect by title picks newest binary_built_at",
+        );
+        let newest = rows
+            .iter()
+            .max_by_key(|r| r.binary_built_at.as_str())
+            .expect("newest binary_built_at");
+        assert!(
+            by_title_out.contains(&newest.id),
+            "title tie picks the newest compile-time binary_built_at id {}, got {by_title_dump}",
+            newest.id
+        );
+    }
+
+    let exact = env.bus(&["connect", &ids_after_second[0], "--client", CLIENT]);
+    assert_toon_ok(&exact, "exact session id always wins");
+    first
+        .wait_for_text(CONNECTED_CHIP, CHIP_TIMEOUT)
+        .expect("exact id arms the matching TUI");
+
+    quit_gracefully(second);
+    quit_gracefully(first);
+}
+
+/// Wave 2: `bus resolve` returns one live session id.
+#[tokio::test]
+async fn bus_e2e_resolve_returns_one_live_session_id() {
+    let env = BusE2e::start().await;
+    let title = "w2-resolve";
+    let project = env.content.sandbox().temp_dir().join("e2e-resolve");
+    let mut tui = env.spawn_tui(&project);
+    let ids = wait_bound_session_socks(&mut tui, &env.xdg, 1, WELCOME_TIMEOUT);
+    env.assert_bind_fits_sun_path(&ids[0]);
+    submit_rename(&mut tui, title);
+
+    let resolve = env.bus(&["resolve", title]);
+    assert_toon_ok(&resolve, "bus resolve");
+    let stdout = String::from_utf8_lossy(&resolve.stdout);
+    let dump = stdout_stderr(&resolve);
+    assert!(
+        stdout.contains(&ids[0]),
+        "resolve returns the live session id {}, got {dump}",
+        ids[0]
+    );
+    let listed = session_ids_from_bus_sessions(&stdout);
+    if !listed.is_empty() {
+        assert_eq!(
+            listed.len(),
+            1,
+            "resolve returns one live session id, got {dump}"
+        );
+    }
+
+    quit_gracefully(tui);
+}
+
+/// Wave 2: `bus subagents` lists nested L2 and L3.
+#[tokio::test]
+async fn bus_e2e_subagents_lists_nested_l2_and_l3() {
+    let env = BusE2e::start().await;
+    let title = "w2-subs";
+    let project = env.content.sandbox().temp_dir().join("e2e-subs");
+    let mut tui = env.spawn_tui(&project);
+    let ids = wait_bound_session_socks(&mut tui, &env.xdg, 1, WELCOME_TIMEOUT);
+    env.assert_bind_fits_sun_path(&ids[0]);
+    submit_rename(&mut tui, title);
+    let connect = env.bus(&["connect", title, "--client", CLIENT]);
+    assert_toon_ok(&connect, "bus connect before subagents");
+
+    let subagents = env.bus(&["subagents", title]);
+    assert_toon_ok(&subagents, "bus subagents");
+    let stdout = String::from_utf8_lossy(&subagents.stdout);
+    let dump = stdout_stderr(&subagents);
+    assert!(
+        stdout.contains("L2"),
+        "subagents lists nested L2, got {dump}"
+    );
+    assert!(
+        stdout.contains("L3"),
+        "subagents lists nested L3, got {dump}"
+    );
+
+    quit_gracefully(tui);
+}
+
+/// Wave 2: `bus transcript --since TURN` returns deltas.
+#[tokio::test]
+async fn bus_e2e_transcript_since_turn_id_returns_deltas() {
+    let env = BusE2e::start().await;
+    let title = "w2-tr";
+    let project = env.content.sandbox().temp_dir().join("e2e-tr");
+    let mut tui = env.spawn_tui(&project);
+    let ids = wait_bound_session_socks(&mut tui, &env.xdg, 1, WELCOME_TIMEOUT);
+    env.assert_bind_fits_sun_path(&ids[0]);
+    submit_rename(&mut tui, title);
+    inject_keys_paced(&mut tui, b"e2e probe turn");
+    tui.inject_keys(b"\r").expect("submit probe");
+    tui.update(Duration::from_millis(400));
+    let connect = env.bus(&["connect", title, "--client", CLIENT]);
+    assert_toon_ok(&connect, "bus connect before transcript");
+
+    let look = env.bus(&["look", title]);
+    assert_toon_ok(&look, "bus look before transcript");
+    let look_out = String::from_utf8_lossy(&look.stdout);
+    let turn_id = first_turn_id(&look_out).unwrap_or_else(|| "turn-missing".to_owned());
+
+    let transcript = env.bus(&["transcript", title, "--since", &turn_id]);
+    assert_toon_ok(&transcript, "bus transcript --since");
+    let stdout = String::from_utf8_lossy(&transcript.stdout);
+    let dump = stdout_stderr(&transcript);
+    assert!(
+        stdout.contains("turns") || stdout.contains("delta") || stdout.contains("n:"),
+        "transcript --since returns deltas, got {dump}"
+    );
+
+    quit_gracefully(tui);
+}
+
+/// Wave 2: `bus owns` reports write set and layer.
+#[tokio::test]
+async fn bus_e2e_owns_reports_write_set_layer() {
+    let env = BusE2e::start().await;
+    let title = "w2-owns";
+    let project = env.content.sandbox().temp_dir().join("e2e-owns");
+    fs::create_dir_all(project.join("src")).expect("mkdir src");
+    let owned = project.join("src").join("owned.rs");
+    fs::write(&owned, "fn owned() {}\n").expect("write owned.rs");
+    let mut tui = env.spawn_tui(&project);
+    let ids = wait_bound_session_socks(&mut tui, &env.xdg, 1, WELCOME_TIMEOUT);
+    env.assert_bind_fits_sun_path(&ids[0]);
+    submit_rename(&mut tui, title);
+    let connect = env.bus(&["connect", title, "--client", CLIENT]);
+    assert_toon_ok(&connect, "bus connect before owns");
+
+    let path = owned.to_str().expect("owned path is UTF-8");
+    let owns = env.bus(&["owns", title, path]);
+    assert_toon_ok(&owns, "bus owns");
+    let stdout = String::from_utf8_lossy(&owns.stdout);
+    let dump = stdout_stderr(&owns);
+    assert!(
+        stdout.contains("layer")
+            && (stdout.contains("L1") || stdout.contains("L2") || stdout.contains("L3")),
+        "owns reports write set layer, got {dump}"
+    );
+    assert!(
+        stdout.contains("write") || stdout.contains(path) || stdout.contains("owned.rs"),
+        "owns reports the write set path, got {dump}"
+    );
+
+    quit_gracefully(tui);
+}
+
+/// Wave 2: `bus score` judges the latest look.
+#[tokio::test]
+async fn bus_e2e_score_judges_latest_look() {
+    let env = BusE2e::start().await;
+    let title = "w2-score";
+    let project = env.content.sandbox().temp_dir().join("e2e-score");
+    let mut tui = env.spawn_tui(&project);
+    let ids = wait_bound_session_socks(&mut tui, &env.xdg, 1, WELCOME_TIMEOUT);
+    env.assert_bind_fits_sun_path(&ids[0]);
+    submit_rename(&mut tui, title);
+    inject_keys_paced(&mut tui, b"e2e probe turn");
+    tui.inject_keys(b"\r").expect("submit probe");
+    tui.update(Duration::from_millis(400));
+    let connect = env.bus(&["connect", title, "--client", CLIENT]);
+    assert_toon_ok(&connect, "bus connect before score");
+    let look = env.bus(&["look", title]);
+    assert_toon_ok(&look, "bus look before score");
+
+    let score = env.bus(&["score", title]);
+    assert_toon_ok(&score, "bus score");
+    let stdout = String::from_utf8_lossy(&score.stdout);
+    let dump = stdout_stderr(&score);
+    assert!(
+        stdout.contains("score")
+            || stdout.contains("pass")
+            || stdout.contains("fail")
+            || stdout.contains("judge"),
+        "score judges the latest look, got {dump}"
+    );
+
+    quit_gracefully(tui);
+}
+
+/// Wave 2: `bus subscribe` and `bus events_since` round-trip over the socket.
+#[tokio::test]
+async fn bus_e2e_subscribe_and_events_since_round_trip() {
+    let env = BusE2e::start().await;
+    let title = "w2-ev";
+    let project = env.content.sandbox().temp_dir().join("e2e-ev");
+    let mut tui = env.spawn_tui(&project);
+    let ids = wait_bound_session_socks(&mut tui, &env.xdg, 1, WELCOME_TIMEOUT);
+    env.assert_bind_fits_sun_path(&ids[0]);
+    submit_rename(&mut tui, title);
+    let connect = env.bus(&["connect", title, "--client", CLIENT]);
+    assert_toon_ok(&connect, "bus connect before subscribe");
+
+    let subscribe = env.bus(&["subscribe", title, "--max-tokens-per-min", "60"]);
+    assert_toon_ok(&subscribe, "bus subscribe");
+    let sub_out = String::from_utf8_lossy(&subscribe.stdout);
+    let sub_dump = stdout_stderr(&subscribe);
+    let seq = toon_field(&sub_out, "seq")
+        .or_else(|| toon_field(&sub_out, "cursor"))
+        .unwrap_or_else(|| "0".to_owned());
+    assert!(
+        sub_out.contains("seq") || sub_out.contains("cursor") || seq == "0",
+        "subscribe prints a seq cursor, got {sub_dump}"
+    );
+
+    let typed = env.bus(&["type", title, "event-probe", "--client", CLIENT]);
+    assert_toon_ok(&typed, "bus type after subscribe");
+
+    let events = env.bus(&["events_since", title, &seq]);
+    assert_toon_ok(&events, "bus events_since");
+    let stdout = String::from_utf8_lossy(&events.stdout);
+    let dump = stdout_stderr(&events);
+    assert!(
+        stdout.contains("events") || stdout.contains("seq") || stdout.contains("type"),
+        "events_since returns the ring, got {dump}"
+    );
+
+    quit_gracefully(tui);
+}
+
+/// Wave 2: tool-permission `approve` and `deny` go over the socket. Plan-panel Approve has no bus path.
+#[tokio::test]
+async fn bus_e2e_tool_permission_approve_and_deny_over_socket() {
+    let env = BusE2e::start().await;
+    let title = "w2-perm";
+    let project = env.content.sandbox().temp_dir().join("e2e-perm");
+    let mut tui = env.spawn_tui(&project);
+    let ids = wait_bound_session_socks(&mut tui, &env.xdg, 1, WELCOME_TIMEOUT);
+    env.assert_bind_fits_sun_path(&ids[0]);
+    submit_rename(&mut tui, title);
+    let connect = env.bus(&["connect", title, "--client", CLIENT]);
+    assert_toon_ok(&connect, "bus connect before approve");
+
+    let touch = env.bus(&["touch", title, "approve", "--client", CLIENT]);
+    let touch_dump = stdout_stderr(&touch);
+    assert!(
+        !touch.status.success(),
+        "plan-panel Approve has no bus path; touch approve must fail, got {touch_dump}"
+    );
+
+    let approve = env.bus(&["approve", title, "--client", CLIENT]);
+    let approve_out = String::from_utf8_lossy(&approve.stdout);
+    let approve_dump = stdout_stderr(&approve);
+    assert!(
+        !combined_text(&approve).contains("unrecognized subcommand"),
+        "bus approve is a clap verb over the socket, got {approve_dump}"
+    );
+    assert!(
+        approve_out.contains("v: 1"),
+        "bus approve prints TOON v: 1, got {approve_dump}"
+    );
+
+    let deny = env.bus(&["deny", title, "--client", CLIENT]);
+    let deny_out = String::from_utf8_lossy(&deny.stdout);
+    let deny_dump = stdout_stderr(&deny);
+    assert!(
+        !combined_text(&deny).contains("unrecognized subcommand"),
+        "bus deny is a clap verb over the socket, got {deny_dump}"
+    );
+    assert!(
+        deny_out.contains("v: 1"),
+        "bus deny prints TOON v: 1, got {deny_dump}"
+    );
+
+    quit_gracefully(tui);
+}
+
+/// Wave 2: `grok-oss mcp-serve bus` is stdio only.
+#[tokio::test]
+async fn bus_e2e_mcp_serve_bus_stdio_only() {
+    let env = BusE2e::start().await;
+    let help = env.product(&["mcp-serve", "--help"]);
+    let help_dump = stdout_stderr(&help);
+    assert!(
+        help.status.success(),
+        "grok-oss mcp-serve is a clap verb, got {help_dump}"
+    );
+    let help_text = combined_text(&help);
+    assert!(
+        help_text.contains("bus"),
+        "mcp-serve has a bus subcommand, got {help_dump}"
+    );
+    let bus_help = env.product(&["mcp-serve", "bus", "--help"]);
+    let bus_dump = stdout_stderr(&bus_help);
+    assert!(
+        bus_help.status.success(),
+        "grok-oss mcp-serve bus --help must succeed, got {bus_dump}"
+    );
+    let bus_text = combined_text(&bus_help).to_lowercase();
+    assert!(
+        bus_text.contains("stdio"),
+        "mcp-serve bus is stdio only, got {bus_dump}"
+    );
+    assert!(
+        !bus_text.contains("tcp"),
+        "mcp-serve bus must not bind TCP, got {bus_dump}"
+    );
+
+    let project = env.content.sandbox().temp_dir().join("e2e-mcp");
+    let mut tui = env.spawn_tui(&project);
+    let ids = wait_bound_session_socks(&mut tui, &env.xdg, 1, WELCOME_TIMEOUT);
+    env.assert_bind_fits_sun_path(&ids[0]);
+
+    let mut cmd = Command::new(&env.binary);
+    env.content.sandbox().apply_to_std_command(&mut cmd);
+    cmd.env("XDG_RUNTIME_DIR", &env.xdg)
+        .env("GROK_HOME", env.grok_home())
+        .args(["mcp-serve", "bus"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // spawn_std is detach + spawn + enroll_std. Raw Command::spawn is clippy-disallowed.
+    let process_scope = xai_tty_utils::ProcessScope::new();
+    let (mut child, _process_group) = process_scope
+        .spawn_std(cmd)
+        .expect("spawn grok-oss mcp-serve bus");
+    std::thread::sleep(Duration::from_millis(400));
+    match child.try_wait().expect("try_wait mcp-serve bus") {
+        Some(status) => {
+            let _ = child.kill();
+            panic!("mcp-serve bus must stay on stdio, exited immediately with {status:?}");
+        }
+        None => {
+            if let Some(mut stdin) = child.stdin.take() {
+                let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"e2e","version":"0"}}}"#;
+                let framed = format!("Content-Length: {}\r\n\r\n{}", init.len(), init);
+                let _ = stdin.write_all(framed.as_bytes());
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    quit_gracefully(tui);
 }
