@@ -169,6 +169,62 @@ pub fn resolve_name(
     })
 }
 
+/// Compile-time identity for one live session. Used when several sessions share a title.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionBinaryIdentity {
+    pub session_id: String,
+    pub binary_version: String,
+    pub binary_built_at: String,
+}
+
+/// When several sessions match the same title, pick the newest `binary_built_at`.
+/// Exact session id still wins in [`resolve_name`]. RFC 3339 UTC stamps sort
+/// lexicographically, so later compile-time wins.
+pub fn resolve_prefer_newest_binary(
+    query: &str,
+    sessions: &[ResolveSession],
+    identities: &[SessionBinaryIdentity],
+) -> Result<ResolveMatch, ResolveError> {
+    match resolve_name(query, sessions) {
+        Err(ResolveError::Ambiguous { query, matches }) => {
+            pick_newest_binary(&query, matches, identities)
+        }
+        other => other,
+    }
+}
+
+fn built_at_for<'a>(session_id: &str, identities: &'a [SessionBinaryIdentity]) -> &'a str {
+    identities
+        .iter()
+        .find(|row| row.session_id == session_id)
+        .map(|row| row.binary_built_at.as_str())
+        .unwrap_or("")
+}
+
+fn pick_newest_binary(
+    query: &str,
+    matches: Vec<ResolveMatch>,
+    identities: &[SessionBinaryIdentity],
+) -> Result<ResolveMatch, ResolveError> {
+    let newest = matches
+        .iter()
+        .map(|hit| built_at_for(&hit.session_id, identities))
+        .max()
+        .unwrap_or("");
+    let mut winners: Vec<ResolveMatch> = matches
+        .iter()
+        .filter(|hit| built_at_for(&hit.session_id, identities) == newest)
+        .cloned()
+        .collect();
+    if winners.len() == 1 {
+        return Ok(winners.remove(0));
+    }
+    Err(ResolveError::Ambiguous {
+        query: query.to_owned(),
+        matches,
+    })
+}
+
 #[derive(Clone, Copy)]
 enum TitleMatchKind {
     Exact,
@@ -261,5 +317,43 @@ fn field_matches(kind: TitleMatchKind, needle_key: &str, value: &str) -> bool {
         TitleMatchKind::Exact => haystack == needle_key,
         TitleMatchKind::Prefix => haystack.starts_with(needle_key),
         TitleMatchKind::Substring => haystack.contains(needle_key),
+    }
+}
+
+#[cfg(test)]
+mod wave1_newest_binary_tests {
+    use super::*;
+
+    fn titled(id: &str, title: &str, cwd: &str) -> ResolveSession {
+        ResolveSession {
+            session_id: id.into(),
+            registry_title: Some(title.into()),
+            generated_title: None,
+            session_summary: None,
+            cwd: cwd.into(),
+        }
+    }
+
+    /// Two same-titled sessions at different compile-time build times: newest wins.
+    /// Today [`resolve_prefer_newest_binary`] ignores identity and returns Ambiguous.
+    #[test]
+    fn newest_binary_wins_on_same_title() {
+        let older = titled("old-id", "goldfish", "/tmp/a");
+        let newer = titled("new-id", "goldfish", "/tmp/b");
+        let identities = [
+            SessionBinaryIdentity {
+                session_id: "old-id".into(),
+                binary_version: "1.0.0 (aaaa)".into(),
+                binary_built_at: "2026-01-01T00:00:00Z".into(),
+            },
+            SessionBinaryIdentity {
+                session_id: "new-id".into(),
+                binary_version: "1.0.45 (bbbb)".into(),
+                binary_built_at: "2026-12-11T00:00:00Z".into(),
+            },
+        ];
+        let hit = resolve_prefer_newest_binary("goldfish", &[older, newer], &identities)
+            .expect("newest binary must win on the same title");
+        assert_eq!(hit.session_id, "new-id");
     }
 }

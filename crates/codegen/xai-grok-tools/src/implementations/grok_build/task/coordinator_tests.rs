@@ -344,7 +344,11 @@ impl ChildRunner for TestRunner {
                 },
                 _ = finish.recv() => finished_result(&request, omit_own_report),
                 _ = finish_one_for(&mut finish_one, &request.id) => {
-                    finished_result(&request, omit_own_report)
+                    if request.prompt == FAIL_TURN_PROMPT {
+                        failed_result(&request)
+                    } else {
+                        finished_result(&request, omit_own_report)
+                    }
                 }
             };
             ChildRunOutput {
@@ -443,6 +447,22 @@ fn cancelled_result(request: &SubagentRequest) -> SubagentResult {
         success: false,
         cancelled: true,
         error: Some("cancelled".to_owned()),
+        subagent_id: request.id.clone(),
+        child_session_id: request.id.clone(),
+        ..Default::default()
+    }
+}
+
+/// Prompt that makes [`TestRunner`] return a failed turn on `finish_one`.
+pub(in crate::implementations::grok_build::task::coordinator) const FAIL_TURN_PROMPT: &str =
+    "FAIL_TURN";
+
+fn failed_result(request: &SubagentRequest) -> SubagentResult {
+    SubagentResult {
+        success: false,
+        cancelled: false,
+        error: Some("401 Unauthorized".to_owned()),
+        output: "nested 401".into(),
         subagent_id: request.id.clone(),
         child_session_id: request.id.clone(),
         ..Default::default()

@@ -4,6 +4,7 @@
 //! `bus_origin_tests.rs` (S0 inject). Do not duplicate it here.
 //! Connecting is the arm. Plan-panel Approve has no bus path.
 
+use crate::app::agent::AgentId;
 use crate::app::agent_view::ActivePane;
 use crate::app::app_view::tests::test_app_with_agent;
 use crate::app::app_view::{ActiveView, AppView};
@@ -134,7 +135,10 @@ fn active_agent_id(app: &AppView) -> crate::app::agent::AgentId {
 }
 
 fn arm_app(app: &mut AppView, session_id: &str) {
-    let id = active_agent_id(app);
+    arm_named_agent(app, active_agent_id(app), session_id);
+}
+
+fn arm_named_agent(app: &mut AppView, id: AgentId, session_id: &str) {
     let agent = app.agents.get_mut(&id).expect("agent");
     agent.session.session_id = Some(agent_client_protocol::v1::schema::SessionId::new(
         session_id,
@@ -144,6 +148,19 @@ fn arm_app(app: &mut AppView, session_id: &str) {
         .connect(session_id, CLIENT, true)
         .expect("Connecting is the arm");
     agent.active_pane = ActivePane::Prompt;
+}
+
+/// Second agent kept out of `active_view` so poll cannot wait for focus.
+fn insert_unfocused_agent(app: &mut AppView) -> AgentId {
+    let focused = active_agent_id(app);
+    let id = AgentId(1);
+    let mut agent = crate::test_util::make_agent_view(None, "/tmp");
+    agent.session.id = id;
+    agent.active_pane = ActivePane::Prompt;
+    app.agents.insert(id, agent);
+    app.next_agent_id = app.next_agent_id.max(2);
+    app.active_view = ActiveView::Agent(focused);
+    id
 }
 
 fn park_isolated_preview(app: &mut AppView) {
@@ -471,5 +488,77 @@ fn bus_scroll_moves_the_real_transcript_and_plan_body() {
     assert_ne!(
         after_plan, before_plan,
         "bus scroll must move the real plan body"
+    );
+}
+
+/// Acts targeting a non-focused agent drain rather than wait for that agent to become focused.
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_act_on_non_focused_agent_is_drained() {
+    let home = TempDir::new("non-focused-home");
+    let runtime = TempDir::new("non-focused-run");
+    let state = TempDir::new("non-focused-state");
+    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime.0);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state.0);
+    write_bus_config(&home.0, true);
+    let session_id = unique_session_id("nf");
+    let _listener = bind_l1(&runtime.0, &home.0, &session_id);
+
+    let mut app = test_app_with_agent();
+    let focused = active_agent_id(&app);
+    let background = insert_unfocused_agent(&mut app);
+    arm_named_agent(&mut app, background, &session_id);
+    assert_eq!(
+        app.active_view,
+        ActiveView::Agent(focused),
+        "fixture must keep the armed agent out of focus"
+    );
+    assert!(
+        app.agents
+            .get(&background)
+            .expect("background")
+            .prompt
+            .text()
+            .is_empty(),
+        "background composer must start empty"
+    );
+
+    let origin = origin_id(&session_id, "type");
+    act::type_text(act_request(
+        &runtime.0,
+        &home.0,
+        &state.0,
+        &session_id,
+        &origin,
+        TYPED,
+    ))
+    .expect("bus type must be accepted when the targeted agent is armed");
+    let _ = crate::app::bus_adapter::poll(&mut app);
+    let leftover = xai_grok_shell::session_bus::act_inbox::take(&session_id);
+    let background_text = app
+        .agents
+        .get(&background)
+        .expect("background")
+        .prompt
+        .text()
+        .to_string();
+    assert!(
+        leftover.is_empty(),
+        "acts targeting a non-focused agent must drain rather than wait for focus; leftover={leftover:?}"
+    );
+    assert!(
+        background_text.contains(TYPED),
+        "the type act must land in the targeted agent's composer while that agent is not focused; composer={background_text:?}"
+    );
+    assert!(
+        !app.composer_text().contains(TYPED),
+        "the type act must not land in the focused agent's composer; composer={:?}",
+        app.composer_text()
+    );
+    assert_eq!(
+        app.active_view,
+        ActiveView::Agent(focused),
+        "drain must not steal focus to apply the act"
     );
 }

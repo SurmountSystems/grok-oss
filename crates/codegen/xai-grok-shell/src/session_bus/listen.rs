@@ -1,10 +1,15 @@
 //! L1 session-bus Unix socket: 0600 socket, 0700 dir, file lock, bind temp then rename.
 
 use super::events::EventRing;
-use std::collections::HashMap;
+#[cfg(unix)]
+use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(unix)]
+use std::time::Duration;
 
 /// Cap on concurrent bus subscribers for one L1 (0015).
 pub const MAX_SUBSCRIBERS: usize = 8;
@@ -233,6 +238,8 @@ pub struct SessionListener {
     session_id: String,
     owner_uid: u32,
     subscribers: usize,
+    /// Stops the bound-socket serve thread on Drop.
+    serve_stop: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Default)]
@@ -250,56 +257,519 @@ pub(crate) struct LiveMeta {
     pub event_ring: Arc<Mutex<EventRing>>,
 }
 
-fn live_map() -> &'static Mutex<HashMap<String, LiveMeta>> {
-    static LIVE: OnceLock<Mutex<HashMap<String, LiveMeta>>> = OnceLock::new();
+fn live_map() -> &'static Mutex<HashMap<String, Arc<Mutex<LiveMeta>>>> {
+    static LIVE: OnceLock<Mutex<HashMap<String, Arc<Mutex<LiveMeta>>>>> = OnceLock::new();
     LIVE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn lock_live() -> std::sync::MutexGuard<'static, HashMap<String, LiveMeta>> {
+/// Bound-session state that survives `unregister_live` until the listener drops.
+/// The CLI process has an empty live map; the TUI process still serves this Arc
+/// over the Unix socket.
+fn bound_map() -> &'static Mutex<HashMap<String, Arc<Mutex<LiveMeta>>>> {
+    static BOUND: OnceLock<Mutex<HashMap<String, Arc<Mutex<LiveMeta>>>>> = OnceLock::new();
+    BOUND.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn process_binary_identity() -> &'static OnceLock<(String, String)> {
+    static PROCESS_BINARY_IDENTITY: OnceLock<(String, String)> = OnceLock::new();
+    &PROCESS_BINARY_IDENTITY
+}
+
+/// Pager-bin records compile-time identity before bind. `register_live` reads
+/// this store so the sessions row over the socket carries that identity.
+pub fn set_process_binary_identity(version: &str, built_at: &str) {
+    let _ = process_binary_identity().set((version.to_owned(), built_at.to_owned()));
+}
+
+fn lock_live() -> std::sync::MutexGuard<'static, HashMap<String, Arc<Mutex<LiveMeta>>>> {
     live_map()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn lock_bound() -> std::sync::MutexGuard<'static, HashMap<String, Arc<Mutex<LiveMeta>>>> {
+    bound_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn clone_live_meta(arc: &Arc<Mutex<LiveMeta>>) -> LiveMeta {
+    arc.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+fn session_meta_arc(session_id: &str) -> Option<Arc<Mutex<LiveMeta>>> {
+    lock_bound()
+        .get(session_id)
+        .cloned()
+        .or_else(|| lock_live().get(session_id).cloned())
+}
+
+fn with_session_meta(session_id: &str, f: impl FnOnce(&mut LiveMeta)) -> bool {
+    let Some(arc) = session_meta_arc(session_id) else {
+        return false;
+    };
+    let mut meta = arc
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(&mut meta);
+    true
+}
+
 pub(crate) fn live_meta(session_id: &str) -> Option<LiveMeta> {
-    lock_live().get(session_id).cloned()
+    lock_live().get(session_id).map(clone_live_meta)
 }
 
 pub(crate) fn live_event_ring(session_id: &str) -> Option<Arc<Mutex<EventRing>>> {
-    lock_live()
-        .get(session_id)
-        .map(|meta| Arc::clone(&meta.event_ring))
+    let arc = lock_live().get(session_id).cloned()?;
+    Some(Arc::clone(&clone_live_meta(&arc).event_ring))
 }
 
 pub(crate) fn register_live(session_id: &str) {
-    lock_live().insert(
-        session_id.to_owned(),
-        LiveMeta {
-            binary_version: default_binary_version(),
-            binary_built_at: default_binary_built_at(),
-            ..LiveMeta::default()
-        },
-    );
+    let (binary_version, binary_built_at) = process_binary_identity()
+        .get()
+        .cloned()
+        .unwrap_or_else(|| (default_binary_version(), default_binary_built_at()));
+    let meta = Arc::new(Mutex::new(LiveMeta {
+        binary_version,
+        binary_built_at,
+        ..LiveMeta::default()
+    }));
+    lock_live().insert(session_id.to_owned(), Arc::clone(&meta));
+    lock_bound().insert(session_id.to_owned(), meta);
 }
 
 /// Flip `act_armed` on a live session by id. `bus connect` / `bus disconnect` use this.
 pub fn set_session_act_armed(session_id: &str, armed: bool) -> anyhow::Result<()> {
-    if let Some(meta) = lock_live().get_mut(session_id) {
+    let _ = with_session_meta(session_id, |meta| {
         meta.act_armed = armed;
         if !armed {
             meta.connected_client = None;
         }
-    }
+    });
     Ok(())
 }
 
 /// Persist the connected client on the live TUI. Connecting is the arm.
 pub fn set_session_connected_client(session_id: &str, client: &str) -> anyhow::Result<()> {
-    if let Some(meta) = lock_live().get_mut(session_id) {
+    let _ = with_session_meta(session_id, |meta| {
         meta.act_armed = true;
         meta.connected_client = Some(client.to_owned());
-    }
+    });
     Ok(())
+}
+
+#[cfg(unix)]
+fn incoming_map() -> &'static Mutex<HashMap<String, VecDeque<AcceptedBus>>> {
+    static INCOMING: OnceLock<Mutex<HashMap<String, VecDeque<AcceptedBus>>>> = OnceLock::new();
+    INCOMING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(unix)]
+fn push_incoming(session_id: &str, accepted: AcceptedBus) {
+    incoming_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(session_id.to_owned())
+        .or_default()
+        .push_back(accepted);
+}
+
+#[cfg(unix)]
+fn pop_incoming(session_id: &str) -> Option<AcceptedBus> {
+    incoming_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_mut(session_id)
+        .and_then(VecDeque::pop_front)
+}
+
+#[cfg(unix)]
+fn clear_incoming(session_id: &str) {
+    incoming_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(session_id);
+}
+
+fn toon_line(value: &str) -> String {
+    value.replace(['\n', '\r'], " ")
+}
+
+fn length_prefixed_payload(payload: &str) -> Vec<u8> {
+    let bytes = payload.as_bytes();
+    let mut frame = Vec::with_capacity(4 + bytes.len());
+    frame.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    frame.extend_from_slice(bytes);
+    frame
+}
+
+fn toon_fields_from_frame(bytes: &[u8]) -> Option<BTreeMap<String, String>> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let length_bytes: [u8; 4] = bytes.get(..4)?.try_into().ok()?;
+    let length = u32::from_be_bytes(length_bytes);
+    if length as usize > super::frames::MAX_MESSAGE_BYTES {
+        return None;
+    }
+    let payload = bytes.get(4..4 + length as usize)?;
+    let text = std::str::from_utf8(payload).ok()?;
+    let mut fields = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            return None;
+        }
+        let (key, value) = line.split_once(':')?;
+        fields.insert(key.trim().to_owned(), value.trim().to_owned());
+    }
+    Some(fields)
+}
+
+fn frame_kind_is(bytes: &[u8], want: &str) -> bool {
+    toon_fields_from_frame(bytes)
+        .and_then(|fields| fields.get("kind").cloned())
+        .as_deref()
+        == Some(want)
+}
+
+fn empty_to_none(value: Option<&String>) -> Option<String> {
+    value
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn encode_look_ok_payload(look: Option<&SessionLookState>) -> String {
+    let mut payload = String::from("v: 1\nkind: look.ok\n");
+    let Some(state) = look else {
+        payload.push_str("n: 0\n");
+        return payload;
+    };
+    if let Some(goal) = &state.goal {
+        payload.push_str("goal: ");
+        payload.push_str(&toon_line(goal));
+        payload.push('\n');
+    }
+    if let Some(plan) = &state.plan {
+        payload.push_str("plan: ");
+        payload.push_str(&toon_line(plan));
+        payload.push('\n');
+    }
+    if let Some(pending) = &state.pending_approval {
+        payload.push_str("pending_approval: ");
+        payload.push_str(&toon_line(pending));
+        payload.push('\n');
+    }
+    let skip = state.turns.len().saturating_sub(3);
+    let turns = state.turns.get(skip..).unwrap_or(&[]);
+    payload.push_str(&format!("n: {}\n", turns.len()));
+    for (i, turn) in turns.iter().enumerate() {
+        payload.push_str(&format!("id{i}: {}\n", toon_line(&turn.id)));
+        payload.push_str(&format!("summary{i}: {}\n", toon_line(&turn.summary)));
+    }
+    payload.push_str(&format!("tn: {}\n", state.todos.len()));
+    for (i, todo) in state.todos.iter().enumerate() {
+        payload.push_str(&format!("todo{i}: {}\n", toon_line(todo)));
+    }
+    payload.push_str(&format!("dn: {}\n", state.dirty_files.len()));
+    for (i, path) in state.dirty_files.iter().enumerate() {
+        payload.push_str(&format!("dirty{i}: {}\n", toon_line(path)));
+    }
+    payload
+}
+
+fn look_state_from_ok_frame(bytes: &[u8]) -> Option<SessionLookState> {
+    let fields = toon_fields_from_frame(bytes)?;
+    if fields.get("kind").map(String::as_str) != Some("look.ok") {
+        return None;
+    }
+    let n = fields
+        .get("n")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut turns = Vec::new();
+    for i in 0..n {
+        let id = fields.get(&format!("id{i}"))?.clone();
+        let summary = fields.get(&format!("summary{i}"))?.clone();
+        turns.push(TurnSummary { id, summary });
+    }
+    let tn = fields
+        .get("tn")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut todos = Vec::new();
+    for i in 0..tn {
+        todos.push(fields.get(&format!("todo{i}"))?.clone());
+    }
+    let dn = fields
+        .get("dn")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut dirty_files = Vec::new();
+    for i in 0..dn {
+        dirty_files.push(fields.get(&format!("dirty{i}"))?.clone());
+    }
+    Some(SessionLookState {
+        turns,
+        goal: empty_to_none(fields.get("goal")),
+        plan: empty_to_none(fields.get("plan")),
+        pending_approval: empty_to_none(fields.get("pending_approval")),
+        todos,
+        dirty_files,
+    })
+}
+
+fn encode_query_ok_payload(meta: Option<&LiveMeta>) -> String {
+    let mut payload = String::from("v: 1\nkind: query.ok\n");
+    let Some(meta) = meta else {
+        payload.push_str("act_armed: false\n");
+        return payload;
+    };
+    if let Some(title) = &meta.title {
+        payload.push_str("title: ");
+        payload.push_str(&toon_line(title));
+        payload.push('\n');
+    }
+    payload.push_str("act_armed: ");
+    payload.push_str(if meta.act_armed { "true" } else { "false" });
+    payload.push('\n');
+    if let Some(client) = &meta.connected_client {
+        payload.push_str("connected_client: ");
+        payload.push_str(&toon_line(client));
+        payload.push('\n');
+    }
+    payload.push_str("binary_version: ");
+    payload.push_str(&toon_line(&meta.binary_version));
+    payload.push('\n');
+    payload.push_str("binary_built_at: ");
+    payload.push_str(&toon_line(&meta.binary_built_at));
+    payload.push('\n');
+    payload
+}
+
+fn session_layer_name(layer: SessionLayer) -> &'static str {
+    match layer {
+        SessionLayer::L1 => "L1",
+        SessionLayer::L2 => "L2",
+        SessionLayer::L3 => "L3",
+    }
+}
+
+fn session_layer_from_name(name: &str) -> Option<SessionLayer> {
+    match name {
+        "L1" => Some(SessionLayer::L1),
+        "L2" => Some(SessionLayer::L2),
+        "L3" => Some(SessionLayer::L3),
+        _ => None,
+    }
+}
+
+fn encode_transcript_ok_payload(turns: Option<&[TranscriptTurn]>) -> String {
+    let mut payload = String::from("v: 1\nkind: transcript.ok\n");
+    let Some(turns) = turns else {
+        return payload;
+    };
+    payload.push_str(&format!("n: {}\n", turns.len()));
+    for (i, turn) in turns.iter().enumerate() {
+        payload.push_str(&format!("id{i}: {}\n", toon_line(&turn.id)));
+        payload.push_str(&format!("text{i}: {}\n", toon_line(&turn.text)));
+    }
+    payload
+}
+
+fn encode_owns_ok_payload(write_paths: &HashMap<String, SessionLayer>) -> String {
+    let mut payload = String::from("v: 1\nkind: owns.ok\n");
+    payload.push_str(&format!("n: {}\n", write_paths.len()));
+    for (i, (path, layer)) in write_paths.iter().enumerate() {
+        payload.push_str(&format!("path{i}: {}\n", toon_line(path)));
+        payload.push_str(&format!("layer{i}: {}\n", session_layer_name(*layer)));
+    }
+    payload
+}
+
+/// Live fields a second process reads over the session socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SocketSessionFields {
+    pub title: Option<String>,
+    pub act_armed: bool,
+    pub connected_client: Option<String>,
+    pub binary_version: String,
+    pub binary_built_at: String,
+}
+
+fn send_kind_and_read_ok(
+    xdg_runtime_dir: &Path,
+    session_id: &str,
+    kind: &str,
+    ok_kind: &str,
+) -> io::Result<BTreeMap<String, String>> {
+    #[cfg(not(unix))]
+    {
+        let _ = (xdg_runtime_dir, session_id, kind, ok_kind);
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "session bus requires a Unix socket",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        let path = socket_path(xdg_runtime_dir, session_id);
+        let mut stream = UnixStream::connect(&path)?;
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let payload = format!("v: 1\nkind: {kind}\n");
+        stream.write_all(&length_prefixed_payload(&payload))?;
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        loop {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let Some(chunk) = tmp.get(..n) else {
+                        break;
+                    };
+                    buf.extend_from_slice(chunk);
+                    if frame_kind_is(&buf, ok_kind) {
+                        break;
+                    }
+                    if buf.len() > super::frames::MAX_MESSAGE_BYTES.saturating_add(4) {
+                        break;
+                    }
+                }
+                Err(err)
+                    if err.kind() == io::ErrorKind::WouldBlock
+                        || err.kind() == io::ErrorKind::TimedOut
+                        || err.kind() == io::ErrorKind::Interrupted =>
+                {
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        toon_fields_from_frame(&buf)
+            .filter(|fields| fields.get("kind").map(String::as_str) == Some(ok_kind))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("session bus {kind} reply is not TOON {ok_kind}"),
+                )
+            })
+    }
+}
+
+pub(crate) fn query_session_over_socket(
+    xdg_runtime_dir: &Path,
+    session_id: &str,
+) -> io::Result<SocketSessionFields> {
+    let fields = send_kind_and_read_ok(xdg_runtime_dir, session_id, "query", "query.ok")?;
+    Ok(SocketSessionFields {
+        title: empty_to_none(fields.get("title")),
+        act_armed: fields
+            .get("act_armed")
+            .map(|s| s == "true")
+            .unwrap_or(false),
+        connected_client: empty_to_none(fields.get("connected_client")),
+        binary_version: fields.get("binary_version").cloned().unwrap_or_default(),
+        binary_built_at: fields.get("binary_built_at").cloned().unwrap_or_default(),
+    })
+}
+
+pub(crate) fn score_over_socket(xdg_runtime_dir: &Path, session_id: &str) -> io::Result<i64> {
+    let fields = send_kind_and_read_ok(xdg_runtime_dir, session_id, "score", "score.ok")?;
+    Ok(fields
+        .get("score")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0))
+}
+
+pub(crate) fn subagents_over_socket(
+    xdg_runtime_dir: &Path,
+    session_id: &str,
+) -> io::Result<Vec<String>> {
+    let fields = send_kind_and_read_ok(xdg_runtime_dir, session_id, "subagents", "subagents.ok")?;
+    let n = fields
+        .get("n")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut names = Vec::new();
+    for i in 0..n {
+        if let Some(name) = fields.get(&format!("name{i}")) {
+            names.push(name.clone());
+        }
+    }
+    Ok(names)
+}
+
+/// Listener-held turns after `unregister_live`. `None` means the session stored no transcript.
+pub(crate) fn transcript_over_socket(
+    xdg_runtime_dir: &Path,
+    session_id: &str,
+) -> io::Result<Option<Vec<TranscriptTurn>>> {
+    let fields = send_kind_and_read_ok(xdg_runtime_dir, session_id, "transcript", "transcript.ok")?;
+    let Some(n) = fields
+        .get("n")
+        .and_then(|value| value.parse::<usize>().ok())
+    else {
+        return Ok(None);
+    };
+    let mut turns = Vec::new();
+    for i in 0..n {
+        let id = fields.get(&format!("id{i}")).cloned().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "session bus transcript reply is missing a turn id",
+            )
+        })?;
+        let text = fields.get(&format!("text{i}")).cloned().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "session bus transcript reply is missing turn text",
+            )
+        })?;
+        turns.push(TranscriptTurn { id, text });
+    }
+    Ok(Some(turns))
+}
+
+/// Listener-held write-paths after `unregister_live`.
+pub(crate) fn owns_over_socket(
+    xdg_runtime_dir: &Path,
+    session_id: &str,
+) -> io::Result<HashMap<String, SessionLayer>> {
+    let fields = send_kind_and_read_ok(xdg_runtime_dir, session_id, "owns", "owns.ok")?;
+    let n = fields
+        .get("n")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut paths = HashMap::new();
+    for i in 0..n {
+        let path = fields.get(&format!("path{i}")).cloned().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "session bus owns reply is missing a path",
+            )
+        })?;
+        let layer = fields
+            .get(&format!("layer{i}"))
+            .and_then(|name| session_layer_from_name(name.as_str()))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "session bus owns reply is missing a layer",
+                )
+            })?;
+        paths.insert(path, layer);
+    }
+    Ok(paths)
 }
 
 /// Notify the live TUI that this client connected. Arm state lives in the
@@ -361,7 +831,7 @@ pub fn send_look(xdg_runtime_dir: &Path, session_id: &str) -> io::Result<Session
                     };
                     buf.extend_from_slice(chunk);
                     if super::frames::is_look_ok_frame(&buf) {
-                        return Ok(SessionLookState::default());
+                        return Ok(look_state_from_ok_frame(&buf).unwrap_or_default());
                     }
                     if buf.len() > super::frames::MAX_MESSAGE_BYTES.saturating_add(4) {
                         break;
@@ -378,7 +848,7 @@ pub fn send_look(xdg_runtime_dir: &Path, session_id: &str) -> io::Result<Session
             }
         }
         if super::frames::is_look_ok_frame(&buf) {
-            return Ok(SessionLookState::default());
+            return Ok(look_state_from_ok_frame(&buf).unwrap_or_default());
         }
         Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -533,12 +1003,206 @@ pub fn send_type(
 }
 
 #[cfg(unix)]
-fn write_look_ok(stream: &mut std::os::unix::net::UnixStream) {
+fn write_length_prefixed(stream: &mut std::os::unix::net::UnixStream, payload: &str) {
     use std::io::Write;
-    use std::time::Duration;
     let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-    let _ = stream.write_all(&super::frames::encode_look_ok_frame());
+    let _ = stream.write_all(&length_prefixed_payload(payload));
     let _ = stream.flush();
+}
+
+#[cfg(unix)]
+fn write_look_ok(stream: &mut std::os::unix::net::UnixStream, look: Option<&SessionLookState>) {
+    write_length_prefixed(stream, &encode_look_ok_payload(look));
+}
+
+#[cfg(unix)]
+fn write_query_ok(stream: &mut std::os::unix::net::UnixStream, meta: Option<&LiveMeta>) {
+    write_length_prefixed(stream, &encode_query_ok_payload(meta));
+}
+
+#[cfg(unix)]
+fn write_score_ok(stream: &mut std::os::unix::net::UnixStream) {
+    write_length_prefixed(stream, "v: 1\nkind: score.ok\nscore: 0\n");
+}
+
+#[cfg(unix)]
+fn write_subagents_ok(stream: &mut std::os::unix::net::UnixStream) {
+    write_length_prefixed(stream, "v: 1\nkind: subagents.ok\nn: 0\n");
+}
+
+#[cfg(unix)]
+fn write_transcript_ok(
+    stream: &mut std::os::unix::net::UnixStream,
+    turns: Option<&[TranscriptTurn]>,
+) {
+    write_length_prefixed(stream, &encode_transcript_ok_payload(turns));
+}
+
+#[cfg(unix)]
+fn write_owns_ok(
+    stream: &mut std::os::unix::net::UnixStream,
+    write_paths: &HashMap<String, SessionLayer>,
+) {
+    write_length_prefixed(stream, &encode_owns_ok_payload(write_paths));
+}
+
+#[cfg(unix)]
+fn snapshot_look_state(session_id: &str) -> Option<SessionLookState> {
+    session_meta_arc(session_id).and_then(|arc| clone_live_meta(&arc).look_state)
+}
+
+#[cfg(unix)]
+fn snapshot_live_meta(session_id: &str) -> Option<LiveMeta> {
+    session_meta_arc(session_id).map(|arc| clone_live_meta(&arc))
+}
+
+#[cfg(unix)]
+fn serve_bound_socket(
+    listener: std::os::unix::net::UnixListener,
+    session_id: String,
+    owner_uid: u32,
+    stop: Arc<AtomicBool>,
+) {
+    let _ = listener.set_nonblocking(true);
+    while !stop.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if let Some(accepted) = handle_incoming_stream(&session_id, owner_uid, stream) {
+                    push_incoming(&session_id, accepted);
+                }
+            }
+            Err(err)
+                if err.kind() == io::ErrorKind::WouldBlock
+                    || err.kind() == io::ErrorKind::Interrupted =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn frame_is_complete_bus(buf: &[u8]) -> bool {
+    super::frames::is_look_frame(buf)
+        || super::frames::is_expect_frame(buf)
+        || super::frames::connect_client_from_frame(buf).is_some()
+        || super::frames::act_from_frame(buf).is_some()
+        || frame_kind_is(buf, "disconnect")
+        || frame_kind_is(buf, "query")
+        || frame_kind_is(buf, "score")
+        || frame_kind_is(buf, "subagents")
+        || frame_kind_is(buf, "transcript")
+        || frame_kind_is(buf, "owns")
+}
+
+#[cfg(unix)]
+fn handle_incoming_stream(
+    session_id: &str,
+    owner_uid: u32,
+    mut stream: std::os::unix::net::UnixStream,
+) -> Option<AcceptedBus> {
+    use std::io::Read;
+    let uid = peer_uid_of(&stream)?;
+    if uid != owner_uid {
+        return None;
+    }
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 512];
+    loop {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                let Some(chunk) = tmp.get(..n) else {
+                    break;
+                };
+                buf.extend_from_slice(chunk);
+                if frame_is_complete_bus(&buf) {
+                    return dispatch_complete_frame(session_id, stream, &buf);
+                }
+                if buf.len() > super::frames::MAX_MESSAGE_BYTES.saturating_add(4) {
+                    return None;
+                }
+            }
+            Err(err)
+                if err.kind() == io::ErrorKind::WouldBlock
+                    || err.kind() == io::ErrorKind::TimedOut
+                    || err.kind() == io::ErrorKind::Interrupted =>
+            {
+                break;
+            }
+            Err(_) => return None,
+        }
+    }
+    dispatch_complete_frame(session_id, stream, &buf)
+}
+
+#[cfg(unix)]
+fn dispatch_complete_frame(
+    session_id: &str,
+    mut stream: std::os::unix::net::UnixStream,
+    buf: &[u8],
+) -> Option<AcceptedBus> {
+    if super::frames::is_look_frame(buf) {
+        let look = snapshot_look_state(session_id);
+        write_look_ok(&mut stream, look.as_ref());
+        return None;
+    }
+    if frame_kind_is(buf, "disconnect") {
+        let _ = set_session_act_armed(session_id, false);
+        return None;
+    }
+    if frame_kind_is(buf, "query") {
+        let meta = snapshot_live_meta(session_id);
+        write_query_ok(&mut stream, meta.as_ref());
+        return None;
+    }
+    if frame_kind_is(buf, "score") {
+        write_score_ok(&mut stream);
+        return None;
+    }
+    if frame_kind_is(buf, "subagents") {
+        write_subagents_ok(&mut stream);
+        return None;
+    }
+    if frame_kind_is(buf, "transcript") {
+        let meta = snapshot_live_meta(session_id);
+        let turns = meta.as_ref().and_then(|m| m.transcript_turns.as_deref());
+        write_transcript_ok(&mut stream, turns);
+        return None;
+    }
+    if frame_kind_is(buf, "owns") {
+        let meta = snapshot_live_meta(session_id);
+        let empty = HashMap::new();
+        let paths = meta.as_ref().map(|m| &m.write_paths).unwrap_or(&empty);
+        write_owns_ok(&mut stream, paths);
+        return None;
+    }
+    if super::frames::is_expect_frame(buf) {
+        let needles = super::frames::expect_needles_from_frame(buf).unwrap_or_default();
+        return Some(AcceptedBus::Expect(PendingSocketExpect { needles, stream }));
+    }
+    if let Some(client) = super::frames::connect_client_from_frame(buf) {
+        let _ = set_session_connected_client(session_id, &client);
+        return Some(AcceptedBus::Connect { client });
+    }
+    if let Some(act) = super::frames::act_from_frame(buf) {
+        return Some(AcceptedBus::Act(PendingSocketAct {
+            method: act.method,
+            client: act.client,
+            origin_id: act.origin_id,
+            text: act.text,
+            stream,
+        }));
+    }
+    None
 }
 
 #[cfg(unix)]
@@ -711,88 +1375,22 @@ impl SessionListener {
     /// Accept one queued connect, look, expect, or typed-act frame. None when empty.
     /// Connecting is the arm: the live TUI records the client here.
     /// Look writes `look.ok` on the same stream and returns None (not an arm).
+    /// Disconnect clears `connected_client` and `act_armed` and returns None.
+    /// Query, score, subagents, transcript, and owns reply on the same stream and return None.
     /// Expect returns `AcceptedBus::Expect` so the TUI can check the latest look.
     /// Type/key/touch/scroll return `AcceptedBus::Act` so the TUI can check BusArm.
     #[cfg(unix)]
     pub fn try_accept_bus(&self) -> Option<AcceptedBus> {
-        use std::io::Read;
-        use std::time::Duration;
-        let (mut stream, _) = match self.listener.accept() {
+        if let Some(queued) = pop_incoming(&self.session_id) {
+            return Some(queued);
+        }
+        let (stream, _) = match self.listener.accept() {
             Ok(pair) => pair,
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => return None,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => return None,
             Err(_) => return None,
         };
-        let uid = peer_uid_of(&stream)?;
-        self.accept_peercred(uid).ok()?;
-        let _ = stream.set_nonblocking(false);
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-        let mut buf = Vec::new();
-        let mut tmp = [0u8; 512];
-        loop {
-            match stream.read(&mut tmp) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let Some(chunk) = tmp.get(..n) else {
-                        break;
-                    };
-                    buf.extend_from_slice(chunk);
-                    if super::frames::is_look_frame(&buf) {
-                        write_look_ok(&mut stream);
-                        return None;
-                    }
-                    if super::frames::is_expect_frame(&buf) {
-                        let needles =
-                            super::frames::expect_needles_from_frame(&buf).unwrap_or_default();
-                        return Some(AcceptedBus::Expect(PendingSocketExpect { needles, stream }));
-                    }
-                    if let Some(client) = super::frames::connect_client_from_frame(&buf) {
-                        let _ = set_session_connected_client(&self.session_id, &client);
-                        return Some(AcceptedBus::Connect { client });
-                    }
-                    if let Some(act) = super::frames::act_from_frame(&buf) {
-                        return Some(AcceptedBus::Act(PendingSocketAct {
-                            method: act.method,
-                            client: act.client,
-                            origin_id: act.origin_id,
-                            text: act.text,
-                            stream,
-                        }));
-                    }
-                    if buf.len() > super::frames::MAX_MESSAGE_BYTES.saturating_add(4) {
-                        return None;
-                    }
-                }
-                Err(err)
-                    if err.kind() == io::ErrorKind::WouldBlock
-                        || err.kind() == io::ErrorKind::TimedOut
-                        || err.kind() == io::ErrorKind::Interrupted =>
-                {
-                    break;
-                }
-                Err(_) => return None,
-            }
-        }
-        if super::frames::is_look_frame(&buf) {
-            write_look_ok(&mut stream);
-            return None;
-        }
-        if super::frames::is_expect_frame(&buf) {
-            let needles = super::frames::expect_needles_from_frame(&buf).unwrap_or_default();
-            return Some(AcceptedBus::Expect(PendingSocketExpect { needles, stream }));
-        }
-        if let Some(client) = super::frames::connect_client_from_frame(&buf) {
-            let _ = set_session_connected_client(&self.session_id, &client);
-            return Some(AcceptedBus::Connect { client });
-        }
-        let act = super::frames::act_from_frame(&buf)?;
-        Some(AcceptedBus::Act(PendingSocketAct {
-            method: act.method,
-            client: act.client,
-            origin_id: act.origin_id,
-            text: act.text,
-            stream,
-        }))
+        handle_incoming_stream(&self.session_id, self.owner_uid, stream)
     }
 
     #[cfg(not(unix))]
@@ -830,57 +1428,61 @@ impl SessionListener {
 
     /// Title shown by `grok-oss bus sessions`.
     pub fn set_title(&mut self, title: &str) {
-        if let Some(meta) = lock_live().get_mut(&self.session_id) {
+        let _ = with_session_meta(&self.session_id, |meta| {
             meta.title = Some(title.to_owned());
-        }
+        });
     }
 
     /// Act-armed flag shown by `grok-oss bus sessions`.
     pub fn set_act_armed(&mut self, armed: bool) {
-        if let Some(meta) = lock_live().get_mut(&self.session_id) {
+        let _ = with_session_meta(&self.session_id, |meta| {
             meta.act_armed = armed;
             if !armed {
                 meta.connected_client = None;
             }
-        }
+        });
     }
 
     /// Snapshot served by `grok-oss bus look`.
     pub fn set_look_state(&mut self, state: SessionLookState) {
-        if let Some(meta) = lock_live().get_mut(&self.session_id) {
+        let _ = with_session_meta(&self.session_id, |meta| {
             meta.look_state = Some(state);
-        }
+        });
     }
 
     /// Full turns served by `grok-oss bus transcript`. Deltas start after the cursor id.
     pub fn set_transcript_turns(&mut self, turns: Vec<TranscriptTurn>) {
-        if let Some(meta) = lock_live().get_mut(&self.session_id) {
+        let _ = with_session_meta(&self.session_id, |meta| {
             meta.transcript_turns = Some(turns);
-        }
+        });
     }
 
     /// Running-binary identity for `grok-oss bus sessions`. Tests set an older stamp.
     pub fn set_binary_identity(&mut self, binary_version: &str, binary_built_at: &str) {
-        if let Some(meta) = lock_live().get_mut(&self.session_id) {
+        let _ = with_session_meta(&self.session_id, |meta| {
             meta.binary_version = binary_version.to_owned();
             meta.binary_built_at = binary_built_at.to_owned();
-        }
+        });
     }
 
     /// Write-set map served by `grok-oss bus owns`. This is not look `dirty_files`.
     pub fn set_write_paths(&mut self, layer: SessionLayer, paths: &[&str]) {
-        if let Some(meta) = lock_live().get_mut(&self.session_id) {
+        let _ = with_session_meta(&self.session_id, |meta| {
             meta.write_paths.retain(|_, owned| *owned != layer);
             for path in paths {
                 meta.write_paths.insert((*path).to_owned(), layer);
             }
-        }
+        });
     }
 }
 
 impl Drop for SessionListener {
     fn drop(&mut self) {
+        self.serve_stop.store(true, Ordering::Relaxed);
         unregister_live(&self.session_id);
+        lock_bound().remove(&self.session_id);
+        #[cfg(unix)]
+        clear_incoming(&self.session_id);
         super::act_inbox::clear(&self.session_id);
         let _ = std::fs::remove_file(&self.socket_path);
     }
@@ -987,6 +1589,29 @@ fn bind_session_socket_unix(request: BindRequest<'_>) -> Result<SessionListener,
     // SAFETY: getuid(2) has no preconditions.
     let owner_uid = unsafe { libc::getuid() };
     register_live(request.session_id);
+    let serve_stop = Arc::new(AtomicBool::new(false));
+    let cloned = match listener.try_clone() {
+        Ok(cloned) => cloned,
+        Err(err) => {
+            unregister_live(request.session_id);
+            lock_bound().remove(request.session_id);
+            let _ = std::fs::remove_file(&dest);
+            return Err(BindError::Io(err));
+        }
+    };
+    let stop_for_thread = Arc::clone(&serve_stop);
+    let session_for_thread = request.session_id.to_owned();
+    if let Err(err) = std::thread::Builder::new()
+        .name("session-bus".to_owned())
+        .spawn(move || {
+            serve_bound_socket(cloned, session_for_thread, owner_uid, stop_for_thread);
+        })
+    {
+        unregister_live(request.session_id);
+        lock_bound().remove(request.session_id);
+        let _ = std::fs::remove_file(&dest);
+        return Err(BindError::Io(err));
+    }
     Ok(SessionListener {
         listener,
         _lock: lock,
@@ -994,6 +1619,7 @@ fn bind_session_socket_unix(request: BindRequest<'_>) -> Result<SessionListener,
         session_id: request.session_id.to_owned(),
         owner_uid,
         subscribers: 0,
+        serve_stop,
     })
 }
 
@@ -1119,6 +1745,160 @@ mod type_over_socket_tests {
             handle.join().expect("acceptor"),
             "live listener accepted expect"
         );
+        let _ = std::fs::remove_dir_all(&xdg);
+    }
+
+    /// `send_look` currently returns `SessionLookState::default()` when it sees
+    /// `look.ok` (listen.rs send_look discards the body). The live listener
+    /// writes an empty `look.ok` stub (try_accept_bus).
+    #[test]
+    fn send_look_returns_session_look_state_body_not_empty_stub() {
+        let xdg = unique_xdg();
+        let session_id = "wave1-send-look";
+        let mut listener = bind_session_socket(BindRequest {
+            xdg_runtime_dir: &xdg,
+            session_id,
+            layer: SessionLayer::L1,
+        })
+        .expect("bind");
+        let expected = SessionLookState {
+            turns: vec![
+                TurnSummary {
+                    id: "t1".into(),
+                    summary: "keep-1".into(),
+                },
+                TurnSummary {
+                    id: "t2".into(),
+                    summary: "keep-2".into(),
+                },
+                TurnSummary {
+                    id: "t3".into(),
+                    summary: "keep-3 <withheld:SECRET>".into(),
+                },
+            ],
+            goal: Some("wave1-goal".into()),
+            plan: Some("wave1-plan".into()),
+            pending_approval: Some("pending-wave1".into()),
+            todos: vec![],
+            dirty_files: vec![],
+        };
+        listener.set_look_state(expected.clone());
+        let handle = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_secs(5) {
+                if listener.try_accept_bus().is_none() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+        let got = send_look(&xdg, session_id).expect("look over the socket");
+        handle.join().expect("acceptor");
+        assert_eq!(got.goal.as_deref(), Some("wave1-goal"));
+        assert_eq!(got.plan.as_deref(), Some("wave1-plan"));
+        assert_eq!(got.pending_approval.as_deref(), Some("pending-wave1"));
+        assert_eq!(got.turns.len(), 3);
+        assert!(
+            got.turns
+                .iter()
+                .any(|turn| turn.summary.contains("<withheld:SECRET>")),
+            "<withheld:CLASS> must stay intact on the look.ok body"
+        );
+        let _ = std::fs::remove_dir_all(&xdg);
+    }
+
+    /// `option_env!("BINARY_BUILT_AT")` is None in this crate. A second process
+    /// must read the identity recorded by `set_binary_identity`, not `Timestamp::now()`.
+    #[test]
+    fn option_env_binary_built_at_is_none_in_xai_grok_shell() {
+        assert!(
+            option_env!("BINARY_BUILT_AT").is_none(),
+            "xai-grok-shell must not stamp BINARY_BUILT_AT; pager-bin build.rs does"
+        );
+    }
+
+    #[test]
+    fn try_accept_bus_disconnect_clears_connected_client() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        let xdg = unique_xdg();
+        let session_id = "sess-disconnect";
+        let listener = bind_session_socket(BindRequest {
+            xdg_runtime_dir: &xdg,
+            session_id,
+            layer: SessionLayer::L1,
+        })
+        .expect("bind");
+        set_session_connected_client(session_id, "e2e").expect("client");
+        assert_eq!(
+            live_meta(session_id)
+                .and_then(|m| m.connected_client)
+                .as_deref(),
+            Some("e2e")
+        );
+
+        let path = socket_path(&xdg, session_id);
+        let mut stream = UnixStream::connect(&path).expect("connect");
+        let payload = b"v: 1\nkind: disconnect\n";
+        stream
+            .write_all(&(payload.len() as u32).to_be_bytes())
+            .expect("len");
+        stream.write_all(payload).expect("payload");
+        stream.flush().expect("flush");
+
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            let _ = listener.try_accept_bus();
+            if live_meta(session_id)
+                .and_then(|m| m.connected_client)
+                .is_none()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            live_meta(session_id)
+                .and_then(|m| m.connected_client)
+                .as_deref(),
+            None,
+            "Disconnect over the live socket must clear connected_client; try_accept_bus currently ignores kind disconnect"
+        );
+    }
+
+    #[test]
+    fn query_over_socket_returns_identity_passed_to_set_binary_identity() {
+        assert!(
+            option_env!("BINARY_BUILT_AT").is_none(),
+            "xai-grok-shell must not stamp BINARY_BUILT_AT; pager-bin passes it in"
+        );
+        let xdg = unique_xdg();
+        let session_id = "wave1-identity";
+        let mut listener = bind_session_socket(BindRequest {
+            xdg_runtime_dir: &xdg,
+            session_id,
+            layer: SessionLayer::L1,
+        })
+        .expect("bind");
+        listener.set_binary_identity("1.0.45 (deadbeef)", "2026-12-11T00:00:00Z");
+        unregister_live(session_id);
+        let meta = live_meta(session_id);
+        assert!(
+            meta.is_none(),
+            "process-local live_map is empty, as in a second process"
+        );
+        let rows = super::super::methods::bus_sessions(&super::super::methods::BusListContext {
+            xdg_runtime_dir: &xdg,
+            grok_home: &xdg,
+        })
+        .expect("list");
+        let row = rows
+            .iter()
+            .find(|row| row.id == session_id)
+            .expect("socket row");
+        assert_eq!(row.binary_version, "1.0.45 (deadbeef)");
+        assert_eq!(row.binary_built_at, "2026-12-11T00:00:00Z");
+        drop(listener);
         let _ = std::fs::remove_dir_all(&xdg);
     }
 }

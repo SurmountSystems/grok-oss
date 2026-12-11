@@ -50,6 +50,8 @@ use xai_grok_telemetry::process_info::{
     Entrypoint, Interactivity, ProcessIdentity, ReleaseChannel, set_identity, set_release_channel,
 };
 mod agent_command;
+mod startup_binary_identity;
+
 fn process_identity(command: Option<&Command>, is_interactive: bool) -> Option<ProcessIdentity> {
     use xai_grok_telemetry::process_info::LeaderMode::Standalone;
     let (entrypoint, interactivity) = match command {
@@ -2099,6 +2101,10 @@ fn dispatch_doctor_if_requested(args: &PagerArgs) -> bool {
 }
 fn main() {
     xai_grok_version::set_full_version(env!("VERSION_WITH_COMMIT"));
+    xai_grok_shell::session_bus::listen::set_process_binary_identity(
+        startup_binary_identity::binary_version(),
+        startup_binary_identity::binary_built_at(),
+    );
     xai_grok_telemetry::startup::mark_process_start();
     if let Some(code) = xai_grok_pager::app::mermaid_worker::maybe_run_render_subprocess() {
         std::process::exit(code);

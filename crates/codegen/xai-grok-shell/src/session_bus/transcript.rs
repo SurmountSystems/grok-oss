@@ -1,6 +1,6 @@
 //! `grok-oss bus transcript --since TURN_ID`: later turns only, not the full session text.
 
-use super::listen::live_meta;
+use super::listen::{live_meta, socket_path, transcript_over_socket};
 use std::path::Path;
 
 pub use super::listen::TranscriptTurn;
@@ -34,20 +34,39 @@ pub enum TranscriptError {
     },
 }
 
+fn stored_transcript_turns(
+    request: TranscriptRequest<'_>,
+) -> Result<Vec<TranscriptTurn>, TranscriptError> {
+    if let Some(meta) = live_meta(request.session_id) {
+        return meta
+            .transcript_turns
+            .ok_or_else(|| TranscriptError::NoTranscript {
+                session_id: request.session_id.to_owned(),
+            });
+    }
+    match transcript_over_socket(request.xdg_runtime_dir, request.session_id) {
+        Ok(Some(turns)) => Ok(turns),
+        Ok(None) => Err(TranscriptError::NoTranscript {
+            session_id: request.session_id.to_owned(),
+        }),
+        Err(_) => {
+            if socket_path(request.xdg_runtime_dir, request.session_id).exists() {
+                Err(TranscriptError::NoTranscript {
+                    session_id: request.session_id.to_owned(),
+                })
+            } else {
+                Err(TranscriptError::NoSession {
+                    session_id: request.session_id.to_owned(),
+                })
+            }
+        }
+    }
+}
+
 /// Turns strictly after `since_turn_id`. Not the full session text and not look's last three.
 pub fn transcript(request: TranscriptRequest<'_>) -> Result<TranscriptSlice, TranscriptError> {
     let _ = request.grok_home;
-    let _ = request.xdg_runtime_dir;
-    let Some(meta) = live_meta(request.session_id) else {
-        return Err(TranscriptError::NoSession {
-            session_id: request.session_id.to_owned(),
-        });
-    };
-    let Some(stored) = meta.transcript_turns else {
-        return Err(TranscriptError::NoTranscript {
-            session_id: request.session_id.to_owned(),
-        });
-    };
+    let stored = stored_transcript_turns(request)?;
     let Some(cursor) = stored
         .iter()
         .position(|turn| turn.id == request.since_turn_id)

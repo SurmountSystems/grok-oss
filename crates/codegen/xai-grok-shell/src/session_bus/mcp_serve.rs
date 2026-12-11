@@ -3,22 +3,32 @@
 //! Transport is stdin/stdout only. This module does not bind TCP or Unix.
 //! Tool results are TOON through `xai_grok_tools::toon_encode`.
 
+use super::act::ActRequest;
+use super::approve::{approve, deny};
 use super::listen::SessionLayer;
 use super::methods::{
     BusEvent, BusListContext, BusWaitRequest, EventsSinceRequest, LookRequest, OwnsRequest,
-    TranscriptRequest, bus_sessions, bus_wait, events_since, look, owns, transcript,
+    SubscribeRequest, TranscriptRequest, bus_sessions, bus_wait, events_since, look, owns, score,
+    subagents, subscribe, transcript,
 };
+use super::resolve::{ResolveSession, resolve_name};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const TOOL_NAMES: [&str; 6] = [
+const TOOL_NAMES: [&str; 12] = [
     "look",
     "sessions",
     "transcript",
     "owns",
     "events_since",
     "bus_wait",
+    "resolve",
+    "subagents",
+    "score",
+    "subscribe",
+    "approve",
+    "deny",
 ];
 
 /// Default `bus_wait` limit when the tool arguments omit `timeout_ms`.
@@ -81,6 +91,12 @@ impl McpServe {
             "owns" => self.tool_owns(arguments),
             "events_since" => self.tool_events_since(arguments),
             "bus_wait" => self.tool_bus_wait(arguments),
+            "resolve" => self.tool_resolve(arguments),
+            "subagents" => self.tool_subagents(arguments),
+            "score" => self.tool_score(arguments),
+            "subscribe" => self.tool_subscribe(arguments),
+            "approve" => self.tool_permission("approve", arguments),
+            "deny" => self.tool_permission("deny", arguments),
             _ => Err(McpServeError::UnknownTool {
                 name: name.to_owned(),
             }),
@@ -294,6 +310,154 @@ impl McpServe {
         }
         toon_v1(fields)
     }
+
+    fn tool_resolve(&self, arguments: &str) -> Result<String, McpServeError> {
+        let args = parse_object(arguments)?;
+        let query = required_str(&args, "query")?;
+        let rows = bus_sessions(&BusListContext {
+            xdg_runtime_dir: &self.xdg_runtime_dir,
+            grok_home: &self.grok_home,
+        })
+        .map_err(|err| tool_failed("resolve", err))?;
+        let sessions: Vec<ResolveSession> = rows
+            .into_iter()
+            .map(|row| ResolveSession {
+                session_id: row.id,
+                registry_title: row.title,
+                generated_title: None,
+                session_summary: None,
+                cwd: String::new(),
+            })
+            .collect();
+        match resolve_name(query, &sessions) {
+            Ok(hit) => {
+                let mut fields = Map::new();
+                fields.insert("session_id".into(), Value::String(hit.session_id));
+                fields.insert(
+                    "matched_field".into(),
+                    Value::String(hit.matched_field.to_string()),
+                );
+                fields.insert("matched_value".into(), Value::String(hit.matched_value));
+                toon_v1(fields)
+            }
+            Err(err) => Err(tool_failed("resolve", err)),
+        }
+    }
+
+    fn tool_subagents(&self, arguments: &str) -> Result<String, McpServeError> {
+        let args = parse_object(arguments)?;
+        let session_id = required_str(&args, "session_id")?;
+        let rows = subagents(LookRequest {
+            xdg_runtime_dir: &self.xdg_runtime_dir,
+            grok_home: &self.grok_home,
+            session_id,
+        })
+        .map_err(|err| tool_failed("subagents", err))?;
+        let mut fields = Map::new();
+        fields.insert(
+            "session_id".to_owned(),
+            Value::String(session_id.to_owned()),
+        );
+        fields.insert(
+            "subagents".to_owned(),
+            Value::Array(rows.into_iter().map(Value::String).collect()),
+        );
+        toon_v1(fields)
+    }
+
+    fn tool_score(&self, arguments: &str) -> Result<String, McpServeError> {
+        let args = parse_object(arguments)?;
+        let session_id = required_str(&args, "session_id")?;
+        let value = score(LookRequest {
+            xdg_runtime_dir: &self.xdg_runtime_dir,
+            grok_home: &self.grok_home,
+            session_id,
+        })
+        .map_err(|err| tool_failed("score", err))?;
+        let mut fields = Map::new();
+        fields.insert(
+            "session_id".to_owned(),
+            Value::String(session_id.to_owned()),
+        );
+        fields.insert("score".to_owned(), Value::from(value));
+        toon_v1(fields)
+    }
+
+    fn tool_subscribe(&self, arguments: &str) -> Result<String, McpServeError> {
+        let args = parse_object(arguments)?;
+        let session_id = required_str(&args, "session_id")?;
+        let since_seq = match args.get("since_seq") {
+            None | Some(Value::Null) => None,
+            _ => Some(optional_u64(&args, "since_seq", 0)?),
+        };
+        let max_tokens_per_min = match args.get("max_tokens_per_min") {
+            None | Some(Value::Null) => None,
+            _ => Some(optional_u64(&args, "max_tokens_per_min", 0)? as u32),
+        };
+        let _sub = subscribe(SubscribeRequest {
+            xdg_runtime_dir: &self.xdg_runtime_dir,
+            grok_home: &self.grok_home,
+            session_id,
+            since_seq,
+            max_tokens_per_min,
+        })
+        .map_err(|err| tool_failed("subscribe", err))?;
+        let mut fields = Map::new();
+        fields.insert(
+            "session_id".to_owned(),
+            Value::String(session_id.to_owned()),
+        );
+        fields.insert("ok".to_owned(), Value::Bool(true));
+        toon_v1(fields)
+    }
+
+    fn tool_permission(
+        &self,
+        method: &'static str,
+        arguments: &str,
+    ) -> Result<String, McpServeError> {
+        let args = parse_object(arguments)?;
+        let session_id = required_str(&args, "session_id")?;
+        let client = required_str(&args, "client")?;
+        let origin_id = required_str(&args, "origin_id")?;
+        let text = required_str(&args, "text")?;
+        let layer = match required_str(&args, "target_layer")? {
+            "L1" => SessionLayer::L1,
+            "L2" => SessionLayer::L2,
+            "L3" => SessionLayer::L3,
+            other => {
+                return Err(McpServeError::InvalidArguments {
+                    detail: format!("target_layer must be L1, L2, or L3, got {other}"),
+                });
+            }
+        };
+        let request = ActRequest {
+            xdg_runtime_dir: &self.xdg_runtime_dir,
+            grok_home: &self.grok_home,
+            xdg_state_home: &self.xdg_runtime_dir,
+            session_id,
+            client,
+            origin_id,
+            text,
+            target_layer: layer,
+        };
+        let accepted = if method == "approve" {
+            approve(request)
+        } else {
+            deny(request)
+        }
+        .map_err(|err| tool_failed(method, err))?;
+        let mut fields = Map::new();
+        fields.insert(
+            "session_id".to_owned(),
+            Value::String(session_id.to_owned()),
+        );
+        fields.insert("method".to_owned(), Value::String(method.to_owned()));
+        fields.insert("client".to_owned(), Value::String(accepted.client));
+        fields.insert("origin_id".to_owned(), Value::String(accepted.origin_id));
+        fields.insert("text".to_owned(), Value::String(accepted.text));
+        toon_v1(fields)
+    }
 }
 
 /// Start stdio MCP serve over the live L1 session bus. Does not bind TCP or Unix.
@@ -402,5 +566,60 @@ fn tool_failed(name: &'static str, err: impl std::fmt::Display) -> McpServeError
     McpServeError::ToolFailed {
         name: name.to_owned(),
         detail: err.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod wave1_mcp_serve_tests {
+    use super::*;
+
+    fn serve() -> McpServe {
+        start_stdio(McpServeRequest {
+            xdg_runtime_dir: Path::new("/tmp"),
+            grok_home: Path::new("/tmp"),
+        })
+        .expect("stdio mcp-serve")
+    }
+
+    /// Stream D live-socket tools. Today TOOL_NAMES omits these names.
+    #[test]
+    fn mcp_serve_live_socket_tools_include_resolve_subagents_score_subscribe_approve() {
+        let tools = serve().list_tools();
+        for name in [
+            "resolve",
+            "subagents",
+            "score",
+            "subscribe",
+            "approve",
+            "deny",
+        ] {
+            assert!(
+                tools.iter().any(|tool| tool == name),
+                "mcp-serve must expose {name} on the live socket, got {tools:?}"
+            );
+        }
+    }
+
+    /// Plan-panel Approve has no bus path. This named fact must stay true.
+    #[test]
+    fn mcp_serve_list_tools_does_not_include_plan_panel_approve() {
+        let tools = serve().list_tools();
+        for name in ["plan_approve", "plan-approve", "plan_panel_approve"] {
+            assert!(
+                !tools.iter().any(|tool| tool == name),
+                "plan-panel Approve must not grow a bus path, found {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_serve_call_tool_resolve_is_not_unknown_tool() {
+        match serve().call_tool("resolve", r#"{"query":"goldfish"}"#) {
+            Ok(_) => {}
+            Err(McpServeError::UnknownTool { name }) => {
+                panic!("resolve must be a live-socket tool, got UnknownTool {name}")
+            }
+            Err(_) => {}
+        }
     }
 }

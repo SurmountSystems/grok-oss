@@ -35,6 +35,9 @@ pub struct BusSessionRow {
     pub id: String,
     pub title: Option<String>,
     pub act_armed: bool,
+    /// Client name from the live session's accepted connect. Empty until a
+    /// second process can query the session over its `.sock`.
+    pub connected_client: Option<String>,
     /// Crate version plus git short hash. Empty until B1c records at startup.
     pub binary_version: String,
     /// RFC 3339 build time. Empty until B1c records at startup.
@@ -63,14 +66,39 @@ pub enum BusListError {
 /// Does not write `leader.sock` or `eyes/live.json`.
 pub fn look(request: LookRequest<'_>) -> Result<SessionLookState, LookError> {
     let _ = request.grok_home;
-    let Some(meta) = live_meta(request.session_id) else {
+    if live_meta(request.session_id)
+        .and_then(|meta| meta.look_state)
+        .is_some()
+    {
+        return look_from_live_meta(request.session_id);
+    }
+    match listen::send_look(request.xdg_runtime_dir, request.session_id) {
+        Ok(mut state) => {
+            let skip = state.turns.len().saturating_sub(3);
+            if skip > 0 {
+                state.turns.drain(..skip);
+            }
+            Ok(state)
+        }
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound
+                || err.kind() == io::ErrorKind::ConnectionRefused =>
+        {
+            look_from_live_meta(request.session_id)
+        }
+        Err(err) => Err(LookError::Io(err)),
+    }
+}
+
+fn look_from_live_meta(session_id: &str) -> Result<SessionLookState, LookError> {
+    let Some(meta) = live_meta(session_id) else {
         return Err(LookError::NoSession {
-            session_id: request.session_id.to_owned(),
+            session_id: session_id.to_owned(),
         });
     };
     let Some(mut state) = meta.look_state else {
         return Err(LookError::NoLookState {
-            session_id: request.session_id.to_owned(),
+            session_id: session_id.to_owned(),
         });
     };
     let skip = state.turns.len().saturating_sub(3);
@@ -78,6 +106,48 @@ pub fn look(request: LookRequest<'_>) -> Result<SessionLookState, LookError> {
         state.turns.drain(..skip);
     }
     Ok(state)
+}
+
+/// Live-socket score. A second process queries the session over its `.sock`.
+pub fn score(request: LookRequest<'_>) -> Result<i64, LookError> {
+    let _ = request.grok_home;
+    match listen::score_over_socket(request.xdg_runtime_dir, request.session_id) {
+        Ok(score) => Ok(score),
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound
+                || err.kind() == io::ErrorKind::ConnectionRefused =>
+        {
+            if live_meta(request.session_id).is_some() {
+                Ok(0)
+            } else {
+                Err(LookError::NoSession {
+                    session_id: request.session_id.to_owned(),
+                })
+            }
+        }
+        Err(err) => Err(LookError::Io(err)),
+    }
+}
+
+/// Live-socket nested-agent list. A second process queries the session over its `.sock`.
+pub fn subagents(request: LookRequest<'_>) -> Result<Vec<String>, LookError> {
+    let _ = request.grok_home;
+    match listen::subagents_over_socket(request.xdg_runtime_dir, request.session_id) {
+        Ok(names) => Ok(names),
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound
+                || err.kind() == io::ErrorKind::ConnectionRefused =>
+        {
+            if live_meta(request.session_id).is_some() {
+                Ok(Vec::new())
+            } else {
+                Err(LookError::NoSession {
+                    session_id: request.session_id.to_owned(),
+                })
+            }
+        }
+        Err(err) => Err(LookError::Io(err)),
+    }
 }
 
 /// Live L1 sockets under `$XDG_RUNTIME_DIR/grok-oss/*.sock`, with title and act_armed.
@@ -119,18 +189,32 @@ fn socket_rows(xdg_runtime_dir: &Path) -> io::Result<Vec<BusSessionRow>> {
         if stem.contains('.') {
             continue;
         }
-        let meta = listen::live_meta(stem);
+        let fields = listen::query_session_over_socket(xdg_runtime_dir, stem).ok();
+        let meta = fields.is_none().then(|| listen::live_meta(stem)).flatten();
         rows.push(BusSessionRow {
             id: stem.to_owned(),
-            title: meta.as_ref().and_then(|m| m.title.clone()),
-            act_armed: meta.as_ref().is_some_and(|m| m.act_armed),
-            binary_version: meta
+            title: fields
                 .as_ref()
-                .map(|m| m.binary_version.clone())
+                .and_then(|f| f.title.clone())
+                .or_else(|| meta.as_ref().and_then(|m| m.title.clone())),
+            act_armed: fields
+                .as_ref()
+                .map(|f| f.act_armed)
+                .or_else(|| meta.as_ref().map(|m| m.act_armed))
+                .unwrap_or(false),
+            connected_client: fields
+                .as_ref()
+                .and_then(|f| f.connected_client.clone())
+                .or_else(|| meta.as_ref().and_then(|m| m.connected_client.clone())),
+            binary_version: fields
+                .as_ref()
+                .map(|f| f.binary_version.clone())
+                .or_else(|| meta.as_ref().map(|m| m.binary_version.clone()))
                 .unwrap_or_default(),
-            binary_built_at: meta
+            binary_built_at: fields
                 .as_ref()
-                .map(|m| m.binary_built_at.clone())
+                .map(|f| f.binary_built_at.clone())
+                .or_else(|| meta.as_ref().map(|m| m.binary_built_at.clone()))
                 .unwrap_or_default(),
         });
     }
@@ -203,5 +287,262 @@ fn pid_is_alive(pid: u32) -> bool {
     #[cfg(not(unix))]
     {
         false
+    }
+}
+
+#[cfg(all(test, unix))]
+mod wave1_live_socket_tests {
+    use super::*;
+    use crate::session_bus::listen::{
+        BindRequest, SessionLayer, SessionLookState, TranscriptTurn, TurnSummary,
+        bind_session_socket, set_session_act_armed, set_session_connected_client, unregister_live,
+    };
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_xdg() -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "grok-oss-wave1-methods-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).expect("xdg");
+        path
+    }
+
+    fn bind_live(
+        xdg: &std::path::Path,
+        session_id: &str,
+    ) -> crate::session_bus::listen::SessionListener {
+        bind_session_socket(BindRequest {
+            xdg_runtime_dir: xdg,
+            session_id,
+            layer: SessionLayer::L1,
+        })
+        .expect("bind")
+    }
+
+    /// A second process listing sockets has no process-local `live_map`.
+    /// `socket_rows` still reads `live_meta` (methods.rs) so these fields
+    /// are empty after `unregister_live`.
+    #[test]
+    fn bus_sessions_reads_live_fields_from_session_socket_not_process_local_map() {
+        let xdg = unique_xdg();
+        let grok_home = xdg.join("home");
+        std::fs::create_dir_all(&grok_home).expect("home");
+        let session_id = format!("wave1-sessions-{}", std::process::id());
+        let mut listener = bind_live(&xdg, &session_id);
+        listener.set_title("Goldfish");
+        listener.set_binary_identity("1.0.45 (deadbeef)", "2026-12-11T00:00:00Z");
+        set_session_act_armed(&session_id, true).expect("armed");
+        set_session_connected_client(&session_id, "e2e").expect("client");
+        unregister_live(&session_id);
+
+        let rows = bus_sessions(&BusListContext {
+            xdg_runtime_dir: &xdg,
+            grok_home: &grok_home,
+        })
+        .expect("list");
+        let row = rows
+            .iter()
+            .find(|row| row.id == session_id)
+            .expect("socket row");
+        assert_eq!(
+            row.title.as_deref(),
+            Some("Goldfish"),
+            "title must come from the live session over its .sock, not process-local live_map"
+        );
+        assert!(
+            row.act_armed,
+            "act_armed must come from the live session over its .sock"
+        );
+        assert_eq!(
+            row.connected_client.as_deref(),
+            Some("e2e"),
+            "connected_client must come from the live session over its .sock"
+        );
+        assert_eq!(row.binary_version, "1.0.45 (deadbeef)");
+        assert_eq!(row.binary_built_at, "2026-12-11T00:00:00Z");
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&xdg);
+    }
+
+    #[test]
+    fn look_over_socket_returns_session_look_state_after_live_map_is_empty() {
+        let xdg = unique_xdg();
+        let grok_home = xdg.join("home");
+        std::fs::create_dir_all(&grok_home).expect("home");
+        let session_id = format!("wave1-look-{}", std::process::id());
+        let mut listener = bind_live(&xdg, &session_id);
+        listener.set_look_state(SessionLookState {
+            turns: vec![
+                TurnSummary {
+                    id: "t0".into(),
+                    summary: "oldest-must-drop".into(),
+                },
+                TurnSummary {
+                    id: "t1".into(),
+                    summary: "keep-1".into(),
+                },
+                TurnSummary {
+                    id: "t2".into(),
+                    summary: "keep-2".into(),
+                },
+                TurnSummary {
+                    id: "t3".into(),
+                    summary: "keep-3 <withheld:SECRET>".into(),
+                },
+            ],
+            goal: Some("wave1-goal".into()),
+            plan: Some("wave1-plan".into()),
+            pending_approval: Some("pending-wave1".into()),
+            todos: vec![],
+            dirty_files: vec![],
+        });
+        unregister_live(&session_id);
+
+        let state = look(LookRequest {
+            xdg_runtime_dir: &xdg,
+            grok_home: &grok_home,
+            session_id: &session_id,
+        })
+        .expect("look over the live socket");
+        assert_eq!(state.goal.as_deref(), Some("wave1-goal"));
+        assert_eq!(state.plan.as_deref(), Some("wave1-plan"));
+        assert_eq!(state.pending_approval.as_deref(), Some("pending-wave1"));
+        assert!(
+            state
+                .turns
+                .iter()
+                .any(|turn| turn.summary.contains("<withheld:SECRET>")),
+            "<withheld:CLASS> must stay intact on the live-socket look body"
+        );
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&xdg);
+    }
+
+    #[test]
+    fn transcript_over_socket_survives_empty_process_local_map() {
+        let xdg = unique_xdg();
+        let grok_home = xdg.join("home");
+        std::fs::create_dir_all(&grok_home).expect("home");
+        let session_id = format!("wave1-transcript-{}", std::process::id());
+        let mut listener = bind_live(&xdg, &session_id);
+        listener.set_transcript_turns(vec![
+            TranscriptTurn {
+                id: "t1".into(),
+                text: "one".into(),
+            },
+            TranscriptTurn {
+                id: "t2".into(),
+                text: "keep-1 <withheld:SECRET>".into(),
+            },
+        ]);
+        unregister_live(&session_id);
+
+        let slice = transcript(TranscriptRequest {
+            xdg_runtime_dir: &xdg,
+            grok_home: &grok_home,
+            session_id: &session_id,
+            since_turn_id: "t1",
+        })
+        .expect("transcript over the live socket");
+        assert_eq!(slice.turns.len(), 1);
+        assert_eq!(slice.turns[0].id, "t2");
+        assert_eq!(slice.turns[0].text, "keep-1 <withheld:SECRET>");
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&xdg);
+    }
+
+    #[test]
+    fn resolve_over_socket_finds_titled_session_after_live_map_is_empty() {
+        use crate::session_bus::resolve::{ResolveSession, resolve_name};
+
+        let xdg = unique_xdg();
+        let grok_home = xdg.join("home");
+        std::fs::create_dir_all(&grok_home).expect("home");
+        let session_id = format!("sess-resolve-{}", std::process::id());
+        let mut listener = bind_live(&xdg, &session_id);
+        listener.set_title("Goldfish");
+        unregister_live(&session_id);
+        let rows = bus_sessions(&BusListContext {
+            xdg_runtime_dir: &xdg,
+            grok_home: &grok_home,
+        })
+        .expect("sessions");
+        let sessions: Vec<ResolveSession> = rows
+            .iter()
+            .map(|row| ResolveSession {
+                session_id: row.id.clone(),
+                registry_title: row.title.clone(),
+                generated_title: None,
+                session_summary: None,
+                cwd: String::new(),
+            })
+            .collect();
+        let hit = resolve_name("Goldfish", &sessions)
+            .expect("resolve must read the live title over the socket after live_map is empty");
+        assert_eq!(hit.session_id, session_id);
+    }
+
+    #[test]
+    fn score_over_socket_survives_empty_process_local_map() {
+        let xdg = unique_xdg();
+        let grok_home = xdg.join("home");
+        std::fs::create_dir_all(&grok_home).expect("home");
+        let session_id = format!("sess-score-{}", std::process::id());
+        let _listener = bind_live(&xdg, &session_id);
+        unregister_live(&session_id);
+        score(LookRequest {
+            xdg_runtime_dir: &xdg,
+            grok_home: &grok_home,
+            session_id: &session_id,
+        })
+        .expect("score must query the live session over its socket");
+    }
+
+    #[test]
+    fn subagents_over_socket_survives_empty_process_local_map() {
+        let xdg = unique_xdg();
+        let grok_home = xdg.join("home");
+        std::fs::create_dir_all(&grok_home).expect("home");
+        let session_id = format!("sess-subagents-{}", std::process::id());
+        let _listener = bind_live(&xdg, &session_id);
+        unregister_live(&session_id);
+        subagents(LookRequest {
+            xdg_runtime_dir: &xdg,
+            grok_home: &grok_home,
+            session_id: &session_id,
+        })
+        .expect("subagents must query the live session over its socket");
+    }
+
+    #[test]
+    fn owns_over_socket_survives_empty_process_local_map() {
+        let xdg = unique_xdg();
+        let grok_home = xdg.join("home");
+        std::fs::create_dir_all(&grok_home).expect("home");
+        let session_id = format!("wave1-owns-{}", std::process::id());
+        let mut listener = bind_live(&xdg, &session_id);
+        listener.set_write_paths(SessionLayer::L1, &["src/foo.rs"]);
+        unregister_live(&session_id);
+
+        let layer = owns(OwnsRequest {
+            xdg_runtime_dir: &xdg,
+            grok_home: &grok_home,
+            session_id: &session_id,
+            path: std::path::Path::new("src/foo.rs"),
+        })
+        .expect("owns over the live socket");
+        assert_eq!(
+            layer,
+            SessionLayer::L1,
+            "live session still owns the path over its .sock"
+        );
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&xdg);
     }
 }

@@ -1509,6 +1509,11 @@ async fn run_shell_child_body(
     );
     let model_has_own_creds = model_entry.is_some_and(|entry| entry.has_own_credentials());
     let inherited_auth_type = subagent_auth_type(model_entry, &ctx.auth_method_id, ctx.spawn_live_session());
+    bind_nested_session_to_live_auth_manager(
+        &mut effective_sampling_config,
+        &ctx.auth_manager,
+        inherited_auth_type == xai_chat_state::AuthType::SessionToken,
+    );
     let credentials = xai_chat_state::Credentials {
         api_key: effective_sampling_config.api_key.clone(),
         auth_type: inherited_auth_type,
@@ -2940,6 +2945,29 @@ pub(crate) async fn dispose_worktree_after_completion(
     }
 }
 
+/// Nested session-token spawn must not freeze `SamplerConfig.api_key` into chat credentials
+/// or the inherit-resolver fallback. Nested POSTs stamp the shared `AuthManager`; a nested 401
+/// must not paint Authentication required / Run /login.
+fn bind_nested_session_to_live_auth_manager(
+    sampling: &mut xai_grok_sampler::SamplerConfig,
+    auth_manager: &std::sync::Arc<xai_grok_login::AuthManager>,
+    session_token: bool,
+) {
+    if !session_token {
+        return;
+    }
+    sampling.bearer_resolver = Some(
+        xai_grok_login::credential_provider::InheritedSessionBearerResolver::shared(
+            auth_manager.clone(),
+            None,
+        ),
+    );
+    sampling.api_key = None;
+}
+
 #[cfg(test)]
 #[path = "handle_request_l2_session_tests.rs"]
 mod handle_request_l2_session_tests;
+#[cfg(test)]
+#[path = "handle_request_nested_auth_refresh.rs"]
+mod handle_request_nested_auth_refresh;

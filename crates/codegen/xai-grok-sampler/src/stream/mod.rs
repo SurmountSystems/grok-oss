@@ -171,8 +171,10 @@ impl StreamRepetitionGuard {
     }
 
     pub(crate) fn error(&self, channel: SamplingChannel, chunk_index: u64) -> SamplingError {
-        let channel_name = channel.as_str();
-        append_repetition_stop_log(channel_name, chunk_index);
+        let channel_name = channel.clone().as_str();
+        let buf = self.buf(channel);
+        let hit = detect_repetition(buf);
+        append_repetition_stop_log(channel_name, chunk_index, buf, hit);
         SamplingError::RepetitiveGeneration {
             channel: channel_name.to_string(),
             aborted_at_chunk: Some(chunk_index),
@@ -196,19 +198,41 @@ impl StreamRepetitionGuard {
     }
 }
 
+/// Structured match from [`detect_repetition`]. Offsets are bytes in
+/// the inspected tail window.
+#[derive(Debug, Clone)]
+pub(crate) struct RepetitionHit {
+    rule: &'static str,
+    matched: String,
+    repeat_count: usize,
+    threshold: usize,
+    byte_offsets: Vec<usize>,
+    tail_window: String,
+}
+
 /// True when `text` ends in an obvious looping sentence, a two-sentence
 /// cycle, or a long block that still repeats after a smear.
 pub(crate) fn is_repetitive(text: &str) -> bool {
-    if identical_character_run_hit_256(text) {
-        return true;
+    detect_repetition(text).is_some()
+}
+
+/// Same gates as [`is_repetitive`], with the rule that fired.
+pub(crate) fn detect_repetition(text: &str) -> Option<RepetitionHit> {
+    if let Some(hit) = identical_character_run_hit_256(text) {
+        return Some(hit);
     }
     let tail = tail_window(text);
     if tail.len() < MIN_PHRASE_CHARS * MIN_LONG_REPEATS {
-        return false;
+        return None;
     }
-    trailing_units_loop(split_sentences(tail))
-        || trailing_units_loop(split_nonempty_lines(tail))
-        || repeated_block_survives_smear(tail)
+    if let Some(hit) = trailing_units_hit(split_sentences(tail), tail, "trailing_sentence_repeat") {
+        return Some(hit);
+    }
+    if let Some(hit) = trailing_units_hit(split_nonempty_lines(tail), tail, "trailing_line_repeat")
+    {
+        return Some(hit);
+    }
+    smear_block_hit(tail)
 }
 
 fn tail_window(s: &str) -> &str {
@@ -230,6 +254,29 @@ fn byte_at(bytes: &[u8], index: usize) -> u8 {
 /// Same failure as `units[index]` when `index` is past `units`.
 fn unit_at<'a>(units: &[&'a str], index: usize) -> &'a str {
     units.get(index).copied().expect("index out of bounds")
+}
+
+fn unit_offsets_in(tail: &str, units: &[&str]) -> Vec<usize> {
+    let mut from = 0usize;
+    let mut out = Vec::new();
+    if tail.is_empty() {
+        return out;
+    }
+    for unit in units {
+        if unit.is_empty() {
+            continue;
+        }
+        let Some(rel) = tail.get(from..).and_then(|rest| rest.find(unit)) else {
+            continue;
+        };
+        let pos = from + rel;
+        out.push(pos);
+        from = pos + unit.len();
+        if from >= tail.len() {
+            break;
+        }
+    }
+    out
 }
 
 fn split_sentences(s: &str) -> Vec<&str> {
@@ -273,9 +320,18 @@ fn split_nonempty_lines(s: &str) -> Vec<&str> {
         .collect()
 }
 
+#[cfg(test)]
 fn trailing_units_loop(units: Vec<&str>) -> bool {
+    trailing_units_hit(units, "", "trailing_sentence_repeat").is_some()
+}
+
+fn trailing_units_hit(
+    units: Vec<&str>,
+    tail: &str,
+    identical_rule: &'static str,
+) -> Option<RepetitionHit> {
     if units.is_empty() {
-        return false;
+        return None;
     }
     let last = unit_at(&units, units.len() - 1);
     if is_loop_phrase(last) {
@@ -293,22 +349,30 @@ fn trailing_units_loop(units: Vec<&str>) -> bool {
             MIN_SHORT_REPEATS
         };
         if k >= min_k {
-            return true;
+            let start = units.len() - k;
+            return Some(RepetitionHit {
+                rule: identical_rule,
+                matched: last.to_string(),
+                repeat_count: k,
+                threshold: min_k,
+                byte_offsets: unit_offsets_in(tail, &units[start..]),
+                tail_window: tail.to_string(),
+            });
         }
     }
     if units.len() < MIN_LONG_REPEATS * 2 {
-        return false;
+        return None;
     }
     let a = unit_at(&units, units.len() - 2);
     let b = unit_at(&units, units.len() - 1);
     if a == b {
-        return false;
+        return None;
     }
     if !is_loop_phrase(a) || b.len() < MIN_PHRASE_CHARS / 2 {
-        return false;
+        return None;
     }
     if a.len() + b.len() < LONG_PHRASE_CHARS {
-        return false;
+        return None;
     }
     let mut cycles = 1usize;
     let mut i = units.len() - 2;
@@ -321,7 +385,15 @@ fn trailing_units_loop(units: Vec<&str>) -> bool {
         }
     }
     if cycles >= MIN_LONG_REPEATS {
-        return true;
+        let start = units.len() - cycles * 2;
+        return Some(RepetitionHit {
+            rule: "two_unit_cycle",
+            matched: format!("{a} {b}"),
+            repeat_count: cycles,
+            threshold: MIN_LONG_REPEATS,
+            byte_offsets: unit_offsets_in(tail, &units[start..]),
+            tail_window: tail.to_string(),
+        });
     }
     // A 3- or 4-line cycle smears inside one line. Compare trimmed text
     // with collapsed whitespace, drop a leading "L3." or "N." marker, and
@@ -382,9 +454,9 @@ fn trailing_units_loop(units: Vec<&str>) -> bool {
             }
             at += 1;
         }
-        let tail = normalized[start..].trim();
-        if !tail.is_empty() {
-            pieces.push(tail.to_string());
+        let rest = normalized[start..].trim();
+        if !rest.is_empty() {
+            pieces.push(rest.to_string());
         }
         pieces
     };
@@ -440,45 +512,104 @@ fn trailing_units_loop(units: Vec<&str>) -> bool {
             }
         }
         if matched {
-            return true;
+            let period_units = &units[start..start + need];
+            return Some(RepetitionHit {
+                rule: "period_3_4_cycle",
+                matched: period_units.join(" "),
+                repeat_count: MIN_LONG_REPEATS,
+                threshold: MIN_LONG_REPEATS,
+                byte_offsets: unit_offsets_in(tail, period_units),
+                tail_window: tail.to_string(),
+            });
         }
     }
-    false
+    None
 }
 
 fn is_loop_phrase(unit: &str) -> bool {
     unit.len() >= MIN_PHRASE_CHARS && unit.contains(char::is_whitespace)
 }
 
-fn identical_character_run_hit_256(text: &str) -> bool {
+fn identical_character_run_hit_256(text: &str) -> Option<RepetitionHit> {
     // The counter is a u8. The 256th identical character stops, and it never wraps.
     let mut run: u8 = 0;
     let mut prev: Option<char> = None;
+    let mut run_start = 0usize;
+    let mut byte_at_char = 0usize;
     for ch in text.chars() {
         if prev == Some(ch) {
             if run == 255 {
-                return true;
+                let scored = tail_window(text);
+                let tail_at = text.len() - scored.len();
+                let byte_offsets = if run_start >= tail_at {
+                    vec![run_start - tail_at]
+                } else {
+                    Vec::new()
+                };
+                return Some(RepetitionHit {
+                    rule: "identical_char_run_256",
+                    matched: ch.to_string(),
+                    repeat_count: 256,
+                    threshold: 256,
+                    byte_offsets,
+                    tail_window: scored.to_string(),
+                });
             }
             run += 1;
         } else {
             prev = Some(ch);
             run = 1;
+            run_start = byte_at_char;
         }
+        byte_at_char += ch.len_utf8();
     }
-    false
+    None
 }
 
-fn append_repetition_stop_log(channel: &str, chunk_index: u64) {
-    let dir = "/home/hunter/.agents/logs";
-    let path = "/home/hunter/.agents/logs/repetition-stops.log";
-    let _ = std::fs::create_dir_all(dir);
-    if let Ok(mut file) = std::fs::OpenOptions::new()
+fn append_repetition_stop_log(
+    channel: &str,
+    chunk_index: u64,
+    buf: &str,
+    hit: Option<RepetitionHit>,
+) {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let dir = std::path::Path::new(&home).join(".agents").join("logs");
+    let path = dir.join("repetition-stops.log");
+    let _ = std::fs::create_dir_all(&dir);
+    let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(path)
-    {
-        let line = format!("repetition stop channel={channel} chunk={chunk_index}\n");
-        let _ = std::io::Write::write_all(&mut file, line.as_bytes());
+        .open(&path)
+    else {
+        return;
+    };
+    let timestamp = jiff::Timestamp::now().to_string();
+    let rec = match hit {
+        Some(hit) => serde_json::json!({
+            "timestamp": timestamp,
+            "channel": channel,
+            "chunk_index": chunk_index,
+            "rule": hit.rule,
+            "matched": hit.matched,
+            "repeat_count": hit.repeat_count,
+            "threshold": hit.threshold,
+            "byte_offsets": hit.byte_offsets,
+            "buf_len": buf.len(),
+            "tail_window": hit.tail_window,
+        }),
+        None => serde_json::json!({
+            "timestamp": timestamp,
+            "channel": channel,
+            "chunk_index": chunk_index,
+            "buf_len": buf.len(),
+            "tail_window": tail_window(buf),
+        }),
+    };
+    if let Ok(mut bytes) = serde_json::to_vec(&rec) {
+        bytes.push(b'\n');
+        let _ = std::io::Write::write_all(&mut file, &bytes);
     }
 }
 
@@ -504,9 +635,14 @@ fn smear_block_is_mostly_spaces(block: &str) -> bool {
     total > 0 && (spaces * 2 > total || longest >= 3)
 }
 
+#[cfg(test)]
 fn repeated_block_survives_smear(tail: &str) -> bool {
+    smear_block_hit(tail).is_some()
+}
+
+fn smear_block_hit(tail: &str) -> Option<RepetitionHit> {
     if tail.len() < SMEAR_BLOCK_CHARS * MIN_LONG_REPEATS {
-        return false;
+        return None;
     }
     let mut starts: HashMap<&str, Vec<usize>> = HashMap::new();
     let n = tail.len();
@@ -524,24 +660,33 @@ fn repeated_block_survives_smear(tail: &str) -> bool {
         }
         i += 1;
     }
-    starts.values().any(|at| {
-        let mut count = 0usize;
+    let mut windows: Vec<(&str, Vec<usize>)> = starts.into_iter().collect();
+    windows.sort_by_key(|(_, at)| at.first().copied().unwrap_or(usize::MAX));
+    for (window, at) in windows {
+        let mut offsets = Vec::new();
         let mut last: Option<usize> = None;
-        for &pos in at {
+        for pos in at {
             let far = match last {
                 Some(prev) => pos >= prev + SMEAR_BLOCK_CHARS,
                 None => true,
             };
             if far {
-                count += 1;
+                offsets.push(pos);
                 last = Some(pos);
-                if count >= MIN_LONG_REPEATS {
-                    return true;
-                }
             }
         }
-        false
-    })
+        if offsets.len() >= MIN_LONG_REPEATS {
+            return Some(RepetitionHit {
+                rule: "smear_block",
+                matched: window.to_string(),
+                repeat_count: offsets.len(),
+                threshold: MIN_LONG_REPEATS,
+                byte_offsets: offsets,
+                tail_window: tail.to_string(),
+            });
+        }
+    }
+    None
 }
 
 /// Operator screenshot 2026-09-20 Isolated Preview: the stream looped this
@@ -555,8 +700,10 @@ pub(crate) const DEST_ENCODER_SKIP_LOOP: &str =
 mod dest_encoder_skip_repetition_tests {
     use super::*;
     use crate::events::SamplingChannel;
+    use std::sync::Mutex;
     use xai_grok_sampling_types::REPETITIVE_GENERATION_USER_MESSAGE;
     use xai_grok_sampling_types::SamplingError;
+    use xai_grok_test_support::EnvGuard;
 
     /// Surmount fork of SpaceXAI stream handling. Upstream server
     /// `x-grok-doom-loop-check` resamples confident *thinking* loops on
@@ -1103,6 +1250,175 @@ mod dest_encoder_skip_repetition_tests {
         assert!(
             is_repetitive(&one.repeat(3)),
             "three copies of `{DEST_ENCODER_SKIP_LOOP}` must still stop"
+        );
+    }
+
+    /// Three distinct mail-vps / qemu-ga paragraphs share a 66-character
+    /// opening. The 64-byte smear window matches three times even though
+    /// the tails diverge (false positive). The stop JSONL must record the
+    /// rule, that 64-byte match, repeat_count, byte offsets, a timestamp,
+    /// and the scored tail. Isolate HOME so this test does not write the
+    /// operator's real `$HOME/.agents/logs/repetition-stops.log`.
+    #[test]
+    fn repetition_stop_log_records_rule_match_and_tail_for_smear_false_positive() {
+        const OPENING: &str = "The mail-vps qemu-ga guest-shutdown is not an in-guest OOM killed.";
+        const P1: &str = "The mail-vps qemu-ga guest-shutdown is not an in-guest OOM killed. Journal boot minus two shows guest-shutdown at 20:20:37.";
+        const P2: &str = "The mail-vps qemu-ga guest-shutdown is not an in-guest OOM killed. Journal boot minus one shows guest-shutdown at 20:34:31.";
+        const P3: &str = "The mail-vps qemu-ga guest-shutdown is not an in-guest OOM killed. Current boot journal through 21:10 has only guest-ping.";
+        assert_eq!(
+            OPENING,
+            "The mail-vps qemu-ga guest-shutdown is not an in-guest OOM killed."
+        );
+        assert_eq!(
+            OPENING.len(),
+            66,
+            "shared opening must be 66 bytes, got {}",
+            OPENING.len()
+        );
+        assert_eq!(OPENING.chars().count(), 66);
+        assert!(
+            OPENING.contains("mail-vps") && OPENING.contains("qemu-ga"),
+            "fixture must be the mail-vps / qemu-ga shared opening, got {OPENING}"
+        );
+        assert!(
+            OPENING.len() > SMEAR_BLOCK_CHARS,
+            "66-char opening must cover the {SMEAR_BLOCK_CHARS}-byte smear window"
+        );
+        for para in [P1, P2, P3] {
+            assert!(
+                para.starts_with(OPENING),
+                "each paragraph must share the 66-char opening, got {para}"
+            );
+        }
+        assert_ne!(P1, P2);
+        assert_ne!(P2, P3);
+        assert_ne!(P1, P3);
+        assert!(
+            !P1.starts_with(P2)
+                && !P2.starts_with(P1)
+                && !P1.starts_with(P3)
+                && !P3.starts_with(P1)
+                && !P2.starts_with(P3)
+                && !P3.starts_with(P2),
+            "paragraph tails must diverge; a shared opening is not one repeated sentence"
+        );
+
+        let body = format!("{P1}\n\n{P2}\n\n{P3}");
+        let scored_tail = tail_window(&body);
+
+        static HOME_LOCK: Mutex<()> = Mutex::new(());
+        let _home_lock = HOME_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let isolated = tempfile::TempDir::new().expect("isolated HOME for repetition-stops.log");
+        let _home = EnvGuard::set("HOME", isolated.path());
+        let log_path = isolated
+            .path()
+            .join(".agents")
+            .join("logs")
+            .join("repetition-stops.log");
+
+        let mut guard = StreamRepetitionGuard::default();
+        guard.append(SamplingChannel::Text, P1);
+        guard.append(SamplingChannel::Text, "\n\n");
+        guard.append(SamplingChannel::Text, P2);
+        guard.append(SamplingChannel::Text, "\n\n");
+        guard.append(SamplingChannel::Text, P3);
+        match guard.error(SamplingChannel::Text, 1) {
+            SamplingError::RepetitiveGeneration { .. } => {}
+            other => panic!("expected RepetitiveGeneration, got {other:?}"),
+        }
+
+        let log = std::fs::read_to_string(&log_path).unwrap_or_else(|e| {
+            panic!(
+                "repetition-stops.log must exist at $HOME/.agents/logs/repetition-stops.log ({}), got {e}",
+                log_path.display()
+            )
+        });
+        let line = log
+            .lines()
+            .rev()
+            .find(|row| !row.trim().is_empty())
+            .unwrap_or_else(|| {
+                panic!("repetition-stops.log must contain a JSONL stop entry, got {log:?}")
+            });
+        let entry: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|e| {
+            panic!("repetition-stops.log line must be JSON, got {line:?}: {e}")
+        });
+
+        assert_eq!(
+            entry.get("rule").and_then(|v| v.as_str()),
+            Some("smear_block"),
+            "JSONL must record rule smear_block, got {entry}"
+        );
+        let logged_matched = entry
+            .get("matched")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| {
+                panic!("JSONL must record the 64-byte matched substring, got {entry}")
+            });
+        assert_eq!(
+            logged_matched.len(),
+            SMEAR_BLOCK_CHARS,
+            "matched substring must be {SMEAR_BLOCK_CHARS} bytes, got {} ({logged_matched:?})",
+            logged_matched.len()
+        );
+        assert!(
+            OPENING.contains(logged_matched),
+            "matched 64-byte substring must be the shared mail-vps / qemu-ga opening window, got {logged_matched:?}"
+        );
+        let repeat_count = entry
+            .get("repeat_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or_else(|| panic!("JSONL must record repeat_count, got {entry}"));
+        assert!(
+            repeat_count >= 3,
+            "repeat_count must be at least 3, got {repeat_count}"
+        );
+        let offsets = entry
+            .get("byte_offsets")
+            .and_then(|v| v.as_array())
+            .unwrap_or_else(|| panic!("JSONL must record byte_offsets as an array, got {entry}"));
+        assert!(
+            offsets.len() >= 3,
+            "byte_offsets must record at least three smear hits, got {offsets:?}"
+        );
+        let mut last = None;
+        for off in offsets {
+            let n = off
+                .as_u64()
+                .unwrap_or_else(|| panic!("byte offset must be a number, got {off}"))
+                as usize;
+            let slice = body
+                .get(n..n + SMEAR_BLOCK_CHARS)
+                .or_else(|| scored_tail.get(n..n + SMEAR_BLOCK_CHARS));
+            assert_eq!(
+                slice,
+                Some(logged_matched),
+                "byte offset {n} must point at the 64-byte matched substring"
+            );
+            if let Some(prev) = last {
+                assert!(
+                    n >= prev + SMEAR_BLOCK_CHARS,
+                    "smear hits must be at least {SMEAR_BLOCK_CHARS} bytes apart, got {prev} then {n}"
+                );
+            }
+            last = Some(n);
+        }
+        let timestamp = entry
+            .get("timestamp")
+            .unwrap_or_else(|| panic!("JSONL must record timestamp, got {entry}"));
+        assert!(
+            timestamp.as_str().is_some_and(|s| !s.is_empty())
+                || timestamp.as_i64().is_some_and(|n| n > 0)
+                || timestamp.as_u64().is_some_and(|n| n > 0),
+            "timestamp must be a non-empty string or a positive unix time, got {timestamp}"
+        );
+        let logged_tail = entry
+            .get("tail_window")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("JSONL must record tail_window as a string, got {entry}"));
+        assert_eq!(
+            logged_tail, scored_tail,
+            "tail_window must be the scored tail"
         );
     }
 }

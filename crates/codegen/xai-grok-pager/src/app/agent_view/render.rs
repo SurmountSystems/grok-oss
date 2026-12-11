@@ -1741,14 +1741,7 @@ impl AgentView {
                     task.kill_requested_at = None;
                 }
             }
-            for info in self.subagent_sessions.values_mut() {
-                if let Some(requested) = info.attempt.kill_requested_at
-                    && now.duration_since(requested).as_secs() >= PENDING_KILL_TIMEOUT_SECS
-                {
-                    info.attempt.pending_kill = false;
-                    info.attempt.kill_requested_at = None;
-                }
-            }
+            crate::app::dispatch::sweep_stale_pending_kills(self, now);
         }
         self.refresh_subagents_list_from_live_host_tasks();
         if self.active_pane == ActivePane::Tasks && !self.tasks.is_visible() {
@@ -2151,6 +2144,11 @@ impl AgentView {
             };
             status.push("credits", Line::from(Span::styled(label, chip_style)));
         }
+        if let Some(chip) = self.bus_arm.status_chip() {
+            // Reserve the connected-client chip before later items so an 80-col
+            // bar keeps `bus: connected <client>` fully visible.
+            status.push("bus", Line::from(Span::styled(chip, bg.fg(theme.gray))));
+        }
         let (subagent_running, subagent_listed) = if self.dock_on {
             // Depth-2 implementer rows stay on the dock and do not increment
             // header `tasks N/M`. N and M are the live L2 rows.
@@ -2219,16 +2217,16 @@ impl AgentView {
                     .registry()
                     .dashboard_dispatchable());
         if dashboard_available {
-            status.push(
-                "dashboard",
-                Line::from(Span::styled(
-                    "[L0]",
-                    hover_or(self.hit_dashboard.hovered, bg.fg(theme.gray)),
-                )),
-            );
-        }
-        if let Some(chip) = self.bus_arm.status_chip() {
-            status.push("bus", Line::from(Span::styled(chip, bg.fg(theme.gray))));
+            let room = status.room_for_front(layout.status_bar.width);
+            if self.bus_arm.status_chip().is_none() || room >= 7 {
+                status.push(
+                    "dashboard",
+                    Line::from(Span::styled(
+                        "[L0]",
+                        hover_or(self.hit_dashboard.hovered, bg.fg(theme.gray)),
+                    )),
+                );
+            }
         }
         if let Some(url) = self.highlighted_link_url() {
             const LOCATION_FLOOR: u16 = 24;
@@ -14081,6 +14079,91 @@ mod red_status_corners_tests {
             !bottom_row.iter().any(|symbol| symbol == "Y"),
             "owed: Y stays in the prompt text and does not break the lower border row, \
              got {bottom_row:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod wave1_bus_chip_tests {
+    use super::super::{
+        AgentView, AppRenderParams, BannerSlotParams, OverlayHeader, test_fixtures,
+    };
+    use crate::actions::ActionRegistry;
+    use crate::scrollback::render::ScratchBuffer;
+    use agent_client_protocol::v1::schema as acp;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+
+    fn draw(agent: &mut AgentView) -> Buffer {
+        let (width, height) = agent.last_terminal_size;
+        let area = Rect::new(0, 0, width, height);
+        let mut buf = Buffer::empty(area);
+        let mut scratch = ScratchBuffer::new();
+        let registry = ActionRegistry::defaults();
+        agent.draw(
+            area,
+            &mut buf,
+            &registry,
+            &mut scratch,
+            None,
+            false,
+            BannerSlotParams::none(),
+            false,
+            false,
+            &mut Vec::new(),
+            AppRenderParams {
+                overlay_header: OverlayHeader::default(),
+                ..AppRenderParams::default()
+            },
+        );
+        buf
+    }
+
+    fn buffer_text(buf: &Buffer) -> String {
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                if let Some(cell) = buf.cell((x, y)) {
+                    out.push_str(cell.symbol());
+                }
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn connected_agent(width: u16) -> AgentView {
+        let mut agent = test_fixtures::make_agent();
+        agent.last_terminal_size = (width, 24);
+        agent.session.session_id = Some(acp::SessionId::new("sess-e2e-1"));
+        agent
+            .bus_arm
+            .connect("sess-e2e-1", "e2e", true)
+            .expect("connect");
+        agent
+    }
+
+    #[test]
+    fn connected_bus_chip_paints_after_accepted_connect() {
+        let _theme = crate::theme::cache::pin_theme();
+        let mut agent = connected_agent(80);
+        let buf = draw(&mut agent);
+        let text = buffer_text(&buf);
+        assert!(
+            text.contains("bus: connected e2e"),
+            "status bar must paint the connected chip after an accepted connect, got {text:?}"
+        );
+    }
+
+    #[test]
+    fn status_bar_width_keeps_full_connected_bus_chip_visible() {
+        let _theme = crate::theme::cache::pin_theme();
+        let mut agent = connected_agent(80);
+        let buf = draw(&mut agent);
+        let text = buffer_text(&buf);
+        assert!(
+            text.contains("bus: connected e2e"),
+            "status-bar width must keep the full connected chip visible, got {text:?}"
         );
     }
 }

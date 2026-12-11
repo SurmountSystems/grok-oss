@@ -85,7 +85,7 @@ pub(crate) use status::commit_minimal_update_notice;
 pub(crate) use turn::{CANCEL_RESEND_GRACE, TURN_END_RECONCILE_GRACE};
 pub(crate) use turn::{
     maybe_auto_background_l1_blocking_execute, reconcile_overdue_cancels,
-    reconcile_overdue_turn_ends,
+    reconcile_overdue_subagent_kills, reconcile_overdue_turn_ends, sweep_stale_pending_kills,
 };
 #[cfg(test)]
 mod tests;

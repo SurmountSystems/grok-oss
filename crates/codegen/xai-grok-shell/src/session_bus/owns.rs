@@ -1,6 +1,6 @@
 //! `grok-oss bus owns PATH`: the layer that holds the write set for that path.
 
-use super::listen::{SessionLayer, live_meta};
+use super::listen::{live_meta, owns_over_socket, socket_path, SessionLayer};
 use std::path::Path;
 
 /// Inputs for `owns`. Write-set lookup, not look `dirty_files`.
@@ -24,11 +24,23 @@ pub enum OwnsError {
 /// Layer that holds `path` in its write set. Look dirty files are not ownership.
 pub fn owns(request: OwnsRequest<'_>) -> Result<SessionLayer, OwnsError> {
     let _ = request.grok_home;
-    let _ = request.xdg_runtime_dir;
-    let Some(meta) = live_meta(request.session_id) else {
-        return Err(OwnsError::NoSession {
-            session_id: request.session_id.to_owned(),
-        });
+    let write_paths = if let Some(meta) = live_meta(request.session_id) {
+        meta.write_paths
+    } else {
+        match owns_over_socket(request.xdg_runtime_dir, request.session_id) {
+            Ok(paths) => paths,
+            Err(_) => {
+                if socket_path(request.xdg_runtime_dir, request.session_id).exists() {
+                    return Err(OwnsError::NoOwner {
+                        session_id: request.session_id.to_owned(),
+                        path: request.path.display().to_string(),
+                    });
+                }
+                return Err(OwnsError::NoSession {
+                    session_id: request.session_id.to_owned(),
+                });
+            }
+        }
     };
     let Some(key) = request.path.to_str() else {
         return Err(OwnsError::NoOwner {
@@ -36,11 +48,11 @@ pub fn owns(request: OwnsRequest<'_>) -> Result<SessionLayer, OwnsError> {
             path: request.path.display().to_string(),
         });
     };
-    let Some(layer) = meta.write_paths.get(key).copied() else {
-        return Err(OwnsError::NoOwner {
+    write_paths
+        .get(key)
+        .copied()
+        .ok_or_else(|| OwnsError::NoOwner {
             session_id: request.session_id.to_owned(),
             path: key.to_owned(),
-        });
-    };
-    Ok(layer)
+        })
 }

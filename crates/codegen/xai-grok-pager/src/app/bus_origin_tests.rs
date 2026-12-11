@@ -197,3 +197,83 @@ fn terminal_origin_keys_still_trip_operator_preemption() {
         "{TERMINAL_CONTRACT} terminal origin did not restore the Operator box"
     );
 }
+
+/// Operator keystroke emits a preemption event so subscribed clients learn immediately.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial(eyes_live_grok_home)]
+fn operator_keystroke_emits_preemption_event_for_subscribers() {
+    use std::time::Duration;
+    use xai_grok_shell::session_bus::events::{self, SubscribeRequest};
+    use xai_grok_shell::session_bus::listen::{BindRequest, SessionLayer, bind_session_socket};
+
+    let (home, _grok_home, mut app) = live_eyes_fixture("preempt-event");
+    // Bind temp is `{xdg}/grok-oss/{session_id}.sock.{pid}.tmp`. Linux
+    // sun_path is 108 bytes. Pin under `/tmp` with prefix `e` so a long
+    // `$TMPDIR` cannot overflow SUN_LEN. `as_nanos()` session ids overflowed.
+    let xdg = tempfile::Builder::new()
+        .prefix("e")
+        .tempdir_in("/tmp")
+        .expect("short xdg runtime dir");
+    let tick = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let session_id = format!("epreem-{tick:x}");
+    let bind_temp = xdg
+        .path()
+        .join("grok-oss")
+        .join(format!("{session_id}.sock.{}.tmp", std::process::id()));
+    assert!(
+        bind_temp.as_os_str().len() < 108,
+        "fixture bind temp path is {} bytes, Linux sun_path is 108: {bind_temp:?}",
+        bind_temp.as_os_str().len()
+    );
+    let _listener = bind_session_socket(BindRequest {
+        xdg_runtime_dir: xdg.path(),
+        session_id: &session_id,
+        layer: SessionLayer::L1,
+    })
+    .expect("bind L1 so the event ring exists");
+
+    let agent = app.agents.values_mut().next().expect("fixture agent");
+    agent.session.session_id = Some(agent_client_protocol::v1::schema::SessionId::new(
+        &*session_id,
+    ));
+    agent
+        .bus_arm
+        .connect(&session_id, "test-client", true)
+        .expect("Connecting is the arm");
+
+    let sub = events::subscribe(SubscribeRequest {
+        xdg_runtime_dir: xdg.path(),
+        grok_home: &home.0,
+        session_id: &session_id,
+        since_seq: None,
+        max_tokens_per_min: Some(10_000),
+    })
+    .expect("subscribe before the Operator keystroke");
+
+    let _ = app.handle_input(&press_key());
+    let event = sub
+        .recv_timeout(Duration::from_millis(200))
+        .unwrap_or_else(|_| {
+            panic!(
+                "operator keystroke must emit a preemption event immediately for subscribed clients"
+            )
+        });
+    assert_eq!(
+        event.kind, "error",
+        "0015 4.10 preemption event kind is error, got {:?}",
+        event.kind
+    );
+    assert_eq!(
+        event.session, session_id,
+        "preemption event must name the armed session"
+    );
+    assert!(
+        event.summary.contains("preempted"),
+        "preemption event summary must name the preempted code so subscribers can learn immediately, got {:?}",
+        event.summary
+    );
+}

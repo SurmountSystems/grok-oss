@@ -2,14 +2,17 @@
 //!
 //! Connecting is the arm. Plan-panel Approve has no bus path.
 
+use std::path::Path;
 use std::time::Instant;
 
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
 };
 use xai_grok_shell::session_bus::act_inbox::{self, PendingAct};
+use xai_grok_shell::session_bus::events::{RaiseEventRequest, raise_event};
 
 use super::actions::Action;
+use super::agent::AgentId;
 use super::agent_view::AgentView;
 use super::app_view::{ActiveView, AppView, InputOutcome, PasteProvenance};
 use super::bus_origin::InputOrigin;
@@ -20,40 +23,73 @@ use crate::views::plan_approval_view::PlanPromptIntent;
 
 /// Clear BusArm on a real Operator TTY key so `bus: connected <client>` drops.
 /// Call only for `InputOrigin::Terminal`. Bus-injected keys must not call this.
+/// Raises 0015 4.10 `error`/`preempted` for subscribers of the armed session.
 pub(crate) fn disarm_on_operator_keystroke(app: &mut AppView) {
-    if let Some(agent) = mut_agent(app) {
-        agent.bus_arm.on_operator_keystroke();
+    let Some(agent) = mut_agent(app) else {
+        return;
+    };
+    let session_id = agent.bus_arm.connected_session().map(str::to_owned);
+    agent.bus_arm.on_operator_keystroke();
+    if let Some(session_id) = session_id {
+        raise_preempted(&session_id);
     }
 }
 
-/// Drain pending bus acts for the armed session into the real TUI.
+fn raise_preempted(session_id: &str) {
+    let _ = raise_event(RaiseEventRequest {
+        xdg_runtime_dir: Path::new(""),
+        grok_home: Path::new(""),
+        session_id,
+        kind: "error",
+        turn_id: None,
+        summary: "preempted",
+    });
+}
+
+/// Drain pending bus acts for each armed session into the real TUI.
 ///
+/// A non-focused target still drains. The Operator's focused view is restored.
 /// Returns true when a live connect armed the chip or at least one act was applied.
 pub(crate) fn poll(app: &mut AppView) -> bool {
     #[cfg(unix)]
     let connected = super::bus_listen::poll_connects(app);
     #[cfg(not(unix))]
     let connected = false;
-    let session_id = {
-        let Some(agent) = app.active_agent() else {
-            return connected;
-        };
-        let Some(id) = agent.bus_arm.connected_session() else {
-            return connected;
-        };
-        id.to_owned()
-    };
-    let acts = act_inbox::take(&session_id);
-    if acts.is_empty() {
-        return connected;
+    let armed: Vec<(AgentId, String)> = app
+        .agents
+        .iter()
+        .filter_map(|(id, agent)| {
+            agent
+                .bus_arm
+                .connected_session()
+                .map(|session| (*id, session.to_owned()))
+        })
+        .collect();
+    let mut drained = false;
+    for (agent_id, session_id) in armed {
+        if drain_acts_for_agent(app, agent_id, &session_id) {
+            drained = true;
+        }
     }
+    connected || drained
+}
+
+/// Apply inbox acts to `target` and restore `active_view`. Drain must not steal focus.
+fn drain_acts_for_agent(app: &mut AppView, target: AgentId, session_id: &str) -> bool {
+    let acts = act_inbox::take(session_id);
+    if acts.is_empty() {
+        return false;
+    }
+    let saved = app.active_view;
+    app.active_view = ActiveView::Agent(target);
     let mut drained = false;
     for act in acts {
         if apply_act(app, &act) {
             drained = true;
         }
     }
-    connected || drained
+    app.active_view = saved;
+    drained
 }
 
 fn apply_act(app: &mut AppView, act: &PendingAct) -> bool {

@@ -622,6 +622,8 @@ pub(crate) const CANCEL_RESEND_MAX_ATTEMPTS: u8 = 3;
 /// Re-send the (shell-idempotent) cancel for panes still in a cancelling state past [`CANCEL_RESEND_GRACE`].
 /// Returns `None` when nothing fired.
 pub(crate) fn reconcile_overdue_cancels(app: &mut AppView) -> Option<Vec<Effect>> {
+    // Animation tick already owns overdue recovery. StoppedLive timeout finalize shares that beat.
+    reconcile_overdue_subagent_kills(app);
     let mut effects = Vec::new();
     for agent in app.agents.values_mut() {
         if let Some(effect) = overdue_cancel_for_agent(agent) {
@@ -1098,6 +1100,64 @@ pub(super) fn dispatch_kill_subagent(app: &mut AppView, subagent_id: String) -> 
         );
     }
     effects
+}
+
+/// Clear leftover `pending_kill` on rows that already finished.
+/// Unfinished overdue kills are finalized by [`reconcile_overdue_subagent_kills`].
+pub(crate) fn sweep_stale_pending_kills(agent: &mut AgentView, now: Instant) {
+    use crate::app::agent::PENDING_KILL_TIMEOUT_SECS;
+    for info in agent.subagent_sessions.values_mut() {
+        if !info.is_finished() {
+            continue;
+        }
+        if let Some(requested) = info.attempt.kill_requested_at
+            && now.duration_since(requested).as_secs() >= PENDING_KILL_TIMEOUT_SECS
+        {
+            info.attempt.pending_kill = false;
+            info.attempt.kill_requested_at = None;
+        }
+    }
+}
+
+/// Finalize unfinished pending-kill rows after [`crate::app::agent::PENDING_KILL_TIMEOUT_SECS`]
+/// when SubagentFinished never arrived after StoppedLive.
+pub(crate) fn reconcile_overdue_subagent_kills(app: &mut AppView) {
+    use crate::app::agent::PENDING_KILL_TIMEOUT_SECS;
+    let now = Instant::now();
+    let mut overdue = Vec::new();
+    for agent in app.agents.values() {
+        let Some(session_id) = agent.session.session_id.clone() else {
+            continue;
+        };
+        for info in agent.subagent_sessions.values() {
+            if info.is_finished() || !info.attempt.pending_kill {
+                continue;
+            }
+            let Some(requested) = info.attempt.kill_requested_at else {
+                continue;
+            };
+            if now.duration_since(requested).as_secs() < PENDING_KILL_TIMEOUT_SECS {
+                continue;
+            }
+            overdue.push((
+                session_id.clone(),
+                info.subagent_id.to_string(),
+                info.attempt
+                    .lifecycle
+                    .current_attempt_id()
+                    .map(str::to_owned),
+            ));
+        }
+    }
+    for (session_id, subagent_id, attempt_id) in overdue {
+        let _ = crate::app::acp_handler::finalize_killed_subagent(
+            app,
+            &session_id,
+            &subagent_id,
+            attempt_id.as_deref(),
+            "cancelled",
+        );
+    }
 }
 
 fn take_l1_blocking_execute_auto_background(

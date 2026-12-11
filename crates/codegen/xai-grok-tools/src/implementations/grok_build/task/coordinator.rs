@@ -1582,11 +1582,14 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         // answer the spawn caller, the snapshot, or the buffer observe.
         let (task_output, reported) = separate_own_report_marker(&output.result.output);
         output.result.output = task_output;
-        // Nested agent still running: deliver the completion notice now.
-        // Do not mark this coordinator finished and do not cancel it.
+        // Nested agent still running: a successful turn delivers the notice
+        // and parks in turn_end_held. Do not mark that coordinator finished.
+        // A failed or cancelled result is terminal even while that nested
+        // specialist is still running. finish_child publishes the report.
         // A path in this turn is not RecordOwnReport. Session shutdown is
         // `shutdown_session_on_turn_end`, not this function.
-        if self.spawned_child_still_running(id) {
+        if self.spawned_child_still_running(id) && output.result.success && !output.result.cancelled
+        {
             self.append_l2_action_once(id, "wait");
             if !self.completion_notice_delivered.contains(id) {
                 self.deliver_completion_notice_without_finish(id, &output);
@@ -2308,6 +2311,27 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
     ) -> SubagentCancelOutcome {
         if !self.is_reachable_from_session(id, parent_session_id) {
             return SubagentCancelOutcome::NotFound;
+        }
+        // Parked turn_end_held coordinators stay in `active`. Hitting that
+        // row first would Cancel an already-idle session and skip finish_child.
+        // ChildControl::cancel sends Shutdown(CancelRunningTurn). finish_child
+        // publishes Cancelled so SubagentFinished fires.
+        if let Some(mut output) = self.turn_end_held.remove(id) {
+            if let Some(child) = self.active.get_mut(id) {
+                child.explicitly_killed |= explicit;
+                child.disposition = PendingDisposition::Cancelled;
+                child.cancellation.cancel();
+                child.control.cancel();
+            }
+            self.turn_returned_without_report.remove(id);
+            output.result.success = false;
+            output.result.cancelled = true;
+            output
+                .result
+                .error
+                .get_or_insert_with(|| "cancelled".to_owned());
+            self.finish_child(id, output);
+            return SubagentCancelOutcome::Cancelled;
         }
         if let Some(child) = self.active.get_mut(id) {
             child.explicitly_killed |= explicit;

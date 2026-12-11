@@ -5,12 +5,46 @@
 //! Fan-out uses a bounded per-connection queue and `try_send` so a slow
 //! subscriber does not stall `raise_event`.
 
-use super::listen::live_event_ring;
-use std::collections::VecDeque;
+use super::listen::{live_event_ring, socket_path};
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+fn session_event_rings() -> &'static Mutex<HashMap<String, Arc<Mutex<EventRing>>>> {
+    static RINGS: OnceLock<Mutex<HashMap<String, Arc<Mutex<EventRing>>>>> = OnceLock::new();
+    RINGS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Ring for a live session. Survives `unregister_live` when this process still
+/// holds the bound socket: cache the live ring, then fall back to a bound `.sock`.
+fn ring_for_session(xdg_runtime_dir: &Path, session_id: &str) -> Option<Arc<Mutex<EventRing>>> {
+    {
+        let map = session_event_rings()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ring) = map.get(session_id) {
+            return Some(ring.clone());
+        }
+    }
+    if let Some(ring) = live_event_ring(session_id) {
+        session_event_rings()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.to_owned(), ring.clone());
+        return Some(ring);
+    }
+    if socket_path(xdg_runtime_dir, session_id).exists() {
+        let ring = Arc::new(Mutex::new(EventRing::default()));
+        session_event_rings()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.to_owned(), ring.clone());
+        return Some(ring);
+    }
+    None
+}
 
 /// Last N events retained per session (0015 4.10).
 pub const EVENT_RING_SIZE: usize = 1024;
@@ -180,11 +214,14 @@ fn replay_after(bus: &EventRing, session_id: &str, since_seq: u64) -> Vec<BusEve
 }
 
 fn attach_subscriber(
+    xdg_runtime_dir: &Path,
     session_id: &str,
     since_seq: Option<u64>,
 ) -> Result<EventSubscription, EventSubscribeError> {
-    let ring = live_event_ring(session_id).ok_or_else(|| EventSubscribeError::NoSession {
-        session_id: session_id.to_owned(),
+    let ring = ring_for_session(xdg_runtime_dir, session_id).ok_or_else(|| {
+        EventSubscribeError::NoSession {
+            session_id: session_id.to_owned(),
+        }
     })?;
     let (tx, rx) = mpsc::sync_channel(SUBSCRIBER_QUEUE_LEN);
     let pending = {
@@ -204,20 +241,24 @@ fn attach_subscriber(
 
 /// Stream events. `since_seq` replays missed events. Omitting `max_tokens_per_min` is rejected.
 pub fn subscribe(request: SubscribeRequest<'_>) -> Result<EventSubscription, EventSubscribeError> {
-    let _ = request.xdg_runtime_dir;
     let _ = request.grok_home;
     if request.max_tokens_per_min.is_none() {
         return Err(EventSubscribeError::MissingMaxTokensPerMin);
     }
-    attach_subscriber(request.session_id, request.since_seq)
+    attach_subscriber(
+        request.xdg_runtime_dir,
+        request.session_id,
+        request.since_seq,
+    )
 }
 
 /// Events with `seq` greater than `since_seq`, including a `gap` when a seq is missing.
 pub fn events_since(request: EventsSinceRequest<'_>) -> Result<Vec<BusEvent>, EventsSinceError> {
-    let _ = request.xdg_runtime_dir;
     let _ = request.grok_home;
-    let ring = live_event_ring(request.session_id).ok_or_else(|| EventsSinceError::NoSession {
-        session_id: request.session_id.to_owned(),
+    let ring = ring_for_session(request.xdg_runtime_dir, request.session_id).ok_or_else(|| {
+        EventsSinceError::NoSession {
+            session_id: request.session_id.to_owned(),
+        }
     })?;
     let bus = lock_ring(&ring);
     Ok(replay_after(&bus, request.session_id, request.since_seq))
@@ -225,11 +266,13 @@ pub fn events_since(request: EventsSinceRequest<'_>) -> Result<Vec<BusEvent>, Ev
 
 /// Block until a matching event or `timeout`.
 pub fn bus_wait(request: BusWaitRequest<'_>) -> Result<BusEvent, BusWaitError> {
-    let _ = request.xdg_runtime_dir;
     let _ = request.grok_home;
-    let sub = attach_subscriber(request.session_id, None).map_err(|_| BusWaitError::NoSession {
-        session_id: request.session_id.to_owned(),
-    })?;
+    let sub =
+        attach_subscriber(request.xdg_runtime_dir, request.session_id, None).map_err(|_| {
+            BusWaitError::NoSession {
+                session_id: request.session_id.to_owned(),
+            }
+        })?;
     let start = Instant::now();
     loop {
         let wait = request.timeout.saturating_sub(start.elapsed());
@@ -248,10 +291,11 @@ pub fn bus_wait(request: BusWaitRequest<'_>) -> Result<BusEvent, BusWaitError> {
 
 /// Raise one event from the live session onto the ring and every subscriber queue.
 pub fn raise_event(request: RaiseEventRequest<'_>) -> Result<(), RaiseEventError> {
-    let _ = request.xdg_runtime_dir;
     let _ = request.grok_home;
-    let ring = live_event_ring(request.session_id).ok_or_else(|| RaiseEventError::NoSession {
-        session_id: request.session_id.to_owned(),
+    let ring = ring_for_session(request.xdg_runtime_dir, request.session_id).ok_or_else(|| {
+        RaiseEventError::NoSession {
+            session_id: request.session_id.to_owned(),
+        }
     })?;
     let mut bus = lock_ring(&ring);
     let seq = bus.next_seq;
@@ -593,6 +637,44 @@ mod tests {
             EventSubscribeError::MissingMaxTokensPerMin => {}
             other => panic!("expected MissingMaxTokensPerMin, got {other:?}"),
         }
+        drop(listener);
+    }
+
+    /// `events_since` and `subscribe` currently read `live_event_ring` (process-local).
+    /// After `unregister_live` they must still answer over the live socket.
+    #[test]
+    fn events_since_and_subscribe_survive_empty_process_local_map() {
+        let session_id = "wave1-events-sock";
+        let (xdg, grok_home, listener) = live_l1(session_id);
+        raise(
+            xdg.path(),
+            grok_home.path(),
+            session_id,
+            "turn.start",
+            Some("turn-1"),
+            "turn started",
+        );
+        crate::session_bus::listen::unregister_live(session_id);
+        let events = events_since(EventsSinceRequest {
+            xdg_runtime_dir: xdg.path(),
+            grok_home: grok_home.path(),
+            session_id,
+            since_seq: 0,
+        })
+        .expect("events_since over the live socket");
+        assert!(
+            !events.is_empty(),
+            "events_since must replay from the live session over its .sock"
+        );
+        let sub = subscribe(SubscribeRequest {
+            xdg_runtime_dir: xdg.path(),
+            grok_home: grok_home.path(),
+            session_id,
+            since_seq: Some(0),
+            max_tokens_per_min: Some(60),
+        })
+        .expect("subscribe over the live socket");
+        drop(sub);
         drop(listener);
     }
 }
