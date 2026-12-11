@@ -228,6 +228,9 @@ pub(crate) struct CompactionConfig {
     pub prefix_released: AtomicBool,
     /// User/stop cancel for the current compact generation.
     pub cancel: CompactCancelGate,
+    /// 60-minute AUTO 95/98 defer after a successful compact. Hard overflow
+    /// does not consult this gate.
+    pub(crate) regrowth_gap: crate::session::compaction_regrowth_gap::AutoCompactRegrowthGap,
 }
 
 impl CompactionConfig {

@@ -4,6 +4,7 @@ pub mod auto_mode;
 pub mod batch_dream;
 pub mod commands;
 pub(crate) mod compaction_config;
+pub(crate) mod compaction_regrowth_gap;
 pub(crate) mod doom_loop_telemetry;
 pub(crate) mod fork_status;
 pub mod handle;

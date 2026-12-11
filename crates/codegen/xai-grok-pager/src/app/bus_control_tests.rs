@@ -1,0 +1,475 @@
+//! S5 red tests: bus type / key / touch / scroll drive the real TUI.
+//!
+//! `bus_injected_keys_do_not_trip_operator_preemption` lives in
+//! `bus_origin_tests.rs` (S0 inject). Do not duplicate it here.
+//! Connecting is the arm. Plan-panel Approve has no bus path.
+
+use crate::app::agent_view::ActivePane;
+use crate::app::app_view::tests::test_app_with_agent;
+use crate::app::app_view::{ActiveView, AppView};
+use crate::app::cli::PagerArgs;
+use crate::app::eyes::SessionUiState;
+use crate::scrollback::RenderBlock;
+use crate::views::file_search::line_viewer::SelectedPlanCta;
+use clap::Parser;
+use serial_test::serial;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use xai_grok_shell::session_bus::act::{self, ActRequest};
+use xai_grok_shell::session_bus::listen::{
+    BindRequest, SessionLayer, SessionListener, bind_session_socket,
+};
+
+const CLIENT: &str = "elephant";
+const TYPED: &str = "hello-from-bus";
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("grok-s5-{name}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct EnvGuard {
+    key: &'static str,
+    previous: Option<String>,
+}
+
+impl EnvGuard {
+    fn set(key: &'static str, value: &Path) -> Self {
+        let previous = std::env::var(key).ok();
+        // SAFETY: tests that set this key take serial(eyes_live_grok_home).
+        unsafe { std::env::set_var(key, value) };
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        // SAFETY: same exclusive serial as set.
+        unsafe {
+            match &self.previous {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
+
+fn unique_session_id(tag: &str) -> String {
+    static N: AtomicU32 = AtomicU32::new(0);
+    format!("e{tag}-{:x}", N.fetch_add(1, Ordering::Relaxed))
+}
+
+fn origin_id(session_id: &str, verb: &str) -> String {
+    static N: AtomicU32 = AtomicU32::new(0);
+    format!("{session_id}-{verb}-{}", N.fetch_add(1, Ordering::Relaxed))
+}
+
+fn write_bus_config(home: &Path, allow_act: bool) {
+    std::fs::write(
+        home.join("config.toml"),
+        format!("[bus]\nallow_act = {allow_act}\nallow_approve = false\n"),
+    )
+    .unwrap();
+}
+
+fn write_leader_sock(runtime: &Path, session_id: &str) {
+    let dir = runtime.join("grok").join("sessions").join(session_id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("leader.sock"), []).unwrap();
+}
+
+fn bind_l1(runtime: &Path, _home: &Path, session_id: &str) -> SessionListener {
+    write_leader_sock(runtime, session_id);
+    let mut listener = bind_session_socket(BindRequest {
+        xdg_runtime_dir: runtime,
+        session_id,
+        layer: SessionLayer::L1,
+    })
+    .expect("bind L1");
+    listener.set_act_armed(true);
+    listener
+}
+
+fn act_request<'a>(
+    runtime: &'a Path,
+    home: &'a Path,
+    state: &'a Path,
+    session_id: &'a str,
+    origin_id: &'a str,
+    text: &'a str,
+) -> ActRequest<'a> {
+    ActRequest {
+        xdg_runtime_dir: runtime,
+        grok_home: home,
+        xdg_state_home: state,
+        session_id,
+        client: CLIENT,
+        origin_id,
+        text,
+        target_layer: SessionLayer::L1,
+    }
+}
+
+fn active_agent_id(app: &AppView) -> crate::app::agent::AgentId {
+    match app.active_view {
+        ActiveView::Agent(id) => id,
+        _ => panic!("S5 tests need an agent view"),
+    }
+}
+
+fn arm_app(app: &mut AppView, session_id: &str) {
+    let id = active_agent_id(app);
+    let agent = app.agents.get_mut(&id).expect("agent");
+    agent.session.session_id = Some(agent_client_protocol::v1::schema::SessionId::new(
+        session_id,
+    ));
+    agent
+        .bus_arm
+        .connect(session_id, CLIENT, true)
+        .expect("Connecting is the arm");
+    agent.active_pane = ActivePane::Prompt;
+}
+
+fn park_isolated_preview(app: &mut AppView) {
+    let id = active_agent_id(app);
+    let agent = app.agents.get_mut(&id).expect("agent");
+    agent.plan_approval_view =
+        Some(crate::app::agent_view::test_fixtures::make_plan_approval_view_state());
+    if let Some(view) = agent.plan_approval_view.as_mut() {
+        view.plan_content = Some(
+            (0..40)
+                .map(|i| format!("plan-line-{i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    agent.show_plan_preview();
+    let viewer = agent
+        .line_viewer
+        .as_mut()
+        .expect("plan preview opens the line viewer");
+    viewer.prepare_layout(80, 24);
+}
+
+fn fill_transcript(app: &mut AppView) {
+    let id = active_agent_id(app);
+    let agent = app.agents.get_mut(&id).expect("agent");
+    for n in 0..24 {
+        agent
+            .scrollback
+            .push_block(RenderBlock::user_prompt(format!("transcript-line-{n}")));
+    }
+    agent.scrollback.scroll_to_entry_top(0);
+    agent.scrollback.prepare_layout(80, 24);
+}
+
+/// S5: bus type inserts into the real composer without Enter.
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_type_inserts_into_the_real_composer_without_enter() {
+    let home = TempDir::new("type-home");
+    let runtime = TempDir::new("type-run");
+    let state = TempDir::new("type-state");
+    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime.0);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state.0);
+    write_bus_config(&home.0, true);
+    let session_id = unique_session_id("t");
+    let _listener = bind_l1(&runtime.0, &home.0, &session_id);
+
+    let mut app = test_app_with_agent();
+    arm_app(&mut app, &session_id);
+    assert!(
+        app.composer_text().is_empty(),
+        "fixture composer must start empty"
+    );
+
+    let origin = origin_id(&session_id, "type");
+    act::type_text(act_request(
+        &runtime.0,
+        &home.0,
+        &state.0,
+        &session_id,
+        &origin,
+        TYPED,
+    ))
+    .expect("bus type must be accepted when armed");
+    assert!(
+        crate::app::bus_adapter::poll(&mut app),
+        "poll must drain the type act into the real composer"
+    );
+    assert!(
+        app.composer_text().contains(TYPED),
+        "bus type must insert into the real composer without Enter; composer={:?}",
+        app.composer_text()
+    );
+    assert!(
+        app.queued_prompts().is_empty(),
+        "type must not submit; queued={:?}",
+        app.queued_prompts()
+    );
+}
+
+/// S5: bus key Enter submits the real prompt when armed. Connecting is the arm.
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_key_enter_submits_the_real_prompt_when_armed() {
+    let home = TempDir::new("key-home");
+    let runtime = TempDir::new("key-run");
+    let state = TempDir::new("key-state");
+    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime.0);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state.0);
+    write_bus_config(&home.0, true);
+    let session_id = unique_session_id("k");
+    let _listener = bind_l1(&runtime.0, &home.0, &session_id);
+
+    let mut app = test_app_with_agent();
+    arm_app(&mut app, &session_id);
+    let id = active_agent_id(&app);
+    app.agents
+        .get_mut(&id)
+        .expect("agent")
+        .prompt
+        .set_text(TYPED);
+
+    let origin = origin_id(&session_id, "key");
+    act::key(act_request(
+        &runtime.0,
+        &home.0,
+        &state.0,
+        &session_id,
+        &origin,
+        "Enter",
+    ))
+    .expect("bus key must be accepted when armed");
+    assert!(
+        crate::app::bus_adapter::poll(&mut app),
+        "poll must drain Enter into the real TUI"
+    );
+    assert!(
+        !app.composer_text().contains(TYPED),
+        "Enter must leave the composer (submit); composer={:?}",
+        app.composer_text()
+    );
+    assert!(
+        app.queued_prompts().iter().any(|p| p.contains(TYPED)),
+        "bus key Enter must submit the real prompt when armed; queued={:?}",
+        app.queued_prompts()
+    );
+}
+
+/// S5: bus touch Revise / Comment / Exit drive the real plan panel.
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_touch_revise_comment_exit_drive_the_real_plan_panel() {
+    for label in ["revise", "comment", "exit"] {
+        let home = TempDir::new(&format!("touch-{label}-home"));
+        let runtime = TempDir::new(&format!("touch-{label}-run"));
+        let state = TempDir::new(&format!("touch-{label}-state"));
+        let _g1 = EnvGuard::set("GROK_HOME", &home.0);
+        let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime.0);
+        let _g3 = EnvGuard::set("XDG_STATE_HOME", &state.0);
+        write_bus_config(&home.0, true);
+        let session_id = unique_session_id("r");
+        let _listener = bind_l1(&runtime.0, &home.0, &session_id);
+
+        let mut app = test_app_with_agent();
+        arm_app(&mut app, &session_id);
+        park_isolated_preview(&mut app);
+
+        let origin = origin_id(&session_id, label);
+        act::touch(act_request(
+            &runtime.0,
+            &home.0,
+            &state.0,
+            &session_id,
+            &origin,
+            label,
+        ))
+        .expect("bus touch revise/comment/exit must be accepted");
+        assert!(
+            crate::app::bus_adapter::poll(&mut app),
+            "poll must drain bus touch {label} into the real plan panel"
+        );
+
+        let agent = app.active_agent().expect("agent");
+        match label {
+            "revise" => {
+                assert!(
+                    agent.plan_approval_view.is_some(),
+                    "Revise must keep Isolated Preview open"
+                );
+                assert_eq!(
+                    agent.selected_plan_cta(),
+                    Some(SelectedPlanCta::Revise),
+                    "bus touch Revise must select Revise on the real plan panel"
+                );
+            }
+            "comment" => {
+                assert!(
+                    agent.plan_approval_view.is_some(),
+                    "Comment must keep Isolated Preview open"
+                );
+                assert_eq!(
+                    agent.selected_plan_cta(),
+                    Some(SelectedPlanCta::Comment),
+                    "bus touch Comment must select Comment on the real plan panel"
+                );
+            }
+            "exit" => {
+                assert!(
+                    agent.plan_approval_view.is_none(),
+                    "bus touch Exit must leave Isolated Preview"
+                );
+                assert!(!agent.plan_decision_resolved, "Exit is not plan Approve");
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// S5: bus touch Approve is rejected; plan Approve has no bus path.
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_touch_approve_is_rejected_and_plan_approve_has_no_bus_path() {
+    let clap_err = PagerArgs::try_parse_from(["grok-oss", "eyes", "touch", "approve"]);
+    assert!(
+        clap_err.is_err(),
+        "eyes touch approve must not parse; plan Approve has no bus path"
+    );
+    let bus_clap = PagerArgs::try_parse_from(["grok-oss", "bus", "touch", "approve"]);
+    assert!(
+        bus_clap.is_err(),
+        "bus touch approve must not parse; plan Approve has no bus path"
+    );
+
+    let home = TempDir::new("approve-home");
+    let runtime = TempDir::new("approve-run");
+    let state = TempDir::new("approve-state");
+    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime.0);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state.0);
+    write_bus_config(&home.0, true);
+    let session_id = unique_session_id("a");
+    let _listener = bind_l1(&runtime.0, &home.0, &session_id);
+
+    let mut app = test_app_with_agent();
+    arm_app(&mut app, &session_id);
+    park_isolated_preview(&mut app);
+
+    let origin = origin_id(&session_id, "approve");
+    let err = act::touch(act_request(
+        &runtime.0,
+        &home.0,
+        &state.0,
+        &session_id,
+        &origin,
+        "approve",
+    ))
+    .expect_err("bus touch Approve must be rejected; plan Approve has no bus path");
+    let msg = err.to_string().to_ascii_lowercase();
+    assert!(
+        msg.contains("approve"),
+        "rejection must name Approve, not a generic miss: {err}"
+    );
+    assert!(
+        !crate::app::bus_adapter::poll(&mut app),
+        "poll must not apply plan Approve"
+    );
+    let agent = app.active_agent().expect("agent");
+    assert!(
+        !agent.plan_decision_resolved,
+        "plan Approve has no bus path"
+    );
+    assert!(
+        agent.plan_approval_view.is_some(),
+        "rejected Approve must leave Isolated Preview parked"
+    );
+}
+
+/// S5: bus scroll moves the real transcript and the plan body.
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_scroll_moves_the_real_transcript_and_plan_body() {
+    let home = TempDir::new("scroll-home");
+    let runtime = TempDir::new("scroll-run");
+    let state = TempDir::new("scroll-state");
+    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime.0);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state.0);
+    write_bus_config(&home.0, true);
+    let session_id = unique_session_id("s");
+    let _listener = bind_l1(&runtime.0, &home.0, &session_id);
+
+    let mut app = test_app_with_agent();
+    arm_app(&mut app, &session_id);
+    park_isolated_preview(&mut app);
+    fill_transcript(&mut app);
+
+    let id = active_agent_id(&app);
+    let before_transcript = app
+        .agents
+        .get(&id)
+        .expect("agent")
+        .scrollback
+        .scroll_info()
+        .0;
+    let before_plan = app
+        .agents
+        .get(&id)
+        .expect("agent")
+        .line_viewer
+        .as_ref()
+        .expect("plan viewer")
+        .list_state
+        .scroll_offset();
+
+    let origin = origin_id(&session_id, "scroll");
+    act::scroll(act_request(
+        &runtime.0,
+        &home.0,
+        &state.0,
+        &session_id,
+        &origin,
+        "3",
+    ))
+    .expect("bus scroll must be accepted when armed");
+    assert!(
+        crate::app::bus_adapter::poll(&mut app),
+        "poll must drain scroll into the real TUI"
+    );
+
+    let agent = app.active_agent().expect("agent");
+    let after_transcript = agent.scrollback.scroll_info().0;
+    let after_plan = agent
+        .line_viewer
+        .as_ref()
+        .expect("plan viewer")
+        .list_state
+        .scroll_offset();
+    assert_ne!(
+        after_transcript, before_transcript,
+        "bus scroll must move the real transcript"
+    );
+    assert_ne!(
+        after_plan, before_plan,
+        "bus scroll must move the real plan body"
+    );
+}

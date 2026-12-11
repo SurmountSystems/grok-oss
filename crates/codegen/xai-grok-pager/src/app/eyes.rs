@@ -2,8 +2,8 @@
 //!
 //! A session that is still starting reports the ASCII status `Starting session...`
 //! (three dots). Queued text is copied from the session. Nothing here calls the model.
-//! `grok-oss eyes` verbs call [`short_toon_look`] on the already-open leader
-//! session when one is running, or on the pseudoterminal they start otherwise.
+//! `grok-oss eyes` verbs call [`short_toon_look`] on the live L1 session bus
+//! when that socket exists, or on the labeled PTY simulation they start otherwise.
 
 use crate::app::agent::AgentState;
 use crate::app::agent_view::{ActivePane, AgentView};
@@ -34,6 +34,11 @@ pub trait SessionUiState {
     /// One visible plan line, when this session has a plan body.
     fn plan_line(&self) -> Option<String> {
         None
+    }
+
+    /// True when look is a PTY simulation because no L1 session-bus socket exists.
+    fn is_pty_simulation(&self) -> bool {
+        false
     }
 }
 
@@ -118,7 +123,41 @@ fn one_line(text: &str) -> String {
     text.replace(['\n', '\r'], " ")
 }
 
+/// Print one eyes verb. Unix tests capture the same string without changing stdout.
+pub(super) fn emit_eyes_output(printed: &str) {
+    println!("{printed}");
+    #[cfg(all(test, unix))]
+    printed_eyes_output::store(printed);
+}
+
+#[cfg(all(test, unix))]
+mod printed_eyes_output {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static LAST: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    pub fn store(printed: &str) {
+        LAST.with(|slot| *slot.borrow_mut() = Some(printed.to_string()));
+    }
+
+    pub fn take() -> Option<String> {
+        LAST.with(|slot| slot.borrow_mut().take())
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn take_printed_eyes_output() -> Option<String> {
+    printed_eyes_output::take()
+}
+
 #[path = "eyes/session.rs"]
 mod session;
 
 pub use session::{EyesError, run};
+
+#[cfg(all(test, unix))]
+mod bus_act_tests;
+#[cfg(all(test, unix))]
+mod bus_look_tests;

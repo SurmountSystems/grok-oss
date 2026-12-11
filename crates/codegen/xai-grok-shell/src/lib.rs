@@ -200,6 +200,8 @@ pub mod relay;
 pub mod remote;
 pub mod sampling;
 pub mod session;
+/// Session bus name matchers. Socket and CLI wiring land in other files.
+pub mod session_bus;
 pub use xai_grok_shell_terminal as terminal;
 #[cfg(test)]
 pub(crate) mod test_support;

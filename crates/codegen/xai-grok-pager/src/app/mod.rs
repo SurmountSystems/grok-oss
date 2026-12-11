@@ -16,6 +16,12 @@ pub mod agent_view;
 pub mod app_view;
 pub mod auto_implement;
 pub mod bundle;
+pub(crate) mod bus_adapter;
+pub(crate) mod bus_arm;
+pub mod bus_cmd;
+#[cfg(unix)]
+pub(crate) mod bus_listen;
+pub(crate) mod bus_origin;
 pub(crate) mod cancel_latency;
 pub mod cli;
 pub(crate) mod command_catalog;
@@ -84,6 +90,10 @@ mod terminal_restore;
 use terminal_restore::{emit_terminal_teardown_sequences, restore_terminal, set_panic_hook};
 #[cfg(test)]
 pub(crate) mod agent_test_fixtures;
+#[cfg(all(test, unix))]
+mod bus_control_tests;
+#[cfg(test)]
+mod bus_origin_tests;
 mod turn_completion;
 pub(crate) mod workspace_layout;
 pub(crate) mod workspace_membership;

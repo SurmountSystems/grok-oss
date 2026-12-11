@@ -2202,6 +2202,7 @@ impl SessionActor {
         self.chat_state_handle
             .replace_conversation_for_compaction(compacted_history);
         self.reseed_active_goal_after_compaction().await;
+        self.compaction.regrowth_gap.stamp_success();
         let new_len = self.chat_state_handle.get_conversation_len().await;
         if self.startup_hints.inherited_prefix_len.is_some() {
             let post_replace_tokens = self.chat_state_handle.get_total_tokens().await;
@@ -2606,6 +2607,18 @@ impl SessionActor {
             });
         }
         if let Some(trigger_info) = self.should_auto_compact(estimated_total, context_window) {
+            self.bind_auto_compact_regrowth_gap().await;
+            if self.compaction.regrowth_gap.is_inside() {
+                self.emit_regrowth_gap_defer_notice_once().await;
+                tracing::info!(
+                    "Pre-sampling auto-compact deferred (60-minute regrowth gap): model={model}, \
+                     {}% full ({}/{} tokens)",
+                    trigger_info.percentage,
+                    trigger_info.tokens_used,
+                    trigger_info.context_window,
+                );
+                return None;
+            }
             tracing::info!(
                 "Pre-sampling auto-compact trigger: model={model}, \
                  {}% full ({}/{} tokens)",
@@ -2617,7 +2630,42 @@ impl SessionActor {
         }
         None
     }
+
+    /// Bind the 60-minute AUTO gap when a compact already completed in this
+    /// actor but Instant was not stamped (tests call `record_compaction_at`
+    /// and increment `compaction.count` without going through reseed).
+    async fn bind_auto_compact_regrowth_gap(&self) {
+        if self.compaction.regrowth_gap.has_stamp() {
+            return;
+        }
+        let recorded = self
+            .compaction
+            .count
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
+            || self
+                .chat_state_handle
+                .get_last_compaction_prompt_index()
+                .await
+                .is_some();
+        if recorded {
+            self.compaction.regrowth_gap.stamp_success();
+        }
+    }
+
+    /// Persist exactly one `auto_compact_deferred_regrowth_gap` session update
+    /// per gap. A second AUTO check inside the same gap must not emit again.
+    async fn emit_regrowth_gap_defer_notice_once(&self) {
+        if !self.compaction.regrowth_gap.take_defer_notice() {
+            return;
+        }
+        use crate::extensions::notification::SessionUpdate as XaiSessionUpdate;
+        self.send_xai_notification(XaiSessionUpdate::AutoCompactDeferredRegrowthGap)
+            .await;
+    }
+
     /// Returns `Some` when tool call outputs have pushed the estimated token count past the context window, so pre-emptive compaction is needed.
+    /// The 60-minute AUTO 95/98 regrowth gap must not swallow this path.
     pub(crate) async fn check_preflight_overflow(&self) -> Option<AutoCompactTriggerInfo> {
         // L3 never enters auto-compact. A nested session younger than one
         // minute does not enter either, even when the sampling window is full.
@@ -3009,3 +3057,6 @@ mod compaction_run_compact_l3_delivery_tests;
 #[cfg(test)]
 #[path = "compaction_inline_auto_compact_flow_tests.rs"]
 mod inline_auto_compact_flow_tests;
+#[cfg(test)]
+#[path = "plan_mode_200k_compact_regrowth_gap.rs"]
+mod plan_mode_200k_compact_regrowth_gap;

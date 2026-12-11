@@ -82,7 +82,8 @@ fn process_identity(command: Option<&Command>, is_interactive: bool) -> Option<P
             | Command::Worktree(_)
             | Command::DiskUsage(_)
             | Command::Workspace(_)
-            | Command::Eyes(_),
+            | Command::Eyes(_)
+            | Command::Bus(_),
         ) => (Entrypoint::Cli, Interactivity::Unattended),
         None if is_interactive => return None,
         None => (Entrypoint::Headless, Interactivity::Unattended),
@@ -126,7 +127,8 @@ fn command_needs_pre_sandbox_policy_heal(command: Option<&Command>) -> bool {
             | Command::Completions { .. }
             | Command::DiskUsage(_)
             | Command::Workspace(_)
-            | Command::Eyes(_),
+            | Command::Eyes(_)
+            | Command::Bus(_),
         ) => false,
     }
 }
@@ -2073,6 +2075,17 @@ fn dispatch_eyes_if_requested(args: &PagerArgs) -> bool {
     }
     true
 }
+/// `grok-oss bus` before sandbox, tokio, or the TUI.
+fn dispatch_bus_if_requested(args: &PagerArgs) -> bool {
+    let Some(Command::Bus(bus)) = &args.command else {
+        return false;
+    };
+    if let Err(error) = xai_grok_pager::app::bus_cmd::run(&bus.command) {
+        eprintln!("bus: {error}");
+        std::process::exit(1);
+    }
+    true
+}
 /// `grok-oss doctor` before sandbox, tokio, or the TUI.
 fn dispatch_doctor_if_requested(args: &PagerArgs) -> bool {
     let Some(Command::Doctor(doctor_args)) = &args.command else {
@@ -2100,6 +2113,7 @@ fn main() {
     if dispatch_version_if_requested(&args)
         || dispatch_doctor_if_requested(&args)
         || dispatch_eyes_if_requested(&args)
+        || dispatch_bus_if_requested(&args)
     {
         return;
     }
@@ -2299,6 +2313,9 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
             }
             Command::Eyes(_) => {
                 unreachable!("eyes was consumed before runtime startup")
+            }
+            Command::Bus(_) => {
+                unreachable!("bus was consumed before runtime startup")
             }
             Command::DiskUsage(du_args) => {
                 init_tracing_simple("cli");

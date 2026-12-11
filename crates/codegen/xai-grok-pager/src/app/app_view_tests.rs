@@ -437,6 +437,7 @@ fn dashboard_x11_primary_provenance_bypasses_unrelated_clipboard_image() {
         &Event::Paste(PRIMARY.to_owned()),
         Instant::now(),
         PasteProvenance::X11Primary,
+        crate::app::bus_origin::InputOrigin::Terminal,
     );
     let probe_calls = crate::clipboard::clipboard_probe_call_count();
     crate::clipboard::clear_clipboard_probe_hook();
@@ -3183,6 +3184,7 @@ fn welcome_consent_ignores_everything_from_before_the_paint() {
         &key_event(KeyCode::Char('a'), KeyModifiers::NONE),
         painted - std::time::Duration::from_millis(1),
         crate::app::app_view::PasteProvenance::Terminal,
+        crate::app::bus_origin::InputOrigin::Terminal,
     );
     assert!(
         matches!(outcome, InputOutcome::Unchanged),

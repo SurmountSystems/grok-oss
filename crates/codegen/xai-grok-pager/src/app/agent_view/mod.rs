@@ -1485,6 +1485,8 @@ pub struct AgentView {
     /// Whether this view was last rendered inside the dashboard's session overlay. Updated every frame by `draw`; read when building the shortcuts cheatsheet so the overlay-scoped shortcuts
     /// (`When::DashboardOverlay`) are lit in the overlay and dimmed elsewhere.
     pub(crate) in_dashboard_overlay: bool,
+    /// Per-session bus arm. Empty until L2-S-arm records a connected client.
+    pub(crate) bus_arm: crate::app::bus_arm::BusArm,
     /// Whether the last rendered dashboard overlay used workspace semantics.
     /// Kept beside `in_dashboard_overlay` so the shortcuts bar and cheatsheet
     /// derive Ctrl+X copy from the same readiness state.

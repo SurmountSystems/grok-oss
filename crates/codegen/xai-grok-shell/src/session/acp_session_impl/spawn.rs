@@ -1911,6 +1911,7 @@ pub(crate) async fn spawn_session_actor(
             prefire: crate::session::compaction_config::PrefireState::default(),
             prefix_released: std::sync::atomic::AtomicBool::new(false),
             cancel: Default::default(),
+            regrowth_gap: Default::default(),
         },
         long_reasoning_reminder,
         long_reasoning_turn_state: Default::default(),

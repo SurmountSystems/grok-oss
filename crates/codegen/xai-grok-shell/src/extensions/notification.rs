@@ -559,6 +559,9 @@ pub enum SessionUpdate {
     },
     /// AUTO did not start because the last full-replace saved too little.
     AutoCompactSkippedTinySavings,
+    /// AUTO 95/98 would have fired, but a successful compact is still inside
+    /// the 60-minute regrowth gap. Exactly one notice per gap.
+    AutoCompactDeferredRegrowthGap,
     /// Auto-compact failed
     AutoCompactFailed {
         /// Error message

@@ -65,7 +65,7 @@ portable-pty = "0.9"
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 shlex = { workspace = true }
-clap = { workspace = true, features = ["derive"] }
+clap = { workspace = true, features = ["derive", "env"] }
 clap_complete = { workspace = true }
 rand = { workspace = true }
 tokio = { workspace = true, features = [

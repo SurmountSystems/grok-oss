@@ -408,6 +408,7 @@ async fn create_test_actor_inner(
             prefire: crate::session::compaction_config::PrefireState::default(),
             prefix_released: std::sync::atomic::AtomicBool::new(false),
             cancel: Default::default(),
+            regrowth_gap: Default::default(),
         },
         long_reasoning_reminder: crate::session::long_reasoning_reminder::LongReasoningReminder {
             enabled: false,
@@ -1335,5 +1336,6 @@ pub(crate) fn test_compaction_config(
         prefire: crate::session::compaction_config::PrefireState::default(),
         prefix_released: std::sync::atomic::AtomicBool::new(false),
         cancel: Default::default(),
+        regrowth_gap: Default::default(),
     }
 }

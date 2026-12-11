@@ -183,6 +183,13 @@ pub static USER_GUIDE: &[Doc] = &[
         description: "Depth-1 Grove clone, --full-history, and safe deepen/switch commands",
         content: include_str!("../docs/user-guide/27-grok-clone.md"),
     },
+    // Direct include_str! so gazelle can put this file in compile_data.
+    Doc {
+        filename: "28-session-bus.md",
+        title: "Session Bus TOON command reference",
+        description: "grok-oss bus verbs, TOON replies, error codes, and Connect an elephant",
+        content: include_str!("../docs/user-guide/28-session-bus.md"),
+    },
 ];
 
 /// Non-user-guide reference docs. Bundled via `include_str!` so they are available at runtime without a docs path.

@@ -2227,6 +2227,9 @@ impl AgentView {
                 )),
             );
         }
+        if let Some(chip) = self.bus_arm.status_chip() {
+            status.push("bus", Line::from(Span::styled(chip, bg.fg(theme.gray))));
+        }
         if let Some(url) = self.highlighted_link_url() {
             const LOCATION_FLOOR: u16 = 24;
             // A shortened preview must still keep `https://example.com/segment/`

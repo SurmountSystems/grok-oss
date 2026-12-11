@@ -994,6 +994,7 @@ impl AgentView {
             deferred_permission_mode: None,
             pending_extensions_fetch: false,
             in_dashboard_overlay: false,
+            bus_arm: crate::app::bus_arm::BusArm::default(),
             workspace_dashboard_enabled: false,
             overlay_stop_label: None,
             overlay_can_cycle: false,

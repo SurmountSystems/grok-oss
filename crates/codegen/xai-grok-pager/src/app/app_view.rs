@@ -2398,13 +2398,19 @@ impl AppView {
     /// Pending action check (double-press confirmation)
     /// Quit always goes through double-press confirmation, even when escalated from agent-level (e.g., Ctrl-C while cancelling).
     pub fn handle_input(&mut self, ev: &Event) -> InputOutcome {
-        self.handle_input_at_with_paste_provenance(ev, Instant::now(), PasteProvenance::Terminal)
+        self.handle_input_at_with_paste_provenance(
+            ev,
+            Instant::now(),
+            PasteProvenance::Terminal,
+            crate::app::bus_origin::InputOrigin::Terminal,
+        )
     }
     pub(crate) fn handle_input_at_with_paste_provenance(
         &mut self,
         ev: &Event,
         arrived_at: Instant,
         paste_provenance: PasteProvenance,
+        origin: crate::app::bus_origin::InputOrigin,
     ) -> InputOutcome {
         debug_assert!(
             matches!(ev, Event::Paste(_)) || paste_provenance == PasteProvenance::Terminal,
@@ -2416,8 +2422,9 @@ impl AppView {
             Event::Key(k) if k.kind != KeyEventKind::Release => Some(k),
             _ => None,
         };
-        if key_event.is_some() {
+        if key_event.is_some() && origin != crate::app::bus_origin::InputOrigin::Bus {
             crate::app::eyes::on_operator_tui_key(self);
+            crate::app::bus_adapter::disarm_on_operator_keystroke(self);
         }
         if let Event::Resize(_, rows) = ev {
             for agent in self.agents.values_mut() {
@@ -5823,8 +5830,19 @@ impl AppView {
     /// [`TickDemand::Slow`] runs at [`SLOW_TICK_INTERVAL`] and is used when the only reasons to tick are low-frequency by construction.
     /// An app that *looks* idle thus doesn't spin a 30fps loop for them.
     pub fn tick_demand(&self) -> TickDemand {
-        self.view_tick_demand().max(self.status_line_tick_demand())
+        self.view_tick_demand()
+            .max(self.status_line_tick_demand())
+            .max(self.bus_listen_tick_demand())
     }
+
+    fn bus_listen_tick_demand(&self) -> TickDemand {
+        #[cfg(unix)]
+        if crate::app::bus_listen::has_bound_listeners() {
+            return TickDemand::Slow;
+        }
+        TickDemand::None
+    }
+
     fn view_tick_demand(&self) -> TickDemand {
         if self.pending_action.is_some() {
             return TickDemand::Fast;

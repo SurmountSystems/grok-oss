@@ -1,0 +1,406 @@
+//! Stdio MCP serve over the live L1 session bus.
+//!
+//! Transport is stdin/stdout only. This module does not bind TCP or Unix.
+//! Tool results are TOON through `xai_grok_tools::toon_encode`.
+
+use super::listen::SessionLayer;
+use super::methods::{
+    BusEvent, BusListContext, BusWaitRequest, EventsSinceRequest, LookRequest, OwnsRequest,
+    TranscriptRequest, bus_sessions, bus_wait, events_since, look, owns, transcript,
+};
+use serde_json::{Map, Value};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const TOOL_NAMES: [&str; 6] = [
+    "look",
+    "sessions",
+    "transcript",
+    "owns",
+    "events_since",
+    "bus_wait",
+];
+
+/// Default `bus_wait` limit when the tool arguments omit `timeout_ms`.
+const DEFAULT_BUS_WAIT_MS: u64 = 1_000;
+
+/// Paths for stdio MCP serve over one L1 bus home.
+#[derive(Debug, Clone, Copy)]
+pub struct McpServeRequest<'a> {
+    pub xdg_runtime_dir: &'a Path,
+    pub grok_home: &'a Path,
+}
+
+/// MCP transport. Session-bus mcp-serve is stdio only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpServeTransport {
+    Stdio,
+}
+
+/// Network listeners mcp-serve must not open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpServeNetworkListener {
+    Tcp,
+    Unix,
+}
+
+/// Failures named by the session-bus mcp-serve tests.
+#[derive(Debug, thiserror::Error)]
+pub enum McpServeError {
+    #[error("unknown MCP tool {name}")]
+    UnknownTool { name: String },
+    #[error("invalid MCP tool arguments: {detail}")]
+    InvalidArguments { detail: String },
+    #[error("MCP tool {name} failed: {detail}")]
+    ToolFailed { name: String, detail: String },
+    #[error("MCP tool result is not TOON")]
+    ToonEncode,
+}
+
+/// Stdio MCP server handle over the live L1 session bus.
+#[derive(Debug)]
+pub struct McpServe {
+    transport: McpServeTransport,
+    xdg_runtime_dir: PathBuf,
+    grok_home: PathBuf,
+}
+
+impl McpServe {
+    /// MCP tools this serve exposes. Names match the live bus methods plus wait.
+    #[must_use]
+    pub fn list_tools(&self) -> Vec<String> {
+        TOOL_NAMES.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    /// Call one named tool. `arguments` is the MCP JSON object. Result is TOON.
+    pub fn call_tool(&self, name: &str, arguments: &str) -> Result<String, McpServeError> {
+        match name {
+            "look" => self.tool_look(arguments),
+            "sessions" => self.tool_sessions(),
+            "transcript" => self.tool_transcript(arguments),
+            "owns" => self.tool_owns(arguments),
+            "events_since" => self.tool_events_since(arguments),
+            "bus_wait" => self.tool_bus_wait(arguments),
+            _ => Err(McpServeError::UnknownTool {
+                name: name.to_owned(),
+            }),
+        }
+    }
+
+    #[must_use]
+    pub fn transport(&self) -> McpServeTransport {
+        self.transport
+    }
+
+    /// Always empty. mcp-serve does not bind TCP or Unix.
+    #[must_use]
+    pub fn network_listeners(&self) -> Vec<McpServeNetworkListener> {
+        Vec::new()
+    }
+
+    fn tool_look(&self, arguments: &str) -> Result<String, McpServeError> {
+        let args = parse_object(arguments)?;
+        let session_id = required_str(&args, "session_id")?;
+        let state = look(LookRequest {
+            xdg_runtime_dir: &self.xdg_runtime_dir,
+            grok_home: &self.grok_home,
+            session_id,
+        })
+        .map_err(|err| tool_failed("look", err))?;
+        let mut fields = Map::new();
+        fields.insert(
+            "session_id".to_owned(),
+            Value::String(session_id.to_owned()),
+        );
+        if let Some(goal) = state.goal {
+            fields.insert("goal".to_owned(), Value::String(goal));
+        }
+        if let Some(plan) = state.plan {
+            fields.insert("plan".to_owned(), Value::String(plan));
+        }
+        if let Some(pending) = state.pending_approval {
+            fields.insert("pending_approval".to_owned(), Value::String(pending));
+        }
+        if !state.todos.is_empty() {
+            fields.insert(
+                "todos".to_owned(),
+                Value::Array(state.todos.into_iter().map(Value::String).collect()),
+            );
+        }
+        if !state.dirty_files.is_empty() {
+            fields.insert(
+                "dirty_files".to_owned(),
+                Value::Array(state.dirty_files.into_iter().map(Value::String).collect()),
+            );
+        }
+        if !state.turns.is_empty() {
+            let turns = state
+                .turns
+                .into_iter()
+                .map(|turn| {
+                    let mut row = Map::new();
+                    row.insert("id".to_owned(), Value::String(turn.id));
+                    row.insert("summary".to_owned(), Value::String(turn.summary));
+                    Value::Object(row)
+                })
+                .collect();
+            fields.insert("turns".to_owned(), Value::Array(turns));
+        }
+        toon_v1(fields)
+    }
+
+    fn tool_sessions(&self) -> Result<String, McpServeError> {
+        let rows = bus_sessions(&BusListContext {
+            xdg_runtime_dir: &self.xdg_runtime_dir,
+            grok_home: &self.grok_home,
+        })
+        .map_err(|err| tool_failed("sessions", err))?;
+        let sessions = rows
+            .into_iter()
+            .map(|row| {
+                let mut object = Map::new();
+                object.insert("id".to_owned(), Value::String(row.id));
+                if let Some(title) = row.title {
+                    object.insert("title".to_owned(), Value::String(title));
+                }
+                object.insert("act_armed".to_owned(), Value::Bool(row.act_armed));
+                if !row.binary_version.is_empty() {
+                    object.insert(
+                        "binary_version".to_owned(),
+                        Value::String(row.binary_version),
+                    );
+                }
+                if !row.binary_built_at.is_empty() {
+                    object.insert(
+                        "binary_built_at".to_owned(),
+                        Value::String(row.binary_built_at),
+                    );
+                }
+                Value::Object(object)
+            })
+            .collect();
+        let mut fields = Map::new();
+        fields.insert("sessions".to_owned(), Value::Array(sessions));
+        toon_v1(fields)
+    }
+
+    fn tool_transcript(&self, arguments: &str) -> Result<String, McpServeError> {
+        let args = parse_object(arguments)?;
+        let session_id = required_str(&args, "session_id")?;
+        let since_turn_id = required_str(&args, "since_turn_id")?;
+        let slice = transcript(TranscriptRequest {
+            xdg_runtime_dir: &self.xdg_runtime_dir,
+            grok_home: &self.grok_home,
+            session_id,
+            since_turn_id,
+        })
+        .map_err(|err| tool_failed("transcript", err))?;
+        let turns = slice
+            .turns
+            .into_iter()
+            .map(|turn| {
+                let mut row = Map::new();
+                row.insert("id".to_owned(), Value::String(turn.id));
+                row.insert("text".to_owned(), Value::String(turn.text));
+                Value::Object(row)
+            })
+            .collect();
+        let mut fields = Map::new();
+        fields.insert(
+            "session_id".to_owned(),
+            Value::String(session_id.to_owned()),
+        );
+        fields.insert(
+            "since_turn_id".to_owned(),
+            Value::String(since_turn_id.to_owned()),
+        );
+        fields.insert("turns".to_owned(), Value::Array(turns));
+        toon_v1(fields)
+    }
+
+    fn tool_owns(&self, arguments: &str) -> Result<String, McpServeError> {
+        let args = parse_object(arguments)?;
+        let session_id = required_str(&args, "session_id")?;
+        let path = required_str(&args, "path")?;
+        let layer = owns(OwnsRequest {
+            xdg_runtime_dir: &self.xdg_runtime_dir,
+            grok_home: &self.grok_home,
+            session_id,
+            path: Path::new(path),
+        })
+        .map_err(|err| tool_failed("owns", err))?;
+        let mut fields = Map::new();
+        fields.insert(
+            "session_id".to_owned(),
+            Value::String(session_id.to_owned()),
+        );
+        fields.insert("path".to_owned(), Value::String(path.to_owned()));
+        fields.insert(
+            "layer".to_owned(),
+            Value::String(layer_name(layer).to_owned()),
+        );
+        toon_v1(fields)
+    }
+
+    fn tool_events_since(&self, arguments: &str) -> Result<String, McpServeError> {
+        let args = parse_object(arguments)?;
+        let session_id = required_str(&args, "session_id")?;
+        let since_seq = optional_u64(&args, "since_seq", 0)?;
+        let events = events_since(EventsSinceRequest {
+            xdg_runtime_dir: &self.xdg_runtime_dir,
+            grok_home: &self.grok_home,
+            session_id,
+            since_seq,
+        })
+        .map_err(|err| tool_failed("events_since", err))?;
+        let event_values = events.into_iter().map(event_value).collect();
+        let mut fields = Map::new();
+        fields.insert(
+            "session_id".to_owned(),
+            Value::String(session_id.to_owned()),
+        );
+        fields.insert("since_seq".to_owned(), Value::from(since_seq));
+        fields.insert("events".to_owned(), Value::Array(event_values));
+        toon_v1(fields)
+    }
+
+    fn tool_bus_wait(&self, arguments: &str) -> Result<String, McpServeError> {
+        let args = parse_object(arguments)?;
+        let session_id = required_str(&args, "session_id")?;
+        let filter_kind = optional_str(&args, "filter_kind")?;
+        let timeout_ms = optional_u64(&args, "timeout_ms", DEFAULT_BUS_WAIT_MS)?;
+        let event = bus_wait(BusWaitRequest {
+            xdg_runtime_dir: &self.xdg_runtime_dir,
+            grok_home: &self.grok_home,
+            session_id,
+            filter_kind,
+            timeout: Duration::from_millis(timeout_ms),
+        })
+        .map_err(|err| tool_failed("bus_wait", err))?;
+        let mut fields = Map::new();
+        fields.insert(
+            "session_id".to_owned(),
+            Value::String(session_id.to_owned()),
+        );
+        match event_value(event) {
+            Value::Object(event_fields) => {
+                for (key, value) in event_fields {
+                    fields.insert(key, value);
+                }
+            }
+            other => {
+                fields.insert("event".to_owned(), other);
+            }
+        }
+        toon_v1(fields)
+    }
+}
+
+/// Start stdio MCP serve over the live L1 session bus. Does not bind TCP or Unix.
+pub fn start_stdio(request: McpServeRequest<'_>) -> Result<McpServe, McpServeError> {
+    Ok(McpServe {
+        transport: McpServeTransport::Stdio,
+        xdg_runtime_dir: request.xdg_runtime_dir.to_path_buf(),
+        grok_home: request.grok_home.to_path_buf(),
+    })
+}
+
+fn parse_object(arguments: &str) -> Result<Map<String, Value>, McpServeError> {
+    let trimmed = arguments.trim();
+    if trimmed.is_empty() {
+        return Ok(Map::new());
+    }
+    let value: Value =
+        serde_json::from_str(trimmed).map_err(|err| McpServeError::InvalidArguments {
+            detail: err.to_string(),
+        })?;
+    match value {
+        Value::Object(map) => Ok(map),
+        Value::Null => Ok(Map::new()),
+        _ => Err(McpServeError::InvalidArguments {
+            detail: "MCP tool arguments must be a JSON object".to_owned(),
+        }),
+    }
+}
+
+fn required_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, McpServeError> {
+    match args.get(key) {
+        Some(Value::String(value)) if !value.is_empty() => Ok(value.as_str()),
+        _ => Err(McpServeError::InvalidArguments {
+            detail: format!("{key} is required"),
+        }),
+    }
+}
+
+fn optional_str<'a>(
+    args: &'a Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a str>, McpServeError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if value.is_empty() => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.as_str())),
+        Some(_) => Err(McpServeError::InvalidArguments {
+            detail: format!("{key} must be a string"),
+        }),
+    }
+}
+
+fn optional_u64(args: &Map<String, Value>, key: &str, default: u64) -> Result<u64, McpServeError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Number(number)) => {
+            number
+                .as_u64()
+                .ok_or_else(|| McpServeError::InvalidArguments {
+                    detail: format!("{key} must be a non-negative integer"),
+                })
+        }
+        Some(Value::String(text)) => text.parse().map_err(|_| McpServeError::InvalidArguments {
+            detail: format!("{key} must be a non-negative integer"),
+        }),
+        Some(_) => Err(McpServeError::InvalidArguments {
+            detail: format!("{key} must be a non-negative integer"),
+        }),
+    }
+}
+
+fn toon_v1(fields: Map<String, Value>) -> Result<String, McpServeError> {
+    let mut object = Map::new();
+    object.insert("v".to_owned(), Value::from(1u64));
+    for (key, value) in fields {
+        if key != "v" {
+            object.insert(key, value);
+        }
+    }
+    xai_grok_tools::toon_encode(&Value::Object(object)).map_err(|_| McpServeError::ToonEncode)
+}
+
+fn event_value(event: BusEvent) -> Value {
+    let mut object = Map::new();
+    object.insert("seq".to_owned(), Value::from(event.seq));
+    object.insert("kind".to_owned(), Value::String(event.kind));
+    object.insert("session".to_owned(), Value::String(event.session));
+    if let Some(turn_id) = event.turn_id {
+        object.insert("turn_id".to_owned(), Value::String(turn_id));
+    }
+    object.insert("summary".to_owned(), Value::String(event.summary));
+    object.insert("monotonic_ns".to_owned(), Value::from(event.monotonic_ns));
+    object.insert("wall_clock".to_owned(), Value::from(event.wall_clock));
+    Value::Object(object)
+}
+
+fn layer_name(layer: SessionLayer) -> &'static str {
+    match layer {
+        SessionLayer::L1 => "L1",
+        SessionLayer::L2 => "L2",
+        SessionLayer::L3 => "L3",
+    }
+}
+
+fn tool_failed(name: &'static str, err: impl std::fmt::Display) -> McpServeError {
+    McpServeError::ToolFailed {
+        name: name.to_owned(),
+        detail: err.to_string(),
+    }
+}

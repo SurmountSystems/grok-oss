@@ -2337,13 +2337,16 @@ pub(crate) async fn run(
                 let reconciled = dispatch::reconcile_overdue_turn_ends(&mut app);
                 // The reconcile queues image notices without dispatching an action
                 let notice_shown = app.flush_image_notices_if_root();
+                #[cfg(unix)]
+                crate::app::bus_listen::publish_live_sessions(&app);
+                let bus_changed = crate::app::bus_adapter::poll(&mut app);
                 if let Some(effs) = reconciled {
                     if process_effects(effs, &mut tasks, &mut app, &progress_tx) {
                         break;
                     }
                     presenter.request(false);
                 } else {
-                    let ticked = app.tick();
+                    let ticked = app.tick() || bus_changed;
                     if ticked || notice_shown {
                         presenter.request(false);
                     }
@@ -3527,6 +3530,7 @@ async fn drain_and_process(
             ev,
             routed.arrived_at,
             routed.paste_provenance,
+            crate::app::bus_origin::InputOrigin::Terminal,
         ) {
             InputOutcome::Action(action) => {
                 let effs = dispatch::dispatch(action, app);
@@ -4116,9 +4120,12 @@ pub(crate) fn dispatch_then_forward(
         }
         return effects;
     }
-    if let InputOutcome::Action(follow_up) =
-        app.handle_input_at_with_paste_provenance(event, arrived_at, paste_provenance)
-    {
+    if let InputOutcome::Action(follow_up) = app.handle_input_at_with_paste_provenance(
+        event,
+        arrived_at,
+        paste_provenance,
+        crate::app::bus_origin::InputOrigin::Terminal,
+    ) {
         effects.extend(dispatch::dispatch(follow_up, app));
     }
     effects
@@ -5674,6 +5681,7 @@ mod tests {
                 &routed.event,
                 routed.arrived_at,
                 routed.paste_provenance,
+                crate::app::bus_origin::InputOrigin::Terminal,
             );
         }
         let spaced = app
@@ -5691,6 +5699,7 @@ mod tests {
             &routed.event,
             routed.arrived_at,
             routed.paste_provenance,
+            crate::app::bus_origin::InputOrigin::Terminal,
         );
         let snapshot = app
             .scroll_state

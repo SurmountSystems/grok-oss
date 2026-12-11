@@ -1,11 +1,12 @@
 //! Live-leader look and first-keystroke drop for `grok-oss eyes`.
 //!
-//! When a leader is already running for `$GROK_HOME`, look prints that
-//! already-open session and does not start a second grok-oss. A
-//! pseudoterminal starts only when there is no already-open session.
-//! Type, key, and touch of that live window are allowed while eyes is live.
-//! The first Operator keystroke in the TUI ends eyes and focuses the
-//! Operator box. Look does not call the model.
+//! When an L1 session-bus socket exists, look/expect/score read that bus
+//! snapshot. They do not load `eyes/live.json` as the live L1 source. Type, key,
+//! touch, and scroll call `act::*` when `[bus] allow_act` is true. They fail
+//! closed with `act_disabled` when `allow_act` is false. When no L1 socket
+//! exists, verbs may still use `eyes/live.json` for an in-process TUI publisher,
+//! or a labeled PTY simulation. The first Operator keystroke in the TUI ends
+//! eyes and focuses the Operator box. Look does not call the model.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -13,12 +14,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 
 use super::SessionUiState;
-use super::session::{EyesError, EyesSession};
+use super::session::{EyesError, EyesSession, apply};
 #[cfg(test)]
 use super::short_toon_look;
 use crate::app::agent_view::ActivePane;
 use crate::app::app_view::{ActiveView, AppView};
 use crate::app::cli::EyesCommand;
+use xai_grok_shell::session_bus::act::{self, ActRequest};
+use xai_grok_shell::session_bus::config::load_bus_config;
+use xai_grok_shell::session_bus::listen::SessionLayer;
+use xai_grok_shell::session_bus::methods::{
+    BusListContext, LookRequest, SessionLookState, bus_sessions, look as bus_look,
+};
 
 /// Session kind stored in `$GROK_HOME/eyes/live.json`.
 pub(super) const LIVE_KIND: &str = "eyes-live-leader";
@@ -30,6 +37,7 @@ const LEADER_SOCKET_ENV: &str = "GROK_LEADER_SOCKET";
 
 static LAST_APPLIED_GENERATION: AtomicU64 = AtomicU64::new(0);
 static LIVE_PUBLISHER_ENABLED: AtomicBool = AtomicBool::new(false);
+static ACT_ORIGIN_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Real TUI session register turns on live.json publishing. Unit tests stay off.
 pub(crate) fn enable_live_publisher() {
@@ -221,6 +229,9 @@ pub(super) fn run_in_with_probe(
     command: &EyesCommand,
     probe: &mut SpawnProbe,
 ) -> Result<(), EyesError> {
+    if let Some((session_id, state)) = live_l1_bus_snapshot(grok_home)? {
+        return run_bus_client(grok_home, &session_id, state, command, probe);
+    }
     if live_leader_is_running(grok_home) {
         return run_live(grok_home, command, probe);
     }
@@ -233,6 +244,141 @@ pub(super) fn run_in_with_probe(
         .grok_oss_spawns
         .saturating_add(super::session::take_grok_oss_spawns());
     Ok(())
+}
+
+fn xdg_runtime_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Live L1 look via the session-bus client. Sockets without look state are skipped.
+/// This does not key on `leader.sock`.
+fn live_l1_bus_snapshot(grok_home: &Path) -> Result<Option<(String, SessionLookState)>, EyesError> {
+    let Some(xdg) = xdg_runtime_dir() else {
+        return Ok(None);
+    };
+    let rows = bus_sessions(&BusListContext {
+        xdg_runtime_dir: &xdg,
+        grok_home,
+    })
+    .map_err(|err| EyesError::new(format!("eyes bus sessions: {err}")))?;
+    for row in rows {
+        if let Ok(state) = bus_look(LookRequest {
+            xdg_runtime_dir: &xdg,
+            grok_home,
+            session_id: &row.id,
+        }) {
+            return Ok(Some((row.id, state)));
+        }
+    }
+    Ok(None)
+}
+
+fn run_bus_client(
+    grok_home: &Path,
+    session_id: &str,
+    state: SessionLookState,
+    command: &EyesCommand,
+    probe: &mut SpawnProbe,
+) -> Result<(), EyesError> {
+    let result = match command {
+        EyesCommand::Look | EyesCommand::Expect { .. } | EyesCommand::Score => {
+            run_bus_look(state, command)
+        }
+        EyesCommand::Type { text } => run_bus_act(grok_home, session_id, "type", &text.join(" ")),
+        EyesCommand::Key { key } => run_bus_act(grok_home, session_id, "key", key),
+        EyesCommand::Touch { label } => run_bus_act(grok_home, session_id, "touch", label),
+        EyesCommand::Scroll { lines } => {
+            run_bus_act(grok_home, session_id, "scroll", &lines.to_string())
+        }
+    };
+    probe.grok_oss_spawns = probe
+        .grok_oss_spawns
+        .saturating_add(super::session::take_grok_oss_spawns());
+    result
+}
+
+fn fail_closed_act(grok_home: &Path) -> Result<(), EyesError> {
+    if !load_bus_config(grok_home).allow_act {
+        return Err(EyesError::new("act_disabled"));
+    }
+    Ok(())
+}
+
+fn run_bus_act(
+    grok_home: &Path,
+    session_id: &str,
+    method: &str,
+    text: &str,
+) -> Result<(), EyesError> {
+    fail_closed_act(grok_home)?;
+    let xdg = xdg_runtime_dir().ok_or_else(|| EyesError::new("XDG_RUNTIME_DIR is not set"))?;
+    let state_home = xdg_state_home().ok_or_else(|| EyesError::new("XDG_STATE_HOME is not set"))?;
+    let client = bus_client_name();
+    let origin_id = next_act_origin(method);
+    let request = ActRequest {
+        xdg_runtime_dir: &xdg,
+        grok_home,
+        xdg_state_home: &state_home,
+        session_id,
+        client: &client,
+        origin_id: &origin_id,
+        text,
+        target_layer: SessionLayer::L1,
+    };
+    let accepted = match method {
+        "type" => act::type_text(request),
+        "key" => act::key(request),
+        "touch" => act::touch(request),
+        "scroll" => act::scroll(request),
+        _ => return Err(EyesError::new("eyes act over the session bus is not wired")),
+    };
+    accepted
+        .map(|_| ())
+        .map_err(|err| EyesError::new(err.to_string()))
+}
+
+fn xdg_state_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_STATE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn bus_client_name() -> String {
+    std::env::var("GROK_BUS_CLIENT")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "eyes".to_string())
+}
+
+fn next_act_origin(method: &str) -> String {
+    let seq = ACT_ORIGIN_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("eyes-{method}-{}-{seq}", std::process::id())
+}
+
+fn run_bus_look(state: SessionLookState, command: &EyesCommand) -> Result<(), EyesError> {
+    let mut session = eyes_session_from_bus(state);
+    let printed = apply(&mut session, command)?;
+    super::emit_eyes_output(&printed);
+    Ok(())
+}
+
+/// Map session-bus look (goal/plan/todos) to composer/plan/queue. Transcript stays empty.
+fn eyes_session_from_bus(state: SessionLookState) -> EyesSession {
+    EyesSession::from_live_snapshot(LiveLookSnapshot {
+        kind: LIVE_KIND.to_string(),
+        status: "Idle".to_string(),
+        composer: state.goal.unwrap_or_default(),
+        composer_focused: true,
+        composer_caret: true,
+        queue: state.todos,
+        transcript: Vec::new(),
+        plan: state.plan,
+        eyes_live: false,
+        generation: 0,
+    })
 }
 
 fn run_live(
@@ -254,7 +400,7 @@ fn run_live(
     }
     save_live(grok_home, &out)?;
     mark_attached(grok_home)?;
-    println!("{printed}");
+    super::emit_eyes_output(&printed);
     // Live look does not start grok-oss. Count a child if a regression shelled out.
     probe.grok_oss_spawns = probe
         .grok_oss_spawns
@@ -547,5 +693,12 @@ mod tests {
             Some(ActivePane::Prompt),
             "{CONTRACT} a later key left the Operator box"
         );
+    }
+
+    /// Named E contract: Operator first keystroke ends eyes control.
+    #[test]
+    #[serial_test::serial(eyes_live_grok_home)]
+    fn operator_first_keystroke_ends_eyes_control() {
+        first_operator_keystroke_in_the_live_window_ends_eyes_and_restores_the_operator_box();
     }
 }

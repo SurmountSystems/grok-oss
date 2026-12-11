@@ -209,6 +209,8 @@ See ~/.grok/README.md for more information.
     /// Later eyes verbs use that same session. A pseudoterminal starts only when no session is open.
     /// This does not call the model.
     Eyes(EyesArgs),
+    /// Session bus client: sessions, look, connect, disconnect, type, key, touch, scroll, expect.
+    Bus(BusArgs),
     /// Open the Agent Dashboard view at startup.
     /// The dashboard shows every session, top-level and subagents.
     /// Disabled when `[dashboard].enabled = false` in `~/.grok/config.toml` or when the `GROK_AGENT_DASHBOARD=0` env var is set.
@@ -227,6 +229,105 @@ pub struct EyesArgs {
     #[command(subcommand)]
     pub command: EyesCommand,
 }
+
+/// `grok-oss bus` subcommands. Type, key, touch, and scroll call the same `act::*` as eyes.
+/// Expect is a read: fail unless the latest look contains every string.
+#[derive(Debug, clap::Args, Clone)]
+pub struct BusArgs {
+    #[command(subcommand)]
+    pub command: BusCommand,
+}
+
+/// Session-bus verbs. Plan-panel Approve has no bus path.
+#[derive(Debug, Subcommand, Clone)]
+pub enum BusCommand {
+    /// List live L1 session ids (same ids as grok-oss running).
+    Sessions,
+    /// Print last three turns, goal, plan, and pending approval.
+    Look {
+        /// Session id. Optional when exactly one L1 is live.
+        session: Option<String>,
+    },
+    /// Attach to a named live L1 (wired in B1c).
+    Connect {
+        /// Live L1 name or session id.
+        name: String,
+        /// Client name for this attach. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+    },
+    /// Detach a named client (wired in B1c).
+    Disconnect {
+        /// Live L1 name or session id.
+        name: String,
+    },
+    /// Insert text into the live composer. Does not press Enter.
+    Type {
+        /// Live L1 name or session id.
+        session: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+        /// Text to insert. `enter` is the five letters e-n-t-e-r and does not submit.
+        /// Not a trailing vararg: `--client` after the text must stay a flag.
+        #[arg(required = true, num_args = 1.., value_name = "TEXT")]
+        text: Vec<String>,
+    },
+    /// Send one named key. Enter submits.
+    Key {
+        /// Live L1 name or session id.
+        session: String,
+        /// One key. Enter submits. Tab moves focus.
+        #[arg(value_name = "KEY")]
+        key: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+    },
+    /// Drive Isolated Preview by visible label. There is no `approve`.
+    Touch {
+        /// Live L1 name or session id.
+        session: String,
+        /// Visible label. `revise`, `comment`, and `exit` are the plan targets.
+        #[arg(
+            value_name = "LABEL",
+            value_parser = clap::builder::PossibleValuesParser::new(EYES_TOUCH_LABELS)
+        )]
+        label: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+    },
+    /// Move the transcript and the plan body by a signed line count.
+    Scroll {
+        /// Live L1 name or session id.
+        session: String,
+        /// Positive moves toward the end.
+        #[arg(
+            allow_hyphen_values = true,
+            allow_negative_numbers = true,
+            value_name = "LINES"
+        )]
+        lines: i64,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+    },
+    /// Fail unless the latest look contains every string.
+    Expect {
+        /// Live L1 name or session id.
+        session: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`. Optional on this read.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: Option<String>,
+        /// Each string must appear. Repeated strings all have to match.
+        /// Not a trailing vararg: `--client` after the text must stay a flag.
+        #[arg(required = true, num_args = 1.., value_name = "TEXT")]
+        text: Vec<String>,
+    },
+}
+
+/// `grok-oss eyes` subcommands. `grok-oss eyes` with no verb is `status`.
 #[derive(Debug, Subcommand, Clone)]
 pub enum EyesCommand {
     /// Print at most ten lines from the already-open session when a leader is running.

@@ -1,9 +1,8 @@
 //! Pseudoterminal session for `grok-oss eyes`.
 //!
-//! When a leader is already running for `$GROK_HOME`, verbs attach to that
-//! already-open session and do not start a second grok-oss. Otherwise the first
-//! verb opens a pseudoterminal and writes `eyes/session.json` in the grok home.
-//! Later verbs load that file. They do not call the model.
+//! When an L1 session-bus socket exists, look uses that bus. When no L1 socket
+//! exists, the first verb opens a labeled PTY simulation and writes
+//! `eyes/session.json`. Later verbs load that file. They do not call the model.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -14,7 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::cli::EyesCommand;
 
-const SESSION_KIND: &str = "eyes-pty-session";
+const SESSION_KIND: &str = "eyes-pty-simulation";
+const LEGACY_PTY_KIND: &str = "eyes-pty-session";
 
 /// grok-oss children started on the PTY path. Live look never increments this.
 static GROK_OSS_SPAWNS: AtomicU32 = AtomicU32::new(0);
@@ -127,6 +127,10 @@ impl super::SessionUiState for EyesSession {
         visible_lines(&self.plan, self.plan_origin)
             .into_iter()
             .next()
+    }
+
+    fn is_pty_simulation(&self) -> bool {
+        self.kind == SESSION_KIND || self.kind == LEGACY_PTY_KIND
     }
 }
 
@@ -492,7 +496,8 @@ fn default_plan() -> Vec<String> {
 }
 
 fn default_controls() -> Vec<EyesControl> {
-    ["approve", "comment", "revise", "exit"]
+    // Plan-panel Approve has no bus path. Labels match `EYES_TOUCH_LABELS`.
+    ["revise", "comment", "exit"]
         .into_iter()
         .map(|label| EyesControl {
             id: format!("plan-{label}"),
@@ -556,7 +561,7 @@ fn load(path: &Path) -> Result<EyesSession, EyesError> {
             path.display()
         ))
     })?;
-    if session.kind != SESSION_KIND {
+    if session.kind != SESSION_KIND && session.kind != LEGACY_PTY_KIND {
         return Err(EyesError::new(format!(
             "eyes session {} is not an eyes pseudoterminal session",
             path.display()
@@ -603,7 +608,7 @@ pub(super) fn run_at(path: &Path, command: &EyesCommand) -> Result<(), EyesError
     let mut session = load_or_start(path)?;
     let printed = apply(&mut session, command)?;
     save(path, &session)?;
-    println!("{printed}");
+    super::emit_eyes_output(&printed);
     Ok(())
 }
 
@@ -833,13 +838,33 @@ mod tests {
     }
 
     #[test]
-    fn touch_approve_comment_revise_and_exit() {
-        for label in ["approve", "comment", "revise", "exit"] {
+    fn touch_comment_revise_and_exit_and_approve_is_not_on_the_control_list() {
+        for label in ["comment", "revise", "exit"] {
             let mut session = fresh();
             let printed = session.touch_label(label).expect(label);
             assert_eq!(printed, format!("touched {label}"));
             assert_eq!(session.last_touch.as_deref(), Some(label));
         }
+        let mut session = fresh();
+        let labels: Vec<&str> = session
+            .controls
+            .iter()
+            .map(|control| control.label.as_str())
+            .collect();
+        assert_eq!(labels, ["revise", "comment", "exit"]);
+        let error = session
+            .touch_label("approve")
+            .expect_err("approve is not a control");
+        assert!(error.to_string().contains("no control"), "{error}");
+        assert!(session.last_touch.is_none());
+        assert!(
+            !session
+                .transcript
+                .iter()
+                .any(|line| line.contains("touched")),
+            "{:?}",
+            session.transcript
+        );
     }
 
     #[test]
@@ -1147,42 +1172,44 @@ mod tests {
     }
 
     #[test]
-    fn touch_approve_activates_that_control_and_two_with_the_same_label_fail_and_name_both() {
+    fn touch_approve_is_not_a_control_and_two_with_the_same_label_fail_and_name_both() {
         let mut session = fresh();
-        let printed = apply(
+        let error = apply(
             &mut session,
             &EyesCommand::Touch {
                 label: "approve".to_string(),
             },
         )
-        .expect("touch approve");
-        assert_eq!(printed, "touched approve");
-        assert_eq!(session.last_touch.as_deref(), Some("approve"));
+        .expect_err("touch approve is not a live control");
+        let text = error.to_string();
+        assert!(text.contains("no control"), "{text}");
+        assert!(text.contains("approve"), "{text}");
+        assert!(session.last_touch.is_none());
         assert!(
-            session
+            !session
                 .transcript
                 .iter()
-                .any(|line| line == "touched approve"),
+                .any(|line| line.contains("touched")),
             "{:?}",
             session.transcript
         );
 
         let mut ambiguous = fresh();
         ambiguous.controls.push(EyesControl {
-            id: "second-approve".to_string(),
-            label: "approve".to_string(),
+            id: "second-comment".to_string(),
+            label: "comment".to_string(),
         });
         let error = apply(
             &mut ambiguous,
             &EyesCommand::Touch {
-                label: "approve".to_string(),
+                label: "comment".to_string(),
             },
         )
-        .expect_err("two controls labeled approve");
+        .expect_err("two controls labeled comment");
         let text = error.to_string();
         assert!(text.contains("two controls"), "{text}");
-        assert!(text.contains("plan-approve"), "{text}");
-        assert!(text.contains("second-approve"), "{text}");
+        assert!(text.contains("plan-comment"), "{text}");
+        assert!(text.contains("second-comment"), "{text}");
         assert!(ambiguous.last_touch.is_none());
         assert!(
             !ambiguous
