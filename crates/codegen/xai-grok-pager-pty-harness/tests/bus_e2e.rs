@@ -19,7 +19,7 @@ use xai_grok_pager_pty_harness::{ContentController, EnvOp, PtyExitPoll, PtyHarne
 
 const TITLE: &str = "E2E Probe";
 const CLIENT: &str = "e2e";
-const CONNECTED_CHIP: &str = "bus: connected e2e";
+const CONNECTED_CHIP: &str = "◉ e2e";
 const TYPE_MARKER: &str = "E2EBUSMARKER";
 const MOCK_RESPONSE: &str = "MOCKRESPONSE";
 const SCROLL_TOP: &str = "E2ESCROLLTOP";
@@ -578,14 +578,14 @@ fn wait_exactly_one_connected_chip(first: &mut PtyHarness, second: &mut PtyHarne
         }
         if a && b {
             panic!(
-                "only that session's status bar shows bus: connected e2e; both sessions showed the chip\nfirst:\n{}\nsecond:\n{}",
+                "only that session's status bar shows ◉ e2e; both sessions showed the chip\nfirst:\n{}\nsecond:\n{}",
                 first.screen_contents(),
                 second.screen_contents()
             );
         }
         if Instant::now() >= deadline {
             panic!(
-                "only that session's status bar shows bus: connected e2e\nfirst:\n{}\nsecond:\n{}",
+                "only that session's status bar shows ◉ e2e\nfirst:\n{}\nsecond:\n{}",
                 first.screen_contents(),
                 second.screen_contents()
             );
@@ -632,7 +632,7 @@ async fn bus_e2e_second_process_connects_by_title_looks_types_scrolls_expects_an
         "second grok-oss bus process connects by title with --client e2e",
     );
     tui.wait_for_text(CONNECTED_CHIP, CHIP_TIMEOUT)
-        .expect("status bar shows bus: connected e2e");
+        .expect("status bar shows ◉ e2e");
 
     let look = env.bus(&["look"]);
     assert_toon_ok(&look, "bus look");
@@ -662,7 +662,7 @@ async fn bus_e2e_second_process_connects_by_title_looks_types_scrolls_expects_an
 
     tui.inject_keys(b"j").expect("simulated operator keystroke");
     tui.wait_for_text_absent(CONNECTED_CHIP, CHIP_TIMEOUT)
-        .expect("operator keystroke disarms; status bar no longer shows bus: connected e2e");
+        .expect("operator keystroke disarms; status bar no longer shows ◉ e2e");
 
     let next_act = env.bus(&["type", TITLE, "AFTERPREEMPT", "--client", CLIENT]);
     assert_preempted(&next_act);
@@ -672,7 +672,7 @@ async fn bus_e2e_second_process_connects_by_title_looks_types_scrolls_expects_an
 
 /// B1c addendum item 5: two same-titled sessions under that temp GROK_HOME.
 /// Connect by id with `--client e2e`. Only that session's status bar shows
-/// `bus: connected e2e`.
+/// `◉ e2e`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bus_e2e_two_same_titled_sessions_connect_by_id_shows_connected_only_on_that_session() {
     let env = BusE2e::start().await;
@@ -819,7 +819,7 @@ async fn bus_e2e_connect_shows_status_chip_and_act_armed_true() {
         "connect waits for TUI TOON connected_client, got {dump}"
     );
     tui.wait_for_text(CONNECTED_CHIP, CHIP_TIMEOUT)
-        .expect("status bar shows bus: connected e2e");
+        .expect("status bar shows ◉ e2e");
 
     let typed = env.bus(&["type", title, "after-client-flag", "--client", CLIENT]);
     assert_toon_ok(&typed, "bus type TEXT then --client stays a flag");
@@ -901,7 +901,7 @@ async fn bus_e2e_disconnect_clears_chip_act_armed_false_prints_toon() {
     let connect = env.bus(&["connect", title, "--client", CLIENT]);
     assert_toon_ok(&connect, "bus connect before disconnect");
     tui.wait_for_text(CONNECTED_CHIP, CHIP_TIMEOUT)
-        .expect("status bar shows bus: connected e2e");
+        .expect("status bar shows ◉ e2e");
 
     let disconnect = env.bus(&["disconnect", title, "--client", CLIENT]);
     assert_toon_ok(&disconnect, "bus disconnect");

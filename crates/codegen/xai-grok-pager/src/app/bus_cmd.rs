@@ -1635,6 +1635,7 @@ mod tests {
                         got_expect = true;
                         break;
                     }
+                    Some(AcceptedBus::Read) => {}
                     None => std::thread::sleep(Duration::from_millis(10)),
                 }
             }

@@ -11,6 +11,10 @@ mod mutations;
 pub(crate) mod prune;
 pub(crate) mod prune_elide;
 mod queries;
+
+pub use prune_elide::{
+    SUPERSEDED_PLAN_WRITE_PLACEHOLDER, contains_superseded_plan_placeholder, is_session_plan_file,
+};
 pub(crate) mod request_builder;
 pub mod state;
 

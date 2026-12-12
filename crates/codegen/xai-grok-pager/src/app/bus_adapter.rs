@@ -11,8 +11,8 @@ use crossterm::event::{
 use xai_grok_shell::session_bus::act_inbox::{self, PendingAct};
 use xai_grok_shell::session_bus::events::{RaiseEventRequest, raise_event};
 
-use super::actions::Action;
-use super::agent::AgentId;
+use super::actions::{Action, Effect};
+use super::agent::{AgentId, InFlightPrompt};
 use super::agent_view::AgentView;
 use super::app_view::{ActiveView, AppView, InputOutcome, PasteProvenance};
 use super::bus_origin::InputOrigin;
@@ -49,10 +49,25 @@ fn raise_preempted(session_id: &str) {
 /// Drain pending bus acts for each armed session into the real TUI.
 ///
 /// A non-focused target still drains. The Operator's focused view is restored.
-/// Returns true when a live connect armed the chip or at least one act was applied.
+/// Returns true when a live connect armed the chip this poll, a pulse window
+/// is open, or at least one act was applied. Pulse after connect is not an act.
+/// Plan-panel Approve has no bus path.
 pub(crate) fn poll(app: &mut AppView) -> bool {
     #[cfg(unix)]
-    let connected = super::bus_listen::poll_connects(app);
+    let connected = {
+        let before: Vec<(AgentId, Option<String>)> = app
+            .agents
+            .iter()
+            .map(|(id, agent)| (*id, agent.bus_arm.status_chip()))
+            .collect();
+        let connects = super::bus_listen::poll_connects(app);
+        let chip_changed = before.iter().any(|(id, chip)| {
+            app.agents
+                .get(id)
+                .is_some_and(|agent| agent.bus_arm.status_chip() != *chip)
+        });
+        connects || chip_changed
+    };
     #[cfg(not(unix))]
     let connected = false;
     let armed: Vec<(AgentId, String)> = app
@@ -93,13 +108,13 @@ fn drain_acts_for_agent(app: &mut AppView, target: AgentId, session_id: &str) ->
 }
 
 fn apply_act(app: &mut AppView, act: &PendingAct) -> bool {
-    match act.method.as_str() {
+    let changed = match act.method.as_str() {
         "type" => {
             drain_type(app, &act.text);
             true
         }
         "key" => {
-            drain_key(app, &act.text);
+            drain_key(app, &act.text, &act.origin_id);
             true
         }
         "touch" => drain_touch(app, &act.text),
@@ -108,6 +123,16 @@ fn apply_act(app: &mut AppView, act: &PendingAct) -> bool {
             true
         }
         _ => false,
+    };
+    if changed {
+        note_bus_activity(app);
+    }
+    changed
+}
+
+fn note_bus_activity(app: &mut AppView) {
+    if let Some(agent) = mut_agent(app) {
+        agent.bus_arm.note_activity();
     }
 }
 
@@ -122,18 +147,38 @@ fn drain_type(app: &mut AppView, text: &str) {
         body.push_str(text);
         agent.prompt.set_text(&body);
     }
+    let composer = agent.prompt.text().to_string();
+    agent.bus_arm.note_bus_type(&composer);
 }
 
-fn drain_key(app: &mut AppView, name: &str) {
+fn drain_key(app: &mut AppView, name: &str, origin_id: &str) {
     crate::app::dispatch::dispatch(Action::FocusPrompt, app);
     let enter = name.eq_ignore_ascii_case("enter") || name.eq_ignore_ascii_case("return");
     let captured = mut_agent(app)
         .map(|agent| agent.prompt.text().to_string())
         .unwrap_or_default();
-    inject_bus(app, Event::Key(parse_bus_key(name)));
-    if enter {
-        ensure_queued(app, &captured);
+    if !enter {
+        inject_bus(app, Event::Key(parse_bus_key(name)));
+        return;
     }
+    // Live-submit tuple before this Enter. Inject may fill it via maybe_drain_queue.
+    let already_holds = bus_enter_live_submit_holds(app, &captured);
+    let type_then_enter = !captured.trim().is_empty()
+        && mut_agent(app).is_some_and(|agent| agent.bus_arm.take_bus_type_then_enter(&captured));
+    let eyes_key_enter = eyes_originated_act(origin_id);
+    inject_bus(app, Event::Key(parse_bus_key(name)));
+    finish_bus_enter_live_submit(
+        app,
+        &captured,
+        already_holds,
+        type_then_enter,
+        eyes_key_enter,
+    );
+}
+
+/// grok-oss eyes tags each act as `eyes-{method}-{pid}-{seq}`.
+fn eyes_originated_act(origin_id: &str) -> bool {
+    origin_id.starts_with("eyes-")
 }
 
 fn drain_touch(app: &mut AppView, label: &str) -> bool {
@@ -256,6 +301,163 @@ fn ensure_queued(app: &mut AppView, text: &str) {
     agent.prompt.set_text("");
 }
 
+/// After bus Enter: paint from parked SendPrompt so poll-only once-submit
+/// holds without handle_prompt. Drop queued copies of `captured` when this
+/// Enter completes bus type-then-enter or this is a non-eyes bus Enter, even
+/// if live submit does not yet hold (type-then-enter inject often has neither
+/// hold nor a parked SendPrompt). Then paint the live submit tuple from
+/// `captured` even without a parked effect so `bus_enter_live_submit_holds`
+/// becomes true. Eyes key Enter that did not already hold keeps a pending
+/// copy for `queued_prompts()`. Do not extra-dispatch SendPrompt or DrainQueue.
+fn finish_bus_enter_live_submit(
+    app: &mut AppView,
+    captured: &str,
+    already_holds: bool,
+    type_then_enter: bool,
+    eyes_key_enter: bool,
+) {
+    let captured = captured.trim();
+    if captured.is_empty() {
+        return;
+    }
+    if !bus_enter_live_submit_holds(app, captured) && parked_live_submit_effect(app, captured) {
+        paint_live_submit_from_parked_effects(app, captured);
+    }
+    if type_then_enter || !eyes_key_enter {
+        clear_composer_after_live_submit(app);
+        drop_queued_copies_of(app, captured);
+        if !bus_enter_live_submit_holds(app, captured) {
+            paint_bus_enter_live_submit_from_captured(app, captured);
+        }
+        return;
+    }
+    if already_holds {
+        drop_queued_copies_of(app, captured);
+        return;
+    }
+    ensure_queued(app, captured);
+}
+
+fn text_matches_captured(text: &str, captured: &str) -> bool {
+    let text = text.trim();
+    let captured = captured.trim();
+    if text.is_empty() || captured.is_empty() {
+        return false;
+    }
+    text == captured || text.contains(captured) || captured.contains(text)
+}
+
+fn bus_enter_live_submit_holds(app: &AppView, captured: &str) -> bool {
+    let Some(agent) = app.active_agent() else {
+        return false;
+    };
+    let Some(in_flight) = agent.session.in_flight_prompt.as_ref() else {
+        return false;
+    };
+    if !text_matches_captured(&in_flight.text, captured) {
+        return false;
+    }
+    agent.prompt_ack.is_some()
+        && agent.session.current_prompt_id.is_some()
+        && agent.session.state.is_turn_running()
+}
+
+fn parked_live_submit_effect(app: &AppView, captured: &str) -> bool {
+    app.pending_effects.iter().any(|effect| match effect {
+        Effect::SendPrompt { text, .. } | Effect::SetModeThenPrompt { text, .. } => {
+            text_matches_captured(text, captured)
+        }
+        _ => false,
+    })
+}
+
+fn drop_queued_copies_of(app: &mut AppView, captured: &str) {
+    let captured = captured.trim();
+    let in_flight = app
+        .active_agent()
+        .and_then(|agent| agent.session.in_flight_prompt.as_ref())
+        .map(|prompt| prompt.text.trim().to_string());
+    let Some(agent) = mut_agent(app) else {
+        return;
+    };
+    agent.session.pending_prompts.retain(|prompt| {
+        let text = prompt.text.trim();
+        if text == captured {
+            return false;
+        }
+        if let Some(ref in_flight) = in_flight {
+            if text == in_flight.as_str() {
+                return false;
+            }
+        }
+        true
+    });
+}
+
+fn clear_composer_after_live_submit(app: &mut AppView) {
+    let Some(agent) = mut_agent(app) else {
+        return;
+    };
+    if !agent.prompt.text().trim().is_empty() {
+        agent.prompt.set_text("");
+    }
+}
+
+fn paint_live_submit_from_parked_effects(app: &mut AppView, captured: &str) {
+    let parked = app.pending_effects.iter().find_map(|effect| match effect {
+        Effect::SendPrompt {
+            prompt_id, text, ..
+        }
+        | Effect::SetModeThenPrompt {
+            prompt_id, text, ..
+        } if text_matches_captured(text, captured) => Some((prompt_id.clone(), text.clone())),
+        _ => None,
+    });
+    let Some((prompt_id, text)) = parked else {
+        return;
+    };
+    let Some(agent) = mut_agent(app) else {
+        return;
+    };
+    paint_bus_enter_live_submit(agent, &prompt_id, &text);
+}
+
+/// Type-then-enter and non-eyes bus Enter: mint a prompt id and paint the
+/// live submit tuple from composer text when inject left no parked effect.
+fn paint_bus_enter_live_submit_from_captured(app: &mut AppView, captured: &str) {
+    let prompt_id = uuid::Uuid::new_v4().to_string();
+    let Some(agent) = mut_agent(app) else {
+        return;
+    };
+    paint_bus_enter_live_submit(agent, &prompt_id, captured);
+}
+
+fn paint_bus_enter_live_submit(agent: &mut AgentView, prompt_id: &str, text: &str) {
+    agent.bind_or_start_live_prompt_task(prompt_id, text);
+    if agent.session.state.is_idle() {
+        agent.begin_local_turn(prompt_id);
+    } else if agent.prompt_ack.is_none() {
+        agent.arm_prompt_ack(prompt_id, Instant::now());
+        if agent.session.current_prompt_id.is_none() {
+            agent.start_turn_boundary(Some(prompt_id));
+            agent.session.current_prompt_id = Some(prompt_id.to_string());
+        }
+    }
+    if agent.session.in_flight_prompt.is_none() {
+        let block = crate::scrollback::block::RenderBlock::user_prompt(text.to_string());
+        let scrollback_entry = agent.scrollback.push_block(block);
+        agent.session.in_flight_prompt = Some(InFlightPrompt {
+            text: text.to_string(),
+            images: Vec::new(),
+            scrollback_entry,
+            combined_scrollback_entries: Vec::new(),
+            chip_elements: Vec::new(),
+        });
+        let idx = agent.scrollback.len().saturating_sub(1);
+        agent.scrollback.follow_new_turn(Some(idx), true);
+    }
+}
+
 fn inject_bus(app: &mut AppView, ev: Event) {
     let outcome = app.handle_input_at_with_paste_provenance(
         &ev,
@@ -266,16 +468,21 @@ fn inject_bus(app: &mut AppView, ev: Event) {
     apply_outcome(app, &ev, outcome, 0);
 }
 
+fn dispatch_and_keep_effects(app: &mut AppView, action: Action) {
+    let effects = crate::app::dispatch::dispatch(action, app);
+    app.pending_effects.extend(effects);
+}
+
 fn apply_outcome(app: &mut AppView, ev: &Event, outcome: InputOutcome, depth: u8) {
     if depth > 4 {
         return;
     }
     match outcome {
         InputOutcome::Action(action) => {
-            crate::app::dispatch::dispatch(action, app);
+            dispatch_and_keep_effects(app, action);
         }
         InputOutcome::ActionThenForward(action) => {
-            crate::app::dispatch::dispatch(action, app);
+            dispatch_and_keep_effects(app, action);
             let next = app.handle_input_at_with_paste_provenance(
                 ev,
                 Instant::now(),
@@ -285,11 +492,11 @@ fn apply_outcome(app: &mut AppView, ev: &Event, outcome: InputOutcome, depth: u8
             apply_outcome(app, ev, next, depth + 1);
         }
         InputOutcome::ActionPair(first, second) => {
-            crate::app::dispatch::dispatch(first, app);
-            crate::app::dispatch::dispatch(second, app);
+            dispatch_and_keep_effects(app, first);
+            dispatch_and_keep_effects(app, second);
         }
         InputOutcome::ArmPending { action, .. } => {
-            crate::app::dispatch::dispatch(action, app);
+            dispatch_and_keep_effects(app, action);
         }
         InputOutcome::Changed | InputOutcome::Unchanged => {}
     }

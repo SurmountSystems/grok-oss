@@ -23,6 +23,9 @@ use xai_grok_shell::session_bus::listen::{
 
 const CLIENT: &str = "elephant";
 const TYPED: &str = "hello-from-bus";
+/// Composer text for the `/plan` slash live-submit contract. Not `/plan --soft`.
+const PLAN_SLASH: &str = "/plan update the auth gate please";
+const PLAN_DESC: &str = "update the auth gate please";
 
 struct TempDir(PathBuf);
 
@@ -132,6 +135,56 @@ fn active_agent_id(app: &AppView) -> crate::app::agent::AgentId {
         ActiveView::Agent(id) => id,
         _ => panic!("S5 tests need an agent view"),
     }
+}
+
+fn pending_copies(app: &AppView, needle: &str) -> usize {
+    app.queued_prompts()
+        .iter()
+        .filter(|p| p.contains(needle))
+        .count()
+}
+
+/// Pager-side live submit: drain armed a prompt id, in-flight text, prompt ack, and a running turn.
+fn live_submit_holds(app: &AppView, needle: &str) -> bool {
+    app.agents.values().any(|agent| {
+        agent.session.current_prompt_id.is_some()
+            && agent.prompt_ack.is_some()
+            && agent.session.state.is_turn_running()
+            && agent
+                .session
+                .in_flight_prompt
+                .as_ref()
+                .is_some_and(|p| p.text.contains(needle))
+    })
+}
+
+fn assert_bus_enter_submitted_once(app: &AppView, submitted: &str, live_needle: &str) {
+    assert!(
+        app.composer_text().trim().is_empty(),
+        "Enter must leave the composer empty after live submit; composer={:?}",
+        app.composer_text()
+    );
+    let queued = pending_copies(app, submitted);
+    assert_eq!(
+        queued,
+        0,
+        "pending_prompts must not hold a duplicate of the submitted text after a successful live submit; queued={:?}",
+        app.queued_prompts()
+    );
+    assert!(
+        live_submit_holds(app, live_needle),
+        "bus Enter must take the live submit path (in_flight_prompt, prompt_ack, current_prompt_id, turn running) so the shell can handle_prompt; queued={:?} composer={:?}",
+        app.queued_prompts(),
+        app.composer_text()
+    );
+    let live = usize::from(live_submit_holds(app, live_needle));
+    assert_eq!(
+        queued + live,
+        1,
+        "bus type plus bus key Enter must submit exactly once; queued={:?} live={}",
+        app.queued_prompts(),
+        live
+    );
 }
 
 fn arm_app(app: &mut AppView, session_id: &str) {
@@ -280,16 +333,141 @@ fn bus_key_enter_submits_the_real_prompt_when_armed() {
         crate::app::bus_adapter::poll(&mut app),
         "poll must drain Enter into the real TUI"
     );
+    assert_bus_enter_submitted_once(&app, TYPED, TYPED);
+}
+
+/// `bus type` then `bus key Enter` must live-submit once. A queued copy after drain is a duplicate.
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_type_then_enter_submits_exactly_once_with_no_queued_duplicate() {
+    let home = TempDir::new("type-enter-home");
+    let runtime = TempDir::new("type-enter-run");
+    let state = TempDir::new("type-enter-state");
+    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime.0);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state.0);
+    write_bus_config(&home.0, true);
+    let session_id = unique_session_id("t");
+    let _listener = bind_l1(&runtime.0, &home.0, &session_id);
+
+    let mut app = test_app_with_agent();
+    arm_app(&mut app, &session_id);
+
+    let type_origin = origin_id(&session_id, "type");
+    act::type_text(act_request(
+        &runtime.0,
+        &home.0,
+        &state.0,
+        &session_id,
+        &type_origin,
+        TYPED,
+    ))
+    .expect("bus type must be accepted when armed");
     assert!(
-        !app.composer_text().contains(TYPED),
-        "Enter must leave the composer (submit); composer={:?}",
+        crate::app::bus_adapter::poll(&mut app),
+        "poll must drain type into the composer"
+    );
+    assert!(
+        app.composer_text().contains(TYPED),
+        "bus type must land in the composer before Enter; composer={:?}",
         app.composer_text()
     );
+
+    let key_origin = origin_id(&session_id, "key");
+    act::key(act_request(
+        &runtime.0,
+        &home.0,
+        &state.0,
+        &session_id,
+        &key_origin,
+        "Enter",
+    ))
+    .expect("bus key Enter must be accepted when armed");
     assert!(
-        app.queued_prompts().iter().any(|p| p.contains(TYPED)),
-        "bus key Enter must submit the real prompt when armed; queued={:?}",
+        crate::app::bus_adapter::poll(&mut app),
+        "poll must drain Enter into the real TUI"
+    );
+    assert_bus_enter_submitted_once(&app, TYPED, TYPED);
+}
+
+/// `/plan ...` plus bus Enter must take the live submit path, not sit queued with prompt ack and no handle_prompt.
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_type_plan_slash_then_enter_takes_live_submit_not_ack_stall_without_handle_prompt() {
+    let home = TempDir::new("plan-enter-home");
+    let runtime = TempDir::new("plan-enter-run");
+    let state = TempDir::new("plan-enter-state");
+    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime.0);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state.0);
+    write_bus_config(&home.0, true);
+    let session_id = unique_session_id("p");
+    let _listener = bind_l1(&runtime.0, &home.0, &session_id);
+
+    let mut app = test_app_with_agent();
+    arm_app(&mut app, &session_id);
+
+    let type_origin = origin_id(&session_id, "type");
+    act::type_text(act_request(
+        &runtime.0,
+        &home.0,
+        &state.0,
+        &session_id,
+        &type_origin,
+        PLAN_SLASH,
+    ))
+    .expect("bus type must be accepted when armed");
+    assert!(
+        crate::app::bus_adapter::poll(&mut app),
+        "poll must drain /plan into the composer"
+    );
+    assert!(
+        app.composer_text().contains(PLAN_SLASH),
+        "bus type must land /plan in the composer before Enter; composer={:?}",
+        app.composer_text()
+    );
+
+    let key_origin = origin_id(&session_id, "key");
+    act::key(act_request(
+        &runtime.0,
+        &home.0,
+        &state.0,
+        &session_id,
+        &key_origin,
+        "Enter",
+    ))
+    .expect("bus key Enter must be accepted when armed");
+    assert!(
+        crate::app::bus_adapter::poll(&mut app),
+        "poll must drain Enter into the real TUI"
+    );
+
+    assert_eq!(
+        pending_copies(&app, PLAN_SLASH),
+        0,
+        "/plan slash Enter must not leave the composer line in pending_prompts; queued={:?}",
         app.queued_prompts()
     );
+    let (in_flight, prompt_ack, current_prompt_id, state) = {
+        let agent = app.active_agent().expect("agent");
+        (
+            agent
+                .session
+                .in_flight_prompt
+                .as_ref()
+                .map(|p| p.text.clone()),
+            agent.prompt_ack.is_some(),
+            agent.session.current_prompt_id.clone(),
+            format!("{:?}", agent.session.state),
+        )
+    };
+    assert!(
+        live_submit_holds(&app, PLAN_DESC) || live_submit_holds(&app, PLAN_SLASH),
+        "/plan slash Enter must take the live submit path (same as terminal Enter), not sit on prompt.ack_soft_notice without handle_prompt; queued={:?} composer={:?} in_flight={in_flight:?} prompt_ack={prompt_ack} current_prompt_id={current_prompt_id:?} state={state}",
+        app.queued_prompts(),
+        app.composer_text(),
+    );
+    assert_bus_enter_submitted_once(&app, PLAN_SLASH, PLAN_DESC);
 }
 
 /// S5: bus touch Revise / Comment / Exit drive the real plan panel.
@@ -560,5 +738,40 @@ fn bus_act_on_non_focused_agent_is_drained() {
         app.active_view,
         ActiveView::Agent(focused),
         "drain must not steal focus to apply the act"
+    );
+}
+
+#[test]
+fn bus_adapter_poll_requests_redraw_after_note_activity_without_chip_string_change() {
+    let mut app = test_app_with_agent();
+    arm_app(&mut app, SESSION);
+    let id = AgentId(0);
+    let agent = app.agents.get_mut(&id).expect("agent 0");
+    agent.bus_arm.clear_last_activity();
+    let chip_before = agent.bus_arm.status_chip().map(str::to_owned);
+    assert_eq!(chip_before.as_deref(), Some("◉ elephant"));
+    assert!(
+        !crate::app::bus_adapter::poll(&mut app),
+        "idle armed with no activity must not request a redraw from poll"
+    );
+    app.agents
+        .get_mut(&id)
+        .expect("agent 0")
+        .bus_arm
+        .note_activity();
+    let chip_after = app
+        .agents
+        .get(&id)
+        .expect("agent 0")
+        .bus_arm
+        .status_chip()
+        .map(str::to_owned);
+    assert_eq!(
+        chip_after, chip_before,
+        "a bus read stamps last_activity_at without changing the chip string"
+    );
+    assert!(
+        crate::app::bus_adapter::poll(&mut app),
+        "a bus read on an armed session must make poll request a redraw; poll_connects returning pulsing must not be discarded"
     );
 }

@@ -2144,10 +2144,16 @@ impl AgentView {
             };
             status.push("credits", Line::from(Span::styled(label, chip_style)));
         }
-        if let Some(chip) = self.bus_arm.status_chip() {
+        if let Some(chip) = self
+            .bus_arm
+            .painted_status_chip(self.scrollback.animation_tick(), Instant::now())
+        {
             // Reserve the connected-client chip before later items so an 80-col
-            // bar keeps `bus: connected <client>` fully visible.
-            status.push("bus", Line::from(Span::styled(chip, bg.fg(theme.gray))));
+            // bar keeps `◉ <client>` fully visible.
+            status.push(
+                "bus",
+                Line::from(Span::styled(chip, bg.fg(theme.accent_running))),
+            );
         }
         let (subagent_running, subagent_listed) = if self.dock_on {
             // Depth-2 implementer rows stay on the dock and do not increment
@@ -14143,6 +14149,42 @@ mod wave1_bus_chip_tests {
         agent
     }
 
+    const FILLED_GLYPH: &str = "◉";
+    const HOLLOW_GLYPH: &str = "◎";
+    const FILLED_CHIP: &str = "◉ e2e";
+    const HOLLOW_CHIP: &str = "◎ e2e";
+
+    fn chip_is_visible(text: &str) -> bool {
+        text.contains(FILLED_CHIP) || text.contains(HOLLOW_CHIP)
+    }
+
+    fn chip_glyph_cells(buf: &Buffer) -> Vec<(String, ratatui::style::Color)> {
+        let mut out = Vec::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let Some(cell) = buf.cell((x, y)) else {
+                    continue;
+                };
+                let sym = cell.symbol();
+                if sym != FILLED_GLYPH && sym != HOLLOW_GLYPH {
+                    continue;
+                }
+                let mut rest = String::new();
+                let mut x2 = x.saturating_add(1);
+                while x2 < buf.area.width {
+                    if let Some(next) = buf.cell((x2, y)) {
+                        rest.push_str(next.symbol());
+                    }
+                    x2 = x2.saturating_add(1);
+                }
+                if rest.contains("e2e") {
+                    out.push((sym.to_string(), cell.fg));
+                }
+            }
+        }
+        out
+    }
+
     #[test]
     fn connected_bus_chip_paints_after_accepted_connect() {
         let _theme = crate::theme::cache::pin_theme();
@@ -14150,8 +14192,12 @@ mod wave1_bus_chip_tests {
         let buf = draw(&mut agent);
         let text = buffer_text(&buf);
         assert!(
-            text.contains("bus: connected e2e"),
-            "status bar must paint the connected chip after an accepted connect, got {text:?}"
+            chip_is_visible(&text),
+            "accepted connect must paint the compact modem-light chip ◉ e2e (or ◎ e2e while pulsing), got {text:?}"
+        );
+        assert!(
+            !text.contains("bus: connected"),
+            "must not paint the old bus: connected <client> chip, got {text:?}"
         );
     }
 
@@ -14162,8 +14208,232 @@ mod wave1_bus_chip_tests {
         let buf = draw(&mut agent);
         let text = buffer_text(&buf);
         assert!(
-            text.contains("bus: connected e2e"),
-            "status-bar width must keep the full connected chip visible, got {text:?}"
+            chip_is_visible(&text),
+            "80-col status bar must keep the full compact chip ◉ e2e visible, got {text:?}"
         );
+        assert!(
+            !text.contains("bus: connected"),
+            "must not paint or truncate the old bus: connected prefix, got {text:?}"
+        );
+    }
+
+    #[test]
+    fn connected_bus_chip_paints_agent_magenta_not_gray() {
+        use crate::theme::{Theme, cache};
+        use ratatui::style::Color;
+
+        let _pin = cache::pin_theme();
+        cache::set(crate::theme::ThemeKind::Doge);
+        let theme = Theme::current();
+        assert_eq!(
+            theme.accent_running,
+            Color::Rgb(255, 0, 255),
+            "DOGE accent_running is agent magenta"
+        );
+        assert_ne!(
+            theme.accent_running, theme.gray,
+            "agent magenta is not theme.gray (DOGE yellow)"
+        );
+
+        let mut agent = connected_agent(80);
+        let buf = draw(&mut agent);
+        let text = buffer_text(&buf);
+        assert!(
+            chip_is_visible(&text),
+            "accepted connect must paint ◉ e2e or ◎ e2e, got {text:?}"
+        );
+        let cells = chip_glyph_cells(&buf);
+        assert!(
+            !cells.is_empty(),
+            "modem-light glyph cell must exist next to client e2e, got {text:?}"
+        );
+        for (glyph, fg) in &cells {
+            assert_eq!(
+                *fg,
+                theme.accent_running,
+                "{glyph} must paint theme.accent_running magenta, not {fg:?}; gray is {gray:?}",
+                gray = theme.gray
+            );
+            assert_ne!(*fg, theme.gray, "{glyph} must not use theme.gray");
+        }
+    }
+
+    #[test]
+    fn connected_bus_chip_pulses_filled_and_hollow_within_500ms_activity() {
+        use crate::theme::{Theme, cache};
+
+        let _pin = cache::pin_theme();
+        cache::set(crate::theme::ThemeKind::Doge);
+        let theme = Theme::current();
+        let mut agent = connected_agent(80);
+        let mut seen_filled = false;
+        let mut seen_hollow = false;
+        // Phase is (elapsed_ms / 100) % 2. Sixteen frames at 30 ms steps
+        // (0..=450) stay inside BUS_CHIP_PULSE and cover even (filled) and
+        // odd (hollow) 100 ms buckets without waiting on wall clock.
+        for i in 0..16u64 {
+            let elapsed_ms = i * 30;
+            agent.bus_arm.last_activity_at = Some(
+                std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_millis(elapsed_ms))
+                    .expect("clock"),
+            );
+            let buf = draw(&mut agent);
+            let text = buffer_text(&buf);
+            assert!(
+                text.contains("e2e"),
+                "client name stays visible while the modem-light pulses, got {text:?}"
+            );
+            assert!(
+                !text.contains("bus: connected"),
+                "must not paint the old bus: connected chip while pulsing, got {text:?}"
+            );
+            let cells = chip_glyph_cells(&buf);
+            assert!(
+                !cells.is_empty(),
+                "pulse frames must paint ◉ or ◎ next to e2e, got {text:?}"
+            );
+            for (glyph, fg) in &cells {
+                assert_eq!(
+                    *fg, theme.accent_running,
+                    "{glyph} stays agent magenta while pulsing"
+                );
+                if glyph == FILLED_GLYPH {
+                    seen_filled = true;
+                }
+                if glyph == HOLLOW_GLYPH {
+                    seen_hollow = true;
+                }
+            }
+        }
+        assert!(
+            seen_filled && seen_hollow,
+            "within 500 ms of connect activity, elapsed-time phase must paint both ◉ and ◎"
+        );
+    }
+
+    #[test]
+    fn connected_bus_chip_is_solid_filled_when_idle_or_older_than_500ms() {
+        use crate::theme::{Theme, cache};
+        use std::time::Duration;
+
+        let _pin = cache::pin_theme();
+        cache::set(crate::theme::ThemeKind::Doge);
+        let theme = Theme::current();
+        let mut agent = connected_agent(80);
+        std::thread::sleep(Duration::from_millis(600));
+        for _ in 0..8 {
+            let buf = draw(&mut agent);
+            let text = buffer_text(&buf);
+            assert!(
+                text.contains(FILLED_CHIP),
+                "idle or older than 500 ms must paint solid filled ◉ e2e, got {text:?}"
+            );
+            assert!(
+                !text.contains(HOLLOW_CHIP),
+                "idle or older than 500 ms must not paint hollow ◎ e2e, got {text:?}"
+            );
+            let cells = chip_glyph_cells(&buf);
+            assert!(
+                !cells.is_empty(),
+                "solid idle chip must paint ◉ next to e2e, got {text:?}"
+            );
+            for (glyph, fg) in &cells {
+                assert_eq!(
+                    glyph.as_str(),
+                    FILLED_GLYPH,
+                    "idle chip glyph must stay filled ◉, got {glyph}"
+                );
+                assert_eq!(
+                    *fg, theme.accent_running,
+                    "idle filled chip stays agent magenta"
+                );
+            }
+            let _ = agent.scrollback.tick();
+        }
+    }
+
+    #[test]
+    fn connected_bus_chip_phase_is_elapsed_time_not_animation_tick() {
+        use crate::theme::{Theme, cache};
+
+        let _pin = cache::pin_theme();
+        cache::set(crate::theme::ThemeKind::Doge);
+        let theme = Theme::current();
+        let mut agent = connected_agent(80);
+        assert_eq!(agent.scrollback.animation_tick(), 0);
+        agent.bus_arm.last_activity_at = Some(
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(150))
+                .expect("clock"),
+        );
+        let buf = draw(&mut agent);
+        assert_eq!(
+            agent.scrollback.animation_tick(),
+            0,
+            "phase is elapsed time; the draw must not require scrollback.animation_tick"
+        );
+        let text = buffer_text(&buf);
+        assert!(
+            text.contains(HOLLOW_CHIP),
+            "elapsed 150 ms: (150 / 100) % 2 == 1 must paint hollow ◎ e2e with animation_tick still 0, got {text:?}"
+        );
+        assert!(
+            !text.contains(FILLED_CHIP),
+            "elapsed 150 ms must not stay filled ◉ e2e just because animation_tick is 0, got {text:?}"
+        );
+        let cells = chip_glyph_cells(&buf);
+        assert!(
+            !cells.is_empty(),
+            "full ◎ <client> must stay visible during the time-based pulse, got {text:?}"
+        );
+        for (glyph, fg) in &cells {
+            assert_eq!(
+                *fg, theme.accent_running,
+                "{glyph} at elapsed 150 ms is agent magenta, got {fg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn connected_bus_chip_post_window_frame_is_solid_filled_agent_magenta() {
+        use crate::theme::{Theme, cache};
+
+        let _pin = cache::pin_theme();
+        cache::set(crate::theme::ThemeKind::Doge);
+        let theme = Theme::current();
+        let mut agent = connected_agent(80);
+        agent.bus_arm.last_activity_at = Some(
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(501))
+                .expect("clock"),
+        );
+        let _ = agent.scrollback.tick();
+        assert_eq!(
+            agent.scrollback.animation_tick() % 2,
+            1,
+            "animation_tick is odd so a tick-based painter would still hollow if the window were open"
+        );
+        let buf = draw(&mut agent);
+        let text = buffer_text(&buf);
+        assert!(
+            text.contains(FILLED_CHIP),
+            "post-window frame must settle to solid filled ◉ e2e, got {text:?}"
+        );
+        assert!(
+            !text.contains(HOLLOW_CHIP),
+            "post-window frame must not stay hollow, got {text:?}"
+        );
+        let cells = chip_glyph_cells(&buf);
+        assert!(
+            !cells.is_empty(),
+            "full ◉ <client> must stay visible after expiry, got {text:?}"
+        );
+        for (glyph, fg) in &cells {
+            assert_eq!(
+                *fg, theme.accent_running,
+                "post-window {glyph} is agent magenta, got {fg:?}"
+            );
+        }
     }
 }

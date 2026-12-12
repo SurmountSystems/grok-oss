@@ -2340,12 +2340,23 @@ pub(crate) async fn run(
                 #[cfg(unix)]
                 crate::app::bus_listen::publish_live_sessions(&app);
                 let bus_changed = crate::app::bus_adapter::poll(&mut app);
+                // Bus Enter parks SendPrompt on pending_effects. Terminal Enter
+                // runs process_effects in the same arm. Run those live-submit
+                // effects here so handle_prompt is not delayed until loop tail.
+                if !app.pending_effects.is_empty() {
+                    let effs = std::mem::take(&mut app.pending_effects);
+                    if process_effects(effs, &mut tasks, &mut app, &progress_tx) {
+                        break;
+                    }
+                }
                 if let Some(effs) = reconciled {
                     if process_effects(effs, &mut tasks, &mut app, &progress_tx) {
                         break;
                     }
                     presenter.request(false);
                 } else {
+                    // A true `ticked` only requests a redraw. It does not snap
+                    // follow-bottom.
                     let ticked = app.tick() || bus_changed;
                     if ticked || notice_shown {
                         presenter.request(false);

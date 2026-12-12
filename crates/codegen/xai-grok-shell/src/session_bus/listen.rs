@@ -111,6 +111,9 @@ pub enum AcceptedBus {
     Act(PendingSocketAct),
     /// Read: fail unless the latest look contains every string.
     Expect(PendingSocketExpect),
+    /// CLI look or Stream D already replied. Pager stamps chip activity.
+    /// TUI disconnect-detect `query` is not this variant.
+    Read,
 }
 
 /// Typed act accepted on the live session socket. Reply on this stream.
@@ -436,6 +439,15 @@ fn frame_kind_is(bytes: &[u8], want: &str) -> bool {
         .and_then(|fields| fields.get("kind").cloned())
         .as_deref()
         == Some(want)
+}
+
+/// TUI disconnect-detect `query` is not a bus-client Stream D read.
+fn is_tui_disconnect_detect_query(bytes: &[u8]) -> bool {
+    frame_kind_is(bytes, "query")
+        && toon_fields_from_frame(bytes)
+            .and_then(|fields| fields.get("tui_disconnect_detect").cloned())
+            .as_deref()
+            == Some("true")
 }
 
 fn empty_to_none(value: Option<&String>) -> Option<String> {
@@ -1153,7 +1165,7 @@ fn dispatch_complete_frame(
     if super::frames::is_look_frame(buf) {
         let look = snapshot_look_state(session_id);
         write_look_ok(&mut stream, look.as_ref());
-        return None;
+        return Some(AcceptedBus::Read);
     }
     if frame_kind_is(buf, "disconnect") {
         let _ = set_session_act_armed(session_id, false);
@@ -1162,28 +1174,31 @@ fn dispatch_complete_frame(
     if frame_kind_is(buf, "query") {
         let meta = snapshot_live_meta(session_id);
         write_query_ok(&mut stream, meta.as_ref());
-        return None;
+        if is_tui_disconnect_detect_query(buf) {
+            return None;
+        }
+        return Some(AcceptedBus::Read);
     }
     if frame_kind_is(buf, "score") {
         write_score_ok(&mut stream);
-        return None;
+        return Some(AcceptedBus::Read);
     }
     if frame_kind_is(buf, "subagents") {
         write_subagents_ok(&mut stream);
-        return None;
+        return Some(AcceptedBus::Read);
     }
     if frame_kind_is(buf, "transcript") {
         let meta = snapshot_live_meta(session_id);
         let turns = meta.as_ref().and_then(|m| m.transcript_turns.as_deref());
         write_transcript_ok(&mut stream, turns);
-        return None;
+        return Some(AcceptedBus::Read);
     }
     if frame_kind_is(buf, "owns") {
         let meta = snapshot_live_meta(session_id);
         let empty = HashMap::new();
         let paths = meta.as_ref().map(|m| &m.write_paths).unwrap_or(&empty);
         write_owns_ok(&mut stream, paths);
-        return None;
+        return Some(AcceptedBus::Read);
     }
     if super::frames::is_expect_frame(buf) {
         let needles = super::frames::expect_needles_from_frame(buf).unwrap_or_default();
@@ -1372,11 +1387,12 @@ impl SessionListener {
         Ok(())
     }
 
-    /// Accept one queued connect, look, expect, or typed-act frame. None when empty.
+    /// Accept one queued connect, look, expect, Stream D, or typed-act frame. None when empty.
     /// Connecting is the arm: the live TUI records the client here.
-    /// Look writes `look.ok` on the same stream and returns None (not an arm).
+    /// Look writes `look.ok` then returns `AcceptedBus::Read` so the pager can pulse.
     /// Disconnect clears `connected_client` and `act_armed` and returns None.
-    /// Query, score, subagents, transcript, and owns reply on the same stream and return None.
+    /// Stream D (query, score, subagents, transcript, owns) replies then returns
+    /// `AcceptedBus::Read`, except TUI disconnect-detect `query`.
     /// Expect returns `AcceptedBus::Expect` so the TUI can check the latest look.
     /// Type/key/touch/scroll return `AcceptedBus::Act` so the TUI can check BusArm.
     #[cfg(unix)]
@@ -1400,7 +1416,7 @@ impl SessionListener {
 
     /// Accept one queued connect or look frame. None when the accept queue is empty.
     /// Connecting is the arm: the live TUI records the client name here.
-    /// Look writes `look.ok` on the same stream and returns None (not an arm).
+    /// Look and Stream D already replied and return `AcceptedBus::Read` (not an arm).
     pub fn try_accept_connect(&self) -> Option<String> {
         match self.try_accept_bus()? {
             AcceptedBus::Connect { client } => Some(client),
@@ -1412,6 +1428,7 @@ impl SessionListener {
                 let _ = pending.reply_error("expect_miss");
                 None
             }
+            AcceptedBus::Read => None,
         }
     }
 
@@ -1680,6 +1697,7 @@ mod type_over_socket_tests {
                             .reply_error("expect_miss")
                             .expect("expect not in this test");
                     }
+                    Some(AcceptedBus::Read) => {}
                     None => std::thread::sleep(Duration::from_millis(10)),
                 }
             }
@@ -1735,6 +1753,7 @@ mod type_over_socket_tests {
                         got_expect = true;
                         break;
                     }
+                    Some(AcceptedBus::Read) => {}
                     None => std::thread::sleep(Duration::from_millis(10)),
                 }
             }
@@ -1786,9 +1805,8 @@ mod type_over_socket_tests {
         let handle = std::thread::spawn(move || {
             let start = std::time::Instant::now();
             while start.elapsed() < Duration::from_secs(5) {
-                if listener.try_accept_bus().is_none() {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+                let _ = listener.try_accept_bus();
+                std::thread::sleep(Duration::from_millis(10));
             }
         });
         let got = send_look(&xdg, session_id).expect("look over the socket");

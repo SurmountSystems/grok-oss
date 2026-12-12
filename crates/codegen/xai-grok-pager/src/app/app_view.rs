@@ -5486,7 +5486,9 @@ impl AppView {
             while rx.try_recv().is_ok() {}
         }
         let mut bootstrap_commands_update: Option<Vec<acp::AvailableCommand>> = None;
+        let now = Instant::now();
         for agent in self.agents.values_mut() {
+            needs_redraw |= agent.bus_arm.tick_pulse(now);
             needs_redraw |= agent.edit_hl_tick();
             for child in agent.subagent_views.values_mut() {
                 needs_redraw |= child.edit_hl_tick();
@@ -5833,6 +5835,7 @@ impl AppView {
         self.view_tick_demand()
             .max(self.status_line_tick_demand())
             .max(self.bus_listen_tick_demand())
+            .max(self.bus_pulse_tick_demand())
     }
 
     fn bus_listen_tick_demand(&self) -> TickDemand {
@@ -5841,6 +5844,18 @@ impl AppView {
             return TickDemand::Slow;
         }
         TickDemand::None
+    }
+
+    fn bus_pulse_tick_demand(&self) -> TickDemand {
+        if self
+            .agents
+            .values()
+            .any(|agent| agent.bus_arm.pulse_tick_needed())
+        {
+            TickDemand::Slow
+        } else {
+            TickDemand::None
+        }
     }
 
     fn view_tick_demand(&self) -> TickDemand {

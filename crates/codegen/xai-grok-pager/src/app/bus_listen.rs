@@ -10,6 +10,7 @@ use std::collections::HashMap;
 #[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use xai_grok_shell::session_bus::act::{self, ActRequest};
 use xai_grok_shell::session_bus::config::load_bus_config;
@@ -93,11 +94,16 @@ enum PendingBus {
         session_id: String,
         pending: PendingSocketExpect,
     },
+    /// CLI look or Stream D already replied. Pulse the chip.
+    Read {
+        session_id: String,
+    },
 }
 
-/// Drain queued connect, expect, and typed-act frames. Connecting is the arm.
+/// Drain queued connect, expect, look/Stream D, and typed-act frames. Connecting is the arm.
 /// Type from a second process goes over the same socket; BusArm on this TUI replies.
 /// Expect is a read: fail unless the latest look contains every string.
+/// CLI look and Stream D already replied; they stamp chip activity here.
 /// Disconnect is not an `AcceptedBus` variant; after the drain, a painted chip
 /// is cleared when LiveMeta has no connected client (`apply_bus_disconnect`).
 pub(crate) fn poll_connects(app: &mut AppView) -> bool {
@@ -118,6 +124,9 @@ pub(crate) fn poll_connects(app: &mut AppView) -> bool {
                     AcceptedBus::Expect(pending) => out.push(PendingBus::Expect {
                         session_id: id.clone(),
                         pending,
+                    }),
+                    AcceptedBus::Read => out.push(PendingBus::Read {
+                        session_id: id.clone(),
                     }),
                 }
             }
@@ -158,7 +167,13 @@ pub(crate) fn poll_connects(app: &mut AppView) -> bool {
                 PendingBus::Expect {
                     session_id,
                     pending,
-                } => handle_socket_expect(app, &session_id, pending),
+                } => {
+                    handle_socket_expect(app, &session_id, pending);
+                    note_armed_activity(app, &session_id);
+                }
+                PendingBus::Read { session_id } => {
+                    note_armed_activity(app, &session_id);
+                }
             }
         }
         for (session_id, act) in acts {
@@ -166,7 +181,26 @@ pub(crate) fn poll_connects(app: &mut AppView) -> bool {
         }
     }
     let disconnected = apply_accepted_disconnects(app);
-    painted || disconnected
+    let pulsing = app
+        .agents
+        .values()
+        .any(|agent| agent.bus_arm.pulse_window_active(Instant::now()));
+    painted || disconnected || pulsing
+}
+
+/// Stamp `last_activity_at` on the armed session so the modem-light pulses.
+fn note_armed_activity(app: &mut AppView, session_id: &str) {
+    for agent in app.agents.values_mut() {
+        let Some(id) = agent.session.session_id.as_ref() else {
+            continue;
+        };
+        if id.to_string() != session_id {
+            continue;
+        }
+        if agent.bus_arm.is_armed() {
+            agent.bus_arm.note_activity();
+        }
+    }
 }
 
 fn handle_socket_expect(app: &AppView, session_id: &str, pending: PendingSocketExpect) {
@@ -452,7 +486,9 @@ fn query_ok_has_connected_client(socket_path: &Path) -> Option<bool> {
     let mut stream = UnixStream::connect(socket_path).ok()?;
     let _ = stream.set_write_timeout(Some(Duration::from_millis(20)));
     let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
-    let payload = b"v: 1\nkind: query\n";
+    // TUI disconnect-detect. Not a bus-client Stream D query. Tagged so listen
+    // replies query.ok but does not surface AcceptedBus::Read (no chip pulse).
+    let payload = b"v: 1\nkind: query\ntui_disconnect_detect: true\n";
     let mut frame = Vec::with_capacity(4 + payload.len());
     frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     frame.extend_from_slice(payload);
@@ -614,10 +650,7 @@ mod wave1_look_disconnect_tests {
             .bus_arm
             .connect("sess-e2e-1", "e2e", true)
             .expect("connect");
-        assert_eq!(
-            agent.bus_arm.status_chip().as_deref(),
-            Some("bus: connected e2e")
-        );
+        assert_eq!(agent.bus_arm.status_chip().as_deref(), Some("◉ e2e"));
         apply_bus_disconnect(&mut agent);
         assert_eq!(
             agent.bus_arm.status_chip(),
@@ -817,5 +850,282 @@ mod wave1_look_disconnect_tests {
         let mut buf = (payload.len() as u32).to_be_bytes().to_vec();
         buf.extend_from_slice(payload.get(..21).expect("kind: query.ok prefix"));
         assert_eq!(query_ok_connected_client(&buf), None);
+    }
+}
+
+/// Injection API (quote for the implement report): there was no `AcceptedBus`
+/// inject helper in these tests. The live path is `LISTENERS.insert` plus a
+/// length-prefixed Unix socket write (`send_look` / Stream D TOON) and
+/// `poll_connects`, same as the TUI drain.
+#[cfg(test)]
+mod look_stream_d_activity_tests {
+    use super::{
+        BindRequest, LISTENERS, SessionLayer, bind_session_socket, poll_connects,
+        query_ok_has_connected_client, unbind_live_session,
+    };
+    use crate::app::agent::AgentId;
+    use crate::app::agent_view::test_fixtures::make_agent;
+    use crate::app::app_view::AppView;
+    use crate::app::app_view::tests::test_app;
+    use agent_client_protocol::v1::schema as acp;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use tempfile::TempDir;
+    use xai_grok_shell::session_bus::listen::{send_look, set_session_connected_client};
+
+    fn unique_session_id(tag: &str) -> String {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("chip-{tag}-{nanos}-{}", std::process::id())
+    }
+
+    struct ArmedListen {
+        app: AppView,
+        session_id: String,
+        socket_path: PathBuf,
+        agent_id: AgentId,
+        xdg: TempDir,
+    }
+
+    impl Drop for ArmedListen {
+        fn drop(&mut self) {
+            unbind_live_session(&self.session_id);
+        }
+    }
+
+    fn arm_listen(tag: &str) -> ArmedListen {
+        let xdg = TempDir::new().expect("xdg temp");
+        let session_id = unique_session_id(tag);
+        let listener = bind_session_socket(BindRequest {
+            xdg_runtime_dir: xdg.path(),
+            session_id: &session_id,
+            layer: SessionLayer::L1,
+        })
+        .expect("bind L1 bus socket");
+        let socket_path = listener.socket_path().to_path_buf();
+        set_session_connected_client(&session_id, "e2e").expect("LiveMeta connected_client");
+        LISTENERS.with(|cell| {
+            cell.borrow_mut().insert(session_id.clone(), listener);
+        });
+        let mut app = test_app();
+        let mut agent = make_agent();
+        agent.session.session_id = Some(acp::SessionId::new(session_id.clone()));
+        let agent_id = agent.session.id;
+        agent
+            .bus_arm
+            .connect(&session_id, "e2e", true)
+            .expect("arm chip");
+        agent.bus_arm.clear_last_activity();
+        app.agents.insert(agent_id, agent);
+        ArmedListen {
+            app,
+            session_id,
+            socket_path,
+            agent_id,
+            xdg,
+        }
+    }
+
+    fn last_activity(armed: &ArmedListen) -> Option<Instant> {
+        armed
+            .app
+            .agents
+            .get(&armed.agent_id)
+            .and_then(|agent| agent.bus_arm.last_activity_instant())
+    }
+
+    fn poll_until_activity(armed: &mut ArmedListen) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            poll_connects(&mut armed.app);
+            if last_activity(armed).is_some() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    fn send_kind_frame(socket_path: &Path, kind: &str) {
+        let payload = format!("v: 1\nkind: {kind}\n");
+        let start = Instant::now();
+        let mut last = None;
+        while start.elapsed() < Duration::from_secs(2) {
+            match UnixStream::connect(socket_path) {
+                Ok(mut stream) => {
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
+                    frame.extend_from_slice(payload.as_bytes());
+                    if stream.write_all(&frame).is_err() {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                    let mut buf = Vec::new();
+                    let _ = stream.read_to_end(&mut buf);
+                    let text = String::from_utf8_lossy(&buf);
+                    if text.contains(&format!("kind: {kind}.ok")) {
+                        return;
+                    }
+                    last = Some(format!("reply was {text:?}"));
+                }
+                Err(err) => last = Some(err.to_string()),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("send {kind} failed: {last:?}");
+    }
+
+    #[test]
+    fn cli_look_on_armed_session_stamps_last_activity_at() {
+        let mut armed = arm_listen("look");
+        assert!(
+            last_activity(&armed).is_none(),
+            "fixture clears connect stamp so look is the activity"
+        );
+        let start = Instant::now();
+        let mut look_ok = false;
+        while start.elapsed() < Duration::from_secs(2) {
+            if send_look(armed.xdg.path(), &armed.session_id).is_ok() {
+                look_ok = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(look_ok, "CLI look must receive look.ok");
+        assert!(
+            poll_until_activity(&mut armed),
+            "CLI look on an armed session must stamp last_activity_at"
+        );
+        let now = Instant::now();
+        let arm = armed.app.agents.get(&armed.agent_id).expect("armed agent");
+        assert!(
+            arm.bus_arm.last_activity_instant().is_some(),
+            "CLI look must stamp last_activity_at"
+        );
+        assert!(
+            arm.bus_arm.pulse_window_active(now),
+            "CLI look must pulse the chip within 500 ms"
+        );
+    }
+
+    #[test]
+    fn cli_stream_d_reads_on_armed_session_stamp_last_activity_at() {
+        for kind in ["query", "score", "subagents", "transcript", "owns"] {
+            let mut armed = arm_listen(kind);
+            assert!(
+                last_activity(&armed).is_none(),
+                "fixture clears connect stamp so {kind} is the activity"
+            );
+            send_kind_frame(&armed.socket_path, kind);
+            assert!(
+                poll_until_activity(&mut armed),
+                "Stream D {kind} from a bus client must stamp last_activity_at"
+            );
+            let now = Instant::now();
+            let arm = armed.app.agents.get(&armed.agent_id).expect("armed agent");
+            assert!(
+                arm.bus_arm.last_activity_instant().is_some(),
+                "Stream D {kind} must stamp last_activity_at"
+            );
+            assert!(
+                arm.bus_arm.pulse_window_active(now),
+                "Stream D {kind} must pulse the chip within 500 ms"
+            );
+        }
+    }
+
+    #[test]
+    fn tui_disconnect_detect_query_does_not_stamp_last_activity_at() {
+        let mut armed = arm_listen("tui-query");
+        assert!(
+            last_activity(&armed).is_none(),
+            "fixture clears connect stamp"
+        );
+        let start = Instant::now();
+        let mut saw_connected = false;
+        while start.elapsed() < Duration::from_secs(2) {
+            if query_ok_has_connected_client(&armed.socket_path) == Some(true) {
+                saw_connected = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            saw_connected,
+            "TUI disconnect-detect query must receive query.ok with connected_client"
+        );
+        poll_connects(&mut armed.app);
+        assert!(
+            last_activity(&armed).is_none(),
+            "TUI disconnect-detect query must not stamp last_activity_at"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        poll_connects(&mut armed.app);
+        assert!(
+            last_activity(&armed).is_none(),
+            "a later poll must not drain TUI disconnect-detect query as bus-client activity"
+        );
+    }
+
+    fn poll_adapter_until_activity(armed: &mut ArmedListen) -> Option<bool> {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            let redraw = crate::app::bus_adapter::poll(&mut armed.app);
+            if last_activity(armed).is_some() {
+                return Some(redraw);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
+    }
+
+    #[test]
+    fn cli_look_on_armed_session_requests_redraw_from_poll() {
+        let mut armed = arm_listen("look-redraw");
+        assert!(
+            last_activity(&armed).is_none(),
+            "fixture clears connect stamp so look is the activity"
+        );
+        let start = Instant::now();
+        let mut look_ok = false;
+        while start.elapsed() < Duration::from_secs(2) {
+            if send_look(armed.xdg.path(), &armed.session_id).is_ok() {
+                look_ok = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(look_ok, "CLI look must receive look.ok");
+        let redraw = poll_adapter_until_activity(&mut armed)
+            .expect("CLI look on an armed session must stamp last_activity_at");
+        assert!(
+            redraw,
+            "a bus look on an armed session must make poll request a redraw"
+        );
+    }
+
+    #[test]
+    fn cli_stream_d_reads_on_armed_session_request_redraw_from_poll() {
+        for kind in ["query", "score", "subagents", "transcript", "owns"] {
+            let mut armed = arm_listen(&format!("stream-d-redraw-{kind}"));
+            assert!(
+                last_activity(&armed).is_none(),
+                "fixture clears connect stamp so {kind} is the activity"
+            );
+            send_kind_frame(&armed.socket_path, kind);
+            let redraw = poll_adapter_until_activity(&mut armed).unwrap_or_else(|| {
+                panic!("{kind} on an armed session must stamp last_activity_at")
+            });
+            assert!(
+                redraw,
+                "Stream D {kind} on an armed session must make poll request a redraw"
+            );
+        }
     }
 }

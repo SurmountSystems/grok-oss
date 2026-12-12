@@ -1,7 +1,10 @@
 //! Per-session bus arm. Connecting is the arm. There is no `/bus arm` or `/bus off`.
 //!
-//! `status_chip` maps a recorded client to D1 status text `bus: connected <client>`.
+//! `status_chip` maps a recorded client to compact status text `◉ <client>`.
+//! Hollow `◎` is render-only while the 500 ms activity pulse is open.
 //! Connect arms. Disconnect disarms. Operator first keystroke disarms until the next connect.
+
+use std::time::{Duration, Instant};
 
 /// Wire code for a refused connect or act. TOON `error: <code>`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,7 +46,19 @@ pub(crate) struct BusArm {
     /// returns `preempted`, not `not_armed`, until the next connect.
     /// Disconnect clears this so a later act is `not_armed`.
     preempted: bool,
+    /// Last connect or `note_activity` stamp. Render pulses for 500 ms after this.
+    /// Disconnect, Operator preemption, and connect-reject clear it. `None` is idle.
+    pub(crate) last_activity_at: Option<Instant>,
+    /// Set by [`Self::note_activity`]. Cleared on disconnect, Operator
+    /// preemption, connect-reject, idle with no stamp, and the one settle frame.
+    pulse_dirty: bool,
+    /// Composer text from the last bus `type` act. Enter that submits this
+    /// text is type-then-enter: live submit, no queued duplicate.
+    typed_awaiting_enter: Option<String>,
 }
+
+/// How long the status-bar modem-light toggles after bus activity.
+pub(crate) const BUS_CHIP_PULSE: Duration = Duration::from_millis(500);
 
 impl BusArm {
     #[allow(dead_code)] // S6 tests and later connect CLI read the client.
@@ -56,14 +71,87 @@ impl BusArm {
         self.connected_session.as_deref()
     }
 
-    /// `None` paints no chip. D1 text is `bus: connected <client>`.
+    /// `None` paints no chip. Filled form is `◉ <client>`. Hollow `◎` is render-only.
     pub(crate) fn status_chip(&self) -> Option<String> {
         self.connected_client
             .as_deref()
-            .map(|client| format!("bus: connected {client}"))
+            .map(|client| format!("◉ {client}"))
+    }
+
+    /// Stamp `last_activity_at` to now and set pulse-dirty. Connect records activity.
+    pub(crate) fn note_activity(&mut self) {
+        self.last_activity_at = Some(Instant::now());
+        self.pulse_dirty = true;
+    }
+
+    /// Listen tests assert the stamp after look / Stream D.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn last_activity_instant(&self) -> Option<Instant> {
+        self.last_activity_at
+    }
+
+    /// Drop the pulse stamp and pulse-dirty without disarming. Listen tests use this after connect.
+    #[cfg(test)]
+    pub(crate) fn clear_last_activity(&mut self) {
+        self.last_activity_at = None;
+        self.pulse_dirty = false;
+    }
+
+    /// True while `now - last_activity_at` is within [`BUS_CHIP_PULSE`]. Idle is false.
+    #[must_use]
+    pub(crate) fn pulse_window_active(&self, now: Instant) -> bool {
+        self.last_activity_at
+            .is_some_and(|at| now.saturating_duration_since(at) < BUS_CHIP_PULSE)
+    }
+
+    /// True while the 500 ms pulse window is open, true exactly once after
+    /// expiry (settle redraw), then false. Pulse-dirty is set on
+    /// [`Self::note_activity`] and cleared on disconnect, Operator preemption,
+    /// and connect-reject.
+    #[must_use]
+    pub(crate) fn tick_pulse(&mut self, now: Instant) -> bool {
+        if !self.pulse_dirty {
+            return false;
+        }
+        let Some(at) = self.last_activity_at else {
+            self.pulse_dirty = false;
+            return false;
+        };
+        if now.saturating_duration_since(at) < BUS_CHIP_PULSE {
+            return true;
+        }
+        self.pulse_dirty = false;
+        true
+    }
+
+    /// True while pulsing or awaiting the one settle frame. Idle once settled.
+    #[must_use]
+    pub(crate) fn pulse_tick_needed(&self) -> bool {
+        self.pulse_dirty && self.last_activity_at.is_some()
+    }
+
+    /// Status-bar text. `status_chip` stays filled. Hollow `◎` is render-only.
+    /// Phase is `(elapsed_ms / 100) % 2`, not `tick`.
+    #[must_use]
+    pub(crate) fn painted_status_chip(&self, _tick: u64, now: Instant) -> Option<String> {
+        let chip = self.status_chip()?;
+        if !self.pulse_window_active(now) {
+            return Some(chip);
+        }
+        let elapsed_ms = self
+            .last_activity_at
+            .map(|at| now.saturating_duration_since(at).as_millis())
+            .unwrap_or(0);
+        if (elapsed_ms / 100) % 2 == 1 {
+            Some(chip.replacen('◉', "◎", 1))
+        } else {
+            Some(chip)
+        }
     }
 
     /// Connecting is the arm. `allow_act == false` does not record session or client.
+    /// It clears pulse-dirty so there is no settle redraw.
     #[allow(dead_code)]
     pub(crate) fn connect(
         &mut self,
@@ -72,20 +160,27 @@ impl BusArm {
         allow_act: bool,
     ) -> Result<(), BusArmError> {
         if !allow_act {
+            self.pulse_dirty = false;
+            self.last_activity_at = None;
             return Err(BusArmError::ActDisabled);
         }
         self.connected_session = Some(session_id.to_owned());
         self.connected_client = Some(client.to_owned());
         self.preempted = false;
+        self.typed_awaiting_enter = None;
+        self.note_activity();
         Ok(())
     }
 
-    /// Disconnect is always allowed. Clears session, client, and preemption.
+    /// Disconnect is always allowed. Clears session, client, preemption, and activity.
     #[allow(dead_code)]
     pub(crate) fn disconnect(&mut self) {
         self.connected_session = None;
         self.connected_client = None;
         self.preempted = false;
+        self.last_activity_at = None;
+        self.pulse_dirty = false;
+        self.typed_awaiting_enter = None;
     }
 
     /// First Operator keystroke while armed disarms until the next connect.
@@ -96,6 +191,29 @@ impl BusArm {
         self.connected_session = None;
         self.connected_client = None;
         self.preempted = true;
+        self.last_activity_at = None;
+        self.pulse_dirty = false;
+        self.typed_awaiting_enter = None;
+    }
+
+    /// Remember composer text after a bus `type` act.
+    pub(crate) fn note_bus_type(&mut self, composer: &str) {
+        let text = composer.trim();
+        self.typed_awaiting_enter = if text.is_empty() {
+            None
+        } else {
+            Some(text.to_owned())
+        };
+    }
+
+    /// True when this Enter submits the last bus `type` text. Clears the stamp.
+    pub(crate) fn take_bus_type_then_enter(&mut self, captured: &str) -> bool {
+        let Some(typed) = self.typed_awaiting_enter.take() else {
+            return false;
+        };
+        let captured = captured.trim();
+        !captured.is_empty()
+            && (captured == typed || captured.contains(&typed) || typed.contains(captured))
     }
 
     /// Armed means a connected client is recorded.

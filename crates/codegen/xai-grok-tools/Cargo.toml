@@ -126,6 +126,7 @@ jiff = { workspace = true }
 futures-util = { workspace = true }
 xai-grok-sandbox = { path = "../xai-grok-sandbox", default-features = false }
 xai-file-utils = { path = "../xai-file-utils" }
+xai-chat-state = { path = "../xai-chat-state" }
 xai-grok-otel = { workspace = true }
 dhat = { workspace = true, optional = true }
 zstd = { workspace = true }

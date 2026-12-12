@@ -42,33 +42,55 @@ fn live_l1(session_id: &str) -> (TempDir, TempDir, SessionListener) {
     (xdg, grok_home, listener)
 }
 
-fn tcp_listen_keys(proc_net: &str) -> BTreeSet<String> {
-    let mut keys = BTreeSet::new();
+/// Socket inodes from `/proc/<pid>/fd` (`socket:[INODE]`).
+fn socket_inodes_for_pid(pid: u32) -> BTreeSet<u64> {
+    let mut inodes = BTreeSet::new();
+    let fd_dir = format!("/proc/{pid}/fd");
+    let Ok(entries) = fs::read_dir(&fd_dir) else {
+        return inodes;
+    };
+    for entry in entries.flatten() {
+        let Ok(target) = fs::read_link(entry.path()) else {
+            continue;
+        };
+        let Some(text) = target.to_str() else {
+            continue;
+        };
+        let Some(rest) = text.strip_prefix("socket:[") else {
+            continue;
+        };
+        let Some(num) = rest.strip_suffix(']') else {
+            continue;
+        };
+        if let Ok(inode) = num.parse::<u64>() {
+            inodes.insert(inode);
+        }
+    }
+    inodes
+}
+
+fn parse_tcp_listen_inodes(proc_net: &str) -> BTreeSet<u64> {
+    let mut inodes = BTreeSet::new();
     for line in proc_net.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 4 {
+        if cols.len() < 10 {
             continue;
         }
-        if cols[3].eq_ignore_ascii_case("0A") {
-            keys.insert(format!("{} {}", cols[1], cols[2]));
+        if !cols[3].eq_ignore_ascii_case("0A") {
+            continue;
+        }
+        if let Ok(inode) = cols[9].parse::<u64>() {
+            if inode != 0 {
+                inodes.insert(inode);
+            }
         }
     }
-    keys
+    inodes
 }
 
-fn current_tcp_listeners() -> BTreeSet<String> {
-    let mut keys = BTreeSet::new();
-    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        let text = fs::read_to_string(path).unwrap_or_else(|_| panic!("read {path}"));
-        keys.extend(tcp_listen_keys(&text));
-    }
-    keys
-}
-
-fn current_unix_listeners() -> BTreeSet<String> {
-    let text = fs::read_to_string("/proc/net/unix").expect("read /proc/net/unix");
-    let mut paths = BTreeSet::new();
-    for line in text.lines().skip(1) {
+fn parse_unix_listen_inodes(proc_net: &str) -> BTreeSet<u64> {
+    let mut inodes = BTreeSet::new();
+    for line in proc_net.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() < 7 {
             continue;
@@ -79,13 +101,33 @@ fn current_unix_listeners() -> BTreeSet<String> {
         if !listening {
             continue;
         }
-        if let Some(path) = cols.get(7) {
-            paths.insert((*path).to_string());
-        } else {
-            paths.insert(format!("inode:{}", cols[6]));
+        if let Ok(inode) = cols[6].parse::<u64>() {
+            if inode != 0 {
+                inodes.insert(inode);
+            }
         }
     }
-    paths
+    inodes
+}
+
+/// TCP LISTEN and Unix SO_ACCEPTCON inodes in `/proc/<pid>/fd`, not host-wide.
+fn process_listen_socket_inodes(pid: u32) -> (BTreeSet<u64>, BTreeSet<u64>) {
+    let owned = socket_inodes_for_pid(pid);
+    let mut tcp = BTreeSet::new();
+    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let text = fs::read_to_string(path).unwrap_or_else(|_| panic!("read {path}"));
+        for inode in parse_tcp_listen_inodes(&text) {
+            if owned.contains(&inode) {
+                tcp.insert(inode);
+            }
+        }
+    }
+    let unix_text = fs::read_to_string("/proc/net/unix").expect("read /proc/net/unix");
+    let unix = parse_unix_listen_inodes(&unix_text)
+        .into_iter()
+        .filter(|inode| owned.contains(inode))
+        .collect();
+    (tcp, unix)
 }
 
 fn assert_tool_named(tools: &[String], name: &str) {
@@ -141,8 +183,8 @@ fn mcp_serve_bus_exposes_events_since_and_bus_wait() {
 fn mcp_serve_bus_does_not_open_a_network_listener() {
     let session_id = "sess-mcp-stdio-only";
     let (xdg, grok_home, _listener) = live_l1(session_id);
-    let tcp_before = current_tcp_listeners();
-    let unix_before = current_unix_listeners();
+    let pid = std::process::id();
+    let (tcp_before, unix_before) = process_listen_socket_inodes(pid);
     let serve = start_stdio(McpServeRequest {
         xdg_runtime_dir: xdg.path(),
         grok_home: grok_home.path(),
@@ -170,15 +212,14 @@ fn mcp_serve_bus_does_not_open_a_network_listener() {
             .any(|listener| matches!(listener, McpServeNetworkListener::Unix)),
         "mcp-serve bus must not bind a Unix listener, got {listeners:?}"
     );
-    let tcp_after = current_tcp_listeners();
-    let unix_after = current_unix_listeners();
+    let (tcp_after, unix_after) = process_listen_socket_inodes(pid);
     assert_eq!(
         tcp_after, tcp_before,
-        "mcp-serve bus must not bind a TCP listener; /proc/net/tcp listen set changed"
+        "mcp-serve bus must not bind a TCP listener; this process gained a TCP listen socket"
     );
     assert_eq!(
         unix_after, unix_before,
-        "mcp-serve bus must not bind a Unix listener; /proc/net/unix listen set changed"
+        "mcp-serve bus must not bind a Unix listener; this process gained a Unix listen socket"
     );
 }
 

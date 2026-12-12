@@ -8,7 +8,7 @@ Frames on the socket are a 4-byte big-endian length plus TOON `v: 1`. L2 and L3 
 
 ## Connect
 
-`grok-oss bus connect NAME --client NAME` resolves a live L1 session title or a session id and arms that one session for that client. Connecting is act-gated: it needs `[bus] allow_act = true`. An exact id match always wins and is never ambiguous. `--client` falls back to `GROK_BUS_CLIENT` when the flag is omitted. The TUI status bar shows `bus: connected <client>` while it is armed. A title that matches more than one live session errors, arms nothing, and lists each match's `id`, `binary_version`, and `binary_built_at`.
+`grok-oss bus connect NAME --client NAME` resolves a live L1 session title or a session id and arms that one session for that client. Connecting is act-gated: it needs `[bus] allow_act = true`. An exact id match always wins and is never ambiguous. `--client` falls back to `GROK_BUS_CLIENT` when the flag is omitted. The TUI status bar shows a compact agent-magenta modem-light chip `◉ <client>` while it is armed. Bus activity pulses that chip for about 500 ms between `◉` and `◎`, then it settles to filled `◉ <client>`. A title that matches more than one live session errors, arms nothing, and lists each match's `id`, `binary_version`, and `binary_built_at`.
 
 ```bash
 grok-oss bus connect NAME --client NAME
@@ -267,7 +267,7 @@ connected_client: elephant
 
 The elephant then runs `bus connect NAME --client NAME`. `--client` falls back to `GROK_BUS_CLIENT`.
 
-The TUI status bar shows `bus: connected <client>` while that session is armed.
+The TUI status bar shows a compact agent-magenta modem-light chip `◉ <client>` while that session is armed. Bus reads and acts pulse the chip for about 500 ms between `◉` and `◎`, then it settles to filled `◉ <client>`.
 
 The operator's first keystroke takes control back and clears the status bar. Acts then fail with `preempted` until the next connect. No auto re-arm. No immediate re-attach.
 

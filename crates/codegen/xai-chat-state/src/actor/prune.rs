@@ -1,7 +1,7 @@
 //! Request-copy tool-result prune: age by newer assistant steps (assistant
 //! messages and backend tool-call steps), keep latest N tool results verbatim,
-//! hard-clear or soft-trim older results. The latest session `plan.md` write
-//! is never dropped or hard-cleared.
+//! hard-clear or soft-trim older results. The latest session plan write
+//! (`plan.md` or `plan-<ulid>.md`) is never dropped or hard-cleared.
 
 use xai_grok_sampling_types::{ConversationItem, ToolCall};
 
@@ -54,7 +54,7 @@ pub(crate) fn prune_conversation(conversation: &mut [ConversationItem], config: 
             continue;
         }
 
-        // Latest session plan.md write stays, even outside keep-N.
+        // Latest session plan write stays, even outside keep-N.
         if latest_plan_write_id
             .as_deref()
             .is_some_and(|id| id == tool_result.tool_call_id)
@@ -115,15 +115,8 @@ fn session_plan_md_path_in_arguments(arguments: &str) -> bool {
         value
             .get(key)
             .and_then(|v| v.as_str())
-            .is_some_and(path_is_session_plan_md)
+            .is_some_and(crate::is_session_plan_file)
     })
-}
-
-fn path_is_session_plan_md(path: &str) -> bool {
-    std::path::Path::new(path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        == Some("plan.md")
 }
 
 fn safe_char_slice(s: &str, start: usize, count: usize) -> String {
@@ -181,12 +174,16 @@ mod tests {
         )])
     }
 
-    fn assistant_plan_write(id: &str) -> ConversationItem {
+    fn assistant_plan_write_at(id: &str, file_path: &str) -> ConversationItem {
         ConversationItem::assistant_tool_calls(vec![tool_call(
             id,
             "write",
-            r##"{"file_path":"/tmp/session/plan.md","content":"# plan"}"##,
+            &format!(r##"{{"file_path":"{file_path}","content":"# plan"}}"##),
         )])
+    }
+
+    fn assistant_plan_write(id: &str) -> ConversationItem {
+        assistant_plan_write_at(id, "/tmp/session/plan.md")
     }
 
     /// One user prompt, then `count` assistant-step / tool-result pairs.
@@ -342,6 +339,54 @@ mod tests {
             contents.get(1).copied(),
             Some(latest_plan.as_str()),
             "latest session plan.md write must stay verbatim"
+        );
+    }
+
+    /// Latest session `plan-<ulid>.md` write is not hard-cleared even when older than keep-N.
+    #[test]
+    fn prune_keeps_latest_session_plan_ulid_write() {
+        const ULID: &str = "01M4EQ09QMP7BG3MK6TNEKNT9P";
+        let plan_ulid = format!("/tmp/session/plan-{ULID}.md");
+        assert!(
+            crate::is_session_plan_file(&plan_ulid),
+            "fixture must be a session plan file"
+        );
+        let payload = "p".repeat(500);
+        let old_plan = "old-plan-body".repeat(40);
+        let latest_plan = "latest-plan-body".repeat(40);
+        let mut conv = vec![ConversationItem::user("stay in plan mode")];
+        conv.push(assistant_plan_write_at("plan_old", &plan_ulid));
+        conv.push(ConversationItem::tool_result("plan_old", old_plan.clone()));
+        conv.push(assistant_plan_write_at("plan_latest", &plan_ulid));
+        conv.push(ConversationItem::tool_result(
+            "plan_latest",
+            latest_plan.clone(),
+        ));
+        for i in 0..12 {
+            let id = format!("call_{i}");
+            conv.push(assistant_read(&id));
+            conv.push(ConversationItem::tool_result(&id, payload.clone()));
+        }
+        let config = PruningConfig {
+            enabled: true,
+            keep_last_n_turns: 3,
+            soft_trim_threshold: 100,
+            soft_trim_head: 10,
+            soft_trim_tail: 10,
+            hard_clear_age_turns: 5,
+        };
+        prune_conversation(&mut conv, &config);
+        let contents = tool_contents(&conv);
+        assert_eq!(contents.len(), 14);
+        assert_eq!(
+            contents.first().copied(),
+            Some(HARD_CLEAR_PLACEHOLDER),
+            "superseded plan-<ulid>.md write must hard-clear when assistant-step age is past the threshold"
+        );
+        assert_eq!(
+            contents.get(1).copied(),
+            Some(latest_plan.as_str()),
+            "latest session plan-<ulid>.md write must stay verbatim"
         );
     }
 }

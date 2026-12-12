@@ -108,6 +108,9 @@ pub(super) enum PlanFileRead {
 }
 pub(super) fn classify_plan_file_read(result: Result<String, std::io::Error>) -> PlanFileRead {
     match result {
+        Ok(text) if xai_chat_state::contains_superseded_plan_placeholder(&text) => {
+            PlanFileRead::Absent
+        }
         Ok(text) if !text.trim().is_empty() => PlanFileRead::Present(text),
         Ok(_) => PlanFileRead::Absent,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => PlanFileRead::Absent,
@@ -170,6 +173,9 @@ pub(super) enum PlanEditGate {
     RejectNonPlanFile,
     /// Nested explore or implement spawn while plan mode is writing or presenting.
     RejectExploreOrImplementUntilApprove,
+    /// Session plan file write/search_replace whose new content is the
+    /// superseded-plan placeholder, not a real plan.
+    RejectSupersededPlanPlaceholder,
 }
 /// Compat-toolset `Delete` is not on the markdown carve-out: it maps to `AccessKind::Edit` and is plan-file-only (same as grok edits).
 /// `apply_patch` is `AccessKind::Tool` (its files are named inside the patch text) and is always rejected: it could touch anything.
@@ -233,6 +239,9 @@ pub(super) fn plan_mode_edit_gate(
     if matches!(tool_input, ToolInput::ApplyPatch(_)) {
         return PlanEditGate::RejectNonPlanFile;
     }
+    if session_plan_edit_is_placeholder(tool_input) {
+        return PlanEditGate::RejectSupersededPlanPlaceholder;
+    }
     match access_kind {
         AccessKind::Edit(path) if !tracker.should_auto_approve_edit(Path::new(path)) => {
             PlanEditGate::RejectNonPlanFile
@@ -240,6 +249,23 @@ pub(super) fn plan_mode_edit_gate(
         _ => PlanEditGate::Allow,
     }
 }
+
+/// Write / search_replace targeting a session plan file whose new content
+/// equals or contains the superseded-plan placeholder.
+fn session_plan_edit_is_placeholder(tool_input: &ToolInput) -> bool {
+    match tool_input {
+        ToolInput::Write(write) => {
+            xai_chat_state::is_session_plan_file(&write.file_path)
+                && xai_chat_state::contains_superseded_plan_placeholder(&write.content)
+        }
+        ToolInput::SearchReplace(replace) => {
+            xai_chat_state::is_session_plan_file(&replace.file_path)
+                && xai_chat_state::contains_superseded_plan_placeholder(&replace.new_string)
+        }
+        _ => false,
+    }
+}
+
 /// Explore, general-purpose (the default implement type), and implement.
 fn is_explore_or_implement_subagent_type(subagent_type: &str) -> bool {
     matches!(
@@ -262,6 +288,13 @@ fn task_starts_nested_explore_or_implement(task: &xai_tool_types::TaskToolInput)
 pub(super) fn plan_mode_explore_implement_spawn_rejected_message() -> String {
     "Rejected: while plan_mode_active is writing or presenting, nested explore and implement jobs are not started. Nested research and implement start after Approve. Write plan.md from Operator evidence, present, and wait for Approve. Hierarchical fast path: one already-named command, one already-named file read, the asked-for report, and one already-named one-line edit stay allowed.".to_string()
 }
+
+/// Tool error when a session plan write/search_replace is the superseded
+/// placeholder. Tells the model to write the full plan. EmptyPlan-style.
+pub(super) fn plan_mode_placeholder_plan_write_rejected_message() -> String {
+    "The session plan file still contains a superseded-plan placeholder, not a real plan. Write the full plan to the session plan file, then call exit_plan_mode. Do not copy the placeholder as the plan body.".to_string()
+}
+
 /// Typed view of an `exit_plan_mode` approval decision.
 /// The wire type (`ExitPlanModeExtResponse`) carries `outcome` as a string.
 /// Unknown / unrecognized outcomes map to [`Cancelled`](Self::Cancelled) so the session fails CLOSED (stays in plan mode) rather than auto-approving.
@@ -1918,6 +1951,9 @@ impl SessionActor {
             let msg = match (&plan_gate, &tool_input, &access_kind) {
                 (PlanEditGate::RejectExploreOrImplementUntilApprove, _, _) => {
                     plan_mode_explore_implement_spawn_rejected_message()
+                }
+                (PlanEditGate::RejectSupersededPlanPlaceholder, _, _) => {
+                    plan_mode_placeholder_plan_write_rejected_message()
                 }
                 (_, ToolInput::ApplyPatch(_), _) => self.plan_mode_edit_rejected_message(None),
                 (_, _, AccessKind::Edit(path)) => {
@@ -4056,6 +4092,37 @@ mod exit_plan_intercept_tests {
             PlanFileRead::Unreadable
         );
     }
+
+    /// Placeholder body is an empty-plan class. Do not present Plan ready.
+    #[test]
+    fn classify_plan_file_read_placeholder_body_is_empty_plan_class() {
+        let bodies = [
+            "[superseded plan write omitted]".to_string(),
+            xai_chat_state::SUPERSEDED_PLAN_WRITE_PLACEHOLDER.to_string(),
+            "<!-- grok-elided:superseded-plan-write -->".to_string(),
+            "  [superseded plan write omitted]\n".to_string(),
+            "# leftover\n[superseded plan write omitted]\n".to_string(),
+        ];
+        for body in bodies {
+            assert_eq!(
+                classify_plan_file_read(Ok(body.clone())),
+                PlanFileRead::Absent,
+                "placeholder body must be empty-plan class, not Present (Plan ready), body={body:?}"
+            );
+            assert!(
+                !matches!(
+                    classify_plan_file_read(Ok(body.clone())),
+                    PlanFileRead::Present(_)
+                ),
+                "must not classify a placeholder as a presentable plan, body={body:?}"
+            );
+        }
+        assert_eq!(
+            classify_plan_file_read(Ok("# real plan\n1. Do the work\n".into())),
+            PlanFileRead::Present("# real plan\n1. Do the work\n".into()),
+            "a real plan body must stay Present"
+        );
+    }
 }
 #[cfg(test)]
 mod plan_mode_edit_gate_tests {
@@ -4074,19 +4141,25 @@ mod plan_mode_edit_gate_tests {
         plan_mode_edit_gate(tracker, input, &AccessKind::from(input))
     }
     fn search_replace(path: &str) -> ToolInput {
+        search_replace_with_new(path, "b")
+    }
+    fn search_replace_with_new(path: &str, new_string: &str) -> ToolInput {
         use xai_grok_tools::implementations::grok_build::search_replace::SearchReplaceInput;
         ToolInput::SearchReplace(SearchReplaceInput {
             file_path: path.into(),
             old_string: "a".into(),
-            new_string: "b".into(),
+            new_string: new_string.into(),
             replace_all: false,
         })
     }
     fn write(path: &str) -> ToolInput {
+        write_with_content(path, "x")
+    }
+    fn write_with_content(path: &str, content: &str) -> ToolInput {
         use xai_grok_tools::implementations::opencode::write::WriteInput;
         ToolInput::Write(WriteInput {
             file_path: path.into(),
-            content: "x".into(),
+            content: content.into(),
         })
     }
     /// Grok edit tools are plan-file-only while plan mode is active: the enforcement that makes plan mode read-only even under always-approve.
@@ -4369,6 +4442,115 @@ mod plan_mode_edit_gate_tests {
             gate(&pending, &search_replace("/tmp/src/main.rs")),
             PlanEditGate::Allow,
             "Pending means the model has no plan-mode instructions yet — don't gate"
+        );
+    }
+
+    const OLD_COPYABLE_PLACEHOLDER: &str = "[superseded plan write omitted]";
+    const HTML_METADATA_PLACEHOLDER: &str = "<!-- grok-elided:superseded-plan-write -->";
+    const SESSION_PLAN_ULID_PATH: &str = "/tmp/gate-session/plan-01M4EQ09QMP7BG3MK6TNEKNT9P.md";
+
+    fn placeholder_bodies() -> [&'static str; 5] {
+        [
+            OLD_COPYABLE_PLACEHOLDER,
+            xai_chat_state::SUPERSEDED_PLAN_WRITE_PLACEHOLDER,
+            HTML_METADATA_PLACEHOLDER,
+            "  [superseded plan write omitted]\n",
+            "# leftover\n[superseded plan write omitted]\n",
+        ]
+    }
+
+    /// Rewrite-full-plan error. Do not present Plan ready.
+    #[test]
+    fn plan_mode_placeholder_plan_write_rejected_message_tells_model_to_write_the_full_plan() {
+        let msg = super::plan_mode_placeholder_plan_write_rejected_message();
+        let lower = msg.to_lowercase();
+        assert!(
+            lower.contains("write the full plan"),
+            "tool error must tell the model to write the full plan, got {msg:?}"
+        );
+        assert!(
+            lower.contains("placeholder"),
+            "tool error must name the placeholder, got {msg:?}"
+        );
+        assert!(
+            !msg.contains("## Plan:"),
+            "tool error must not present a plan body, got {msg:?}"
+        );
+        assert!(
+            !lower.contains("your plan has been saved"),
+            "tool error must not present Plan ready, got {msg:?}"
+        );
+    }
+
+    /// Plan-file write whose new content equals or contains the placeholder is refused.
+    #[test]
+    fn plan_mode_edit_gate_refuses_plan_file_write_containing_superseded_placeholder() {
+        let t = active_tracker();
+        for body in placeholder_bodies() {
+            assert_eq!(
+                gate(&t, &write_with_content("/tmp/gate-session/plan.md", body)),
+                PlanEditGate::RejectSupersededPlanPlaceholder,
+                "write of plan.md with placeholder body must be refused, body={body:?}"
+            );
+        }
+        assert_eq!(
+            gate(
+                &t,
+                &write_with_content("/tmp/gate-session/plan.md", "# real plan\n1. Do the work\n")
+            ),
+            PlanEditGate::Allow,
+            "a real plan.md write must still pass the gate"
+        );
+    }
+
+    /// Plan-file search_replace whose new_string equals or contains the placeholder is refused.
+    #[test]
+    fn plan_mode_edit_gate_refuses_plan_file_search_replace_containing_superseded_placeholder() {
+        let t = active_tracker();
+        for body in placeholder_bodies() {
+            assert_eq!(
+                gate(
+                    &t,
+                    &search_replace_with_new("/tmp/gate-session/plan.md", body)
+                ),
+                PlanEditGate::RejectSupersededPlanPlaceholder,
+                "search_replace of plan.md with placeholder new_string must be refused, body={body:?}"
+            );
+        }
+        assert_eq!(
+            gate(
+                &t,
+                &search_replace_with_new("/tmp/gate-session/plan.md", "real plan step")
+            ),
+            PlanEditGate::Allow,
+            "a real plan.md search_replace must still pass the gate"
+        );
+    }
+
+    /// `plan-<ulid>.md` is a session plan file. Placeholder writes are refused
+    /// with the rewrite-full-plan error, not a non-plan-file reject.
+    #[test]
+    fn plan_mode_edit_gate_refuses_plan_ulid_file_write_containing_superseded_placeholder() {
+        let t = active_tracker();
+        assert!(
+            xai_chat_state::is_session_plan_file(SESSION_PLAN_ULID_PATH),
+            "plan-<ulid>.md is a session plan file"
+        );
+        assert_eq!(
+            gate(
+                &t,
+                &write_with_content(SESSION_PLAN_ULID_PATH, OLD_COPYABLE_PLACEHOLDER)
+            ),
+            PlanEditGate::RejectSupersededPlanPlaceholder,
+            "write of plan-<ulid>.md with placeholder body must be refused"
+        );
+        assert_eq!(
+            gate(
+                &t,
+                &search_replace_with_new(SESSION_PLAN_ULID_PATH, HTML_METADATA_PLACEHOLDER)
+            ),
+            PlanEditGate::RejectSupersededPlanPlaceholder,
+            "search_replace of plan-<ulid>.md with placeholder new_string must be refused"
         );
     }
 }

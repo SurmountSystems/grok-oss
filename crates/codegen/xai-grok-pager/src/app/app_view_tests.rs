@@ -10316,3 +10316,199 @@ fn header_shows_console_credits_remaining_when_use_console_is_set() {
         "use_console with a known console remaining",
     );
 }
+
+fn park_idle_agent_ticks(app: &mut AppView) {
+    for _ in 0..16 {
+        if !app.tick() {
+            return;
+        }
+    }
+    assert!(
+        !app.tick(),
+        "idle agent with no bus pulse must stop requesting redraws"
+    );
+}
+
+fn arm_focused_bus(app: &mut AppView, session: &str, client: &str) {
+    let id = super::super::agent::AgentId(0);
+    let agent = app.agents.get_mut(&id).expect("agent 0");
+    agent
+        .bus_arm
+        .connect(session, client, true)
+        .expect("connect with allow_act must succeed");
+}
+
+#[test]
+fn tick_demand_is_slow_during_bus_chip_pulse_and_settle_even_without_bound_listener() {
+    let mut app = test_app_with_agent();
+    let id = super::super::agent::AgentId(0);
+    assert_eq!(
+        app.tick_demand(),
+        TickDemand::None,
+        "idle agent with Scrollback pane and no bound listener parks"
+    );
+    arm_focused_bus(&mut app, "sess-pulse-demand", "e2e");
+    app.agents
+        .get_mut(&id)
+        .expect("agent 0")
+        .bus_arm
+        .clear_last_activity();
+    assert_eq!(
+        app.tick_demand(),
+        TickDemand::None,
+        "armed idle with no activity and no bound listener must stay idle"
+    );
+    app.agents
+        .get_mut(&id)
+        .expect("agent 0")
+        .bus_arm
+        .note_activity();
+    assert_eq!(
+        app.tick_demand(),
+        TickDemand::Slow,
+        "tick_demand must add TickDemand::Slow while the 500 ms bus chip pulse is open, even with no bound listener"
+    );
+    let at = app
+        .agents
+        .get(&id)
+        .expect("agent 0")
+        .bus_arm
+        .last_activity_at
+        .expect("note_activity stamps last_activity_at");
+    app.agents
+        .get_mut(&id)
+        .expect("agent 0")
+        .bus_arm
+        .last_activity_at = Some(at - crate::app::bus_arm::BUS_CHIP_PULSE);
+    assert_eq!(
+        app.tick_demand(),
+        TickDemand::Slow,
+        "tick_demand must stay Slow while awaiting the single settle frame, even with no bound listener"
+    );
+    let now = std::time::Instant::now();
+    assert!(
+        app.agents
+            .get_mut(&id)
+            .expect("agent 0")
+            .bus_arm
+            .tick_pulse(now),
+        "the first post-expiry tick_pulse is the settle frame"
+    );
+    assert_eq!(
+        app.tick_demand(),
+        TickDemand::None,
+        "tick_demand must be idle once the pulse has settled"
+    );
+}
+
+#[test]
+fn tick_returns_true_during_bus_chip_pulse_window_and_once_on_settle() {
+    let mut app = test_app_with_agent();
+    let id = super::super::agent::AgentId(0);
+    arm_focused_bus(&mut app, "sess-pulse-tick", "e2e");
+    app.agents
+        .get_mut(&id)
+        .expect("agent 0")
+        .bus_arm
+        .clear_last_activity();
+    park_idle_agent_ticks(&mut app);
+    assert!(
+        !app.tick(),
+        "armed idle with no activity must not request a redraw from tick"
+    );
+    app.agents
+        .get_mut(&id)
+        .expect("agent 0")
+        .bus_arm
+        .note_activity();
+    assert!(
+        app.tick(),
+        "AppView::tick must call bus_arm.tick_pulse and return true while the 500 ms window is open"
+    );
+    assert!(
+        app.tick(),
+        "AppView::tick must keep returning true throughout the 500 ms window"
+    );
+    let at = app
+        .agents
+        .get(&id)
+        .expect("agent 0")
+        .bus_arm
+        .last_activity_at
+        .expect("note_activity stamps last_activity_at");
+    app.agents
+        .get_mut(&id)
+        .expect("agent 0")
+        .bus_arm
+        .last_activity_at = Some(at - crate::app::bus_arm::BUS_CHIP_PULSE);
+    assert!(
+        app.tick(),
+        "AppView::tick must return true on the single settle frame after expiry"
+    );
+    assert!(
+        !app.tick(),
+        "AppView::tick must return false after settle with zero further idle redraws"
+    );
+}
+
+#[test]
+fn tick_returns_true_for_pulse_on_unfocused_armed_agent() {
+    let mut app = test_app_with_agent();
+    let focused = super::super::agent::AgentId(0);
+    let background = super::super::agent::AgentId(1);
+    let mut agent = crate::test_util::make_agent_view(Some("bg-pulse"), "/tmp");
+    agent.session.id = background;
+    agent.active_pane = crate::views::agent::ActivePane::Scrollback;
+    agent
+        .bus_arm
+        .connect("bg-pulse", "bg", true)
+        .expect("connect with allow_act must succeed");
+    agent.bus_arm.clear_last_activity();
+    app.agents.insert(background, agent);
+    app.next_agent_id = 2;
+    assert_eq!(app.active_view, ActiveView::Agent(focused));
+    park_idle_agent_ticks(&mut app);
+    app.agents
+        .get_mut(&background)
+        .expect("background agent")
+        .bus_arm
+        .note_activity();
+    assert!(
+        app.tick(),
+        "AppView::tick must call tick_pulse across armed agents, including an unfocused agent, and return true while that pulse window is open"
+    );
+}
+
+#[test]
+fn armed_session_with_no_activity_does_not_request_tick_redraws() {
+    let mut app = test_app_with_agent();
+    let id = super::super::agent::AgentId(0);
+    arm_focused_bus(&mut app, "sess-idle-chip", "e2e");
+    app.agents
+        .get_mut(&id)
+        .expect("agent 0")
+        .bus_arm
+        .clear_last_activity();
+    park_idle_agent_ticks(&mut app);
+    let now = std::time::Instant::now();
+    let chip = app
+        .agents
+        .get(&id)
+        .expect("agent 0")
+        .bus_arm
+        .painted_status_chip(1, now);
+    assert_eq!(
+        chip.as_deref(),
+        Some("◉ e2e"),
+        "an armed session with no activity must paint solid filled ◉ <client>"
+    );
+    assert_eq!(
+        app.tick_demand(),
+        TickDemand::None,
+        "armed idle with no activity and no bound listener must not demand Slow ticks"
+    );
+    assert!(
+        !app.tick(),
+        "armed idle with no activity must not request redraws from tick"
+    );
+}

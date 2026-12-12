@@ -1966,4 +1966,32 @@ mod tests {
         let restored = PlanModeTracker::from_snapshot(PathBuf::from("/tmp/test-session"), snapshot);
         assert!(!restored.is_awaiting_plan_approval());
     }
+
+    /// `plan_file_path_for` names must be session plan files (`plan.md` or
+    /// `plan-<ulid>.md`).
+    #[test]
+    fn plan_file_path_for_names_are_session_plan_files() {
+        let missing = PathBuf::from("/tmp/grok-plan-placeholder-red-missing-session");
+        let legacy = plan_file_path_for(&missing);
+        assert_eq!(legacy.file_name().and_then(|n| n.to_str()), Some("plan.md"));
+        assert!(
+            xai_chat_state::is_session_plan_file(legacy.to_str().expect("utf8 plan.md path")),
+            "legacy plan.md must be a session plan file"
+        );
+
+        let dir = tempfile::TempDir::new().expect("temp session dir");
+        let minted = plan_file_path_for(dir.path());
+        let name = minted
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("utf8 minted name");
+        assert!(
+            name.starts_with("plan-") && name.ends_with(".md"),
+            "empty session dir mints plan-<ulid>.md, got {name}"
+        );
+        assert!(
+            xai_chat_state::is_session_plan_file(minted.to_str().expect("utf8 minted path")),
+            "minted {name} must be a session plan file"
+        );
+    }
 }

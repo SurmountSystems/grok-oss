@@ -1,10 +1,10 @@
 //! Elide superseded plan-write arguments, and optionally old reasoning.
 //!
 //! The signature is `&mut [ConversationItem]`, so this mutates in place and
-//! cannot drop items. Latest plan.md write args stay verbatim.
-//! `elide_old_reasoning` is a helper for occupancy tests; the `build_request`
-//! copy must not rewrite older Reasoning (KV-cache prefix, including
-//! `encrypted_content`).
+//! cannot drop items. Latest session plan write args stay verbatim
+//! (`plan.md` or `plan-<ulid>.md`). `elide_old_reasoning` is a helper for
+//! occupancy tests; the `build_request` copy must not rewrite older Reasoning
+//! (KV-cache prefix, including `encrypted_content`).
 
 use std::sync::Arc;
 
@@ -18,12 +18,60 @@ use crate::types::PruningConfig;
 #[cfg(test)]
 const KEEP_LATEST_REASONING_ITEMS: usize = 1;
 
-const SUPERSEDED_PLAN_WRITE_PLACEHOLDER: &str = "[superseded plan write omitted]";
+/// Live marker substituted into superseded plan-write arguments.
+/// HTML-comment metadata, not a copyable plan body.
+pub const SUPERSEDED_PLAN_WRITE_PLACEHOLDER: &str = "<!-- grok-elided:superseded-plan-write -->";
+/// Old copyable literal. Models pasted this as plan.md. The helper still
+/// matches it after the live marker changes.
+const LEGACY_SUPERSEDED_PLAN_WRITE_OMITTED: &str = "[superseded plan write omitted]";
 #[cfg(test)]
 const ELIDED_REASONING_PLACEHOLDER: &str = "[old reasoning omitted]";
 
-/// Elide older `write` / `search_replace` args whose `file_path` is `plan.md`.
-/// Never elide the latest such call. Does not rewrite Reasoning siblings.
+/// True when `text` contains the live superseded-plan-write marker or the
+/// old copyable literal `[superseded plan write omitted]`.
+pub fn contains_superseded_plan_placeholder(text: &str) -> bool {
+    text.contains(SUPERSEDED_PLAN_WRITE_PLACEHOLDER)
+        || text.contains(LEGACY_SUPERSEDED_PLAN_WRITE_OMITTED)
+}
+
+/// Session plan file: basename `plan.md`, or `plan-` plus a 26-character
+/// Crockford ULID plus `.md`. Same names as `plan_file_path_for`.
+pub fn is_session_plan_file(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name == "plan.md" || is_plan_ulid_md(name)
+}
+
+fn is_plan_ulid_md(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("plan-") else {
+        return false;
+    };
+    let Some(ulid) = rest.strip_suffix(".md") else {
+        return false;
+    };
+    is_crockford_ulid(ulid)
+}
+
+/// Canonical ULID: 26 Crockford chars, no I/L/O/U. Uppercase, matching mint.
+fn is_crockford_ulid(s: &str) -> bool {
+    s.len() == 26
+        && s.as_bytes().iter().all(|b| {
+            matches!(
+                b,
+                b'0'..=b'9'
+                    | b'A'..=b'H'
+                    | b'J'
+                    | b'K'
+                    | b'M'
+                    | b'N'
+                    | b'P'..=b'T'
+                    | b'V'..=b'Z'
+            )
+        })
+}
+
+/// Elide older `write` / `search_replace` args whose `file_path` is a session
+/// plan file (`plan.md` or `plan-<ulid>.md`). Never elide the latest such
+/// call. Does not rewrite Reasoning siblings.
 pub(crate) fn elide_plan_args(conversation: &mut [ConversationItem], _config: &PruningConfig) {
     let latest_plan_write = latest_plan_write_loc(conversation);
     elide_superseded_plan_writes(conversation, latest_plan_write);
@@ -101,13 +149,7 @@ fn is_plan_write_call(call: &ToolCall) -> bool {
     value
         .get("file_path")
         .and_then(|path| path.as_str())
-        .is_some_and(path_is_plan_md)
-}
-
-fn path_is_plan_md(path: &str) -> bool {
-    path.rsplit(['/', '\\'])
-        .next()
-        .is_some_and(|name| name == "plan.md")
+        .is_some_and(is_session_plan_file)
 }
 
 fn elide_plan_write_arguments(arguments: &str) -> Arc<str> {
@@ -384,6 +426,225 @@ mod tests {
             conversation.len(),
             7,
             "elide mutates in place and must not drop sibling slots"
+        );
+    }
+
+    /// Live marker must be HTML-comment metadata, not the old copyable body.
+    #[test]
+    fn superseded_plan_write_placeholder_is_html_comment_metadata_not_copyable_plan_body() {
+        assert_ne!(
+            SUPERSEDED_PLAN_WRITE_PLACEHOLDER, LEGACY_SUPERSEDED_PLAN_WRITE_OMITTED,
+            "live marker must not be the old copyable `[superseded plan write omitted]` literal"
+        );
+        assert!(
+            SUPERSEDED_PLAN_WRITE_PLACEHOLDER.starts_with("<!--")
+                && SUPERSEDED_PLAN_WRITE_PLACEHOLDER.ends_with("-->"),
+            "live marker must be HTML-comment metadata, got {SUPERSEDED_PLAN_WRITE_PLACEHOLDER:?}"
+        );
+        assert_eq!(
+            SUPERSEDED_PLAN_WRITE_PLACEHOLDER, "<!-- grok-elided:superseded-plan-write -->",
+            "live marker must be the tagged elide comment, not file-like plan copy"
+        );
+        assert!(contains_superseded_plan_placeholder(
+            SUPERSEDED_PLAN_WRITE_PLACEHOLDER
+        ));
+        assert!(contains_superseded_plan_placeholder(
+            LEGACY_SUPERSEDED_PLAN_WRITE_OMITTED
+        ));
+        assert!(contains_superseded_plan_placeholder(
+            "prefix [superseded plan write omitted] suffix"
+        ));
+        assert!(contains_superseded_plan_placeholder(
+            "<!-- grok-elided:superseded-plan-write -->"
+        ));
+        assert!(!contains_superseded_plan_placeholder(
+            "# real plan\n1. Do the work\n"
+        ));
+    }
+
+    /// Basename `plan.md` or `plan-<26 Crockford chars>.md` only.
+    #[test]
+    fn is_session_plan_file_matches_plan_md_and_plan_ulid_md() {
+        const ULID: &str = "01M4EQ09QMP7BG3MK6TNEKNT9P";
+        assert_eq!(ULID.len(), 26);
+        assert!(is_session_plan_file("plan.md"));
+        assert!(is_session_plan_file("/tmp/session/plan.md"));
+        assert!(is_session_plan_file(r"C:\Users\x\.grok\sessions\s\plan.md"));
+        assert!(
+            is_session_plan_file(&format!("plan-{ULID}.md")),
+            "plan-<ulid>.md is a session plan file"
+        );
+        assert!(
+            is_session_plan_file(&format!("/tmp/session/plan-{ULID}.md")),
+            "absolute plan-<ulid>.md is a session plan file"
+        );
+        assert!(
+            is_session_plan_file(&format!(r"C:\tmp\plan-{ULID}.md")),
+            "Windows plan-<ulid>.md is a session plan file"
+        );
+        assert!(
+            !is_session_plan_file("plan-foo.md"),
+            "is_session_plan_file must not match every plan-*.md"
+        );
+        assert!(!is_session_plan_file("plan-01M4EQ09QMP7BG3MK6TNEKNT9.md"));
+        assert!(!is_session_plan_file("plan-01M4EQ09QMP7BG3MK6TNEKNT9PI.md"));
+        assert!(
+            !is_session_plan_file("plan-01M4EQ09QMP7BG3MK6TNEKNT9I.md"),
+            "26 chars with I is not Crockford"
+        );
+        assert!(!is_session_plan_file("notes.md"));
+        assert!(!is_session_plan_file("plan.md.bak"));
+        assert!(!is_session_plan_file("notplan.md"));
+        assert!(!is_session_plan_file(&format!("plan-{ULID}.txt")));
+        assert!(!is_session_plan_file("PLAN.md"));
+    }
+
+    /// Elided args must not leave a pasteable plan body in content fields.
+    #[test]
+    fn prune_elided_plan_write_args_must_not_emit_copyable_superseded_plan_placeholder_literal() {
+        let mut conversation = vec![
+            ConversationItem::assistant_tool_calls(vec![write_call(
+                "old",
+                SESSION_PLAN,
+                OLD_PLAN_BODY,
+            )]),
+            ConversationItem::assistant_tool_calls(vec![search_replace_call(
+                "old_sr",
+                SESSION_PLAN,
+                MID_PLAN_OLD,
+                MID_PLAN_NEW,
+            )]),
+            ConversationItem::assistant_tool_calls(vec![write_call(
+                "latest",
+                SESSION_PLAN,
+                LATEST_PLAN_BODY,
+            )]),
+        ];
+        elide_plan_args_and_reasoning(&mut conversation, &PruningConfig::default());
+
+        let older_write = args_for(&conversation, "old");
+        assert!(
+            !older_write.contains(OLD_PLAN_BODY),
+            "superseded write must drop the old plan body, got {older_write}"
+        );
+        assert!(
+            !older_write.contains(LEGACY_SUPERSEDED_PLAN_WRITE_OMITTED),
+            "elided write must not emit the old copyable `[superseded plan write omitted]` literal, got {older_write}"
+        );
+        let write_json: serde_json::Value =
+            serde_json::from_str(&older_write).expect("elided write args stay JSON");
+        let content = write_json
+            .get("content")
+            .and_then(|v| v.as_str())
+            .expect("elided write keeps a content field");
+        assert_eq!(
+            content, SUPERSEDED_PLAN_WRITE_PLACEHOLDER,
+            "elided write content must be the live metadata marker"
+        );
+        assert!(
+            content.starts_with("<!--") && content.ends_with("-->"),
+            "elided write content must be HTML-comment metadata, got {content:?}"
+        );
+
+        let older_replace = args_for(&conversation, "old_sr");
+        assert!(
+            !older_replace.contains(LEGACY_SUPERSEDED_PLAN_WRITE_OMITTED),
+            "elided search_replace must not emit the old copyable literal, got {older_replace}"
+        );
+        let replace_json: serde_json::Value =
+            serde_json::from_str(&older_replace).expect("elided search_replace args stay JSON");
+        for key in ["old_string", "new_string"] {
+            let field = replace_json.get(key).and_then(|v| v.as_str()).unwrap_or("");
+            assert_eq!(
+                field, SUPERSEDED_PLAN_WRITE_PLACEHOLDER,
+                "elided {key} must be the live metadata marker, got {field:?}"
+            );
+            assert!(
+                field.starts_with("<!--") && field.ends_with("-->"),
+                "elided {key} must be HTML-comment metadata, got {field:?}"
+            );
+        }
+
+        let latest = args_for(&conversation, "latest");
+        assert!(
+            latest.contains(LATEST_PLAN_BODY),
+            "latest plan write must stay intact, got {latest}"
+        );
+    }
+
+    /// `plan-<ulid>.md` uses the same elide as `plan.md`. Latest write stays.
+    #[test]
+    fn prune_elides_superseded_plan_ulid_write_args_and_keeps_latest_intact() {
+        const ULID: &str = "01M4EQ09QMP7BG3MK6TNEKNT9P";
+        let session_plan_ulid = format!("/tmp/session/plan-{ULID}.md");
+        assert!(
+            is_session_plan_file(&session_plan_ulid),
+            "fixture must be a session plan file"
+        );
+        let mut conversation = vec![
+            ConversationItem::user("revise the plan"),
+            ConversationItem::assistant_tool_calls(vec![write_call(
+                "w1",
+                &session_plan_ulid,
+                OLD_PLAN_BODY,
+            )]),
+            ConversationItem::tool_result("w1", "wrote plan-ulid.md"),
+            ConversationItem::assistant_tool_calls(vec![search_replace_call(
+                "sr1",
+                &session_plan_ulid,
+                MID_PLAN_OLD,
+                MID_PLAN_NEW,
+            )]),
+            ConversationItem::tool_result("sr1", "patched plan-ulid.md"),
+            ConversationItem::assistant_tool_calls(vec![write_call(
+                "other",
+                OTHER_FILE,
+                OTHER_FILE_BODY,
+            )]),
+            ConversationItem::tool_result("other", "wrote other.rs"),
+            ConversationItem::assistant_tool_calls(vec![write_call(
+                "w2",
+                &session_plan_ulid,
+                LATEST_PLAN_BODY,
+            )]),
+            ConversationItem::tool_result("w2", "wrote plan-ulid.md latest"),
+        ];
+        elide_plan_args_and_reasoning(&mut conversation, &PruningConfig::default());
+
+        let older_write = args_for(&conversation, "w1");
+        assert!(
+            !older_write.contains(OLD_PLAN_BODY),
+            "superseded plan-<ulid>.md write args must drop the old plan body, got {older_write}"
+        );
+        assert!(
+            !older_write.contains(LEGACY_SUPERSEDED_PLAN_WRITE_OMITTED),
+            "elided plan-<ulid>.md write must not emit the old copyable literal, got {older_write}"
+        );
+        assert!(
+            older_write.contains(&format!("plan-{ULID}.md")),
+            "elided write must still name plan-<ulid>.md, got {older_write}"
+        );
+
+        let older_replace = args_for(&conversation, "sr1");
+        assert!(
+            !older_replace.contains(MID_PLAN_OLD),
+            "superseded plan-<ulid>.md search_replace old_string must be elided, got {older_replace}"
+        );
+        assert!(
+            !older_replace.contains(MID_PLAN_NEW),
+            "superseded plan-<ulid>.md search_replace new_string must be elided, got {older_replace}"
+        );
+
+        let other = args_for(&conversation, "other");
+        assert!(
+            other.contains(OTHER_FILE_BODY),
+            "non-plan write args must stay, got {other}"
+        );
+
+        let latest = args_for(&conversation, "w2");
+        assert!(
+            latest.contains(LATEST_PLAN_BODY),
+            "latest plan-<ulid>.md write must stay intact, got {latest}"
         );
     }
 }
