@@ -1637,6 +1637,10 @@ fn format_verifier_details_path_substitutes_all_placeholders() {
     assert!(validate_details_path(Path::new(&p)).is_ok());
 }
 
+/// Coordinator uniqueness Runtime for description `goal achievement skeptic`.
+/// Quoted from the live issue 277 harness line (`cancelled=false`).
+const GOAL_ACHIEVEMENT_SKEPTIC_UNIQUENESS_RUNTIME: &str = "A live subagent already has description 'goal achievement skeptic'. Wait for it to finish, or use a distinct description.";
+
 /// Canned per-skeptic response; the spawner pops one off the internal queue per `spawn_classifier` call.
 /// `verdict_json` (if `Some`) is written to the `{VERDICT_FILE}` path embedded in the prompt.
 /// `details_md` (if non-empty) is written to the `{DETAILS_FILE}` path the spawner receives as its `details_path` argument.
@@ -1700,6 +1704,20 @@ impl MockResponse {
         Self {
             terminal: Err(SpawnError::Runtime {
                 message: "subagent crashed".into(),
+                cancelled: false,
+            }),
+            verdict_json: None,
+            details_md: Vec::new(),
+            hold: None,
+        }
+    }
+    /// Coordinator uniqueness Runtime for the reserved skeptic description.
+    /// Today `run_one_skeptic` maps this to `skeptic_failure` then
+    /// `no verdict produced`. That swallows the L1 verdict (issue 277).
+    fn uniqueness_reject() -> Self {
+        Self {
+            terminal: Err(SpawnError::Runtime {
+                message: GOAL_ACHIEVEMENT_SKEPTIC_UNIQUENESS_RUNTIME.into(),
                 cancelled: false,
             }),
             verdict_json: None,
@@ -2352,6 +2370,106 @@ async fn verification_stage_skeptic_runtime_error_counts_as_refute() {
         log.iter().any(|t| t == "skeptic:0:true:unknown"),
         "a runtime-crashed skeptic must synthesise a refute vote",
     );
+}
+
+/// Issue 277: uniqueness reject of `goal achievement skeptic` must still
+/// return `not refuted` to L1. Today uniqueness `SpawnError::Runtime`
+/// (`cancelled=false`) maps to `skeptic_failure` then `NotAchieved`.
+#[tokio::test]
+async fn uniqueness_reject_of_goal_achievement_skeptic_still_returns_not_refuted_to_l1() {
+    let spawner: Arc<dyn GoalClassifierSpawner> =
+        Arc::new(MockSpawner::new([MockResponse::uniqueness_reject()]));
+    let (_log, emit) = collect_events();
+    let _wsp = tempfile::tempdir().unwrap();
+    let vid = unique_verifier_id();
+    let outcome = run_verification_stage(
+        spawner,
+        stage_inputs("obj", "ok", _wsp.path(), &vid, 1, 1),
+        &emit,
+    )
+    .await
+    .outcome;
+    assert!(
+        matches!(outcome, GoalClassifierOutcome::Achieved { .. }),
+        "uniqueness reject must still return not refuted to L1, got {outcome:?}"
+    );
+}
+
+/// Issue 277: N=3 cold panel uniqueness admits only one live copy of the
+/// reserved description. Parallel cold spawns uniqueness-reject skeptics 1
+/// and 2. That must not synthetic-refute the panel (`aggregate_skeptic_verdicts`
+/// plus uniqueness-reject of 1 and 2). Today those Runtime errors are
+/// `refuted=true` and the cold quorum fails (`agg:2/3:false`).
+#[tokio::test]
+async fn n3_cold_panel_does_not_synthetic_refute_when_uniqueness_admits_only_one() {
+    let spawner: Arc<dyn GoalClassifierSpawner> = Arc::new(MockSpawner::new([
+        MockResponse::not_refuted(),
+        MockResponse::uniqueness_reject(),
+        MockResponse::uniqueness_reject(),
+    ]));
+    let (log, emit) = collect_events();
+    let _wsp = tempfile::tempdir().unwrap();
+    let vid = unique_verifier_id();
+    let outcome = run_verification_stage(
+        spawner,
+        stage_inputs("obj", "ok", _wsp.path(), &vid, 1, 3),
+        &emit,
+    )
+    .await
+    .outcome;
+    let tags = log.lock().unwrap().clone();
+    assert!(
+        matches!(outcome, GoalClassifierOutcome::Achieved { .. }),
+        "N=3 uniqueness of one must still return not refuted, got {outcome:?} tags={tags:?}"
+    );
+    assert!(
+        !tags.iter().any(|t| t == "agg:2/3:false"),
+        "N=3 uniqueness-reject of skeptics 1 and 2 must not synthetic-refute the cold panel: {tags:?}"
+    );
+}
+
+/// Issue 277: uniqueness Runtime must not render the L1 hang line
+/// `no verdict produced: runtime error (cancelled=false): A live subagent
+/// already has description 'goal achievement skeptic'...`.
+#[tokio::test]
+async fn uniqueness_runtime_error_does_not_render_no_verdict_produced_hang() {
+    let spawner: Arc<dyn GoalClassifierSpawner> = Arc::new(MockSpawner::new([
+        MockResponse::not_refuted(),
+        MockResponse::uniqueness_reject(),
+        MockResponse::uniqueness_reject(),
+    ]));
+    let (_log, emit) = collect_events();
+    let _wsp = tempfile::tempdir().unwrap();
+    let vid = unique_verifier_id();
+    let outcome = run_verification_stage(
+        spawner,
+        stage_inputs("obj", "ok", _wsp.path(), &vid, 1, 3),
+        &emit,
+    )
+    .await
+    .outcome;
+    let details_path = match &outcome {
+        GoalClassifierOutcome::Achieved { details_path }
+        | GoalClassifierOutcome::NotAchieved { details_path, .. }
+        | GoalClassifierOutcome::Blocked { details_path, .. }
+        | GoalClassifierOutcome::FailOpenAchieved { details_path, .. } => details_path.clone(),
+    };
+    let details = tokio::fs::read_to_string(&details_path)
+        .await
+        .unwrap_or_default();
+    let gaps = match &outcome {
+        GoalClassifierOutcome::NotAchieved { gaps_summary, .. } => gaps_summary.as_str(),
+        _ => "",
+    };
+    let haystack = format!("{outcome:?}\n{gaps}\n{details}");
+    let hang = format!(
+        "no verdict produced: runtime error (cancelled=false): {GOAL_ACHIEVEMENT_SKEPTIC_UNIQUENESS_RUNTIME}"
+    );
+    assert!(
+        !haystack.contains(&hang) && !haystack.contains("no verdict produced: runtime error (cancelled=false): A live subagent already has description"),
+        "uniqueness Runtime must not render no verdict produced hang: {haystack}"
+    );
+    let _ = tokio::fs::remove_file(&details_path).await;
 }
 
 #[tokio::test]

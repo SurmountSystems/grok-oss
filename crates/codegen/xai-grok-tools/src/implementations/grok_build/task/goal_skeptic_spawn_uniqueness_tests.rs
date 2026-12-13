@@ -2,7 +2,7 @@
 //! an earlier live one. Accumulation of more than one live skeptic row is
 //! the bug.
 
-use super::{harness, request};
+use super::{RunnerBehavior, harness, harness_with_options, request};
 use crate::implementations::grok_build::task::backend::SubagentBackend;
 
 const SKEPTIC: &str = "goal achievement skeptic";
@@ -90,6 +90,153 @@ async fn second_goal_achievement_skeptic_is_not_spawned_while_one_is_live() {
         assert!(second_result.error.is_some());
     }
     let _ = harness.finish.send(());
+    harness.actor.abort();
+}
+
+/// Issue 277: spawn wait returning success is the harness "exited" signal.
+/// Uniqueness must not keep `goal achievement skeptic` occupied for a later
+/// default-description spawn. Production ChannelSpawner does not set
+/// `once_run`. A skeptic terminal without an own-report path leaves the child
+/// in ListActive after that wait returns. Today uniqueness still matches that
+/// occupancy and rejects the second spawn.
+#[tokio::test]
+async fn finished_goal_achievement_skeptic_releases_description_for_second_default_spawn() {
+    let harness = harness_with_options(
+        RunnerBehavior {
+            omit_own_report: true,
+            ..Default::default()
+        },
+        Default::default(),
+    );
+    let mut first = request("skeptic-finished-0", true);
+    first.description = SKEPTIC.to_owned();
+    let mut second = request("skeptic-finished-1", true);
+    second.description = SKEPTIC.to_owned();
+    let first_spawn = tokio::spawn({
+        let backend = harness.backend.clone();
+        async move { backend.spawn(first, None).await }
+    });
+    wait_until_running(&harness.backend, "skeptic-finished-0").await;
+    let _ = harness.finish_one.send("skeptic-finished-0".into());
+    let first_result = tokio::time::timeout(std::time::Duration::from_secs(2), first_spawn)
+        .await
+        .expect("first skeptic spawn wait must return after finish")
+        .expect("first skeptic join")
+        .expect("first skeptic transport");
+    assert!(
+        first_result.success,
+        "first skeptic spawn wait returned without success: {first_result:?}"
+    );
+
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let second_spawn = tokio::spawn({
+        let backend = harness.backend.clone();
+        async move {
+            let result = backend.spawn(second, None).await;
+            let _ = done_tx.send(());
+            result
+        }
+    });
+    match tokio::time::timeout(std::time::Duration::from_millis(300), done_rx).await {
+        Ok(_) => {
+            let second_result = second_spawn.await.expect("second join").expect("transport");
+            panic!(
+                "finished goal achievement skeptic must release uniqueness for a second default spawn, got success={} cancelled={} error={:?}",
+                second_result.success, second_result.cancelled, second_result.error
+            );
+        }
+        Err(_) => {
+            wait_until_running(&harness.backend, "skeptic-finished-1").await;
+            let _ = harness.finish_one.send("skeptic-finished-1".into());
+            let second_result =
+                tokio::time::timeout(std::time::Duration::from_secs(2), second_spawn)
+                    .await
+                    .expect("second skeptic spawn wait must return after finish")
+                    .expect("second join")
+                    .expect("transport");
+            assert!(
+                second_result.success
+                    || second_result
+                        .error
+                        .as_deref()
+                        .is_none_or(|err| !err.contains(
+                            "A live subagent already has description 'goal achievement skeptic'"
+                        )),
+                "second default spawn must not uniqueness-reject after the first spawn wait returned: {second_result:?}"
+            );
+        }
+    }
+    harness.actor.abort();
+}
+
+/// Issue 277: resume_from a live `goal achievement skeptic` must wait-and-join
+/// that child. Today uniqueness matches the live description before resume
+/// and rejects with `cancelled=false`. KEEP GREEN
+/// `second_goal_achievement_skeptic_is_not_spawned_while_one_is_live` stays
+/// the stray spawn with no resume_from.
+#[tokio::test]
+async fn resume_from_live_goal_achievement_skeptic_joins_instead_of_uniqueness_reject() {
+    let harness = harness(false, std::time::Duration::from_secs(60));
+    let mut first = request("skeptic-resume-0", true);
+    first.description = SKEPTIC.to_owned();
+    let mut second = request("skeptic-resume-1", true);
+    second.description = SKEPTIC.to_owned();
+    second.resume_from = Some("skeptic-resume-0".into());
+    let first_spawn = tokio::spawn({
+        let backend = harness.backend.clone();
+        async move { backend.spawn(first, None).await }
+    });
+    wait_until_running(&harness.backend, "skeptic-resume-0").await;
+
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let second_spawn = tokio::spawn({
+        let backend = harness.backend.clone();
+        async move {
+            let result = backend.spawn(second, None).await;
+            let _ = done_tx.send(());
+            result
+        }
+    });
+    match tokio::time::timeout(std::time::Duration::from_millis(300), done_rx).await {
+        Ok(_) => {
+            let second_result = second_spawn.await.expect("resume join").expect("transport");
+            panic!(
+                "resume from a live goal achievement skeptic must join, not uniqueness-reject immediately: success={} cancelled={} error={:?}",
+                second_result.success, second_result.cancelled, second_result.error
+            );
+        }
+        Err(_) => {
+            let _ = harness.finish_one.send("skeptic-resume-0".into());
+            let first_result = tokio::time::timeout(std::time::Duration::from_secs(2), first_spawn)
+                .await
+                .expect("first skeptic spawn wait must return after finish")
+                .expect("first join")
+                .expect("transport");
+            assert!(
+                first_result.success,
+                "live skeptic must finish so resume can join: {first_result:?}"
+            );
+            let second_result =
+                tokio::time::timeout(std::time::Duration::from_secs(2), second_spawn)
+                    .await
+                    .expect("resume must return after the live skeptic finishes")
+                    .expect("resume join")
+                    .expect("transport");
+            assert!(
+                second_result.success,
+                "resume from a live goal achievement skeptic must join that child, got {second_result:?}"
+            );
+            assert!(
+                second_result
+                    .error
+                    .as_deref()
+                    .is_none_or(|err| !err.contains(
+                        "A live subagent already has description 'goal achievement skeptic'"
+                    )),
+                "resume join must not uniqueness-reject: {second_result:?}"
+            );
+        }
+    }
     harness.actor.abort();
 }
 

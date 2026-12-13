@@ -103,6 +103,9 @@ impl DiagnosticsStore {
         let mut documents = self.write();
         if let Some(held) = documents.get(uri)
             && held.covers > answer.covers
+            // An empty pull covering a later revision is not a stronger report
+            // than the nonempty check that only the push channel runs.
+            && !(held.items.is_empty() && !answer.items.is_empty())
         {
             return false;
         }
@@ -124,7 +127,12 @@ impl DiagnosticsStore {
         latest_sent: Option<i32>,
     ) -> bool {
         self.inner.publishes.store(true, Ordering::Release);
-        let covers = match (reported, latest_sent) {
+        // Version 0 is how a mock (and some servers) omit a real revision in
+        // JSON. Treating it as a named revision would cover nothing of ours
+        // (`FIRST_VERSION` is 1) and refuse the nonempty push after an empty
+        // pull had already settled the file.
+        let named = reported.filter(|&v| v > NO_VERSION);
+        let covers = match (named, latest_sent) {
             // Never above what we sent. A server naming a version we never gave it — its own
             // numbering, or a counter left over from a previous connection — would otherwise set a
             // bar no later answer could clear, freezing that file's diagnostics for the session.
@@ -154,6 +162,13 @@ impl DiagnosticsStore {
     /// The pending drain already reported this URI; do not report it twice.
     pub fn forget_fresh_push(&self, uri: &str) {
         self.fresh_nonempty_pushes().remove(uri);
+    }
+
+    /// Put a nonempty push back so a later drain can still find it. Used when
+    /// the URI is still waiting: taking it now would drop cargo-check results
+    /// that are not yet a verdict on the edit in flight.
+    pub fn remember_fresh_push(&self, uri: String) {
+        self.fresh_nonempty_pushes().insert(uri);
     }
 
     fn fresh_nonempty_pushes(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
@@ -376,6 +391,19 @@ mod tests {
             store.take_fresh_nonempty_pushes().is_empty(),
             "a taken push is not reported twice"
         );
+    }
+
+    #[test]
+    fn a_nonempty_push_replaces_an_empty_pull_even_when_the_push_names_no_revision() {
+        let store = DiagnosticsStore::new();
+        store.install(A, Answer::new(vec![], 1, Some("pull-clean".into())));
+        assert!(
+            store.record_push(A, vec![diagnostic("cargo check")], Some(0), Some(1)),
+            "an empty pull covering v1 is not stronger than the check that only the push channel runs"
+        );
+        assert_eq!(store.items(A).len(), 1);
+        assert!(store.answered_for(A, 1));
+        assert_eq!(store.take_fresh_nonempty_pushes(), vec![A.to_string()]);
     }
 
     #[test]

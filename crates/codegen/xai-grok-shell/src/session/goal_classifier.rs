@@ -72,7 +72,18 @@ const GOAL_CLASSIFIER_SUBAGENT_TYPE: &str = GOAL_ROLE_SUBAGENT_TYPE;
 
 /// Description shown in the pager subagent strip.
 /// A stable label reads more cleanly in the strip than a per-spawn suffix.
+/// Coordinator uniqueness is exact-string on this text (issue 277); do not idx-suffix it.
 const GOAL_CLASSIFIER_SUBAGENT_DESCRIPTION: &str = "goal achievement skeptic";
+
+/// Coordinator uniqueness Runtime needle for [`GOAL_CLASSIFIER_SUBAGENT_DESCRIPTION`].
+/// Issue 277: this must not become `skeptic_failure` / `no verdict produced`.
+const GOAL_ACHIEVEMENT_SKEPTIC_UNIQUENESS_NEEDLE: &str =
+    "A live subagent already has description 'goal achievement skeptic'";
+
+/// `fallback_note` on a uniqueness-admitted row. Must not contain the coordinator Runtime line
+/// (that line is the L1 hang in `no verdict produced: runtime error (cancelled=false): ...`).
+const UNIQUENESS_ADMIT_FALLBACK_NOTE: &str =
+    "joined the live goal achievement skeptic (description uniqueness)";
 
 const GOAL_VERIFIER_PROMPT_TEMPLATE: &str = include_str!("templates/goal_verifier_prompt.md");
 
@@ -545,6 +556,8 @@ impl ChannelSpawner {
         }
         if !result.success {
             let message = result.error.unwrap_or_else(|| "unknown error".to_string());
+            // Uniqueness Runtime of `goal achievement skeptic` stays an error here.
+            // `run_one_skeptic` admits it as not-refuted rather than `skeptic_failure` (issue 277).
             return Err(SpawnError::Runtime {
                 message,
                 cancelled: result.cancelled,
@@ -1304,6 +1317,67 @@ fn skeptic_failure(skeptic_idx: u32, note: String, latency_ms: u64) -> SkepticRe
     }
 }
 
+/// Coordinator uniqueness of [`GOAL_CLASSIFIER_SUBAGENT_DESCRIPTION`] (issue 277).
+fn is_goal_achievement_skeptic_uniqueness_runtime(message: &str) -> bool {
+    message.contains(GOAL_ACHIEVEMENT_SKEPTIC_UNIQUENESS_NEEDLE)
+}
+
+/// Fail-open not-refuted for uniqueness Runtime. L1 must not hang on `no verdict produced`.
+/// N>1 later copies a live parse-class verdict onto these rows via [`join_uniqueness_admits_to_live_verdict`].
+fn uniqueness_admit_not_refuted(skeptic_idx: u32, latency_ms: u64) -> SkepticResult {
+    SkepticResult {
+        skeptic_idx,
+        refuted: false,
+        confidence: SkepticConfidence::Unknown,
+        blocking: SkepticBlocking::None,
+        evidence: String::new(),
+        findings: Vec::new(),
+        fallback_note: Some(UNIQUENESS_ADMIT_FALLBACK_NOTE.to_string()),
+        latency_ms,
+    }
+}
+
+fn is_uniqueness_admit(result: &SkepticResult) -> bool {
+    result.fallback_note.as_deref() == Some(UNIQUENESS_ADMIT_FALLBACK_NOTE)
+}
+
+/// Copy the live skeptic's parse-class verdict onto uniqueness-admitted rows (same idx kept).
+/// Uniqueness of one must not synthetic-refute the cold panel. If the live row refuted, copies refute.
+/// If every row uniqueness-admitted (N=1 uniqueness, or leftover live with no parse), leave fail-open not-refuted.
+fn join_uniqueness_admits_to_live_verdict(results: &mut [SkepticResult]) {
+    let Some(live) = results.iter().find(|r| !is_uniqueness_admit(r)).cloned() else {
+        return;
+    };
+    for row in results.iter_mut() {
+        if !is_uniqueness_admit(row) {
+            continue;
+        }
+        let skeptic_idx = row.skeptic_idx;
+        let latency_ms = row.latency_ms;
+        *row = live.clone();
+        row.skeptic_idx = skeptic_idx;
+        row.latency_ms = latency_ms;
+    }
+}
+
+/// Uniqueness Runtime is not `skeptic_failure`. Other Runtime stays fail-closed at the skeptic.
+fn runtime_spawn_error_to_skeptic_result(
+    skeptic_idx: u32,
+    message: String,
+    cancelled: bool,
+    latency_ms: u64,
+) -> SkepticResult {
+    if is_goal_achievement_skeptic_uniqueness_runtime(&message) {
+        uniqueness_admit_not_refuted(skeptic_idx, latency_ms)
+    } else {
+        skeptic_failure(
+            skeptic_idx,
+            format!("runtime error (cancelled={cancelled}): {message}"),
+            latency_ms,
+        )
+    }
+}
+
 /// Read skeptic `skeptic_idx`'s verdict after its terminal response.
 /// The JSON verdict file is authoritative; the terminal token is a secondary signal used only when the JSON is missing/malformed.
 async fn read_skeptic_verdict(
@@ -1454,6 +1528,18 @@ async fn run_one_skeptic(
                 .await;
             }
             Err(err) => {
+                if matches!(
+                    &err,
+                    SpawnError::Runtime { message, .. }
+                        if is_goal_achievement_skeptic_uniqueness_runtime(message)
+                ) {
+                    // Live reserved-description child: consume uniqueness as not-refuted
+                    // rather than a doomed cold spawn that uniqueness-rejects again (issue 277).
+                    return uniqueness_admit_not_refuted(
+                        skeptic_idx,
+                        started.elapsed().as_millis() as u64,
+                    );
+                }
                 tracing::info!(
                     skeptic_idx,
                     %err,
@@ -1498,9 +1584,10 @@ async fn run_one_skeptic(
             format!("transport error: {d}"),
             started.elapsed().as_millis() as u64,
         ),
-        Err(SpawnError::Runtime { message, cancelled }) => skeptic_failure(
+        Err(SpawnError::Runtime { message, cancelled }) => runtime_spawn_error_to_skeptic_result(
             skeptic_idx,
-            format!("runtime error (cancelled={cancelled}): {message}"),
+            message,
+            cancelled,
             started.elapsed().as_millis() as u64,
         ),
     }
@@ -1772,7 +1859,7 @@ pub(crate) async fn run_verification_stage(
     // When N > 1, run skeptic 0 first: a high-confidence refute is decisive and can never yield Achieved.
     // A non-blocking decisive refute skips the rest of the panel; a blocking refute fans out so the panel can distinguish Blocked from NotAchieved.
     // N == 1 never resumes skeptic 0 (a resumed sole judge would be the biased approver), so it stays cold and returns None.
-    let (results, decisive_refute, skeptic0_session_id): (
+    let (mut results, decisive_refute, skeptic0_session_id): (
         Vec<SkepticResult>,
         bool,
         Option<String>,
@@ -1827,6 +1914,7 @@ pub(crate) async fn run_verification_stage(
         });
         (futures::future::join_all(spawns).await, false, None)
     };
+    join_uniqueness_admits_to_live_verdict(&mut results);
 
     for r in &results {
         emit_event(Event::GoalVerifierSkepticVerdict {

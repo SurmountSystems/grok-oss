@@ -2250,6 +2250,12 @@ impl AgentView {
             }
         }
         let areas = status.render(buf, layout.status_bar);
+        self.bus_arm.place_chip_cell(
+            areas
+                .get("bus")
+                .filter(|r| r.width > 0 && r.height > 0)
+                .map(|r| (r.x, r.y)),
+        );
         self.hit_bg_status.rect = areas.get("bg_tasks").copied();
         self.hit_tasks.rect = areas.get("tasks").copied();
         self.hit_goal_status.rect = areas.get("goal").copied();

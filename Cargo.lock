@@ -15165,6 +15165,7 @@ dependencies = [
  "wildmatch",
  "windows 0.101.0",
  "wiremock",
+ "xai-chat-state",
  "xai-computer-hub-core",
  "xai-computer-hub-sdk",
  "xai-dirs",

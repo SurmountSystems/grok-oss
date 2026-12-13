@@ -1110,12 +1110,20 @@ impl AcpUpdateTracker {
         scrollback: &mut ScrollbackState,
     ) -> bool {
         if !meta.is_replay {
-            debug!(
-                target: crate::tracing::ACP_UPDATE_TARGET,
-                "[acp] {} | {}",
-                update_summary(&update),
-                meta_summary(meta),
-            );
+            // Token flood: log the first agent/thought chunk of a stream, not every word.
+            let token_flood = matches!(
+                &update,
+                acp::SessionUpdate::AgentMessageChunk(_) | acp::SessionUpdate::AgentThoughtChunk(_)
+            ) && (self.current_agent_msg.is_some()
+                || self.current_thinking.is_some());
+            if !token_flood {
+                debug!(
+                    target: crate::tracing::ACP_UPDATE_TARGET,
+                    "[acp] {} | {}",
+                    update_summary(&update),
+                    meta_summary(meta),
+                );
+            }
         }
         if self.retry_activity.is_some() {
             self.retry_activity = None;
@@ -1395,11 +1403,10 @@ impl AcpUpdateTracker {
         {
             entry.created_at = Some(utc_ms_to_local(ts_ms));
         }
-        if meta.is_replay {
-            scrollback.push_chunk_to_agent_deferred(id, &text)
-        } else {
-            scrollback.push_chunk_to_agent(id, &text)
-        }
+        // Render on the next paint (`ensure_wrapped`) or `finish`, not per token.
+        // Word-by-word CommonMark of a long soft-break paragraph is quadratic if
+        // each chunk calls `push_and_render`.
+        scrollback.push_chunk_to_agent_deferred(id, &text)
     }
     /// Handle an agent thought chunk (streaming thinking).
     fn handle_thought_chunk(
@@ -1434,11 +1441,8 @@ impl AcpUpdateTracker {
         {
             self.last_thinking_elapsed_ms = Some(agent_ts - stream_start);
         }
-        let pushed = if meta.is_replay {
-            scrollback.push_chunk_to_thinking_deferred(id, text)
-        } else {
-            scrollback.push_chunk_to_thinking(id, text)
-        };
+        // Same deferred render as live agent chunks: next paint or `finish`.
+        let pushed = scrollback.push_chunk_to_thinking_deferred(id, text);
         // Contract D: a reply that leaked into thought chunks is not reasoning.
         // Peel it while streaming so pause cannot freeze a half-apology as the
         // expanded thought the operator reads as the answer.

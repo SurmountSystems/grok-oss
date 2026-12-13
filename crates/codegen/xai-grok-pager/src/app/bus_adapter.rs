@@ -49,27 +49,29 @@ fn raise_preempted(session_id: &str) {
 /// Drain pending bus acts for each armed session into the real TUI.
 ///
 /// A non-focused target still drains. The Operator's focused view is restored.
-/// Returns true when a live connect armed the chip this poll, a pulse window
-/// is open, or at least one act was applied. Pulse after connect is not an act.
+/// Returns true when a filled chip changed (connect or disconnect), at least
+/// one act was applied, or `poll_connects` reports pulsing. Pulse after
+/// connect is not an act. A bus read stamps activity without changing the
+/// chip string; that pulsing still requests a redraw.
 /// Plan-panel Approve has no bus path.
 pub(crate) fn poll(app: &mut AppView) -> bool {
     #[cfg(unix)]
-    let connected = {
+    let (connected, pulsing) = {
         let before: Vec<(AgentId, Option<String>)> = app
             .agents
             .iter()
             .map(|(id, agent)| (*id, agent.bus_arm.status_chip()))
             .collect();
-        let connects = super::bus_listen::poll_connects(app);
-        let chip_changed = before.iter().any(|(id, chip)| {
+        let pulsing = super::bus_listen::poll_connects(app);
+        let connected = before.iter().any(|(id, chip)| {
             app.agents
                 .get(id)
                 .is_some_and(|agent| agent.bus_arm.status_chip() != *chip)
         });
-        connects || chip_changed
+        (connected, pulsing)
     };
     #[cfg(not(unix))]
-    let connected = false;
+    let (connected, pulsing) = (false, false);
     let armed: Vec<(AgentId, String)> = app
         .agents
         .iter()
@@ -86,7 +88,7 @@ pub(crate) fn poll(app: &mut AppView) -> bool {
             drained = true;
         }
     }
-    connected || drained
+    connected || drained || pulsing
 }
 
 /// Apply inbox acts to `target` and restore `active_view`. Drain must not steal focus.

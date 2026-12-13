@@ -22,6 +22,7 @@ use xai_grok_shell::session_bus::listen::{
 };
 
 const CLIENT: &str = "elephant";
+const SESSION: &str = "sess-e2e-1";
 const TYPED: &str = "hello-from-bus";
 /// Composer text for the `/plan` slash live-submit contract. Not `/plan --soft`.
 const PLAN_SLASH: &str = "/plan update the auth gate please";
@@ -748,7 +749,7 @@ fn bus_adapter_poll_requests_redraw_after_note_activity_without_chip_string_chan
     let id = AgentId(0);
     let agent = app.agents.get_mut(&id).expect("agent 0");
     agent.bus_arm.clear_last_activity();
-    let chip_before = agent.bus_arm.status_chip().map(str::to_owned);
+    let chip_before = agent.bus_arm.status_chip();
     assert_eq!(chip_before.as_deref(), Some("◉ elephant"));
     assert!(
         !crate::app::bus_adapter::poll(&mut app),
@@ -759,13 +760,7 @@ fn bus_adapter_poll_requests_redraw_after_note_activity_without_chip_string_chan
         .expect("agent 0")
         .bus_arm
         .note_activity();
-    let chip_after = app
-        .agents
-        .get(&id)
-        .expect("agent 0")
-        .bus_arm
-        .status_chip()
-        .map(str::to_owned);
+    let chip_after = app.agents.get(&id).expect("agent 0").bus_arm.status_chip();
     assert_eq!(
         chip_after, chip_before,
         "a bus read stamps last_activity_at without changing the chip string"

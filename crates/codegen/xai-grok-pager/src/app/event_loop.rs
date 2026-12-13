@@ -550,6 +550,8 @@ struct Presenter {
     blocked_reported: bool,
     last_draw_at: Instant,
     draw_scheduled_at: Option<Instant>,
+    /// Pulse the modem-light without a full draw that snaps follow-bottom.
+    chip_pulse: bool,
 }
 impl Presenter {
     fn new() -> Self {
@@ -562,6 +564,7 @@ impl Presenter {
             blocked_reported: false,
             last_draw_at: Instant::now(),
             draw_scheduled_at: None,
+            chip_pulse: false,
         }
     }
     /// Clears the in-flight gate once `sequence` covers the target.
@@ -640,6 +643,10 @@ impl Presenter {
         self.dirty = true;
         self.force_full_repaint |= force_full_repaint;
     }
+
+    fn request_chip_pulse(&mut self) {
+        self.chip_pulse = true;
+    }
     /// Request now when cadence permits; otherwise schedule the earliest draw.
     fn request_throttled(&mut self, now: Instant, min_draw_interval: Duration) -> bool {
         if now.duration_since(self.last_draw_at) < min_draw_interval {
@@ -658,24 +665,40 @@ impl Presenter {
     fn present_if_dirty(&mut self, app: &mut AppView, terminal: &mut PagerTerminal) {
         let sync = terminal.backend_mut().writer_mut().writer_sync().clone();
         let queued_before = sync.queued();
-        let drew = self.try_present(
-            sync.written(),
-            queued_before,
-            |force| {
-                if force {
-                    let _ = terminal.clear();
-                    crate::terminal::overlay::reset_owner();
-                    for agent in app.agents.values_mut() {
-                        agent.forget_transmitted_inline_media();
+        if self.dirty {
+            let drew = self.try_present(
+                sync.written(),
+                queued_before,
+                |force| {
+                    if force {
+                        let _ = terminal.clear();
+                        crate::terminal::overlay::reset_owner();
+                        for agent in app.agents.values_mut() {
+                            agent.forget_transmitted_inline_media();
+                        }
                     }
-                }
-                app.draw(terminal);
-            },
-            || sync.queued(),
-        );
-        if drew {
-            self.mark_drawn(Instant::now());
+                    app.draw(terminal);
+                },
+                || sync.queued(),
+            );
+            if drew {
+                self.mark_drawn(Instant::now());
+                self.chip_pulse = false;
+            }
+            return;
         }
+        if !self.chip_pulse {
+            return;
+        }
+        if self.in_flight_target.is_some() {
+            return;
+        }
+        self.chip_pulse = false;
+        if !bus_chip_pulse_screen_is_static(app) {
+            return;
+        }
+        // Cell rewrite only. Do not set in_flight_target or last_draw_at.
+        super::bus_pulse_paint::paint(app, terminal);
     }
     fn request_presentation(
         &mut self,
@@ -2355,11 +2378,15 @@ pub(crate) async fn run(
                     }
                     presenter.request(false);
                 } else {
-                    // A true `ticked` only requests a redraw. It does not snap
-                    // follow-bottom.
+                    // Pulse is not ORed into ticked. A pulse-only tick paints
+                    // the modem-light without presenter.request, so a static
+                    // screen does not snap follow-bottom.
                     let ticked = app.tick() || bus_changed;
+                    let pulse = super::bus_pulse_paint::take_any_pulse_paint(&mut app);
                     if ticked || notice_shown {
                         presenter.request(false);
+                    } else if pulse && bus_chip_pulse_screen_is_static(&app) {
+                        presenter.request_chip_pulse();
                     }
                 }
 
@@ -3244,6 +3271,13 @@ fn connecting_splash_wakeup(app: &AppView, started: &mut Option<Instant>) -> Opt
         *started = None;
         None
     }
+}
+
+/// Idle screen: pulse the modem-light without a follow-bottom draw.
+fn bus_chip_pulse_screen_is_static(app: &AppView) -> bool {
+    app.agents
+        .values()
+        .all(|agent| agent.session.state.is_idle())
 }
 
 /// Schedule the next animation tick when demanded and none is pending.

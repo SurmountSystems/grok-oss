@@ -313,7 +313,9 @@ impl AgentView {
 
     /// Write live nested implementor occupancy so `/rebuild` session load
     /// can resume the same way a TUI disconnect adopts nested work.
-    fn persist_nested_occupancy_to_disk(&self) {
+    /// A completed reserved-description row (`goal achievement skeptic` /
+    /// `goal summarizer`) is not kept, even if in-memory still looks live.
+    pub(crate) fn persist_nested_occupancy_to_disk(&self) {
         let Some(session_id) = self.session.session_id.as_ref() else {
             return;
         };
@@ -324,7 +326,13 @@ impl AgentView {
         let rows: Vec<PersistedNestedOccupancy> = self
             .subagent_sessions
             .values()
-            .filter(|info| info.is_running())
+            .filter(|info| {
+                crate::app::subagent::nested_occupancy_row_should_persist(
+                    info,
+                    &self.session.cwd,
+                    session_id.0.as_ref(),
+                )
+            })
             .map(occupancy_from_nested_info)
             .collect();
         if rows.is_empty() {
@@ -389,11 +397,27 @@ impl AgentView {
         self.retain_still_running_nested_occupancy();
     }
 
-    /// Occupied rows stay, including a host that already finished.
-    /// Dropping finished hosts here would erase a dead row that restore
-    /// must keep when the map was not cleared first.
+    /// Occupied generic rows stay, including a host that already finished.
+    /// Dropping finished generic hosts here would erase a dead row that
+    /// restore must keep when the map was not cleared first. A completed
+    /// reserved-description row (`goal achievement skeptic` /
+    /// `goal summarizer`) is dropped, including vacant restore after
+    /// meta.json already says the host exited. Occupancy JSON is rewritten
+    /// so a later persist does not keep that reserved description as live.
     fn retain_still_running_nested_occupancy(&mut self) {
-        let _keep_finished_hosts = &self.subagent_sessions;
+        let Some(session_id) = self.session.session_id.as_ref() else {
+            return;
+        };
+        let parent_sid = session_id.0.to_string();
+        let parent_cwd = self.session.cwd.clone();
+        self.subagent_sessions.retain(|_, info| {
+            !crate::app::subagent::reserved_description_occupancy_is_completed(
+                info,
+                &parent_cwd,
+                &parent_sid,
+            )
+        });
+        self.persist_nested_occupancy_to_disk();
     }
 
     /// Write the unsent composer draft, the still-unsent queue, and a

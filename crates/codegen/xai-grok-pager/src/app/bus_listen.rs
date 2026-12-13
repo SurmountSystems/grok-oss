@@ -183,8 +183,8 @@ pub(crate) fn poll_connects(app: &mut AppView) -> bool {
     let disconnected = apply_accepted_disconnects(app);
     let pulsing = app
         .agents
-        .values()
-        .any(|agent| agent.bus_arm.pulse_window_active(Instant::now()));
+        .values_mut()
+        .any(|agent| agent.bus_arm.take_pulse_poll_pending());
     painted || disconnected || pulsing
 }
 

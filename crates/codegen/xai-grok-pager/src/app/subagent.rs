@@ -31,12 +31,16 @@ use xai_grok_shell::session::storage::{
 };
 
 mod lifecycle;
+mod reserved_occupancy;
 
 #[cfg(test)]
 pub(crate) use lifecycle::SUBAGENT_ATTEMPT_HISTORY_LIMIT;
 pub(crate) use lifecycle::{
     AcceptedSubagentLifecycle, SubagentAttemptKey, SubagentLifecycleEffect,
     SubagentLifecycleReduction, SubagentLifecycleState, SubagentLifecycleTransition,
+};
+pub(crate) use reserved_occupancy::{
+    nested_occupancy_row_should_persist, reserved_description_occupancy_is_completed,
 };
 
 #[derive(Debug, Clone)]

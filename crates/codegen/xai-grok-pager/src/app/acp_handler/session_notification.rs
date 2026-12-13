@@ -1250,6 +1250,9 @@ pub(super) fn handle_session_notification_with_origin(
             agent.complete_satisfied_task_output_wait_tools();
             agent.drop_satisfied_task_output_waits();
             let resuming = agent.session.loading_replay;
+            if !resuming && !meta.is_replay {
+                agent.persist_nested_occupancy_to_disk();
+            }
             if let Some(child_view) = agent.subagent_views.get_mut(&child_session_id) {
                 child_view.session.state = AgentState::Idle;
             }

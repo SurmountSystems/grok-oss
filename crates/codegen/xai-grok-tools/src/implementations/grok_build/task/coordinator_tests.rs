@@ -4965,6 +4965,128 @@ async fn task_spawn_rejects_second_and_third_live_goal_achievement_skeptics() {
     harness.actor.abort();
 }
 
+/// KEEP GREEN: wait success on a reserved unique description must
+/// `finish_child`. Occupancy in `active` after that wait is Issue 277.
+#[tokio::test]
+async fn finished_reserved_description_is_not_listed_running() {
+    let harness = harness_with_options(
+        RunnerBehavior {
+            omit_own_report: true,
+            ..Default::default()
+        },
+        Default::default(),
+    );
+    let mut first = request("sk-release-0", false);
+    first.description = "goal achievement skeptic".to_owned();
+    let first_spawn = tokio::spawn({
+        let backend = harness.backend.clone();
+        async move { backend.spawn(first, None).await }
+    });
+    for _ in 0..64 {
+        if harness
+            .backend
+            .query("sk-release-0", false, None)
+            .await
+            .is_some_and(|snapshot| snapshot.is_running())
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let _ = harness.finish_one.send("sk-release-0".into());
+    let first_result = tokio::time::timeout(std::time::Duration::from_secs(2), first_spawn)
+        .await
+        .expect("wait success")
+        .expect("join")
+        .expect("lifecycle");
+    assert!(first_result.success);
+    let listed = harness.backend.query("sk-release-0", false, None).await;
+    assert!(
+        listed
+            .as_ref()
+            .is_none_or(|snapshot| !snapshot.is_running()),
+        "wait success must leave the reserved description not running: {listed:?}"
+    );
+    harness.actor.abort();
+}
+
+/// KEEP GREEN: `resume_from` of a live reserved description joins that
+/// occupancy. It must not start a second live `goal achievement skeptic`.
+#[tokio::test]
+async fn resume_from_live_reserved_description_does_not_stack_a_second_live_row() {
+    let harness = harness(false, std::time::Duration::from_secs(60));
+    let desc = "goal achievement skeptic";
+    let mut first = request("sk-join-0", true);
+    first.description = desc.to_owned();
+    let first_spawn = tokio::spawn({
+        let backend = harness.backend.clone();
+        async move { backend.spawn(first, None).await }
+    });
+    for _ in 0..64 {
+        if harness
+            .backend
+            .query("sk-join-0", false, None)
+            .await
+            .is_some_and(|snapshot| snapshot.is_running())
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let mut second = request("sk-join-1", true);
+    second.description = desc.to_owned();
+    second.resume_from = Some("sk-join-0".into());
+    let second_spawn = tokio::spawn({
+        let backend = harness.backend.clone();
+        async move { backend.spawn(second, None).await }
+    });
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+    let first_snap = harness.backend.query("sk-join-0", false, None).await;
+    let second_snap = harness.backend.query("sk-join-1", false, None).await;
+    let live_count = [&first_snap, &second_snap]
+        .into_iter()
+        .filter(|snap| {
+            snap.as_ref()
+                .is_some_and(|snapshot| snapshot.is_running() && snapshot.description == desc)
+        })
+        .count();
+    assert_eq!(
+        live_count, 1,
+        "join must not stack a second live reserved description: first={first_snap:?} second={second_snap:?}"
+    );
+    assert!(
+        first_snap
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.is_running()),
+        "live occupancy must stay the resume_from child"
+    );
+    assert!(
+        second_snap
+            .as_ref()
+            .is_none_or(|snapshot| !snapshot.is_running()),
+        "join request id must not be a second running reserved description"
+    );
+    let _ = harness.finish_one.send("sk-join-0".into());
+    let first_result = tokio::time::timeout(std::time::Duration::from_secs(2), first_spawn)
+        .await
+        .expect("first spawn wait")
+        .expect("join")
+        .expect("lifecycle");
+    assert!(first_result.success);
+    let second_result = tokio::time::timeout(std::time::Duration::from_secs(2), second_spawn)
+        .await
+        .expect("join spawn wait")
+        .expect("join")
+        .expect("lifecycle");
+    assert!(
+        second_result.success,
+        "resume_from join must complete with the live child: {second_result:?}"
+    );
+    harness.actor.abort();
+}
+
 /// Implement-loop effort 2 without an operator ask admits one Review
 /// description on the coordinator spawn path the TUI Subagent list uses.
 /// Distinct Review text still counts as a second Review row.

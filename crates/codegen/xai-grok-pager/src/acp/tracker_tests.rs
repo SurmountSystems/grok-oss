@@ -93,6 +93,40 @@ fn streaming_agent_message() {
     assert_eq!(sb.len(), 1);
     assert!(tracker.current_agent_msg.is_some());
 }
+
+#[test]
+fn live_space_split_400_line_stream_keeps_bottom_marker() {
+    let mut sb = ScrollbackState::new();
+    let mut tracker = AcpUpdateTracker::new();
+    let mut body = String::from("# Scroll correctness fixture\n\n");
+    body.push_str("MARKER_TOP_OF_RESPONSE unique-alpha-token\n\n");
+    for i in 0..400 {
+        body.push_str(&format!("scroll-marker-{i:04} lorem line body text here\n"));
+    }
+    body.push_str("\nMARKER_BOTTOM_OF_RESPONSE unique-omega-token\n");
+    let mut first = true;
+    for word in body.split(' ') {
+        let chunk = if first {
+            first = false;
+            word.to_string()
+        } else {
+            format!(" {word}")
+        };
+        assert!(
+            tracker.handle_update(agent_chunk(&chunk), &meta(), &mut sb),
+            "live agent chunk must apply"
+        );
+    }
+    let id = tracker.current_agent_msg.expect("streaming agent id");
+    let text = match &sb.get_by_id(id).expect("agent entry").block {
+        RenderBlock::AgentMessage(msg) => msg.text(),
+        other => panic!("expected agent message, got {other:?}"),
+    };
+    assert!(
+        text.contains("MARKER_BOTTOM_OF_RESPONSE"),
+        "live space-split stream must keep the bottom marker in source"
+    );
+}
 #[test]
 fn agent_output_epoch_tracks_visible_live_output() {
     crate::appearance::cache::set_show_thinking_blocks(true);

@@ -32,6 +32,13 @@ const MAX_PER_FILE: usize = 10;
 /// tool result.
 const MAX_PER_SUMMARY: usize = 30;
 
+fn reportable_diagnostic(d: &Diagnostic) -> bool {
+    matches!(
+        d.severity,
+        Some(DiagnosticSeverity::ERROR) | Some(DiagnosticSeverity::WARNING) | None
+    )
+}
+
 /// What a drain found: the lines to show, and the counts that go with them.
 #[derive(Default)]
 struct CollectedDiagnostics {
@@ -59,7 +66,7 @@ impl CollectedDiagnostics {
         let mut reportable: Vec<(&str, &Diagnostic)> = items
             .iter()
             .filter_map(|d| match d.severity {
-                Some(DiagnosticSeverity::ERROR) => Some(("error", d)),
+                Some(DiagnosticSeverity::ERROR) | None => Some(("error", d)),
                 Some(DiagnosticSeverity::WARNING) => Some(("warn", d)),
                 _ => None,
             })
@@ -435,15 +442,23 @@ impl LspManager {
             }
 
             for uri in pending.take_answered(&server_name, &client.diagnostics, now) {
-                client.diagnostics.forget_fresh_push(&uri);
-                collected.append_file(&uri, client.diagnostics.items(&uri));
+                let items = client.diagnostics.items(&uri);
+                let had_reportable = items.iter().any(reportable_diagnostic);
+                collected.append_file(&uri, items);
+                // An empty pull can settle pending before the nonempty push
+                // lands. Forgetting the fresh mark here would drop cargo-check
+                // results that arrive in the same drain.
+                if had_reportable {
+                    client.diagnostics.forget_fresh_push(&uri);
+                }
             }
         }
 
         // Nonempty pushes that landed after an empty pull had already settled
         // the file. Pending is gone; the push is still the report owed.
         // Skip URIs still waiting: an unsolicited workspace report must not
-        // count as a verdict on an edit we have just sent.
+        // count as a verdict on an edit we have just sent. Put those back so
+        // a later drain still finds them after pending is gone.
         let mut client_names: Vec<String> = self.clients.keys().cloned().collect();
         client_names.sort_unstable();
         for server_name in client_names {
@@ -451,11 +466,16 @@ impl LspManager {
                 continue;
             };
             let waiting = self.pending_diagnostics_by_server.get(&server_name);
+            let mut still_waiting = Vec::new();
             for uri in client.diagnostics.take_fresh_nonempty_pushes() {
                 if waiting.is_some_and(|pending| pending.contains(&uri)) {
+                    still_waiting.push(uri);
                     continue;
                 }
                 collected.append_file(&uri, client.diagnostics.items(&uri));
+            }
+            for uri in still_waiting {
+                client.diagnostics.remember_fresh_push(uri);
             }
         }
 
@@ -625,6 +645,7 @@ pub async fn drain_lsp_diagnostics(
     // one final time before we conclude there was nothing: a report can land between the wait's
     // last poll and our re-taking the lock, and it would otherwise sit unread.
     let mut out_of_time = false;
+    let mut waited_after_empty = false;
 
     loop {
         // A refresh can land at any point, including during the wait below.
@@ -638,7 +659,26 @@ pub async fn drain_lsp_diagnostics(
         }
 
         if !lsp.has_pending_diagnostics() {
-            return None;
+            if out_of_time || waited_after_empty {
+                return None;
+            }
+            // Empty pull can settle pending before the push the reader is
+            // owed. Wait once for that push rather than treating "pending
+            // gone" as "nothing to report".
+            waited_after_empty = true;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let wait = remaining.min(std::time::Duration::from_millis(50));
+            if wait.is_zero() {
+                return None;
+            }
+            let notify = lsp.diagnostics_ready.clone();
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            drop(lsp);
+            let _ = tokio::time::timeout(wait, notified).await;
+            lsp = lsp_manager.lock().await;
+            continue;
         }
 
         // Nothing to report, and either the budget is gone or every server

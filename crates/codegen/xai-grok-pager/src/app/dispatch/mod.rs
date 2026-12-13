@@ -10,6 +10,8 @@
 //! Imports in this tree use at most one `super::` hop (absolute `crate::` paths otherwise); tests/ shares a fixture prelude via `use super::*;`.
 mod auth;
 mod billing;
+#[cfg(test)]
+mod completed_reserved_description_occupancy;
 mod cta;
 mod ctx;
 mod dashboard;

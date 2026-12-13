@@ -1367,6 +1367,51 @@ mod tests {
     }
 
     #[test]
+    fn live_deferred_400_line_space_split_stream_follows_to_bottom_marker() {
+        let mut h = ScrollTestHarness::new(100, 40);
+        h.send_prompt("scroll test");
+        let id = h.state.start_streaming_agent();
+        h.state.set_last_running(true);
+        let mut body = String::from("# Scroll correctness fixture\n\n");
+        body.push_str("MARKER_TOP_OF_RESPONSE unique-alpha-token\n\n");
+        for i in 0..400 {
+            body.push_str(&format!("scroll-marker-{i:04} lorem line body text here\n"));
+        }
+        body.push_str("\nMARKER_BOTTOM_OF_RESPONSE unique-omega-token\n");
+        let mut first = true;
+        let mut n = 0usize;
+        for word in body.split(' ') {
+            let chunk = if first {
+                first = false;
+                word.to_string()
+            } else {
+                format!(" {word}")
+            };
+            assert!(h.state.push_chunk_to_agent_deferred(id, &chunk));
+            n += 1;
+            if n.is_multiple_of(32) {
+                h.frame();
+            }
+        }
+        h.state.finish_running(id);
+        h.frame();
+        let last = h.state.get(h.state.len() - 1).expect("last entry");
+        let text = match &last.block {
+            RenderBlock::AgentMessage(msg) => msg.text(),
+            other => panic!("expected agent message, got {other:?}"),
+        };
+        assert!(
+            text.contains("MARKER_BOTTOM_OF_RESPONSE"),
+            "space-split 400-line stream must keep the bottom marker in source"
+        );
+        assert!(
+            last_entry_in_paint_window(&h.state, h.height),
+            "bottom of the response must be in the paint window after the stream"
+        );
+        h.assert_at_bottom("follow after the deferred stream must sit on the tail");
+    }
+
+    #[test]
     fn synthetic_turn_replaces_previous_page_flip_reserve() {
         let mut state = ScrollbackState::new();
         for i in 0..30 {

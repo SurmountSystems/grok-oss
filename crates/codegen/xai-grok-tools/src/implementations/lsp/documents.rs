@@ -77,7 +77,10 @@ impl Documents {
         }
     }
 
-    /// Record a notification that is on the wire.
+    /// Record the revision we are sending. The main loop can process a
+    /// `publishDiagnostics` from a fast server before the socket write's
+    /// caller continues, so this version must be visible before that write
+    /// returns. A send that failed must restore the previous snapshot.
     pub fn commit(&self, uri: &str, version: i32, language_id: &str, end: Position) {
         self.write()
             .entry(uri.to_string())
@@ -90,6 +93,11 @@ impl Documents {
                 language_id: language_id.to_string(),
                 end,
             });
+    }
+
+    /// One document as last recorded, or `None` if it is not open.
+    pub fn get(&self, uri: &str) -> Option<Tracked> {
+        self.read().get(uri).cloned()
     }
 
     /// The version the server has, or `None` if it has never been told about
@@ -198,6 +206,25 @@ mod tests {
             }
         );
         assert_eq!(documents.version(A), Some(1));
+    }
+
+    /// The plan is what to send; a failed send restores the previous snapshot
+    /// so the next incremental range still describes text the server has.
+    #[test]
+    fn a_failed_send_restores_the_previous_revision() {
+        let documents = Documents::new();
+        documents.commit(A, 1, "csharp", end_position("one"));
+        let previous = documents.get(A).expect("open");
+        documents.commit(A, 2, "csharp", end_position("two"));
+        documents.commit(A, previous.version, &previous.language_id, previous.end);
+        assert_eq!(documents.version(A), Some(1));
+        assert_eq!(
+            documents.plan(A),
+            Update::Change {
+                version: 2,
+                previous_end: end_position("one"),
+            }
+        );
     }
 
     /// The plan is what to send; only a send that went out is committed. A

@@ -203,6 +203,10 @@ pub struct SubagentCoordinator<R: ChildRunner> {
     /// for a short grace so a fire-and-forget spawn's returned id is
     /// waitable immediately; released as not_found if Spawn never follows.
     queries_waiting_for_spawn: HashMap<String, Vec<QueryWaitingForSpawn>>,
+    /// `resume_from` joiners of a live reserved-description child. They
+    /// receive that child's terminal `SubagentResult` and do not occupy a
+    /// second uniqueness slot.
+    join_spawn_replies: HashMap<String, Vec<oneshot::Sender<SubagentResult>>>,
 }
 
 /// A blocking query that arrived before the coordinator processed Spawn
@@ -451,6 +455,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             list_requests: HashMap::new(),
             next_list_request_id: 0,
             queries_waiting_for_spawn: HashMap::new(),
+            join_spawn_replies: HashMap::new(),
         }
     }
 
@@ -1670,6 +1675,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                     child.handle_only = true;
                 }
             }
+            self.deliver_join_spawn_replies(id, result);
             return;
         }
         // Still pending: the run finished before admission. Send the spawn
@@ -1682,6 +1688,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 child.handle_only = true;
             }
         }
+        self.deliver_join_spawn_replies(id, result);
     }
 
     /// A failed or uncommitted wake still holds the prior completion. Finish
@@ -1939,6 +1946,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         } else if !handle_only {
             handle_only = true;
         }
+        self.deliver_join_spawn_replies(id, &output.result);
 
         self.buffer_completion(&request, &output.result, &snapshot);
         if completed.persisted_output_ref.is_some() {
@@ -2208,6 +2216,9 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
     /// L2 only. A specialist is not held. A once-run goal role is not held:
     /// its result must reach the planner. `finish_child` then cancels that
     /// role's child token, not the planner token later roles still hold.
+    /// Unique-while-live reserved descriptions (`goal achievement skeptic`,
+    /// `goal summarizer`, Review-row text) are the same: wait success must
+    /// `finish_child` so uniqueness occupancy is not a lie.
     /// An admitted L2 stays until its own report, including one that never
     /// spawned. A coordinator that spawned a nested agent stays until its own
     /// report, even when that agent is no longer running.
@@ -2223,6 +2234,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             || output.result.cancelled
             || self.is_l3_specialist(id)
             || self.once_run_role(id)
+            || self.unique_while_live_role(id)
             || self
                 .active
                 .get(id)
@@ -2238,8 +2250,13 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
 
     /// Root admit at depth 1. Production L1 leaves `spawn_depth` unset.
     /// A once-run goal role is not an L2 coordinator.
+    /// Unique-while-live reserved descriptions occupy one live slot. They
+    /// are not L2 coordinators held for an own report after wait success.
     fn admitted_root_is_l2(request: &SubagentRequest) -> bool {
         if request.runtime_overrides.once_run {
+            return false;
+        }
+        if spawn::unique_while_live_task_description(&request.description) {
             return false;
         }
         if request
@@ -2250,6 +2267,19 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             return false;
         }
         matches!(request.runtime_overrides.spawn_depth, None | Some(1))
+    }
+
+    fn unique_while_live_role(&self, id: &str) -> bool {
+        let unique = |request: &SubagentRequest| {
+            spawn::unique_while_live_task_description(&request.description)
+        };
+        self.active
+            .get(id)
+            .is_some_and(|child| unique(&child.request))
+            || self
+                .pending
+                .get(id)
+                .is_some_and(|child| unique(&child.request))
     }
 
     /// Store the L2 task text, or append `spawn` on the L2 that admitted an L3.

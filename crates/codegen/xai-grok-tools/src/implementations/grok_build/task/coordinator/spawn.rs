@@ -66,10 +66,28 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         // `goal achievement skeptic`, and `goal summarizer` are the
         // duplicate-job gate. Operator 2026-12-05: a later skeptic or
         // summarizer must not stack on an earlier live one.
+        // Issue 277: wait success must have left occupancy (`finish_child`).
+        // `resume_from` of that live reserved-description id joins it.
         if !request.owner.is_workflow()
             && unique_while_live_task_description(&request.description)
             && self.live_same_description(&request)
         {
+            if let Some(resume_id) = request
+                .resume_from
+                .as_deref()
+                .filter(|resume_id| xai_tool_types::is_not_sentinel(resume_id))
+                .map(str::to_owned)
+                && self.live_child_has_description(&resume_id, &request)
+            {
+                self.join_live_unique_description_spawn(
+                    resume_id,
+                    &request,
+                    result_tx,
+                    admitted_tx,
+                    registered_tx,
+                );
+                return;
+            }
             self.reject_queries_waiting_for_spawn(&id);
             reply_rejected(
                 admitted_tx,
@@ -276,6 +294,53 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         self.pending.values().any(|child| matches(&child.request))
             || self.active.values().any(|child| matches(&child.request))
             || self.queued.iter().any(|queued| matches(&queued.request))
+    }
+
+    /// `resume_from` names this live occupancy of the reserved description.
+    fn live_child_has_description(&self, child_id: &str, request: &SubagentRequest) -> bool {
+        let matches = |other: &SubagentRequest| {
+            !other.owner.is_workflow()
+                && other.id == child_id
+                && other.parent_session_id == request.parent_session_id
+                && other.description == request.description
+        };
+        self.pending
+            .get(child_id)
+            .is_some_and(|child| matches(&child.request))
+            || self
+                .active
+                .get(child_id)
+                .is_some_and(|child| matches(&child.request))
+            || self.queued.iter().any(|queued| matches(&queued.request))
+    }
+
+    /// Wait-and-join the live reserved-description child. Do not start a
+    /// second occupancy. The joiner's `spawn()` completes with that child.
+    fn join_live_unique_description_spawn(
+        &mut self,
+        live_id: String,
+        request: &SubagentRequest,
+        result_tx: oneshot::Sender<SubagentResult>,
+        admitted_tx: Option<oneshot::Sender<Result<(), String>>>,
+        registered_tx: Option<oneshot::Sender<()>>,
+    ) {
+        self.reject_queries_waiting_for_spawn(&request.id);
+        self.attach_queries_waiting_for_spawn(&live_id, request);
+        if let Some(tx) = registered_tx {
+            let _ = tx.send(());
+        }
+        reply_admitted(admitted_tx);
+        self.join_spawn_replies
+            .entry(live_id)
+            .or_default()
+            .push(result_tx);
+    }
+
+    /// Deliver `resume_from` joiners the same terminal result as the live child.
+    pub(super) fn deliver_join_spawn_replies(&mut self, id: &str, result: &SubagentResult) {
+        for reply in self.join_spawn_replies.remove(id).unwrap_or_default() {
+            let _ = reply.send(result.clone());
+        }
     }
 
     /// Live Task-owned Review-row descriptions on this parent.
@@ -485,7 +550,7 @@ fn reply_rejected(
 }
 
 /// Review-row text, `goal achievement skeptic`, and `goal summarizer` must not pile while live.
-fn unique_while_live_task_description(description: &str) -> bool {
+pub(super) fn unique_while_live_task_description(description: &str) -> bool {
     description == "goal achievement skeptic"
         || description == "goal summarizer"
         || is_implement_loop_review_description(description)

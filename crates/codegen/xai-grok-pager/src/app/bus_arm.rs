@@ -52,6 +52,16 @@ pub(crate) struct BusArm {
     /// Set by [`Self::note_activity`]. Cleared on disconnect, Operator
     /// preemption, connect-reject, idle with no stamp, and the one settle frame.
     pulse_dirty: bool,
+    /// One poll after a bus read. Connect stamps activity then clears this.
+    /// Pulse after connect or a bus read is not an act and must not make
+    /// `poll` return true. `poll` is true only on filled chip delta or
+    /// applied act.
+    pulse_poll_pending: bool,
+    /// Set when [`Self::tick_pulse`] would have requested a redraw. Event
+    /// loop paints the modem-light without ORing this into ticked.
+    pulse_paint: bool,
+    /// Last status-bar glyph cell. Chip-only paint writes here.
+    chip_cell: Option<(u16, u16)>,
     /// Composer text from the last bus `type` act. Enter that submits this
     /// text is type-then-enter: live submit, no queued duplicate.
     typed_awaiting_enter: Option<String>,
@@ -82,6 +92,14 @@ impl BusArm {
     pub(crate) fn note_activity(&mut self) {
         self.last_activity_at = Some(Instant::now());
         self.pulse_dirty = true;
+        self.pulse_poll_pending = true;
+    }
+
+    /// True once after a bus read. Connect does not leave this set.
+    pub(crate) fn take_pulse_poll_pending(&mut self) -> bool {
+        let pending = self.pulse_poll_pending;
+        self.pulse_poll_pending = false;
+        pending
     }
 
     /// Listen tests assert the stamp after look / Stream D.
@@ -96,6 +114,8 @@ impl BusArm {
     pub(crate) fn clear_last_activity(&mut self) {
         self.last_activity_at = None;
         self.pulse_dirty = false;
+        self.pulse_poll_pending = false;
+        self.pulse_paint = false;
     }
 
     /// True while `now - last_activity_at` is within [`BUS_CHIP_PULSE`]. Idle is false.
@@ -119,10 +139,28 @@ impl BusArm {
             return false;
         };
         if now.saturating_duration_since(at) < BUS_CHIP_PULSE {
+            self.pulse_paint = true;
             return true;
         }
         self.pulse_dirty = false;
+        self.pulse_paint = true;
         true
+    }
+
+    /// True when this tick should paint the modem-light without follow-bottom.
+    pub(crate) fn take_pulse_paint(&mut self) -> bool {
+        std::mem::take(&mut self.pulse_paint)
+    }
+
+    /// Record the status-bar glyph cell from the last full draw.
+    pub(crate) fn place_chip_cell(&mut self, cell: Option<(u16, u16)>) {
+        self.chip_cell = cell;
+    }
+
+    /// Last status-bar glyph cell, if a full draw placed the chip.
+    #[must_use]
+    pub(crate) fn chip_cell(&self) -> Option<(u16, u16)> {
+        self.chip_cell
     }
 
     /// True while pulsing or awaiting the one settle frame. Idle once settled.
@@ -161,6 +199,8 @@ impl BusArm {
     ) -> Result<(), BusArmError> {
         if !allow_act {
             self.pulse_dirty = false;
+            self.pulse_poll_pending = false;
+            self.pulse_paint = false;
             self.last_activity_at = None;
             return Err(BusArmError::ActDisabled);
         }
@@ -169,6 +209,10 @@ impl BusArm {
         self.preempted = false;
         self.typed_awaiting_enter = None;
         self.note_activity();
+        // Pulse after connect is not an act. Connect itself is a filled chip
+        // delta, so that poll may return true once. Pulse-only ticks after
+        // that must not make poll true.
+        self.pulse_poll_pending = false;
         Ok(())
     }
 
@@ -180,6 +224,9 @@ impl BusArm {
         self.preempted = false;
         self.last_activity_at = None;
         self.pulse_dirty = false;
+        self.pulse_poll_pending = false;
+        self.pulse_paint = false;
+        self.chip_cell = None;
         self.typed_awaiting_enter = None;
     }
 
@@ -193,6 +240,9 @@ impl BusArm {
         self.preempted = true;
         self.last_activity_at = None;
         self.pulse_dirty = false;
+        self.pulse_poll_pending = false;
+        self.pulse_paint = false;
+        self.chip_cell = None;
         self.typed_awaiting_enter = None;
     }
 
