@@ -19,6 +19,8 @@ use xai_grok_pager_pty_harness::{ContentController, EnvOp, PtyExitPoll, PtyHarne
 
 const TITLE: &str = "E2E Probe";
 const CLIENT: &str = "e2e";
+const TWO_PARAGRAPH_PLAN: &str =
+    "First paragraph of the parked plan.\n\nSecond paragraph after a blank line.\n";
 const CONNECTED_CHIP: &str = "◉ e2e";
 const TYPE_MARKER: &str = "E2EBUSMARKER";
 const MOCK_RESPONSE: &str = "MOCKRESPONSE";
@@ -114,7 +116,7 @@ impl BusE2e {
         self.bus_env(&[], args)
     }
 
-    fn bus_env(&self, extra: &[(&str, &str)], args: &[&str]) -> Output {
+    fn bus_command(&self, extra: &[(&str, &str)], args: &[&str]) -> Command {
         let mut cmd = Command::new(&self.binary);
         self.content.sandbox().apply_to_std_command(&mut cmd);
         cmd.env("XDG_RUNTIME_DIR", &self.xdg);
@@ -124,7 +126,32 @@ impl BusE2e {
         }
         cmd.arg("bus");
         cmd.args(args);
-        cmd.output().expect("spawn grok-oss bus process")
+        cmd
+    }
+
+    fn bus_env(&self, extra: &[(&str, &str)], args: &[&str]) -> Output {
+        self.bus_command(extra, args)
+            .output()
+            .expect("spawn grok-oss bus process")
+    }
+
+    fn bus_stdin(&self, stdin: &str, args: &[&str]) -> Output {
+        let mut cmd = self.bus_command(&[], args);
+        cmd.stdin(Stdio::piped());
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        let process_scope = xai_tty_utils::ProcessScope::new();
+        let (mut child, _process_group) = process_scope
+            .spawn_std(cmd)
+            .expect("spawn grok-oss bus with stdin");
+        {
+            let mut pipe = child.stdin.take().expect("bus stdin");
+            pipe.write_all(stdin.as_bytes())
+                .expect("write grok-oss bus stdin");
+        }
+        child
+            .wait_with_output()
+            .expect("wait grok-oss bus stdin process")
     }
 
     fn product(&self, args: &[&str]) -> Output {
@@ -1360,4 +1387,274 @@ async fn bus_e2e_mcp_serve_bus_stdio_only() {
     }
 
     quit_gracefully(tui);
+}
+
+fn session_dir_under(grok_home: &Path, harness: &mut PtyHarness) -> PathBuf {
+    let sessions = grok_home.join("sessions");
+    for _ in 0..100 {
+        if let Ok(outer) = fs::read_dir(&sessions) {
+            for cwd_dir in outer.flatten() {
+                if let Ok(inner) = fs::read_dir(cwd_dir.path()) {
+                    for entry in inner.flatten() {
+                        if entry.path().is_dir() {
+                            return entry.path();
+                        }
+                    }
+                }
+            }
+        }
+        harness.update(Duration::from_millis(100));
+    }
+    panic!("no session dir under {}", sessions.display());
+}
+
+fn seed_two_paragraph_plan(session_dir: &Path) -> PathBuf {
+    let plan_path = session_dir.join("plan.md");
+    fs::write(&plan_path, TWO_PARAGRAPH_PLAN).expect("write session plan.md");
+    fs::write(
+        session_dir.join("plan_mode.json"),
+        r#"{"state":"Active","was_previously_active":true,"reminder_count":0,"pending_exit_reminder":false,"awaiting_plan_approval":true,"plan_decision_resolved":false}"#,
+    )
+    .expect("write session plan_mode.json");
+    plan_path
+}
+
+#[tokio::test]
+async fn bus_e2e_interject_and_queue_print_toon_ok() {
+    let env = BusE2e::start().await;
+    let project = env.content.sandbox().temp_dir().join("e2e-interject-queue");
+    let mut tui = env.spawn_tui(&project);
+    let ids = wait_bound_session_socks(&mut tui, &env.xdg, 1, WELCOME_TIMEOUT);
+    env.assert_bind_fits_sun_path(&ids[0]);
+    submit_rename(&mut tui, TITLE);
+    let connect = env.bus(&["connect", TITLE, "--client", CLIENT]);
+    assert_toon_ok(&connect, "bus connect");
+    tui.wait_for_text(CONNECTED_CHIP, CHIP_TIMEOUT)
+        .expect("connected chip");
+
+    let interject = env.bus(&["interject", TITLE, "follow-up", "--client", CLIENT]);
+    assert_toon_ok(&interject, "bus interject");
+    let queue = env.bus(&["queue", TITLE, "queued", "--client", CLIENT]);
+    assert_toon_ok(&queue, "bus queue");
+
+    quit_gracefully(tui);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bus_e2e_wait_returns_after_typed_submit() {
+    let env = BusE2e::start().await;
+    env.content.set_response(MOCK_RESPONSE);
+    let project = env.content.sandbox().temp_dir().join("e2e-wait");
+    let mut tui = env.spawn_tui(&project);
+    let ids = wait_bound_session_socks(&mut tui, &env.xdg, 1, WELCOME_TIMEOUT);
+    env.assert_bind_fits_sun_path(&ids[0]);
+    submit_rename(&mut tui, TITLE);
+    let connect = env.bus(&["connect", TITLE, "--client", CLIENT]);
+    assert_toon_ok(&connect, "bus connect");
+    tui.wait_for_text(CONNECTED_CHIP, CHIP_TIMEOUT)
+        .expect("connected chip");
+
+    let mut wait_cmd = env.bus_command(&[], &["wait", TITLE]);
+    wait_cmd.stdout(Stdio::piped());
+    wait_cmd.stderr(Stdio::piped());
+    let process_scope = xai_tty_utils::ProcessScope::new();
+    let (wait_child, process_group) = process_scope
+        .spawn_std(wait_cmd)
+        .expect("spawn grok-oss bus wait");
+    tui.update(Duration::from_millis(400));
+
+    let typed = env.bus(&["type", TITLE, "wait-probe", "--client", CLIENT]);
+    assert_toon_ok(&typed, "bus type before wait returns");
+    tui.wait_for_text("wait-probe", TURN_TIMEOUT)
+        .expect("typed wait-probe");
+    let enter = env.bus(&["key", TITLE, "Enter", "--client", CLIENT]);
+    assert_toon_ok(&enter, "bus key Enter submits");
+    tui.wait_for_text(MOCK_RESPONSE, TURN_TIMEOUT)
+        .expect("submitted turn");
+
+    let waiter = std::thread::spawn(move || {
+        let _process_group = process_group;
+        let child = wait_child;
+        child.wait_with_output().expect("wait grok-oss bus wait")
+    });
+    let deadline = Instant::now() + TURN_TIMEOUT;
+    while !waiter.is_finished() && Instant::now() < deadline {
+        tui.update(Duration::from_millis(200));
+    }
+    assert!(
+        waiter.is_finished(),
+        "bus wait must return after typed submit"
+    );
+    let wait = waiter.join().expect("join grok-oss bus wait");
+    assert_toon_ok(&wait, "bus wait after typed submit");
+    drop(process_scope);
+
+    quit_gracefully(tui);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bus_e2e_plan_returns_full_markdown_and_canonical_path() {
+    let env = BusE2e::start().await;
+    env.content.set_response(long_scroll_body());
+    let project = env.content.sandbox().temp_dir().join("e2e-plan-md");
+    let mut tui = env.spawn_tui(&project);
+    let ids = wait_bound_session_socks(&mut tui, &env.xdg, 1, WELCOME_TIMEOUT);
+    env.assert_bind_fits_sun_path(&ids[0]);
+    submit_turn(&mut tui);
+    submit_rename(&mut tui, TITLE);
+    let connect = env.bus(&["connect", TITLE, "--client", CLIENT]);
+    assert_toon_ok(&connect, "bus connect");
+    tui.wait_for_text(CONNECTED_CHIP, CHIP_TIMEOUT)
+        .expect("connected chip");
+
+    let session_dir = session_dir_under(&env.grok_home(), &mut tui);
+    let plan_path = seed_two_paragraph_plan(&session_dir);
+    tui.update(Duration::from_millis(400));
+
+    let plan = env.bus(&["plan", TITLE]);
+    let dump = stdout_stderr(&plan);
+    assert_toon_ok(&plan, "bus plan");
+    let stdout = String::from_utf8_lossy(&plan.stdout);
+    assert!(
+        stdout.contains("ok: plan"),
+        "bus plan TOON ok is plan, got {dump}"
+    );
+    let reported = toon_field(&stdout, "path").expect("bus plan prints the canonical path");
+    let reported_path = PathBuf::from(&reported);
+    assert!(
+        reported_path.file_name().and_then(|name| name.to_str()) == Some("plan.md")
+            && (reported_path == plan_path
+                || reported_path.ends_with("plan.md")
+                || dunce::canonicalize(&reported_path).ok()
+                    == dunce::canonicalize(&plan_path).ok()),
+        "canonical path is session plan.md ({}), got {reported} in {dump}",
+        plan_path.display()
+    );
+    assert!(
+        stdout.contains(
+            "First paragraph of the parked plan.\n\nSecond paragraph after a blank line."
+        ),
+        "bus plan stdout keeps a blank line between paragraphs (real newlines, not toon_line), got {dump}"
+    );
+    assert!(
+        stdout.contains("ok: plan") && stdout.contains("\n\nFirst paragraph"),
+        "TOON ok + path, then a blank line, then raw markdown, got {dump}"
+    );
+
+    quit_gracefully(tui);
+}
+
+#[tokio::test]
+async fn bus_e2e_plan_empty_when_no_plan_open() {
+    let env = BusE2e::start().await;
+    let project = env.content.sandbox().temp_dir().join("e2e-plan-empty");
+    let mut tui = env.spawn_tui(&project);
+    let ids = wait_bound_session_socks(&mut tui, &env.xdg, 1, WELCOME_TIMEOUT);
+    env.assert_bind_fits_sun_path(&ids[0]);
+    submit_rename(&mut tui, TITLE);
+    let connect = env.bus(&["connect", TITLE, "--client", CLIENT]);
+    assert_toon_ok(&connect, "bus connect");
+    tui.wait_for_text(CONNECTED_CHIP, CHIP_TIMEOUT)
+        .expect("connected chip");
+
+    let plan = env.bus(&["plan", TITLE]);
+    let dump = stdout_stderr(&plan);
+    assert_toon_ok(&plan, "bus plan when no plan is open");
+    let stdout = String::from_utf8_lossy(&plan.stdout);
+    assert!(
+        stdout.contains("ok: plan"),
+        "empty plan still prints TOON ok: plan, got {dump}"
+    );
+    assert!(
+        !stdout.contains("First paragraph of the parked plan."),
+        "no parked plan markdown when no plan is open, got {dump}"
+    );
+    let after_ok = stdout.split("ok: plan").nth(1).unwrap_or("");
+    let leftover_markdown = after_ok
+        .lines()
+        .skip_while(|line| {
+            let trimmed = line.trim();
+            trimmed.is_empty() || trimmed.starts_with("path:")
+        })
+        .any(|line| !line.trim().is_empty());
+    assert!(
+        !leftover_markdown,
+        "bus plan is empty when no plan is open, got {dump}"
+    );
+
+    quit_gracefully(tui);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bus_e2e_type_stdin_submit_sends_multiline_prompt() {
+    let env = BusE2e::start().await;
+    env.content.set_response(MOCK_RESPONSE);
+    let project = env.content.sandbox().temp_dir().join("e2e-type-stdin");
+    let mut tui = env.spawn_tui(&project);
+    let ids = wait_bound_session_socks(&mut tui, &env.xdg, 1, WELCOME_TIMEOUT);
+    env.assert_bind_fits_sun_path(&ids[0]);
+    submit_rename(&mut tui, TITLE);
+    let connect = env.bus(&["connect", TITLE, "--client", CLIENT]);
+    assert_toon_ok(&connect, "bus connect");
+    tui.wait_for_text(CONNECTED_CHIP, CHIP_TIMEOUT)
+        .expect("connected chip");
+
+    let typed = env.bus_stdin(
+        "line one\nline two\n",
+        &["type", TITLE, "--stdin", "--submit", "--client", CLIENT],
+    );
+    assert_toon_ok(&typed, "bus type --stdin --submit");
+    tui.wait_for_text("line one", TURN_TIMEOUT)
+        .expect("multiline prompt line one");
+    tui.wait_for_text("line two", TURN_TIMEOUT)
+        .expect("multiline prompt line two");
+    tui.wait_for_text(MOCK_RESPONSE, TURN_TIMEOUT)
+        .expect("submitted multiline prompt");
+
+    quit_gracefully(tui);
+}
+
+#[tokio::test]
+async fn bus_e2e_look_reports_live_state() {
+    let env = BusE2e::start().await;
+    let project = env.content.sandbox().temp_dir().join("e2e-look-state");
+    let mut tui = env.spawn_tui(&project);
+    let ids = wait_bound_session_socks(&mut tui, &env.xdg, 1, WELCOME_TIMEOUT);
+    env.assert_bind_fits_sun_path(&ids[0]);
+    submit_rename(&mut tui, TITLE);
+    let connect = env.bus(&["connect", TITLE, "--client", CLIENT]);
+    assert_toon_ok(&connect, "bus connect");
+    tui.wait_for_text(CONNECTED_CHIP, CHIP_TIMEOUT)
+        .expect("connected chip");
+
+    let look = env.bus(&["look", TITLE]);
+    let dump = stdout_stderr(&look);
+    assert_toon_ok(&look, "bus look");
+    let stdout = String::from_utf8_lossy(&look.stdout);
+    let state = toon_field(&stdout, "state").expect("look reports state");
+    assert!(
+        matches!(
+            state.as_str(),
+            "idle" | "thinking" | "tool_running" | "plan_ready"
+        ),
+        "look state is idle, thinking, tool_running, or plan_ready, got {state} in {dump}"
+    );
+
+    quit_gracefully(tui);
+}
+
+#[tokio::test]
+async fn bus_e2e_connect_help_does_not_say_connecting_is_the_arm() {
+    let env = BusE2e::start().await;
+    let help = env.bus(&["connect", "--help"]);
+    let dump = stdout_stderr(&help);
+    let text = combined_text(&help);
+    assert!(
+        help.status.success(),
+        "grok-oss bus connect --help must succeed, got {dump}"
+    );
+    assert!(
+        !text.contains("Connecting is the arm"),
+        "bus connect --help must not say Connecting is the arm, got {dump}"
+    );
 }

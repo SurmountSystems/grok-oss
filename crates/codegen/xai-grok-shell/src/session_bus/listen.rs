@@ -29,14 +29,30 @@ pub struct TranscriptTurn {
 }
 
 /// Look payload: last turns, goal, plan, pending approval, todos, dirty files.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionLookState {
     pub turns: Vec<TurnSummary>,
     pub goal: Option<String>,
     pub plan: Option<String>,
     pub pending_approval: Option<String>,
+    /// idle, thinking, tool_running, or plan_ready.
+    pub state: String,
     pub todos: Vec<String>,
     pub dirty_files: Vec<String>,
+}
+
+impl Default for SessionLookState {
+    fn default() -> Self {
+        Self {
+            turns: Vec::new(),
+            goal: None,
+            plan: None,
+            pending_approval: None,
+            state: "idle".into(),
+            todos: Vec::new(),
+            dirty_files: Vec::new(),
+        }
+    }
 }
 
 /// Which agent layer is requesting a bind. Only L1 owns a socket.
@@ -105,7 +121,7 @@ impl SendActError {
 
 /// One accepted bus frame from the live session socket.
 pub enum AcceptedBus {
-    /// Connecting is the arm. Client name is recorded on the live TUI.
+    /// Connect arms that session for that client. Client name is recorded on the live TUI.
     Connect { client: String },
     /// Typed act waiting for the TUI to check BusArm and reply.
     Act(PendingSocketAct),
@@ -249,7 +265,7 @@ pub struct SessionListener {
 pub(crate) struct LiveMeta {
     pub title: Option<String>,
     pub act_armed: bool,
-    /// Client recorded when the live TUI accepted connect. Connecting is the arm.
+    /// Client recorded when the live TUI accepted connect. Connect arms that session for that client.
     pub connected_client: Option<String>,
     pub look_state: Option<SessionLookState>,
     pub transcript_turns: Option<Vec<TranscriptTurn>>,
@@ -354,7 +370,7 @@ pub fn set_session_act_armed(session_id: &str, armed: bool) -> anyhow::Result<()
     Ok(())
 }
 
-/// Persist the connected client on the live TUI. Connecting is the arm.
+/// Persist the connected client on the live TUI. Connect arms that session for that client.
 pub fn set_session_connected_client(session_id: &str, client: &str) -> anyhow::Result<()> {
     let _ = with_session_meta(session_id, |meta| {
         meta.act_armed = true;
@@ -460,7 +476,7 @@ fn empty_to_none(value: Option<&String>) -> Option<String> {
 fn encode_look_ok_payload(look: Option<&SessionLookState>) -> String {
     let mut payload = String::from("v: 1\nkind: look.ok\n");
     let Some(state) = look else {
-        payload.push_str("n: 0\n");
+        payload.push_str("state: idle\nn: 0\n");
         return payload;
     };
     if let Some(goal) = &state.goal {
@@ -478,6 +494,13 @@ fn encode_look_ok_payload(look: Option<&SessionLookState>) -> String {
         payload.push_str(&toon_line(pending));
         payload.push('\n');
     }
+    let activity = match state.state.trim() {
+        "thinking" | "tool_running" | "plan_ready" => state.state.trim(),
+        _ => "idle",
+    };
+    payload.push_str("state: ");
+    payload.push_str(&toon_line(activity));
+    payload.push('\n');
     let skip = state.turns.len().saturating_sub(3);
     let turns = state.turns.get(skip..).unwrap_or(&[]);
     payload.push_str(&format!("n: {}\n", turns.len()));
@@ -532,6 +555,12 @@ fn look_state_from_ok_frame(bytes: &[u8]) -> Option<SessionLookState> {
         goal: empty_to_none(fields.get("goal")),
         plan: empty_to_none(fields.get("plan")),
         pending_approval: empty_to_none(fields.get("pending_approval")),
+        state: match empty_to_none(fields.get("state")).as_deref() {
+            Some("thinking") => "thinking".into(),
+            Some("tool_running") => "tool_running".into(),
+            Some("plan_ready") => "plan_ready".into(),
+            _ => "idle".into(),
+        },
         todos,
         dirty_files,
     })
@@ -810,7 +839,7 @@ pub fn send_connect(xdg_runtime_dir: &Path, session_id: &str, client: &str) -> i
 }
 
 /// Read look over the live session socket. Same length-prefixed TOON as connect.
-/// The live TUI replies `look.ok` on this stream. Connecting is the arm; look is the read.
+/// The live TUI replies `look.ok` on this stream. Connect arms that session for that client; look is the read.
 pub fn send_look(xdg_runtime_dir: &Path, session_id: &str) -> io::Result<SessionLookState> {
     #[cfg(not(unix))]
     {
@@ -939,7 +968,7 @@ pub fn send_expect(
     }
 }
 
-/// Type (and key/touch/scroll) over the live session socket. Connecting is the arm.
+/// Type (and key/touch/scroll/interject/queue) over the live session socket. Connect arms that session for that client.
 /// Same length-prefixed TOON as connect and look. The live TUI replies `{method}.ok`.
 pub fn send_type(
     xdg_runtime_dir: &Path,
@@ -1388,7 +1417,7 @@ impl SessionListener {
     }
 
     /// Accept one queued connect, look, expect, Stream D, or typed-act frame. None when empty.
-    /// Connecting is the arm: the live TUI records the client here.
+    /// Connect arms that session for that client: the live TUI records the client here.
     /// Look writes `look.ok` then returns `AcceptedBus::Read` so the pager can pulse.
     /// Disconnect clears `connected_client` and `act_armed` and returns None.
     /// Stream D (query, score, subagents, transcript, owns) replies then returns
@@ -1415,7 +1444,7 @@ impl SessionListener {
     }
 
     /// Accept one queued connect or look frame. None when the accept queue is empty.
-    /// Connecting is the arm: the live TUI records the client name here.
+    /// Connect arms that session for that client: the live TUI records the client name here.
     /// Look and Stream D already replied and return `AcceptedBus::Read` (not an arm).
     pub fn try_accept_connect(&self) -> Option<String> {
         match self.try_accept_bus()? {
@@ -1798,6 +1827,7 @@ mod type_over_socket_tests {
             goal: Some("wave1-goal".into()),
             plan: Some("wave1-plan".into()),
             pending_approval: Some("pending-wave1".into()),
+            state: "idle".into(),
             todos: vec![],
             dirty_files: vec![],
         };

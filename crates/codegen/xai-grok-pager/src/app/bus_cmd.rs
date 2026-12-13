@@ -4,7 +4,7 @@ use crate::app::bus_arm::BusArmError;
 use crate::app::cli::{BusCommand, McpServeArgs, McpServeCommand};
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -12,12 +12,13 @@ use xai_grok_shell::session_bus::act::ActRequest;
 use xai_grok_shell::session_bus::approve::{approve, deny};
 use xai_grok_shell::session_bus::config::load_bus_config;
 use xai_grok_shell::session_bus::events::{
-    EventsSinceRequest, SubscribeRequest, events_since, subscribe,
+    BusWaitError, BusWaitRequest, EventsSinceRequest, SubscribeRequest, bus_wait, events_since,
+    subscribe,
 };
 use xai_grok_shell::session_bus::listen::{send_connect, send_expect, send_look, send_type};
 use xai_grok_shell::session_bus::mcp_serve::{McpServeRequest, start_stdio};
 use xai_grok_shell::session_bus::methods::{
-    BusListContext, BusSessionRow, LookRequest, bus_sessions, look, score, subagents,
+    BusListContext, BusSessionRow, LookRequest, bus_sessions, look, plan, score, subagents,
 };
 use xai_grok_shell::session_bus::owns::{OwnsRequest, owns};
 use xai_grok_shell::session_bus::resolve::{
@@ -83,7 +84,19 @@ pub fn run(command: &BusCommand) -> Result<()> {
             session,
             text,
             client,
-        } => run_typed_act(session, client, "type", &text.join(" ")),
+            stdin,
+            submit,
+        } => run_type(session, client, text, *stdin, *submit),
+        BusCommand::Interject {
+            session,
+            text,
+            client,
+        } => run_typed_act(session, client, "interject", &text.join(" ")),
+        BusCommand::Queue {
+            session,
+            text,
+            client,
+        } => run_typed_act(session, client, "queue", &text.join(" ")),
         BusCommand::Key {
             session,
             key,
@@ -104,6 +117,8 @@ pub fn run(command: &BusCommand) -> Result<()> {
             text,
             client,
         } => run_expect(session, text, client.as_deref()),
+        BusCommand::Wait { session } => run_wait(session),
+        BusCommand::Plan { session } => run_plan(session),
         BusCommand::Resolve { name } => run_resolve(name),
         BusCommand::Subagents { session } => run_subagents(session),
         BusCommand::Transcript { session, since } => run_transcript(session, since.as_deref()),
@@ -138,7 +153,7 @@ fn print_toon_error(code: &str) {
     println!("error: {code}");
 }
 
-/// Success reply for `grok-oss bus connect`. Connecting is the arm.
+/// Success reply for `grok-oss bus connect`. Connect arms that session for that client.
 fn print_connect_ok(session_id: &str, client: &str) {
     print_toon_ok("connect");
     println!("id: {session_id}");
@@ -146,7 +161,7 @@ fn print_connect_ok(session_id: &str, client: &str) {
     println!("connected_client: {client}");
 }
 
-/// Success reply for `grok-oss bus sessions`. Connecting is the arm; this list
+/// Success reply for `grok-oss bus sessions`. Connect arms that session for that client; this list
 /// does not record the client. Field order matches the user-guide table.
 fn print_sessions_ok(rows: &[BusSessionRow]) {
     println!("v: 1");
@@ -182,12 +197,91 @@ fn unique_origin(method: &str) -> String {
     format!("bus-{method}-{}-{nanos}", std::process::id())
 }
 
+fn run_type(name: &str, client: &str, text: &[String], stdin: bool, submit: bool) -> Result<()> {
+    let typed = if stdin {
+        let mut buf = String::new();
+        io::stdin().read_to_string(&mut buf)?;
+        buf
+    } else {
+        text.join(" ")
+    };
+    run_typed_act(name, client, "type", &typed)?;
+    if submit {
+        run_typed_act(name, client, "key", "Enter")?;
+    }
+    Ok(())
+}
+
+fn run_wait(session: &str) -> Result<()> {
+    let (xdg, grok_home) = runtime_paths()?;
+    let session_id = resolve_unique_session(&xdg, &grok_home, session)?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let initial_n = send_look(&xdg, &session_id)
+        .map(|snap| snap.turns.len())
+        .unwrap_or(0);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            print_toon_error("timeout");
+            return fail_printed("error: timeout");
+        }
+        let slice = remaining.min(Duration::from_millis(200));
+        match bus_wait(BusWaitRequest {
+            xdg_runtime_dir: &xdg,
+            grok_home: &grok_home,
+            session_id: &session_id,
+            filter_kind: None,
+            timeout: slice,
+        }) {
+            Ok(_) => {
+                print_toon_ok("wait");
+                return Ok(());
+            }
+            Err(BusWaitError::NoSession { .. }) => {
+                print_toon_error("no_session");
+                return fail_printed("error: no_session");
+            }
+            Err(BusWaitError::Timeout) => {
+                if let Ok(snap) = send_look(&xdg, &session_id) {
+                    if snap.turns.len() > initial_n {
+                        print_toon_ok("wait");
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run_plan(session: &str) -> Result<()> {
+    let (xdg, grok_home) = runtime_paths()?;
+    let session_id = resolve_unique_session(&xdg, &grok_home, session)?;
+    print_toon_ok("plan");
+    let (path, body) = plan(LookRequest {
+        xdg_runtime_dir: &xdg,
+        grok_home: &grok_home,
+        session_id: &session_id,
+    });
+    println!("path: {}", path.display());
+    if body.is_empty() {
+        return Ok(());
+    }
+    println!();
+    let mut stdout = io::stdout();
+    stdout.write_all(body.as_bytes())?;
+    if !body.ends_with('\n') {
+        stdout.write_all(b"\n")?;
+    }
+    Ok(())
+}
+
 fn run_typed_act(name: &str, client: &str, method: &str, text: &str) -> Result<()> {
     let (xdg, grok_home) = runtime_paths()?;
     let session_id = resolve_unique_session(&xdg, &grok_home, name)?;
     let origin_id = unique_origin(method);
-    // Connecting is the arm. Type goes over the live session socket, same
-    // length-prefixed TOON as connect and look. Do not check a process-local map.
+    // Connect arms that session for that client. Type goes over the live
+    // session socket, same length-prefixed TOON as connect and look. Do not
+    // check a process-local map.
     match send_type(&xdg, &session_id, method, client, &origin_id, text) {
         Ok(()) => {
             print_toon_ok(method);
@@ -200,7 +294,7 @@ fn run_typed_act(name: &str, client: &str, method: &str, text: &str) -> Result<(
     }
 }
 
-/// Fail unless the latest look contains every string. Connecting is the arm
+/// Fail unless the latest look contains every string. Connect arms that session for that client
 /// for acts. Expect is a read: `--client` is optional when `GROK_BUS_CLIENT`
 /// is set, and the e2e call names the session plus needles only.
 fn run_expect(name: &str, needles: &[String], _client: Option<&str>) -> Result<()> {
@@ -576,6 +670,11 @@ fn run_look(session: Option<&str>) -> Result<()> {
         "pending_approval: {}",
         snap.pending_approval.as_deref().unwrap_or("")
     );
+    let state = match snap.state.trim() {
+        "thinking" | "tool_running" | "plan_ready" => snap.state.trim(),
+        _ => "idle",
+    };
+    println!("state: {state}");
     println!("turns[{}]{{id,summary}}:", snap.turns.len());
     for turn in snap.turns {
         println!(
@@ -1484,6 +1583,7 @@ mod tests {
                 session,
                 text,
                 client,
+                ..
             } => {
                 assert_eq!(session, "sess");
                 assert_eq!(text, vec!["E2EBUSMARKER"]);
@@ -1515,6 +1615,7 @@ mod tests {
                 session,
                 text,
                 client,
+                ..
             } => {
                 assert_eq!(session, "sess");
                 assert_eq!(text, vec!["E2EBUSMARKER"]);

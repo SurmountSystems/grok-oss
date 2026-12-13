@@ -1,6 +1,6 @@
 # Session Bus TOON command reference
 
-An outside process runs `grok-oss bus <method>` on the same machine as a live Grok OSS TUI, one process per call, and reads TOON `v: 1` on stdout. Connecting is the arm. There is no operator-typed `/bus arm` or `/bus off`. Arm state lives in that live session, not in a client lease file. Every call names the session or reads `GROK_BUS_SESSION`. Act verbs also send the client (`--client` or `GROK_BUS_CLIENT`). An act whose client does not match the connected client fails with `not_armed`.
+An outside process runs `grok-oss bus <method>` on the same machine as a live Grok OSS TUI, one process per call, and reads TOON `v: 1` on stdout. Connect arms that session for that client. There is no operator-typed `/bus arm` or `/bus off`. Arm state lives in that live session, not in a client lease file. Every call names the session or reads `GROK_BUS_SESSION`. Act verbs also send the client (`--client` or `GROK_BUS_CLIENT`). An act whose client does not match the connected client fails with `not_armed`.
 
 Frames on the socket are a 4-byte big-endian length plus TOON `v: 1`. L2 and L3 sessions have no socket. The bus does not use `leader.sock`. `grok-oss eyes` keeps the same verbs; when a bus session socket exists, eyes is a client of the bus.
 
@@ -51,7 +51,7 @@ act_armed: false
 
 ## Rest of verbs
 
-Every verb takes the session as a name or id, or reads `GROK_BUS_SESSION`. Replies are TOON `v: 1`. Errors are TOON `error: <code>` plus a nonzero exit.
+Every verb takes the session as a name or id, or reads `GROK_BUS_SESSION`. Replies are TOON `v: 1`. Errors are TOON `error: <code>` plus a nonzero exit. The rest verbs include `look`, `sessions`, `connect`, `disconnect`, `type`, `key`, `touch`, `scroll`, `expect`, `wait`, and `plan`.
 
 ### Read
 
@@ -59,7 +59,7 @@ Every verb takes the session as a name or id, or reads `GROK_BUS_SESSION`. Repli
 |------|---------|-------|
 | `sessions` | `grok-oss bus sessions` | Lists live L1s. Fields include `id`, `title`, `act_armed`, `binary_version` (crate version plus git short hash, recorded at process startup), and `binary_built_at` (RFC 3339, recorded at startup). Those two binary fields describe the binary that session is running, not a newer install. |
 | `resolve` | `grok-oss bus resolve NAME` | Returns one live session id. Does not arm. Case-insensitive: exact title, then unique title prefix or substring, then session-id prefix. Several matches is an error that lists them. |
-| `look` | `grok-oss bus look [SESSION]` | Last three allowed transcript lines, goal, plan, and pending approval. Output class stays denied by default; withheld rows are marked `<withheld:CLASS>`. |
+| `look` | `grok-oss bus look [SESSION]` | Last three allowed transcript lines, goal, plan, pending approval, and look `state` (`idle`, `thinking`, `tool_running`, or `plan_ready`). Isolated Preview or plan approval parked is plan_ready. A tool in flight is tool_running. A running turn with no tool is thinking. Otherwise idle. Output class stays denied by default; withheld rows are marked `<withheld:CLASS>`. |
 | `expect` | `grok-oss bus expect SESSION TEXT...` | Fail unless the latest look contains every string. |
 | `score` | `grok-oss bus score SESSION` | Judge the latest look and change nothing. |
 | `subagents` | `grok-oss bus subagents SESSION` | Nested L2 and L3 roster for that L1. |
@@ -67,7 +67,8 @@ Every verb takes the session as a name or id, or reads `GROK_BUS_SESSION`. Repli
 | `owns` | `grok-oss bus owns SESSION PATH` | The layer that holds the write set for that path. |
 | `subscribe` | `grok-oss bus subscribe SESSION [--client NAME]` | Attach to the session event ring (1024 events). `--client` falls back to `GROK_BUS_CLIENT`. |
 | `events_since` | `grok-oss bus events_since SESSION SEQ` | Events after that sequence number. A missing seq emits `gap`. |
-| `bus_wait` | `grok-oss bus bus_wait SESSION` | Block until the next matching event. |
+| `wait` | `grok-oss bus wait SESSION` | Block until the next matching event. Client-side wait is `bus_wait`. Not a TUI socket method. |
+| `plan` | `grok-oss bus plan SESSION` | Print TOON ok, the canonical session plan.md path, a blank line, then the raw markdown with real newlines. Empty when no plan is open. |
 
 Example `look` TOON reply:
 
@@ -78,6 +79,7 @@ n: 1
 goal: land the TOON command reference
 plan: write 28-session-bus.md then enroll USER_GUIDE
 pending_approval:
+state: idle
 turns[1]{id,summary}:
   01JFTURN00000000000000000000,Operator asked for the bus reference
 ```
@@ -88,7 +90,7 @@ Act verbs need a connected session (`allow_act`, then `bus connect`). They send 
 
 | Verb | Command | Notes |
 |------|---------|-------|
-| `type` | `grok-oss bus type SESSION TEXT... --client NAME` | Insert text into the composer. Does not press Enter. |
+| `type` | `grok-oss bus type SESSION TEXT... --client NAME` | Insert text into the composer. Does not press Enter unless `--submit`. `--stdin` reads the typed text from stdin. |
 | `key` | `grok-oss bus key SESSION KEY --client NAME` | Send one named key. Enter submits. Tab moves focus. Escape goes back. |
 | `touch` | `grok-oss bus touch SESSION LABEL --client NAME` | Activate a visible control. Plan labels are `revise`, `comment`, and `exit`. |
 | `scroll` | `grok-oss bus scroll SESSION N --client NAME` | Move the plan body or the transcript by a signed line count. |
@@ -104,7 +106,7 @@ Act verbs need a connected session (`allow_act`, then `bus connect`). They send 
 
 Plan-panel Approve has no bus path. The Operator still clicks Approve in the plan panel.
 
-`grok-oss bus` also has `resolve`, `subagents`, `transcript --since`, `owns`, `score`, `subscribe`, `events-since` (also `events_since`), `approve`, and `deny`. Connecting is the arm. Plan-panel Approve has no bus path: `touch approve` is rejected. Tool-permission `approve` and `deny` go over the live socket. `grok-oss mcp-serve bus` is stdio JSON-RPC only.
+`grok-oss bus` also has `resolve`, `subagents`, `transcript --since`, `owns`, `score`, `subscribe`, `events-since` (also `events_since`), `approve`, and `deny`. Connect arms that session for that client. Plan-panel Approve has no bus path: `touch approve` is rejected. Tool-permission `approve` and `deny` go over the live socket. `grok-oss mcp-serve bus` is stdio JSON-RPC only.
 
 Exact session id always wins. Two same-titled sessions use compile-time `binary_built_at` for the title tie. Ambiguous names print TOON `v: 1` / `error: ambiguous` and list both ids. `allow_act = false` prints `v: 1` / `error: act_disabled` on stdout and exits nonzero. TOON errors do not duplicate `bus: ...` on stderr.
 
@@ -123,6 +125,7 @@ n: 1
 goal: ...
 plan: ...
 pending_approval: ...
+state: idle
 turns[1]{id,summary}:
   turn-1,summary
 ```

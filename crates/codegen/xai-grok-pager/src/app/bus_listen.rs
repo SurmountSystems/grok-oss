@@ -12,6 +12,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use crate::acp::tracker::TurnActivity;
 use xai_grok_shell::session_bus::act::{self, ActRequest};
 use xai_grok_shell::session_bus::config::load_bus_config;
 use xai_grok_shell::session_bus::listen::{
@@ -100,7 +101,7 @@ enum PendingBus {
     },
 }
 
-/// Drain queued connect, expect, look/Stream D, and typed-act frames. Connecting is the arm.
+/// Drain queued connect, expect, look/Stream D, and typed-act frames. Connect arms that session for that client.
 /// Type from a second process goes over the same socket; BusArm on this TUI replies.
 /// Expect is a read: fail unless the latest look contains every string.
 /// CLI look and Stream D already replied; they stamp chip activity here.
@@ -219,7 +220,7 @@ fn handle_socket_expect(app: &AppView, session_id: &str, pending: PendingSocketE
 
 /// Latest look text for `bus expect`: titles, last-turn summary, last three
 /// allowed user turns, goal, plan, pending, and searchable non-user-prompt
-/// scrollback (agent messages). Connecting is the arm. Expect is a read.
+/// scrollback (agent messages). Connect arms that session for that client. Expect is a read.
 fn look_haystack(app: &AppView, session_id: &str) -> Option<String> {
     let agent = app.agents.values().find(|agent| {
         agent
@@ -322,7 +323,21 @@ fn look_state_from_agent(agent: &AgentView) -> SessionLookState {
             .permission_queue
             .front()
             .map(|pending| pending.title.clone()),
+        state: look_activity_state(agent),
         ..SessionLookState::default()
+    }
+}
+
+fn look_activity_state(agent: &AgentView) -> String {
+    if agent.plan_approval_view.is_some() || agent.is_plan_viewer() {
+        return "plan_ready".into();
+    }
+    match agent.session.turn_activity() {
+        Some(TurnActivity::ToolRunning { .. } | TurnActivity::WritingToolCall(_)) => {
+            "tool_running".into()
+        }
+        _ if agent.session.state.is_turn_running() => "thinking".into(),
+        _ => "idle".into(),
     }
 }
 
@@ -425,12 +440,12 @@ fn layer_for_holder(agent: &AgentView, holder: &str) -> SessionLayer {
 }
 
 /// Unknown live-socket methods must report `unknown_method`, not `not_armed`.
-/// Connecting is the arm.
+/// Connect arms that session for that client.
 pub(crate) fn unknown_socket_method_code() -> &'static str {
     "unknown_method"
 }
 
-/// Clear the connected-bus chip. Connecting is the arm; disconnect drops it.
+/// Clear the connected-bus chip. Connect arms that session for that client; disconnect drops it.
 pub(crate) fn apply_bus_disconnect(agent: &mut AgentView) {
     agent.bus_arm.disconnect();
 }
@@ -544,7 +559,10 @@ fn handle_socket_act(app: &AppView, session_id: &str, pending: PendingSocketAct)
     let origin_id = pending.origin_id().to_owned();
     let text = pending.text().to_owned();
 
-    if !matches!(method.as_str(), "type" | "key" | "touch" | "scroll") {
+    if !matches!(
+        method.as_str(),
+        "type" | "key" | "touch" | "scroll" | "interject" | "queue"
+    ) {
         let _ = pending.reply_error(unknown_socket_method_code());
         return;
     }
@@ -583,6 +601,8 @@ fn handle_socket_act(app: &AppView, session_id: &str, pending: PendingSocketAct)
         "key" => act::key(request),
         "touch" => act::touch(request),
         "scroll" => act::scroll(request),
+        "interject" => act::interject(request),
+        "queue" => act::queue(request),
         _ => {
             let _ = pending.reply_error(unknown_socket_method_code());
             return;
@@ -638,7 +658,7 @@ mod wave1_look_disconnect_tests {
         assert_eq!(
             unknown_socket_method_code(),
             "unknown_method",
-            "unknown methods must not report not_armed; connecting is the arm"
+            "unknown methods must not report not_armed; Connect arms that session for that client"
         );
     }
 
@@ -786,6 +806,7 @@ mod wave1_look_disconnect_tests {
             state.pending_approval.as_deref(),
             Some("pending-wave1-needle")
         );
+        assert_eq!(state.state, "plan_ready");
         assert!(
             state
                 .turns

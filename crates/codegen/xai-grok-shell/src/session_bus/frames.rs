@@ -232,7 +232,10 @@ pub fn is_look_ok_frame(bytes: &[u8]) -> bool {
 }
 
 fn is_act_method(kind: &str) -> bool {
-    matches!(kind, "type" | "key" | "touch" | "scroll")
+    matches!(
+        kind,
+        "type" | "key" | "touch" | "scroll" | "interject" | "queue"
+    )
 }
 
 fn toon_line_value(raw: &str) -> String {

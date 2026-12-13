@@ -42,6 +42,8 @@ const REST_VERBS: &[&str] = &[
     "scroll",
     "interject",
     "queue",
+    "wait",
+    "plan",
     "approve",
     "deny",
 ];
@@ -307,5 +309,22 @@ fn registered_toon_command_reference_is_documented() {
     assert!(
         elephant_body.contains("v: 1"),
         "Connect an elephant. must include example TOON replies"
+    );
+}
+
+#[test]
+fn session_bus_guide_does_not_say_connecting_is_the_arm() {
+    const GUIDE: &str = include_str!("../docs/user-guide/28-session-bus.md");
+    assert!(
+        !GUIDE.contains("Connecting is the arm"),
+        "28-session-bus.md must not say Connecting is the arm"
+    );
+    let last = GUIDE
+        .lines()
+        .rfind(|line| line.starts_with("## "))
+        .expect("28-session-bus.md has a ## heading");
+    assert_eq!(
+        last, "## Connect an elephant.",
+        "last ## heading must stay exactly Connect an elephant."
     );
 }

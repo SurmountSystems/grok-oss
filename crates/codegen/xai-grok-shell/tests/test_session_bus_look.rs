@@ -46,8 +46,9 @@ fn four_turns_look_state() -> SessionLookState {
         ],
         goal: Some("ship the session bus".into()),
         plan: Some("bind the L1 socket then look".into()),
-        todos: vec!["write B1 red tests".into()],
         pending_approval: Some("tool-permission-1".into()),
+        state: "idle".into(),
+        todos: vec!["write B1 red tests".into()],
         dirty_files: vec!["src/foo.rs".into()],
     }
 }

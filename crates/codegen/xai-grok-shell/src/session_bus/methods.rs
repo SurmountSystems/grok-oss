@@ -3,7 +3,9 @@
 use super::listen::{self, grok_oss_dir, live_meta};
 use std::collections::HashSet;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+pub use super::act::{interject, queue};
 
 pub use super::events::{
     BusEvent, BusWaitError, BusWaitRequest, EVENT_RING_SIZE, EventRecvError, EventSubscribeError,
@@ -106,6 +108,26 @@ fn look_from_live_meta(session_id: &str) -> Result<SessionLookState, LookError> 
         state.turns.drain(..skip);
     }
     Ok(state)
+}
+
+/// Canonical session `plan.md` path and body. Empty body when no plan is open.
+pub fn plan(request: LookRequest<'_>) -> (PathBuf, String) {
+    let path = session_plan_md_path(request.grok_home, request.session_id);
+    let body = std::fs::read_to_string(&path).unwrap_or_default();
+    (path, body)
+}
+
+fn session_plan_md_path(grok_home: &Path, session_id: &str) -> PathBuf {
+    let sessions = grok_home.join("sessions");
+    if let Ok(outer) = std::fs::read_dir(&sessions) {
+        for cwd_dir in outer.flatten() {
+            let dir = cwd_dir.path().join(session_id);
+            if dir.is_dir() {
+                return dir.join("plan.md");
+            }
+        }
+    }
+    sessions.join(session_id).join("plan.md")
 }
 
 /// Live-socket score. A second process queries the session over its `.sock`.
@@ -399,6 +421,7 @@ mod wave1_live_socket_tests {
             goal: Some("wave1-goal".into()),
             plan: Some("wave1-plan".into()),
             pending_approval: Some("pending-wave1".into()),
+            state: "idle".into(),
             todos: vec![],
             dirty_files: vec![],
         });

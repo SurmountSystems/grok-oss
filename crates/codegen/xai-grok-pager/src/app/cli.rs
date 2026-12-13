@@ -260,12 +260,12 @@ pub enum McpServeCommand {
 pub enum BusCommand {
     /// Print live L1 sockets: id, title, act_armed, binary_version, binary_built_at. Use resolve to pick one live id.
     Sessions,
-    /// Print last three turns, goal, plan, and pending approval.
+    /// Print last three turns, goal, plan, pending approval, and look state.
     Look {
         /// Session id. Optional when exactly one L1 is live.
         session: Option<String>,
     },
-    /// Attach to a named live L1. Connecting is the arm. Waits for TUI TOON with act_armed true.
+    /// Attach to a named live L1. Connect arms that session for that client. Waits for TUI TOON with act_armed true.
     Connect {
         /// Live L1 name or session id.
         name: String,
@@ -281,14 +281,48 @@ pub enum BusCommand {
         #[arg(long, env = "GROK_BUS_CLIENT")]
         client: Option<String>,
     },
-    /// Insert text into the live composer. Does not press Enter.
+    /// Insert text into the live composer. Does not press Enter unless `--submit`.
     Type {
         /// Live L1 name or session id.
         session: String,
         /// Client name. Falls back to `GROK_BUS_CLIENT`.
         #[arg(long, env = "GROK_BUS_CLIENT")]
         client: String,
+        /// Read the typed text from stdin instead of TEXT.
+        #[arg(long)]
+        stdin: bool,
+        /// Send key Enter after type.
+        #[arg(long)]
+        submit: bool,
         /// Text to insert. `enter` is the five letters e-n-t-e-r and does not submit.
+        /// Not a trailing vararg: `--client` after the text must stay a flag.
+        #[arg(
+            num_args = 1..,
+            value_name = "TEXT",
+            required_unless_present = "stdin"
+        )]
+        text: Vec<String>,
+    },
+    /// Inject a follow-up into a live L1 or a watched L2.
+    Interject {
+        /// Live L1 name or session id.
+        session: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+        /// Follow-up text.
+        /// Not a trailing vararg: `--client` after the text must stay a flag.
+        #[arg(required = true, num_args = 1.., value_name = "TEXT")]
+        text: Vec<String>,
+    },
+    /// Queue a prompt on that session.
+    Queue {
+        /// Live L1 name or session id.
+        session: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+        /// Prompt text to queue.
         /// Not a trailing vararg: `--client` after the text must stay a flag.
         #[arg(required = true, num_args = 1.., value_name = "TEXT")]
         text: Vec<String>,
@@ -344,6 +378,16 @@ pub enum BusCommand {
         /// Not a trailing vararg: `--client` after the text must stay a flag.
         #[arg(required = true, num_args = 1.., value_name = "TEXT")]
         text: Vec<String>,
+    },
+    /// Block until the next matching event. Client-side. Not a TUI socket method.
+    Wait {
+        /// Live L1 name or session id.
+        session: String,
+    },
+    /// Print TOON ok, the canonical session plan.md path, a blank line, then the raw markdown.
+    Plan {
+        /// Live L1 name or session id.
+        session: String,
     },
     /// Resolve a live L1 name to one session id. Exact session id always wins.
     Resolve {
@@ -2151,5 +2195,218 @@ mod tests {
         for label in EYES_TOUCH_LABELS {
             assert!(help.contains(label), "touch help must list {label}: {help}");
         }
+    }
+
+    fn bus_arg_matches(argv: &[&str]) -> clap::ArgMatches {
+        use clap::CommandFactory;
+        PagerArgs::command()
+            .try_get_matches_from(argv)
+            .unwrap_or_else(|err| panic!("expected clap parse of {argv:?}, got {err}"))
+    }
+
+    fn bus_verb<'a>(matches: &'a clap::ArgMatches) -> (&'a str, &'a clap::ArgMatches) {
+        matches
+            .subcommand_matches("bus")
+            .expect("bus")
+            .subcommand()
+            .expect("bus verb")
+    }
+
+    fn bus_verb_long_help(verb: &str) -> String {
+        use clap::CommandFactory;
+        let mut cmd = PagerArgs::command();
+        let bus = cmd.find_subcommand_mut("bus").expect("bus");
+        let sub = bus
+            .find_subcommand_mut(verb)
+            .unwrap_or_else(|| panic!("bus {verb} must be a clap verb"));
+        let mut help = Vec::new();
+        sub.write_long_help(&mut help)
+            .unwrap_or_else(|err| panic!("bus {verb} --help: {err}"));
+        String::from_utf8(help).expect("utf8 help")
+    }
+
+    #[test]
+    fn bus_interject_parses_session_text_and_client() {
+        let matches = bus_arg_matches(&[
+            "grok-oss",
+            "bus",
+            "interject",
+            "sess",
+            "hello",
+            "--client",
+            "e2e",
+        ]);
+        let (verb, verb_matches) = bus_verb(&matches);
+        assert_eq!(verb, "interject");
+        assert_eq!(
+            verb_matches.get_one::<String>("client").map(String::as_str),
+            Some("e2e")
+        );
+        let parsed = PagerArgs::try_parse_from([
+            "grok-oss",
+            "bus",
+            "interject",
+            "sess",
+            "hello",
+            "--client",
+            "e2e",
+        ])
+        .expect("bus interject must parse");
+        let command = match parsed.command {
+            Some(Command::Bus(BusArgs { command })) => command,
+            other => panic!("expected bus interject, got {other:?}"),
+        };
+        assert!(
+            format!("{command:?}").starts_with("Interject"),
+            "expected Interject, got {command:?}"
+        );
+    }
+
+    #[test]
+    fn bus_queue_parses_session_text_and_client() {
+        let matches = bus_arg_matches(&[
+            "grok-oss", "bus", "queue", "sess", "queued", "--client", "e2e",
+        ]);
+        let (verb, verb_matches) = bus_verb(&matches);
+        assert_eq!(verb, "queue");
+        assert_eq!(
+            verb_matches.get_one::<String>("client").map(String::as_str),
+            Some("e2e")
+        );
+        let parsed = PagerArgs::try_parse_from([
+            "grok-oss", "bus", "queue", "sess", "queued", "--client", "e2e",
+        ])
+        .expect("bus queue must parse");
+        let command = match parsed.command {
+            Some(Command::Bus(BusArgs { command })) => command,
+            other => panic!("expected bus queue, got {other:?}"),
+        };
+        assert!(
+            format!("{command:?}").starts_with("Queue"),
+            "expected Queue, got {command:?}"
+        );
+    }
+
+    #[test]
+    fn bus_wait_parses_session() {
+        let matches = bus_arg_matches(&["grok-oss", "bus", "wait", "sess"]);
+        let (verb, _) = bus_verb(&matches);
+        assert_eq!(verb, "wait");
+        let parsed = PagerArgs::try_parse_from(["grok-oss", "bus", "wait", "sess"])
+            .expect("bus wait must parse");
+        let command = match parsed.command {
+            Some(Command::Bus(BusArgs { command })) => command,
+            other => panic!("expected bus wait, got {other:?}"),
+        };
+        assert!(
+            format!("{command:?}").starts_with("Wait"),
+            "expected Wait, got {command:?}"
+        );
+    }
+
+    #[test]
+    fn bus_plan_parses_session() {
+        let matches = bus_arg_matches(&["grok-oss", "bus", "plan", "sess"]);
+        let (verb, _) = bus_verb(&matches);
+        assert_eq!(verb, "plan");
+        let parsed = PagerArgs::try_parse_from(["grok-oss", "bus", "plan", "sess"])
+            .expect("bus plan must parse");
+        let command = match parsed.command {
+            Some(Command::Bus(BusArgs { command })) => command,
+            other => panic!("expected bus plan, got {other:?}"),
+        };
+        assert!(
+            format!("{command:?}").starts_with("Plan"),
+            "expected Plan, got {command:?}"
+        );
+    }
+
+    #[test]
+    fn bus_type_parses_stdin_and_submit_flags() {
+        let stdin_matches = bus_arg_matches(&[
+            "grok-oss", "bus", "type", "sess", "--stdin", "--client", "e2e",
+        ]);
+        let (stdin_verb, stdin_verb_matches) = bus_verb(&stdin_matches);
+        assert_eq!(stdin_verb, "type");
+        assert!(
+            stdin_verb_matches.get_flag("stdin"),
+            "type --stdin must set the stdin flag"
+        );
+
+        let submit_matches = bus_arg_matches(&[
+            "grok-oss", "bus", "type", "sess", "hello", "--submit", "--client", "e2e",
+        ]);
+        let (submit_verb, submit_verb_matches) = bus_verb(&submit_matches);
+        assert_eq!(submit_verb, "type");
+        assert!(
+            submit_verb_matches.get_flag("submit"),
+            "type --submit must set the submit flag"
+        );
+
+        let both_matches = bus_arg_matches(&[
+            "grok-oss", "bus", "type", "sess", "--stdin", "--submit", "--client", "e2e",
+        ]);
+        let (both_verb, both_verb_matches) = bus_verb(&both_matches);
+        assert_eq!(both_verb, "type");
+        assert!(
+            both_verb_matches.get_flag("stdin") && both_verb_matches.get_flag("submit"),
+            "type --stdin --submit must set both flags"
+        );
+
+        let parsed = PagerArgs::try_parse_from([
+            "grok-oss", "bus", "type", "sess", "--stdin", "--submit", "--client", "e2e",
+        ])
+        .expect("type --stdin --submit must parse");
+        match parsed.command {
+            Some(Command::Bus(BusArgs {
+                command:
+                    BusCommand::Type {
+                        session, client, ..
+                    },
+            })) => {
+                assert_eq!(session, "sess");
+                assert_eq!(client, "e2e");
+            }
+            other => panic!("expected bus type, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bus_interject_queue_wait_plan_and_type_help() {
+        for verb in ["interject", "queue", "wait", "plan"] {
+            let help = bus_verb_long_help(verb);
+            assert!(
+                help.to_lowercase().contains(verb),
+                "bus {verb} --help must mention {verb}, got {help}"
+            );
+        }
+        let type_help = bus_verb_long_help("type");
+        assert!(
+            type_help.contains("--stdin"),
+            "bus type --help must document --stdin, got {type_help}"
+        );
+        assert!(
+            type_help.contains("--submit"),
+            "bus type --help must document --submit, got {type_help}"
+        );
+        let interject_help = bus_verb_long_help("interject");
+        assert!(
+            interject_help.contains("--client"),
+            "bus interject --help must document --client, got {interject_help}"
+        );
+        let queue_help = bus_verb_long_help("queue");
+        assert!(
+            queue_help.contains("--client"),
+            "bus queue --help must document --client, got {queue_help}"
+        );
+    }
+
+    #[test]
+    fn bus_connect_help_does_not_say_connecting_is_the_arm() {
+        let help = bus_verb_long_help("connect");
+        assert!(
+            !help.contains("Connecting is the arm"),
+            "bus connect --help must not say Connecting is the arm, got {help}"
+        );
     }
 }

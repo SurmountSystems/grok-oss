@@ -1,6 +1,6 @@
 //! Drain accepted session-bus acts into the live TUI.
 //!
-//! Connecting is the arm. Plan-panel Approve has no bus path.
+//! Connect arms that session for that client. Plan-panel Approve has no bus path.
 
 use std::path::Path;
 use std::time::Instant;
@@ -122,6 +122,20 @@ fn apply_act(app: &mut AppView, act: &PendingAct) -> bool {
         "touch" => drain_touch(app, &act.text),
         "scroll" => {
             drain_scroll(app, &act.text);
+            true
+        }
+        "interject" => {
+            crate::app::dispatch::dispatch(
+                Action::Interject {
+                    text: act.text.clone(),
+                    images: Vec::new(),
+                },
+                app,
+            );
+            true
+        }
+        "queue" => {
+            ensure_queued(app, &act.text);
             true
         }
         _ => false,

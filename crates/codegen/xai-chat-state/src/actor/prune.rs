@@ -1,15 +1,22 @@
-//! Request-copy tool-result prune: age by newer assistant steps (assistant
-//! messages and backend tool-call steps), keep latest N tool results verbatim,
-//! hard-clear or soft-trim older results. The latest session plan write
-//! (`plan.md` or `plan-<ulid>.md`) is never dropped or hard-cleared.
+//! Request-copy prune: age by newer assistant steps (assistant messages and
+//! backend tool-call steps), keep latest N tool results verbatim, hard-clear
+//! or soft-trim older results, and soft-trim or hard-clear large user messages
+//! that are not the current prompt. The latest session plan write (`plan.md`
+//! or `plan-<ulid>.md`) is never dropped or hard-cleared. Reasoning items are
+//! not rewritten here.
 
-use xai_grok_sampling_types::{ConversationItem, ToolCall};
+use std::sync::Arc;
+
+use xai_grok_sampling_types::{ContentPart, ConversationItem, ToolCall, UserItem};
 
 use crate::types::PruningConfig;
 
 /// Placeholder inserted when a tool result is hard-cleared.
 /// Shared with retained-conversation prune in `mutations.rs`.
 pub(crate) const HARD_CLEAR_PLACEHOLDER: &str = "[Tool result omitted — too old]";
+
+/// Placeholder inserted when a large user message is hard-cleared.
+const USER_HARD_CLEAR_PLACEHOLDER: &str = "[User message omitted — too old]";
 
 /// Separator inserted between head and tail in soft-trimmed results.
 const SOFT_TRIM_SEPARATOR: &str = "\n\n[…trimmed…]\n\n";
@@ -21,18 +28,21 @@ pub(crate) fn should_prune(total_tokens: u64, context_window: std::num::NonZeroU
     total_tokens > context_window.get() / 2
 }
 
-/// Prune old, large tool results from the conversation in place.
+/// Prune old, large tool results and large older user messages in place.
 ///
 /// Age is the count of newer assistant steps (`Assistant` and `BackendToolCall`),
 /// not `User` items, so a single user turn that spans many tool steps still ages.
 /// `keep_last_n_turns` is the number of newest tool results left verbatim.
+/// Reasoning items and the current user prompt (no newer assistant step) stay
+/// verbatim. Large user messages that already have a newer assistant step are
+/// soft-trimmed or hard-cleared the same way old tool results are.
 pub(crate) fn prune_conversation(conversation: &mut [ConversationItem], config: &PruningConfig) {
     if !config.enabled {
         return;
     }
 
     let latest_plan_write_id =
-        latest_session_plan_md_write_tool_call_id(conversation).map(std::sync::Arc::<str>::from);
+        latest_session_plan_md_write_tool_call_id(conversation).map(Arc::<str>::from);
 
     let mut assistant_step_age: usize = 0;
     let mut tool_results_from_end: usize = 0;
@@ -40,6 +50,11 @@ pub(crate) fn prune_conversation(conversation: &mut [ConversationItem], config: 
     for item in conversation.iter_mut().rev() {
         if is_assistant_step(item) {
             assistant_step_age += 1;
+            continue;
+        }
+
+        if let ConversationItem::User(user) = item {
+            prune_large_older_user_message(user, assistant_step_age, config);
             continue;
         }
 
@@ -65,7 +80,7 @@ pub(crate) fn prune_conversation(conversation: &mut [ConversationItem], config: 
         // Hard clear: assistant-step age reached the threshold inside this turn.
         if assistant_step_age >= config.hard_clear_age_turns {
             if tool_result.content.as_ref() != HARD_CLEAR_PLACEHOLDER {
-                tool_result.content = std::sync::Arc::<str>::from(HARD_CLEAR_PLACEHOLDER);
+                tool_result.content = Arc::<str>::from(HARD_CLEAR_PLACEHOLDER);
             }
             continue;
         }
@@ -75,10 +90,74 @@ pub(crate) fn prune_conversation(conversation: &mut [ConversationItem], config: 
         if content_len > config.soft_trim_threshold {
             let head = safe_char_slice(&tool_result.content, 0, config.soft_trim_head);
             let tail = safe_char_slice_tail(&tool_result.content, config.soft_trim_tail);
-            tool_result.content =
-                std::sync::Arc::<str>::from(format!("{head}{SOFT_TRIM_SEPARATOR}{tail}"));
+            tool_result.content = Arc::<str>::from(format!("{head}{SOFT_TRIM_SEPARATOR}{tail}"));
         }
     }
+}
+
+fn user_text_char_len(parts: &[ContentPart]) -> usize {
+    parts
+        .iter()
+        .map(|part| match part {
+            ContentPart::Text { text } => text.chars().count(),
+            ContentPart::Image { .. } => 0,
+        })
+        .sum()
+}
+
+fn user_text_concat(parts: &[ContentPart]) -> String {
+    parts
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::Text { text } => Some(text.as_ref()),
+            ContentPart::Image { .. } => None,
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn replace_user_text_keep_images(parts: &mut Vec<ContentPart>, text: String) {
+    let images: Vec<ContentPart> = parts
+        .iter()
+        .filter(|part| matches!(part, ContentPart::Image { .. }))
+        .cloned()
+        .collect();
+    let mut next = Vec::with_capacity(images.len() + 1);
+    next.push(ContentPart::Text {
+        text: Arc::from(text),
+    });
+    next.extend(images);
+    *parts = next;
+}
+
+/// Soft-trim or hard-clear a large user message that is not the current prompt.
+///
+/// `assistant_step_age == 0` means this user item is the live prompt (nothing
+/// newer from the assistant), so it stays verbatim even when huge.
+fn prune_large_older_user_message(
+    user: &mut UserItem,
+    assistant_step_age: usize,
+    config: &PruningConfig,
+) {
+    if assistant_step_age == 0 {
+        return;
+    }
+    let content_len = user_text_char_len(&user.content);
+    if content_len <= config.soft_trim_threshold {
+        return;
+    }
+    if assistant_step_age >= config.hard_clear_age_turns {
+        replace_user_text_keep_images(&mut user.content, USER_HARD_CLEAR_PLACEHOLDER.to_string());
+        return;
+    }
+    let original = user_text_concat(&user.content);
+    let trimmed = format!(
+        "{}{}{}",
+        safe_char_slice(&original, 0, config.soft_trim_head),
+        SOFT_TRIM_SEPARATOR,
+        safe_char_slice_tail(&original, config.soft_trim_tail)
+    );
+    replace_user_text_keep_images(&mut user.content, trimmed);
 }
 
 fn is_assistant_step(item: &ConversationItem) -> bool {
@@ -388,5 +467,86 @@ mod tests {
             Some(latest_plan.as_str()),
             "latest session plan-<ulid>.md write must stay verbatim"
         );
+    }
+
+    fn user_text(item: &ConversationItem) -> String {
+        item.text_content()
+    }
+
+    #[test]
+    fn prune_soft_trims_large_older_user_messages() {
+        let pad = "P".repeat(20_000);
+        let mut conv = vec![
+            ConversationItem::user("Write the plan."),
+            ConversationItem::user(pad.clone()),
+            assistant_read("c1"),
+            ConversationItem::tool_result("c1", "ok"),
+        ];
+        prune_conversation(&mut conv, &PruningConfig::default());
+        let first = conv.first().expect("first user");
+        assert_eq!(user_text(first), "Write the plan.");
+        let trimmed = user_text(conv.get(1).expect("pad user"));
+        assert!(
+            trimmed.contains("[…trimmed…]"),
+            "large older user message must be soft-trimmed, got {trimmed:?}"
+        );
+        assert!(
+            trimmed.len() < pad.len(),
+            "trimmed user message must be smaller than the occupancy pad"
+        );
+    }
+
+    #[test]
+    fn prune_keeps_current_user_prompt_verbatim() {
+        let pad = "P".repeat(20_000);
+        let mut conv = vec![
+            assistant_read("c1"),
+            ConversationItem::tool_result("c1", "ok"),
+            ConversationItem::user(pad.clone()),
+        ];
+        prune_conversation(&mut conv, &PruningConfig::default());
+        let live = conv.get(2).expect("live user prompt");
+        assert_eq!(
+            user_text(live).len(),
+            pad.len(),
+            "the live user prompt (no newer assistant step) stays verbatim"
+        );
+    }
+
+    #[test]
+    fn prune_hard_clears_large_user_past_hard_clear_age() {
+        let mut conv = vec![ConversationItem::user("P".repeat(20_000))];
+        for i in 0..12 {
+            let id = format!("c{i}");
+            conv.push(assistant_read(&id));
+            conv.push(ConversationItem::tool_result(&id, "ok"));
+        }
+        prune_conversation(&mut conv, &PruningConfig::default());
+        let oldest = conv.first().expect("oldest user");
+        assert_eq!(user_text(oldest), USER_HARD_CLEAR_PLACEHOLDER);
+    }
+
+    #[test]
+    fn prune_leaves_reasoning_items_intact() {
+        let encrypted = "R".repeat(8_000);
+        let mut conv = vec![
+            ConversationItem::user("Write the plan."),
+            ConversationItem::Reasoning(xai_grok_sampling_types::rs::ReasoningItem {
+                id: Some("rsn".to_string()),
+                summary: vec![],
+                content: None,
+                encrypted_content: Some(encrypted.clone()),
+                status: None,
+            }),
+            assistant_read("c1"),
+            ConversationItem::tool_result("c1", "T".repeat(1_000)),
+        ];
+        prune_conversation(&mut conv, &PruningConfig::default());
+        match conv.get(1) {
+            Some(ConversationItem::Reasoning(r)) => {
+                assert_eq!(r.encrypted_content.as_deref(), Some(encrypted.as_str()));
+            }
+            other => panic!("reasoning item must stay a Reasoning item, got {other:?}"),
+        }
     }
 }

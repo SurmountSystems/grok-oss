@@ -109,10 +109,8 @@ impl ChatStateActor {
         &self,
         mut items: Vec<ConversationItem>,
     ) -> Vec<ConversationItem> {
-        if should_prune(
-            self.state.total_tokens,
-            self.state.sampling_config.context_window,
-        ) {
+        let window = self.state.sampling_config.context_window;
+        if should_prune(self.state.total_tokens, window) {
             prune_conversation(&mut items, &self.pruning_config);
         }
         // Plan-write args only. Rewriting older Reasoning (k=1) would change
