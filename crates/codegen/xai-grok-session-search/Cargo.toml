@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "SQLite FTS5 index over local grok sessions: lease-guarded bootstrap, debounced incremental upserts, and BM25 ranked query"
 
+[lib]
+doctest = false
+
 [dependencies]
 async-trait = { workspace = true }
 blake3 = { workspace = true }

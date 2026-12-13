@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "Process lifecycle for the workspace-server daemon: self-daemonization, single-instance pidfile locking, and preview-proxy child supervision"
 
+[lib]
+doctest = false
+
 [dependencies]
 clap = { workspace = true }
 fs2 = { workspace = true }

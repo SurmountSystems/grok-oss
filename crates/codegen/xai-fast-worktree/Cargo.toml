@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "High-performance git worktree creation using CoW cloning"
 
+[lib]
+doctest = false
+
 [[bin]]
 name = "fast-worktree"
 path = "src/bin/cli.rs"

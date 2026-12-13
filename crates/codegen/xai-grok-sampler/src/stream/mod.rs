@@ -14,7 +14,7 @@ pub use collect::collect_response;
 pub use messages::stream_messages;
 pub use responses::stream_responses;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crate::events::SamplingChannel;
@@ -143,6 +143,11 @@ const LONG_PHRASE_CHARS: usize = 48;
 /// onto itself. Distinct numbered steps share a shorter tail (the unique
 /// step list's repeated clause is 43 characters) and must not stop.
 const SMEAR_BLOCK_CHARS: usize = 64;
+/// Reasoning-only blank-line paragraph window. Exact-repeat still uses [`WINDOW_CHARS`].
+pub(crate) const REASONING_PARAGRAPH_WINDOW_BYTES: usize = 4096;
+/// Jaccard on lowercased word 3-grams. Four consecutive near-duplicates trip.
+const REASONING_PARAGRAPH_JACCARD: f64 = 0.05;
+const REASONING_NEAR_DUP_PARAS: usize = 4;
 
 /// Per-stream accumulator. Text and thought are scored separately so a
 /// repeated heading in the answer cannot be blamed on a thought dump.
@@ -151,27 +156,41 @@ pub(crate) struct StreamRepetitionGuard {
     text: String,
     reasoning: String,
     narration: String,
+    /// Last 4 KiB of reasoning, split on blank lines for near-duplicate paragraphs.
+    reasoning_paragraphs: String,
 }
 
 impl StreamRepetitionGuard {
     pub(crate) fn append(&mut self, channel: SamplingChannel, delta: &str) {
-        let buf = self.buf_mut(channel);
-        buf.push_str(delta);
-        if buf.len() > WINDOW_CHARS * 2 {
-            let mut start = buf.len() - WINDOW_CHARS;
-            while start > 0 && !buf.is_char_boundary(start) {
-                start -= 1;
+        {
+            let buf = self.buf_mut(channel);
+            buf.push_str(delta);
+            if buf.len() > WINDOW_CHARS * 2 {
+                trim_to_last_bytes(buf, WINDOW_CHARS);
             }
-            buf.replace_range(..start, "");
+        }
+        if channel == SamplingChannel::Reasoning {
+            self.reasoning_paragraphs.push_str(delta);
+            if self.reasoning_paragraphs.len() > REASONING_PARAGRAPH_WINDOW_BYTES {
+                trim_to_last_bytes(
+                    &mut self.reasoning_paragraphs,
+                    REASONING_PARAGRAPH_WINDOW_BYTES,
+                );
+            }
         }
     }
 
     pub(crate) fn is_looping(&self, channel: SamplingChannel) -> bool {
-        is_repetitive(self.buf(channel))
+        if is_repetitive(self.buf(channel)) {
+            return true;
+        }
+        // Paraphrased-paragraph Jaccard is reasoning-only. Do not put it in is_repetitive.
+        channel == SamplingChannel::Reasoning
+            && reasoning_paragraphs_near_duplicate(&self.reasoning_paragraphs)
     }
 
     pub(crate) fn error(&self, channel: SamplingChannel, chunk_index: u64) -> SamplingError {
-        let channel_name = channel.clone().as_str();
+        let channel_name = channel.as_str();
         let buf = self.buf(channel);
         let hit = detect_repetition(buf);
         append_repetition_stop_log(channel_name, chunk_index, buf, hit);
@@ -196,6 +215,104 @@ impl StreamRepetitionGuard {
             SamplingChannel::Narration => &mut self.narration,
         }
     }
+}
+
+fn trim_to_last_bytes(buf: &mut String, keep: usize) {
+    if buf.len() <= keep {
+        return;
+    }
+    let mut start = buf.len() - keep;
+    while start > 0 && !buf.is_char_boundary(start) {
+        start -= 1;
+    }
+    buf.replace_range(..start, "");
+}
+
+fn normalize_words(paragraph: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    for ch in paragraph.chars() {
+        if ch.is_alphanumeric() {
+            for lower in ch.to_lowercase() {
+                cur.push(lower);
+            }
+        } else if !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+fn word_trigrams(paragraph: &str) -> HashSet<String> {
+    let words = normalize_words(paragraph);
+    if words.len() < 3 {
+        return HashSet::new();
+    }
+    let mut set = HashSet::with_capacity(words.len() - 2);
+    for triple in words.windows(3) {
+        let Some((a, rest)) = triple.split_first() else {
+            continue;
+        };
+        let Some((b, rest)) = rest.split_first() else {
+            continue;
+        };
+        let Some((c, _)) = rest.split_first() else {
+            continue;
+        };
+        set.insert(format!("{a}\0{b}\0{c}"));
+    }
+    set
+}
+
+fn jaccard_shingles(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count();
+    let union = a.len() + b.len() - inter;
+    if union == 0 {
+        return 0.0;
+    }
+    inter as f64 / union as f64
+}
+
+fn reasoning_paragraphs_near_duplicate(text: &str) -> bool {
+    let paras: Vec<&str> = text
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if paras.len() < REASONING_NEAR_DUP_PARAS {
+        return false;
+    }
+    let shingles: Vec<HashSet<String>> = paras.iter().copied().map(word_trigrams).collect();
+    let mut streak = 1usize;
+    for pair in shingles.windows(2) {
+        let Some((prev, rest)) = pair.split_first() else {
+            continue;
+        };
+        let Some((next, _)) = rest.split_first() else {
+            continue;
+        };
+        if jaccard_shingles(prev, next) >= REASONING_PARAGRAPH_JACCARD {
+            streak += 1;
+            if streak >= REASONING_NEAR_DUP_PARAS {
+                return true;
+            }
+        } else {
+            streak = 1;
+        }
+    }
+    shingles.windows(REASONING_NEAR_DUP_PARAS).any(|window| {
+        let Some((proto, rest)) = window.split_first() else {
+            return false;
+        };
+        rest.iter()
+            .all(|s| jaccard_shingles(proto, s) >= REASONING_PARAGRAPH_JACCARD)
+    })
 }
 
 /// Structured match from [`detect_repetition`]. Offsets are bytes in
@@ -1429,3 +1546,7 @@ mod dest_encoder_skip_repetition_tests {
 #[cfg(test)]
 #[path = "distinct_advisory_urls.rs"]
 mod distinct_advisory_urls;
+
+#[cfg(test)]
+#[path = "reasoning_paragraph_loop.rs"]
+mod reasoning_paragraph_loop;

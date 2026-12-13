@@ -45,8 +45,8 @@ let
   # Host MemAvailable is larger; cargo-mem-guard reads /proc/meminfo
   # and would not restart. Compile jobs stay at CARGO_BUILD_JOBS
   # (64). Link jobs are 32. CARGO_LINK_JOBS caps nextest
-  # --build-jobs (and cargo test --doc --jobs) at 32. Do not
-  # drop --locked. Do not skip tests.
+  # --build-jobs at 32. cargo test --doc --jobs uses
+  # CARGO_BUILD_JOBS. Do not drop --locked. Do not skip tests.
   # Crane defaults CARGO_PROFILE to release. cargo check and clippy
   # skip LLVM, so codegen-units does not fan out a Checking rustc;
   # --release still type-checks at opt-level 3 on one thread per
@@ -207,7 +207,13 @@ let
         unset NO_COLOR
         unset CARGO_TERM_COLOR
         unset OPENROUTER_API_KEY
+        unset CARGO_ENCODED_RUSTFLAGS
+        export RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+        export RUSTDOCFLAGS="-C link-arg=-fuse-ld=mold"
+        fmt_t0="$(date +%s)"
         nice -n 19 cargo fmt --all -- --check
+        fmt_wall="$(($(date +%s) - fmt_t0))"
+        clippy_t0="$(date +%s)"
         clippyDriver="$(command -v clippy-driver)"
         if [ -z "$clippyDriver" ] || [ ! -x "$clippyDriver" ]; then
           echo "workspace-cargo-quality: clippy-driver not on PATH" >&2
@@ -217,6 +223,7 @@ let
         export CLIPPY_ARGS="-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__"
         workspace_run_make_jobserver cargo check --profile "$CARGO_PROFILE" --jobs "$CARGO_BUILD_JOBS" --workspace --all-targets --locked
         unset RUSTC_WORKSPACE_WRAPPER CLIPPY_ARGS
+        clippy_wall="$(($(date +%s) - clippy_t0))"
         unset MAKEFLAGS MFLAGS CARGO_MAKEFLAGS
         nextest_log="$NIX_BUILD_TOP/nextest.log"
         set -o pipefail
@@ -226,9 +233,13 @@ let
         fi
         # nextest writes the final Summary line on stderr. stdout-only tee
         # leaves nextest.log without that line and the receipt exits 2.
+        nextest_t0="$(date +%s)"
         CARGO_BUILD_JOBS="$CARGO_LINK_JOBS" nice -n 19 cargo nextest run --workspace --locked --build-jobs "$CARGO_LINK_JOBS" -j "$CARGO_BUILD_JOBS" 2>&1 | tee "$nextest_log"
+        nextest_wall="$(($(date +%s) - nextest_t0))"
         unset MAKEFLAGS MFLAGS CARGO_MAKEFLAGS
-        workspace_run_make_jobserver cargo test --workspace --doc --locked --profile "$CARGO_PROFILE" --jobs "$CARGO_LINK_JOBS"
+        doctest_t0="$(date +%s)"
+        workspace_run_make_jobserver cargo test --workspace --doc --locked --profile "$CARGO_PROFILE" --jobs "$CARGO_BUILD_JOBS"
+        doctest_wall="$(($(date +%s) - doctest_t0))"
         summary="$(rg -a -F -n 'Summary [' "$nextest_log" | tail -n 1 || true)"
         if [ -z "$summary" ]; then
           echo "workspace-cargo-quality: nextest Summary line missing" >&2
@@ -236,10 +247,11 @@ let
         fi
         {
           echo "workspace-cargo-quality receipt"
-          echo "fmt: cargo fmt --all -- --check"
-          echo "clippy: cargo check --workspace --all-targets (clippy-driver -D warnings)"
+          echo "fmt: cargo fmt --all -- --check fmt_wall=''${fmt_wall}"
+          echo "clippy: cargo check --workspace --all-targets (clippy-driver -D warnings) clippy_wall=''${clippy_wall}"
           echo "$summary"
-          echo "doctests: cargo test --workspace --doc"
+          echo "nextest_wall=''${nextest_wall}"
+          echo "doctests: cargo test --workspace --doc doctest_wall=''${doctest_wall}"
         } > "$NIX_BUILD_TOP/quality-summary.txt"
       '';
       installPhase = ''

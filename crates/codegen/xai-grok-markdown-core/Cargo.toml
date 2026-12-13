@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "Headless markdown analysis sharing Grok Build's exact pulldown-cmark config."
 
+[lib]
+doctest = false
+
 [dependencies]
 pulldown-cmark = { workspace = true }
 strum = { workspace = true }

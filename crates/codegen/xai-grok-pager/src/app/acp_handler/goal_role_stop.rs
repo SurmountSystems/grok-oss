@@ -11,7 +11,7 @@ fn is_goal_role_stop_description(description: &str) -> bool {
 
 /// Goal Complete (`[Goal: Done]`) must not leave skeptic or summarizer rows
 /// painted live or Responding with a running timer.
-pub(super) fn stop_live_goal_role_nested_rows(agent: &mut AgentView) {
+pub(super) fn stop_live_goal_role_nested_rows(agent: &mut AgentView, is_replay: bool) {
     let child_ids: Vec<String> = agent
         .subagent_sessions
         .iter()
@@ -21,7 +21,7 @@ pub(super) fn stop_live_goal_role_nested_rows(agent: &mut AgentView) {
         .map(|(id, _)| id.clone())
         .collect();
     for child_id in child_ids {
-        stop_one_live_goal_role_row(agent, &child_id);
+        stop_one_live_goal_role_row(agent, &child_id, is_replay);
     }
 }
 
@@ -30,6 +30,7 @@ pub(super) fn stop_live_goal_role_nested_rows(agent: &mut AgentView) {
 pub(super) fn stop_goal_role_row_if_goal_already_complete(
     agent: &mut AgentView,
     child_session_id: &str,
+    is_replay: bool,
 ) {
     let goal_complete = agent
         .goal_state
@@ -45,11 +46,11 @@ pub(super) fn stop_goal_role_row_if_goal_already_complete(
             info.is_running() && is_goal_role_stop_description(info.description.as_ref())
         });
     if should_stop {
-        stop_one_live_goal_role_row(agent, child_session_id);
+        stop_one_live_goal_role_row(agent, child_session_id, is_replay);
     }
 }
 
-fn stop_one_live_goal_role_row(agent: &mut AgentView, child_session_id: &str) {
+fn stop_one_live_goal_role_row(agent: &mut AgentView, child_session_id: &str, is_replay: bool) {
     let duration_ms = agent
         .subagent_sessions
         .get(child_session_id)
@@ -59,4 +60,7 @@ fn stop_one_live_goal_role_row(agent: &mut AgentView, child_session_id: &str) {
         crate::app::subagent::apply_host_exit(info, "cancelled", Some(duration_ms));
     }
     crate::app::subagent::idle_finished_nested_overlay(agent, child_session_id);
+    if !agent.session.loading_replay && !is_replay {
+        agent.persist_nested_occupancy_to_disk();
+    }
 }

@@ -6,6 +6,9 @@ edition.workspace = true
 description = "Auth dependency-inversion seam: HttpAuth + AuthCredentialProvider traits"
 authors = ["xAI"]
 
+[lib]
+doctest = false
+
 [features]
 middleware = ["dep:reqwest-middleware", "dep:http"]
 

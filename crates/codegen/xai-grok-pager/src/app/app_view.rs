@@ -5494,6 +5494,56 @@ impl AppView {
                 needs_redraw |= child.edit_hl_tick();
             }
         }
+        {
+            let mut stall_effects = Vec::new();
+            crate::app::subagent::reasoning_stall::with_app_stall_map(|map| {
+                let agent_ids: Vec<_> = self.agents.keys().copied().collect();
+                for agent_id in agent_ids {
+                    let Some(agent) = self.agents.get_mut(&agent_id) else {
+                        continue;
+                    };
+                    let Some(parent_session_id) = agent.session.session_id.clone() else {
+                        continue;
+                    };
+                    let child_sids: Vec<String> = agent.subagent_sessions.keys().cloned().collect();
+                    for child_sid in child_sids {
+                        let Some(info) = agent.subagent_sessions.get(&child_sid) else {
+                            continue;
+                        };
+                        if !info.is_running() {
+                            continue;
+                        }
+                        let output_len = agent.subagent_views.get(&child_sid).map(|view| {
+                            crate::app::subagent::reasoning_stall::non_reasoning_output_len(
+                                &view.scrollback,
+                            )
+                        });
+                        let Some(info) = agent.subagent_sessions.get_mut(&child_sid) else {
+                            continue;
+                        };
+                        let subagent_id = info.subagent_id.to_string();
+                        stall_effects.extend(
+                            crate::app::subagent::reasoning_stall::tick_reasoning_stall(
+                                map,
+                                crate::app::subagent::reasoning_stall::ReasoningStallTick {
+                                    now,
+                                    agent_id,
+                                    parent_session_id: parent_session_id.clone(),
+                                    child_session_id: acp::SessionId::new(child_sid.as_str()),
+                                    subagent_id: &subagent_id,
+                                    info: &mut info.attempt,
+                                    non_reasoning_output_len: output_len,
+                                },
+                            ),
+                        );
+                    }
+                }
+            });
+            if !stall_effects.is_empty() {
+                self.pending_effects.extend(stall_effects);
+                needs_redraw = true;
+            }
+        }
         if let ActiveView::Agent(id) = self.active_view
             && let Some(agent) = self.agents.get_mut(&id)
         {

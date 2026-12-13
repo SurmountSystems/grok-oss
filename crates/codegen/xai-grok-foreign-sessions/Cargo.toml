@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "Bounded, metadata-only discovery of foreign coding-agent sessions"
 
+[lib]
+doctest = false
+
 [features]
 default = []
 

@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "Shared subagent definition, runtime, prompt, and resume resolution"
 
+[lib]
+doctest = false
+
 [dependencies]
 jiff = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

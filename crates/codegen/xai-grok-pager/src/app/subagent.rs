@@ -31,6 +31,7 @@ use xai_grok_shell::session::storage::{
 };
 
 mod lifecycle;
+pub(crate) mod reasoning_stall;
 mod reserved_occupancy;
 
 #[cfg(test)]

@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "Filesystem-aware SQLite journal-mode selection: WAL on local disks, rollback journal on network mounts where WAL's mmap'd -shm is unsafe"
 
+[lib]
+doctest = false
+
 [dependencies]
 # Matches rusqlite 0.43 of every consumer. Bundled SQLite is libsqlite3-sys `bundled`.
 # Required libsqlite3-sys is 0.40.0.

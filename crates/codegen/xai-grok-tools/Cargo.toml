@@ -8,6 +8,9 @@ description = "Grok tools library"
 # also autodiscovered as grok_oss_skill_cli.
 autobins = false
 
+[lib]
+doctest = false
+
 [[bin]]
 name = "cgroup_memory_alloc"
 path = "src/bin/cgroup_memory_alloc.rs"

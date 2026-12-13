@@ -515,6 +515,9 @@ check: ci
 check-local:
     #!/usr/bin/env bash
     set -euo pipefail
+    if [[ "${RUSTFLAGS:-}" == *"-C link-arg=-fuse-ld=mold"* ]]; then
+      export RUSTDOCFLAGS="${RUSTDOCFLAGS:+${RUSTDOCFLAGS} }-C link-arg=-fuse-ld=mold"
+    fi
     echo "==> cargo fmt --all -- --check"
     cargo fmt --all -- --check
     echo "==> cargo clippy --workspace --all-targets --locked (-D warnings)"
@@ -655,6 +658,7 @@ check-remote:
 	fi
 	unset CARGO_ENCODED_RUSTFLAGS
 	export RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+	export RUSTDOCFLAGS="-C link-arg=-fuse-ld=mold"
 	lib_path=""
 	if command -v pkg-config >/dev/null 2>&1; then
 	  for pc in libssl libcrypto dbus-1; do
@@ -713,7 +717,10 @@ check-remote:
 	  echo "workspace cargo make -j${CARGO_BUILD_JOBS} jobserver: $*"
 	  make -j"${CARGO_BUILD_JOBS}" --no-print-directory -f "${mk}"
 	}
+	fmt_t0="$(date +%s)"
 	nice -n 19 cargo fmt --all -- --check
+	fmt_wall="$(($(date +%s) - fmt_t0))"
+	clippy_t0="$(date +%s)"
 	clippy_driver="$(command -v clippy-driver || true)"
 	if [[ -z "${clippy_driver}" || ! -x "${clippy_driver}" ]]; then
 	  echo "just check-remote: clippy-driver not on PATH" >&2
@@ -723,15 +730,20 @@ check-remote:
 	export CLIPPY_ARGS="-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__"
 	workspace_run_make_jobserver cargo check --profile "$CARGO_PROFILE" --jobs "$CARGO_BUILD_JOBS" --workspace --all-targets --locked
 	unset RUSTC_WORKSPACE_WRAPPER CLIPPY_ARGS
+	clippy_wall="$(($(date +%s) - clippy_t0))"
 	unset MAKEFLAGS MFLAGS CARGO_MAKEFLAGS
 	nextest_log="${CARGO_TARGET_DIR}/nextest.log"
 	if ! command -v rg >/dev/null 2>&1; then
 	  echo "just check-remote: rg not on PATH" >&2
 	  exit 2
 	fi
+	nextest_t0="$(date +%s)"
 	CARGO_BUILD_JOBS="$CARGO_LINK_JOBS" nice -n 19 cargo nextest run --workspace --locked --build-jobs "$CARGO_LINK_JOBS" -j "$CARGO_BUILD_JOBS" 2>&1 | tee "${nextest_log}"
+	nextest_wall="$(($(date +%s) - nextest_t0))"
 	unset MAKEFLAGS MFLAGS CARGO_MAKEFLAGS
-	workspace_run_make_jobserver cargo test --workspace --doc --locked --profile "$CARGO_PROFILE" --jobs "$CARGO_LINK_JOBS"
+	doctest_t0="$(date +%s)"
+	workspace_run_make_jobserver cargo test --workspace --doc --locked --profile "$CARGO_PROFILE" --jobs "$CARGO_BUILD_JOBS"
+	doctest_wall="$(($(date +%s) - doctest_t0))"
 	summary="$(rg -a -F -n 'Summary [' "${nextest_log}" | tail -n 1 || true)"
 	if [[ -z "${summary}" ]]; then
 	  echo "just check-remote: nextest Summary line missing" >&2
@@ -739,10 +751,11 @@ check-remote:
 	fi
 	{
 	  echo "workspace-cargo-quality receipt"
-	  echo "fmt: cargo fmt --all -- --check"
-	  echo "clippy: cargo check --workspace --all-targets (clippy-driver -D warnings)"
+	  echo "fmt: cargo fmt --all -- --check fmt_wall=${fmt_wall}"
+	  echo "clippy: cargo check --workspace --all-targets (clippy-driver -D warnings) clippy_wall=${clippy_wall}"
 	  echo "${summary}"
-	  echo "doctests: cargo test --workspace --doc"
+	  echo "nextest_wall=${nextest_wall}"
+	  echo "doctests: cargo test --workspace --doc doctest_wall=${doctest_wall}"
 	} > /home/nixbuilder/grok-oss-target/quality-summary.txt
 	GROK_CHECK_REMOTE_QUALITY
 	cd /home/nixbuilder/grok-oss-src

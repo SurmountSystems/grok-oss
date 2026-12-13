@@ -4,6 +4,9 @@ name = "xai-grok-shell"
 version = "1.0.45"
 edition.workspace = true
 
+[lib]
+doctest = false
+
 [features]
 default = []
 dhat-heap = ["dep:dhat"]

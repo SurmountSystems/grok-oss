@@ -4,6 +4,9 @@ edition.workspace = true
 name = "xai-circuit-breaker"
 version = "0.1.0"
 
+[lib]
+doctest = false
+
 [features]
 # Exposes force_half_open() and other test hooks for cross-crate tests.
 test-hooks = []

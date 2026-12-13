@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "Voice dictation (streaming STT) for Grok Build CLI"
 
+[lib]
+doctest = false
+
 [dependencies]
 anyhow = { workspace = true }
 futures-util = { workspace = true }

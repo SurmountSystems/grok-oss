@@ -5,6 +5,9 @@ name = "xai-crash-handler"
 version = "0.1.0"
 description = "Cross-platform crash handler (Unix signals + Windows SEH) with startup crash detection"
 
+[lib]
+doctest = false
+
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 

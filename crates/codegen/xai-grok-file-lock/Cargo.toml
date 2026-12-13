@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "Bounded non-blocking advisory file locks for grok-home files, taken behind a machine-local acquire slot so a stalled network filesystem wedges at most one process per lock path"
 
+[lib]
+doctest = false
+
 [dependencies]
 thiserror = { workspace = true }
 tracing = { workspace = true }

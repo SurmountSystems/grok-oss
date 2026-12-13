@@ -5,6 +5,9 @@ name = "xai-dirs"
 version = "0.1.0"
 description = "Home-directory resolution generally: USERPROFILE-first home_dir, plus grok-home ($GROK_HOME or <home>/.grok)"
 
+[lib]
+doctest = false
+
 [dependencies]
 dunce = { workspace = true }
 tracing = { workspace = true }

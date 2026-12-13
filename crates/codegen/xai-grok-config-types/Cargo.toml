@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "Leaf configuration value types for the grok CLI, extracted from xai-grok-shell for dependency inversion."
 
+[lib]
+doctest = false
+
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

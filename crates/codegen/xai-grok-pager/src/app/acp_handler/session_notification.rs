@@ -1034,7 +1034,14 @@ pub(super) fn handle_session_notification_with_origin(
             if is_l3 {
                 // L3 specialists stay in the registry for the L2 count. They
                 // do not get an L1 scrollback lifecycle row.
-                stop_goal_role_row_if_goal_already_complete(agent, &child_session_id);
+                stop_goal_role_row_if_goal_already_complete(
+                    agent,
+                    &child_session_id,
+                    meta.is_replay,
+                );
+                if !agent.session.loading_replay && !meta.is_replay {
+                    agent.persist_nested_occupancy_to_disk();
+                }
                 return true;
             }
             if workflow_run_id.is_none() {
@@ -1059,7 +1066,10 @@ pub(super) fn handle_session_notification_with_origin(
             pending_finish_for_spawn = retained_terminal_finish
                 .or(pending_finish)
                 .map(|payload| (payload, LifecycleOrigin::Reconciliation));
-            stop_goal_role_row_if_goal_already_complete(agent, &child_session_id);
+            stop_goal_role_row_if_goal_already_complete(agent, &child_session_id, meta.is_replay);
+            if !agent.session.loading_replay && !meta.is_replay {
+                agent.persist_nested_occupancy_to_disk();
+            }
             true
         }
         XaiSessionUpdate::SubagentProgress {
@@ -1734,7 +1744,7 @@ pub(super) fn handle_session_notification_with_origin(
                     session_todos_at_goal_create,
                 });
                 if new_status == GoalDisplayStatus::Complete {
-                    stop_live_goal_role_nested_rows(agent);
+                    stop_live_goal_role_nested_rows(agent, meta.is_replay);
                 }
                 true
             }
@@ -2059,7 +2069,10 @@ pub(super) fn handle_child_session_notification(
         }
         XaiSessionUpdate::SubagentSpawned { .. }
         | XaiSessionUpdate::SubagentProgress { .. }
-        | XaiSessionUpdate::SubagentFinished { .. } => apply_nested_subagent_update(agent, update),
+        | XaiSessionUpdate::SubagentFinished { .. } => {
+            let is_replay = NotificationMeta::from_json(meta.and_then(|v| v.as_object())).is_replay;
+            apply_nested_subagent_update(agent, update, is_replay)
+        }
         _ => false,
     }
 }
@@ -2164,7 +2177,11 @@ fn ensure_subagent_child_view(agent: &mut AgentView, child_sid: &str) {
 }
 
 /// Register L3 spawn/progress/finish on the L1 registry without L1 scrollback.
-fn apply_nested_subagent_update(agent: &mut AgentView, update: XaiSessionUpdate) -> bool {
+fn apply_nested_subagent_update(
+    agent: &mut AgentView,
+    update: XaiSessionUpdate,
+    is_replay: bool,
+) -> bool {
     match update {
         XaiSessionUpdate::SubagentSpawned {
             subagent_id,
@@ -2363,6 +2380,9 @@ fn apply_nested_subagent_update(agent: &mut AgentView, update: XaiSessionUpdate)
             agent.note_finished_nested_wait_ids(&child_session_id, &subagent_id);
             agent.complete_satisfied_task_output_wait_tools();
             agent.drop_satisfied_task_output_waits();
+            if !resuming && !is_replay {
+                agent.persist_nested_occupancy_to_disk();
+            }
             // A finished mill L2 never gets a prompt response. A trailing
             // Next implement prompt on that child is the next parent turn.
             // A failed finish does not auto-run. This does not Approve.

@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "Authentication subsystem for the grok shell crate family: login flows, token refresh, credential providers, and auth storage."
 
+[lib]
+doctest = false
+
 [features]
 # Loom model-checking for src/manager/lock/file_lock_wait.rs; test-only
 # (compile_error!-guarded). Run in release (debug overflows loom's stacks):

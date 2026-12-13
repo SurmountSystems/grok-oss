@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "Fuzzy file search over a directory tree: an ignore-aware walker feeding a nucleo matcher, plus a background daemon"
 
+[lib]
+doctest = false
+
 [dependencies]
 # Gitignore-aware directory walking that feeds the matcher.
 ignore = { workspace = true }

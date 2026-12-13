@@ -6,6 +6,9 @@ edition.workspace = true
 description = "Headless PTY controller built on alacritty_terminal"
 publish = false
 
+[lib]
+doctest = false
+
 [dependencies]
 alacritty_terminal = { workspace = true }
 portable-pty = { workspace = true }

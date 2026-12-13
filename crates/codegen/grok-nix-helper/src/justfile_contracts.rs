@@ -133,6 +133,357 @@ fn toml_bracket_list<'a>(src: &'a str, key: &str) -> &'a str {
     &rest[open..=open + close]
 }
 
+fn toml_table_body(src: &str, name: &str) -> Option<String> {
+    let header = format!("[{name}]");
+    let header_sp = format!("{header} ");
+    let mut taking = false;
+    let mut out = String::new();
+    for line in src.lines() {
+        let t = line.trim();
+        if taking {
+            if t.starts_with('[') {
+                break;
+            }
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if t == header || t.starts_with(&header_sp) {
+            taking = true;
+        }
+    }
+    taking.then_some(out)
+}
+
+fn toml_key_is_false(body: &str, key: &str) -> bool {
+    for line in body.lines() {
+        let t = line.trim();
+        if t.starts_with('#') {
+            continue;
+        }
+        let t = t.split('#').next().unwrap_or("").trim();
+        let Some((k, v)) = t.split_once('=') else {
+            continue;
+        };
+        if k.trim() == key && v.trim() == "false" {
+            return true;
+        }
+    }
+    false
+}
+
+fn workspace_member_dirs(root: &Path, workspace_toml: &str) -> Vec<PathBuf> {
+    let list = toml_bracket_list(workspace_toml, "members =");
+    let inner = list.trim().trim_start_matches('[').trim_end_matches(']');
+    let mut out = Vec::new();
+    for part in inner.split(',') {
+        let t = part.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let t = t.split('#').next().unwrap_or("").trim();
+        let t = t.trim_matches('"').trim();
+        if t.is_empty() {
+            continue;
+        }
+        out.push(root.join(t));
+    }
+    out
+}
+
+fn lib_src_dir(crate_dir: &Path, manifest: &str) -> PathBuf {
+    let Some(body) = toml_table_body(manifest, "lib") else {
+        return crate_dir.join("src");
+    };
+    for line in body.lines() {
+        let t = line.trim();
+        if t.starts_with('#') {
+            continue;
+        }
+        let t = t.split('#').next().unwrap_or("").trim();
+        let Some((k, v)) = t.split_once('=') else {
+            continue;
+        };
+        if k.trim() != "path" {
+            continue;
+        }
+        let path = v.trim().trim_matches('"');
+        if path.is_empty() {
+            continue;
+        }
+        let full = crate_dir.join(path);
+        if let Some(parent) = full.parent() {
+            return parent.to_path_buf();
+        }
+    }
+    crate_dir.join("src")
+}
+
+fn walk_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut ents: Vec<_> = rd.flatten().collect();
+    ents.sort_by_key(|e| e.path());
+    for ent in ents {
+        let p = ent.path();
+        let name = ent.file_name();
+        if p.is_dir() {
+            if name == "target" || name == ".git" {
+                continue;
+            }
+            walk_rs_files(&p, out);
+            continue;
+        }
+        if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(p);
+        }
+    }
+}
+
+fn strip_line_doc(trimmed: &str) -> Option<&str> {
+    if let Some(rest) = trimmed.strip_prefix("///") {
+        if rest.starts_with('/') {
+            return None;
+        }
+        return Some(rest.strip_prefix(' ').unwrap_or(rest));
+    }
+    if let Some(rest) = trimmed.strip_prefix("//!") {
+        return Some(rest.strip_prefix(' ').unwrap_or(rest));
+    }
+    None
+}
+
+fn strip_block_doc_open(trimmed: &str) -> Option<(&str, bool)> {
+    if trimmed.starts_with("/***") {
+        return None;
+    }
+    let rest = if let Some(r) = trimmed.strip_prefix("/**") {
+        r
+    } else {
+        trimmed.strip_prefix("/*!")?
+    };
+    if let Some(idx) = rest.find("*/") {
+        Some((rest[..idx].trim(), true))
+    } else {
+        Some((rest, false))
+    }
+}
+
+fn push_block_doc_line(cur: &mut String, line: &str) {
+    let t = line.trim_start();
+    let t = t
+        .strip_prefix('*')
+        .map(|r| r.strip_prefix(' ').unwrap_or(r))
+        .unwrap_or(t);
+    cur.push_str(t);
+    cur.push('\n');
+}
+
+fn rust_source_doc_markdown_blocks(src: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut cur = String::new();
+    let mut in_block_doc = false;
+    let flush = |cur: &mut String, blocks: &mut Vec<String>| {
+        if !cur.is_empty() {
+            blocks.push(std::mem::take(cur));
+        }
+    };
+    for line in src.lines() {
+        if in_block_doc {
+            if let Some(idx) = line.find("*/") {
+                push_block_doc_line(&mut cur, &line[..idx]);
+                in_block_doc = false;
+                flush(&mut cur, &mut blocks);
+            } else {
+                push_block_doc_line(&mut cur, line);
+            }
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if let Some(rest) = strip_line_doc(trimmed) {
+            cur.push_str(rest);
+            cur.push('\n');
+            continue;
+        }
+        if let Some((body, closed)) = strip_block_doc_open(trimmed) {
+            in_block_doc = !closed;
+            push_block_doc_line(&mut cur, body);
+            if closed {
+                flush(&mut cur, &mut blocks);
+            }
+            continue;
+        }
+        flush(&mut cur, &mut blocks);
+    }
+    flush(&mut cur, &mut blocks);
+    blocks
+}
+
+fn rustdoc_info_tokens(info: &str) -> Vec<String> {
+    info.split(|c: char| c == ',' || c.is_whitespace())
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+fn is_rustdoc_fence_attr(tok: &str) -> bool {
+    matches!(
+        tok,
+        "ignore"
+            | "should_panic"
+            | "no_run"
+            | "compile_fail"
+            | "test_harness"
+            | "standalone_crate"
+            | "rust"
+    ) || tok.starts_with("edition")
+        || tok.starts_with("ignore-")
+        || tok.starts_with("custom")
+}
+
+fn rustdoc_fence_is_runnable(info: &str) -> bool {
+    let tokens = rustdoc_info_tokens(info);
+    if let Some(first) = tokens.first() {
+        if !is_rustdoc_fence_attr(first) {
+            return false;
+        }
+    }
+    for t in &tokens {
+        if t == "ignore" || t.starts_with("ignore-") || t == "no_run" || t == "compile_fail" {
+            return false;
+        }
+    }
+    true
+}
+
+fn fence_marker(trimmed: &str) -> Option<(char, usize, &str)> {
+    let ch = trimmed.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let n = trimmed.chars().take_while(|c| *c == ch).count();
+    if n < 3 {
+        return None;
+    }
+    Some((ch, n, trimmed[n..].trim()))
+}
+
+fn markdown_runnable_rustdoc_fence_infos(md: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_fence: Option<(char, usize, bool, String)> = None;
+    for line in md.lines() {
+        let trimmed = line.trim_start();
+        if let Some((ch, n, runnable, info)) = in_fence.as_ref() {
+            if let Some((close_ch, close_n, rest)) = fence_marker(trimmed) {
+                if close_ch == *ch && close_n >= *n && rest.is_empty() {
+                    if *runnable {
+                        out.push(info.clone());
+                    }
+                    in_fence = None;
+                    continue;
+                }
+            }
+            continue;
+        }
+        if let Some((ch, n, info)) = fence_marker(trimmed) {
+            in_fence = Some((ch, n, rustdoc_fence_is_runnable(info), info.to_string()));
+        }
+    }
+    if let Some((_, _, true, info)) = in_fence {
+        out.push(info);
+    }
+    out
+}
+
+fn rust_source_has_runnable_rustdoc_fence(src: &str) -> bool {
+    rust_source_doc_markdown_blocks(src)
+        .iter()
+        .any(|md| !markdown_runnable_rustdoc_fence_infos(md).is_empty())
+}
+
+fn non_comment_lines(src: &str) -> Vec<&str> {
+    src.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect()
+}
+
+fn rustdocflags_mold_assignment(line: &str) -> bool {
+    line.contains(r#"RUSTDOCFLAGS="-C link-arg=-fuse-ld=mold""#)
+        || line.contains(r#"RUSTDOCFLAGS = "-C link-arg=-fuse-ld=mold""#)
+}
+
+fn rustdocflags_mold_next_to_rustflags(src: &str, where_: &str) {
+    const MOLD: &str = "-C link-arg=-fuse-ld=mold";
+    let lines: Vec<&str> = src.lines().collect();
+    let mut found = false;
+    for (i, line) in lines.iter().enumerate() {
+        if !line.contains("RUSTDOCFLAGS") || !line.contains(MOLD) {
+            continue;
+        }
+        found = true;
+        assert!(
+            rustdocflags_mold_assignment(line),
+            "{where_} must set RUSTDOCFLAGS={MOLD:?} (quoted):\n{line}"
+        );
+        let lo = i.saturating_sub(3);
+        let hi = (i + 3).min(lines.len().saturating_sub(1));
+        let window = lines[lo..=hi].join("\n");
+        assert!(
+            window.contains("RUSTFLAGS") && window.contains(MOLD),
+            "{where_} must export RUSTDOCFLAGS={MOLD:?} next to RUSTFLAGS:\n{window}"
+        );
+    }
+    assert!(
+        found,
+        "{where_} must export RUSTDOCFLAGS=\"{MOLD}\" next to RUSTFLAGS"
+    );
+}
+
+fn quality_doctest_command_line<'a>(src: &'a str, where_: &str) -> &'a str {
+    let hits: Vec<&str> = src
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            !l.starts_with('#')
+                && !l.starts_with("echo ")
+                && !l.starts_with("echo\t")
+                && l.contains("cargo test")
+                && l.contains("--doc")
+        })
+        .collect();
+    assert_eq!(
+        hits.len(),
+        1,
+        "{where_} must run one cargo test --doc command, not {n}: {hits:?}",
+        n = hits.len()
+    );
+    hits[0]
+}
+
+fn records_phase_wall(src: &str, phase: &str) -> bool {
+    let lower = src.to_ascii_lowercase();
+    let p = phase.to_ascii_lowercase();
+    if lower.contains(&format!("{p}_wall")) || lower.contains(&format!("wall_{p}")) {
+        return true;
+    }
+    src.lines().any(|line| {
+        let l = line.to_ascii_lowercase();
+        l.contains("echo")
+            && l.contains(&p)
+            && (l.contains("wall=") || l.contains("wall:") || l.contains(" wall"))
+    })
+}
+
+fn measures_wall_clock(src: &str) -> bool {
+    src.contains("date +%s")
+        || src.contains("EPOCHSECONDS")
+        || src.contains("EPOCHREALTIME")
+        || src.contains("$SECONDS")
+        || src.contains("${SECONDS}")
+}
+
 #[test]
 fn grep_only_justfile_contract_recipes_are_gone() {
     let Some(root) = skip_or_root() else {
@@ -1817,4 +2168,209 @@ fn ci_tools_keeps_rsync_on_hermetic_path() {
         quality.contains("pkgs.rsync"),
         "workspace-cargo-quality must include rsync so remote nextest can spawn the files-from sender"
     );
+}
+
+#[test]
+fn rustdoc_fence_runnable_means_not_ignore_no_run_compile_fail() {
+    assert!(
+        rustdoc_fence_is_runnable(""),
+        "unlabeled rustdoc fences are rust and runnable"
+    );
+    assert!(rustdoc_fence_is_runnable("rust"), "```rust is runnable");
+    assert!(
+        rustdoc_fence_is_runnable("should_panic"),
+        "should_panic still executes"
+    );
+    assert!(
+        rustdoc_fence_is_runnable("edition2024"),
+        "edition tags still execute"
+    );
+    assert!(
+        !rustdoc_fence_is_runnable("ignore"),
+        "```ignore is not runnable"
+    );
+    assert!(
+        !rustdoc_fence_is_runnable("rust,ignore"),
+        "```rust,ignore is not runnable"
+    );
+    assert!(
+        !rustdoc_fence_is_runnable("no_run"),
+        "```no_run is not runnable"
+    );
+    assert!(
+        !rustdoc_fence_is_runnable("compile_fail"),
+        "```compile_fail is not runnable"
+    );
+    assert!(
+        !rustdoc_fence_is_runnable("text"),
+        "non-rust fences are not rustdoc tests"
+    );
+    assert!(
+        !rustdoc_fence_is_runnable("python"),
+        "non-rust fences are not rustdoc tests"
+    );
+    let hidden = "```rust\n# use std::collections::HashMap;\nlet m = HashMap::new();\n```\n";
+    assert!(
+        !markdown_runnable_rustdoc_fence_infos(hidden).is_empty(),
+        "hidden # setup still counts as a runnable rustdoc fence"
+    );
+    let src = "/// ```\n/// let x = 1;\n/// ```\nfn f() {}\n";
+    assert!(
+        rust_source_has_runnable_rustdoc_fence(src),
+        "line doc unlabeled fences are runnable"
+    );
+    let ignored = "//! ```rust,ignore\n//! let x = 1;\n//! ```\n";
+    assert!(
+        !rust_source_has_runnable_rustdoc_fence(ignored),
+        "ignore fences in rustdoc must not count"
+    );
+}
+
+#[test]
+fn doctest_false_library_crates_must_not_contain_runnable_rustdoc_fences() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let workspace = read(&root, "Cargo.toml");
+    let members = workspace_member_dirs(&root, &workspace);
+    assert!(
+        !members.is_empty(),
+        "workspace Cargo.toml members list must not be empty"
+    );
+    let mut hits = Vec::new();
+    for dir in members {
+        let manifest_path = dir.join("Cargo.toml");
+        let manifest = fs::read_to_string(&manifest_path).unwrap_or_else(|e| {
+            panic!(
+                "workspace member must have Cargo.toml at {}: {e}",
+                manifest_path.display()
+            )
+        });
+        let Some(lib) = toml_table_body(&manifest, "lib") else {
+            continue;
+        };
+        if !toml_key_is_false(&lib, "doctest") {
+            continue;
+        }
+        let src_dir = lib_src_dir(&dir, &manifest);
+        let mut files = Vec::new();
+        walk_rs_files(&src_dir, &mut files);
+        for file in files {
+            let src = fs::read_to_string(&file)
+                .unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+            if rust_source_has_runnable_rustdoc_fence(&src) {
+                hits.push(format!(
+                    "{} (doctest = false) has a runnable rustdoc fence in {}",
+                    dir.strip_prefix(&root).unwrap_or(&dir).display(),
+                    file.strip_prefix(&root).unwrap_or(&file).display()
+                ));
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "library crates with doctest = false must not contain a runnable rustdoc fence (cargo test --doc would execute unlabeled/rust fences; ignore / no_run / compile_fail do not count; hidden # setup still counts):\n{}",
+        hits.join("\n")
+    );
+}
+
+#[test]
+fn check_remote_and_workspace_quality_export_rustdocflags_mold_next_to_rustflags() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let remote = recipe_body(&just, "check-remote");
+    rustdocflags_mold_next_to_rustflags(&remote, "just check-remote");
+    let quality = read(&root, "flake/workspace-quality.nix");
+    rustdocflags_mold_next_to_rustflags(&quality, "flake/workspace-quality.nix");
+}
+
+#[test]
+fn check_local_adds_mold_to_rustdocflags_only_when_rustflags_already_uses_mold() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let local = recipe_body(&just, "check-local");
+    let code = non_comment_lines(&local);
+    let mold = "-C link-arg=-fuse-ld=mold";
+    let doc_i = code
+        .iter()
+        .position(|l| l.contains("RUSTDOCFLAGS") && l.contains(mold));
+    let doc_i = doc_i.unwrap_or_else(|| {
+        panic!(
+            "just check-local must add {mold:?} to RUSTDOCFLAGS when RUSTFLAGS already uses mold:\n{local}"
+        )
+    });
+    let before = code[..doc_i].join("\n");
+    assert!(
+        before.contains("RUSTFLAGS")
+            && before.contains("mold")
+            && (before.contains("if ")
+                || before.contains("case ")
+                || before.contains("[[")
+                || before.contains("[ ")),
+        "just check-local must add mold to RUSTDOCFLAGS only when RUSTFLAGS already uses mold:\n{local}"
+    );
+    let lower = local.to_ascii_lowercase();
+    assert!(
+        !lower.contains("nix"),
+        "just check-local must not mention nix:\n{local}"
+    );
+}
+
+#[test]
+fn quality_summary_records_wall_times_for_fmt_clippy_nextest_and_doctests() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let remote = recipe_body(&just, "check-remote");
+    let quality = read(&root, "flake/workspace-quality.nix");
+    let phase = quality_gate_build_phase(&quality);
+    for (src, where_) in [
+        (remote.as_str(), "just check-remote quality body"),
+        (phase, "flake/workspace-quality.nix quality body"),
+    ] {
+        assert!(
+            src.contains("quality-summary.txt"),
+            "{where_} must write quality-summary.txt"
+        );
+        assert!(
+            measures_wall_clock(src),
+            "{where_} must measure wall time (date +%s, EPOCHSECONDS, or SECONDS)"
+        );
+        for phase_name in ["fmt", "clippy", "nextest", "doctest"] {
+            assert!(
+                records_phase_wall(src, phase_name),
+                "{where_} must record a wall time for {phase_name} in the quality-summary.txt writer"
+            );
+        }
+    }
+}
+
+#[test]
+fn check_remote_and_workspace_quality_doctests_use_cargo_build_jobs_not_link_jobs() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let remote = recipe_body(&just, "check-remote");
+    let quality = read(&root, "flake/workspace-quality.nix");
+    let phase = quality_gate_build_phase(&quality);
+    for (src, where_) in [
+        (remote.as_str(), "just check-remote"),
+        (phase, "flake/workspace-quality.nix"),
+    ] {
+        let line = quality_doctest_command_line(src, where_);
+        assert!(
+            line.contains("--jobs \"$CARGO_BUILD_JOBS\""),
+            "{where_} doctests must pass --jobs \"$CARGO_BUILD_JOBS\": {line}"
+        );
+        assert!(
+            !line.contains("CARGO_LINK_JOBS"),
+            "{where_} doctests must not pass CARGO_LINK_JOBS: {line}"
+        );
+    }
 }

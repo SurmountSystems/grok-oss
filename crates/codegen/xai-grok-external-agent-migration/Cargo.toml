@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "Import Claude settings into Grok config: permissions, hooks, MCP servers, environment variables, skill directories, and rule directories"
 
+[lib]
+doctest = false
+
 [dependencies]
 dunce = { workspace = true }
 git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }

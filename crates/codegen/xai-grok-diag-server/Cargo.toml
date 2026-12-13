@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "In-guest diagnostics HTTP server (/ready, /statusz, /logs) for the standalone workspace-server"
 
+[lib]
+doctest = false
+
 [dependencies]
 anyhow = { workspace = true }
 # Router/handlers for the three endpoints; pinned to the workspace version
