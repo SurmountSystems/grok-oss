@@ -173,8 +173,8 @@ pub(super) enum PlanEditGate {
     RejectNonPlanFile,
     /// Nested explore or implement spawn while plan mode is writing or presenting.
     RejectExploreOrImplementUntilApprove,
-    /// Session plan file write/search_replace whose new content is the
-    /// superseded-plan placeholder, not a real plan.
+    /// Session plan write whose content, or search_replace whose old_string
+    /// or new_string, is the superseded-plan placeholder, not a real plan.
     RejectSupersededPlanPlaceholder,
 }
 /// Compat-toolset `Delete` is not on the markdown carve-out: it maps to `AccessKind::Edit` and is plan-file-only (same as grok edits).
@@ -250,8 +250,9 @@ pub(super) fn plan_mode_edit_gate(
     }
 }
 
-/// Write / search_replace targeting a session plan file whose new content
-/// equals or contains the superseded-plan placeholder.
+/// Write / search_replace targeting a session plan file whose body equals
+/// or contains the superseded-plan placeholder. search_replace inspects
+/// both old_string and new_string.
 fn session_plan_edit_is_placeholder(tool_input: &ToolInput) -> bool {
     match tool_input {
         ToolInput::Write(write) => {
@@ -260,7 +261,8 @@ fn session_plan_edit_is_placeholder(tool_input: &ToolInput) -> bool {
         }
         ToolInput::SearchReplace(replace) => {
             xai_chat_state::is_session_plan_file(&replace.file_path)
-                && xai_chat_state::contains_superseded_plan_placeholder(&replace.new_string)
+                && (xai_chat_state::contains_superseded_plan_placeholder(&replace.old_string)
+                    || xai_chat_state::contains_superseded_plan_placeholder(&replace.new_string))
         }
         _ => false,
     }
@@ -289,10 +291,26 @@ pub(super) fn plan_mode_explore_implement_spawn_rejected_message() -> String {
     "Rejected: while plan_mode_active is writing or presenting, nested explore and implement jobs are not started. Nested research and implement start after Approve. Write plan.md from Operator evidence, present, and wait for Approve. Hierarchical fast path: one already-named command, one already-named file read, the asked-for report, and one already-named one-line edit stay allowed.".to_string()
 }
 
-/// Tool error when a session plan write/search_replace is the superseded
-/// placeholder. Tells the model to write the full plan. EmptyPlan-style.
+/// Tool error when a session plan write is the superseded placeholder.
+/// Tells the model to write the full plan. EmptyPlan-style.
 pub(super) fn plan_mode_placeholder_plan_write_rejected_message() -> String {
     "The session plan file still contains a superseded-plan placeholder, not a real plan. Write the full plan to the session plan file, then call exit_plan_mode. Do not copy the placeholder as the plan body.".to_string()
+}
+
+/// Tool error when search_replace arguments carry the elided-history marker
+/// in old_string or new_string. Names the field.
+pub(super) fn plan_mode_placeholder_search_replace_rejected_message(field: &str) -> String {
+    format!("tool arguments contained the elided-history marker in {field}.")
+}
+
+fn search_replace_elided_history_marker_field(
+    replace: &xai_grok_tools::implementations::grok_build::search_replace::SearchReplaceInput,
+) -> &'static str {
+    if xai_chat_state::contains_superseded_plan_placeholder(&replace.old_string) {
+        "old_string"
+    } else {
+        "new_string"
+    }
 }
 
 /// Typed view of an `exit_plan_mode` approval decision.
@@ -1952,6 +1970,13 @@ impl SessionActor {
                 (PlanEditGate::RejectExploreOrImplementUntilApprove, _, _) => {
                     plan_mode_explore_implement_spawn_rejected_message()
                 }
+                (
+                    PlanEditGate::RejectSupersededPlanPlaceholder,
+                    ToolInput::SearchReplace(replace),
+                    _,
+                ) => plan_mode_placeholder_search_replace_rejected_message(
+                    search_replace_elided_history_marker_field(replace),
+                ),
                 (PlanEditGate::RejectSupersededPlanPlaceholder, _, _) => {
                     plan_mode_placeholder_plan_write_rejected_message()
                 }
@@ -4144,10 +4169,17 @@ mod plan_mode_edit_gate_tests {
         search_replace_with_new(path, "b")
     }
     fn search_replace_with_new(path: &str, new_string: &str) -> ToolInput {
+        search_replace_with_old_and_new(path, "a", new_string)
+    }
+    fn search_replace_with_old_and_new(
+        path: &str,
+        old_string: &str,
+        new_string: &str,
+    ) -> ToolInput {
         use xai_grok_tools::implementations::grok_build::search_replace::SearchReplaceInput;
         ToolInput::SearchReplace(SearchReplaceInput {
             file_path: path.into(),
-            old_string: "a".into(),
+            old_string: old_string.into(),
             new_string: new_string.into(),
             replace_all: false,
         })
@@ -4551,6 +4583,115 @@ mod plan_mode_edit_gate_tests {
             ),
             PlanEditGate::RejectSupersededPlanPlaceholder,
             "search_replace of plan-<ulid>.md with placeholder new_string must be refused"
+        );
+    }
+
+    /// Issue 287: `session_plan_edit_is_placeholder` must inspect both
+    /// `old_string` and `new_string`. Marker in one field and not the other
+    /// is still a placeholder edit.
+    #[test]
+    fn session_plan_edit_is_placeholder_inspects_old_string_and_new_string() {
+        let marker = xai_chat_state::SUPERSEDED_PLAN_WRITE_PLACEHOLDER;
+        let path = "/tmp/gate-session/plan.md";
+        let real_old = "# Plan\n1. Do the work\n";
+        let real_new = "# Plan\n1. Do the work, revised\n";
+        assert!(
+            super::session_plan_edit_is_placeholder(&search_replace_with_old_and_new(
+                path, marker, real_new
+            )),
+            "old_string sentinel must count as placeholder even when new_string is real"
+        );
+        assert!(
+            super::session_plan_edit_is_placeholder(&search_replace_with_old_and_new(
+                path, real_old, marker
+            )),
+            "new_string sentinel must count as placeholder even when old_string is real"
+        );
+        assert!(
+            super::session_plan_edit_is_placeholder(&search_replace_with_old_and_new(
+                path, marker, marker
+            )),
+            "sentinel in both old_string and new_string must count as placeholder"
+        );
+        assert!(
+            !super::session_plan_edit_is_placeholder(&search_replace_with_old_and_new(
+                path, real_old, real_new
+            )),
+            "real old_string and new_string must not count as placeholder"
+        );
+        assert!(
+            !super::session_plan_edit_is_placeholder(&search_replace_with_old_and_new(
+                "/tmp/src/main.rs",
+                marker,
+                real_new
+            )),
+            "non-plan search_replace must not count as a session-plan placeholder edit"
+        );
+    }
+
+    /// Search_replace that carries SUPERSEDED_PLAN_WRITE_PLACEHOLDER in
+    /// old_string or new_string is refused. Mismatched fields (marker in one
+    /// field, real text in the other) are refused. Refuse copy names the field.
+    /// Write keeps the current "write the full plan" / "placeholder" wording.
+    #[test]
+    fn plan_mode_search_replace_placeholder_in_old_or_new_string_is_refused() {
+        let t = active_tracker();
+        let marker = xai_chat_state::SUPERSEDED_PLAN_WRITE_PLACEHOLDER;
+        let path = "/tmp/gate-session/plan.md";
+        let real_old = "# Plan\n1. Do the work\n";
+        let real_new = "# Plan\n1. Do the work, revised\n";
+
+        assert_eq!(
+            gate(&t, &search_replace_with_old_and_new(path, marker, real_new)),
+            PlanEditGate::RejectSupersededPlanPlaceholder,
+            "old_string sentinel must be refused even when new_string is real"
+        );
+        assert_eq!(
+            gate(&t, &search_replace_with_old_and_new(path, real_old, marker)),
+            PlanEditGate::RejectSupersededPlanPlaceholder,
+            "new_string sentinel must be refused even when old_string is real"
+        );
+        assert_eq!(
+            gate(&t, &search_replace_with_old_and_new(path, marker, marker)),
+            PlanEditGate::RejectSupersededPlanPlaceholder,
+            "sentinel in both old_string and new_string must be refused"
+        );
+        assert_eq!(
+            gate(
+                &t,
+                &search_replace_with_old_and_new(SESSION_PLAN_ULID_PATH, marker, real_new)
+            ),
+            PlanEditGate::RejectSupersededPlanPlaceholder,
+            "plan-<ulid>.md old_string sentinel must be refused"
+        );
+        assert_eq!(
+            gate(
+                &t,
+                &search_replace_with_old_and_new(path, real_old, real_new)
+            ),
+            PlanEditGate::Allow,
+            "a real plan.md search_replace must still pass the gate"
+        );
+
+        let write_msg = super::plan_mode_placeholder_plan_write_rejected_message();
+        let write_lower = write_msg.to_lowercase();
+        assert!(
+            write_lower.contains("write the full plan"),
+            "write refuse copy must tell the model to write the full plan, got {write_msg:?}"
+        );
+        assert!(
+            write_lower.contains("placeholder"),
+            "write refuse copy must name the placeholder, got {write_msg:?}"
+        );
+        const SEARCH_REPLACE_REFUSE_OLD: &str =
+            "tool arguments contained the elided-history marker in old_string.";
+        const SEARCH_REPLACE_REFUSE_NEW: &str =
+            "tool arguments contained the elided-history marker in new_string.";
+        assert!(
+            !write_msg.contains(SEARCH_REPLACE_REFUSE_OLD)
+                && !write_msg.contains(SEARCH_REPLACE_REFUSE_NEW)
+                && !write_msg.contains("elided-history marker"),
+            "write refuse copy must stay the full-plan wording, not the search_replace field copy, got {write_msg:?}"
         );
     }
 }

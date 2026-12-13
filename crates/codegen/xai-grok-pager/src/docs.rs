@@ -481,8 +481,7 @@ mod tests {
         );
     }
 
-    /// Until the session bus exists, 17-sessions.md must describe live.json /
-    /// leader.sock, not a first-verb PTY that does not attach.
+    /// Live look and act verbs go over the Session Bus.
     #[test]
     fn user_guide_sessions_eyes_does_not_say_first_verb_starts_a_pty_and_does_not_attach() {
         let sessions = USER_GUIDE
@@ -508,8 +507,8 @@ mod tests {
             "17-sessions.md must not list grok-oss eyes touch approve"
         );
         assert!(
-            content.contains("leader.sock") && content.contains("live.json"),
-            "17-sessions.md must state live.json / leader.sock behavior"
+            content.contains("Session Bus"),
+            "17-sessions.md must say live look and act verbs go over the Session Bus"
         );
         assert!(
             content.contains("type and key do not reach the TUI except composer text"),

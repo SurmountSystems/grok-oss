@@ -379,6 +379,19 @@ pub enum HopCause {
     CreditExhausted,
     /// Plain HTTP 429 — temporary; do **not** use credit memo.
     RateLimited,
+    /// HTTP 400 invalid / rejected API key — mark 1h exhausted memo so later
+    /// turns skip the dead key.
+    CredentialRejected,
+}
+
+#[cfg(test)]
+impl HopCause {
+    /// All hop causes (for allow-list tests).
+    const ALL: [Self; 3] = [
+        Self::CreditExhausted,
+        Self::RateLimited,
+        Self::CredentialRejected,
+    ];
 }
 
 /// Status/toast copy for a successful credit / allowance identity switch. No secrets.
@@ -396,6 +409,7 @@ pub fn format_hop_reason(from: CredentialLabel, to: CredentialLabel, cause: HopC
     let cause_label = match cause {
         HopCause::CreditExhausted => "out of allowance",
         HopCause::RateLimited => "rate limited",
+        HopCause::CredentialRejected => "credentials rejected",
     };
     if from == to {
         format!("Switched to next {} ({cause_label})", to.as_str())
@@ -413,9 +427,10 @@ pub fn format_hop_reason(from: CredentialLabel, to: CredentialLabel, cause: HopC
 /// Built from every [`CredentialLabel`] pair × [`HopCause`] via
 /// [`format_hop_reason`] so copy edits stay toast-eligible only when the
 /// formatter still emits them.
-fn hop_reason_allowlist() -> [&'static str; 8] {
-    // Allowance + rate-limit × (session→key, key→session, key→key, session→session).
-    // Keep in sync with format_hop_reason; tests assert equality.
+fn hop_reason_allowlist() -> [&'static str; 12] {
+    // Allowance + rate-limit + credentials-rejected × (session→key, key→session,
+    // key→key, session→session). Keep in sync with format_hop_reason; tests
+    // assert equality.
     [
         "Switched SuperGrok session → console key (out of allowance)",
         "Switched console key → SuperGrok session (out of allowance)",
@@ -425,6 +440,10 @@ fn hop_reason_allowlist() -> [&'static str; 8] {
         "Switched console key → SuperGrok session (rate limited)",
         "Switched to next console key (rate limited)",
         "Switched to next SuperGrok session (rate limited)",
+        "Switched SuperGrok session → console key (credentials rejected)",
+        "Switched console key → SuperGrok session (credentials rejected)",
+        "Switched to next console key (credentials rejected)",
+        "Switched to next SuperGrok session (credentials rejected)",
     ]
 }
 
@@ -593,7 +612,7 @@ mod tests {
 
     #[test]
     fn all_formatter_outputs_are_toast_eligible() {
-        for cause in [HopCause::CreditExhausted, HopCause::RateLimited] {
+        for cause in HopCause::ALL {
             for from in CredentialLabel::ALL {
                 for to in CredentialLabel::ALL {
                     let reason = format_hop_reason(from, to, cause);

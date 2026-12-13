@@ -112,7 +112,7 @@ mod wave1_approve_tests {
         std::fs::create_dir_all(grok_home).expect("home");
         std::fs::write(
             grok_home.join("config.toml"),
-            "[bus]\nallow_act = true\nallow_approve = true\n",
+            "[bus]\nallow_act = true\nallow_approve = true\nallow_plan_approve = false\n",
         )
         .expect("config");
     }

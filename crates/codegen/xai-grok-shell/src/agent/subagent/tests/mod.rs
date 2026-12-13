@@ -148,6 +148,7 @@ async fn usage_ack_precedes_terminal_presentation() {
             waiter_delivered: false,
             explicitly_killed: false,
             should_surface: false,
+            parked: false,
         },
     };
     let will_wake = will_wake_for(&completion);
@@ -822,6 +823,7 @@ fn completed_followup_wakes_parent_with_exactly_one_prompt() {
             waiter_delivered: false,
             explicitly_killed: false,
             should_surface: true,
+            parked: false,
         },
     };
     let will_wake = will_wake_for(&completion);
@@ -853,6 +855,95 @@ fn completed_followup_wakes_parent_with_exactly_one_prompt() {
         }
     }
     assert_eq!((finish_count, prompt_count), (1, 1));
+}
+#[test]
+fn present_child_completion_emits_non_terminal_notice_when_disposition_is_parked() {
+    let (gateway, _gateway_rx) = test_gateway_with_receiver();
+    let (parent_cmd_tx, mut parent_cmd_rx) = mpsc::unbounded_channel();
+    let request = auto_wake_test_request("sa-parked");
+    let result = SubagentResult {
+        success: true,
+        subagent_id: "sa-parked".into(),
+        child_session_id: "sa-parked".into(),
+        turns: 2,
+        tool_calls: 3,
+        duration_ms: 40,
+        ..Default::default()
+    };
+    let completion_data = ShellCompletionData {
+        auto_wake_enabled: true,
+        parent_cmd_tx: Some(parent_cmd_tx),
+        task_output_tool_name: "get_command_or_subagent_output".into(),
+        ..Default::default()
+    };
+    completion_data.set_telemetry_tokens(17);
+    let expected_tokens = completion_data.telemetry_tokens();
+    let completion = ChildCompletion {
+        snapshot: test_snapshot(&request, &result),
+        request,
+        result: result.clone(),
+        completion_data,
+        disposition: CompletionDisposition {
+            foreground_delivered: false,
+            backgrounded: true,
+            waiter_delivered: false,
+            explicitly_killed: false,
+            should_surface: true,
+            parked: true,
+        },
+    };
+    let will_wake = will_wake_for(&completion);
+    assert!(will_wake);
+    present_child_completion(completion, &gateway, will_wake);
+    let mut finish_count = 0;
+    let mut progress_count = 0;
+    let mut prompt_count = 0;
+    while let Ok(command) = parent_cmd_rx.try_recv() {
+        match command {
+            SessionCommand::XaiSessionNotification {
+                notification: SessionNotification {
+                    update: SessionUpdate::SubagentFinished { .. },
+                    ..
+                },
+            } => {
+                finish_count += 1;
+            }
+            SessionCommand::XaiSessionNotification {
+                notification: SessionNotification {
+                    update: SessionUpdate::SubagentProgress {
+                        duration_ms,
+                        turn_count,
+                        tool_call_count,
+                        tokens_used,
+                        context_window_tokens,
+                        context_usage_pct,
+                        tools_used,
+                        error_count,
+                        ..
+                    },
+                    ..
+                },
+            } => {
+                assert_eq!(duration_ms, result.duration_ms);
+                assert_eq!(turn_count, result.turns);
+                assert_eq!(tool_call_count, result.tool_calls);
+                assert_eq!(tokens_used, expected_tokens);
+                assert_eq!(context_window_tokens, 0);
+                assert_eq!(context_usage_pct, 0);
+                assert!(tools_used.is_empty());
+                assert_eq!(error_count, 0);
+                progress_count += 1;
+            }
+            SessionCommand::Prompt { prompt_id, .. } => {
+                assert!(prompt_id.starts_with("subagent-completed-"));
+                prompt_count += 1;
+            }
+            _ => panic!("unexpected parent command"),
+        }
+    }
+    assert_eq!(finish_count, 0);
+    assert_eq!(progress_count, 1);
+    assert_eq!(prompt_count, 1);
 }
 #[test]
 fn inject_subagent_completed_prompt_sends_prompt() {
@@ -2399,6 +2490,7 @@ async fn cancel_pending_shell_child_presents_one_cancelled_finish() {
             waiter_delivered: false,
             explicitly_killed: false,
             should_surface: false,
+            parked: false,
         },
     };
     let will_wake = will_wake_for(&completion);
@@ -2626,6 +2718,7 @@ async fn startup_admission_timeout_is_failed_not_cancelled() {
             waiter_delivered: false,
             explicitly_killed: false,
             should_surface: false,
+            parked: false,
         },
     };
     let will_wake = will_wake_for(&completion);
@@ -3242,6 +3335,7 @@ async fn panicked_announced_foreground_child_emits_one_typed_finish() {
                 waiter_delivered: false,
                 explicitly_killed: false,
                 should_surface: false,
+                parked: false,
             },
         },
         &gateway,

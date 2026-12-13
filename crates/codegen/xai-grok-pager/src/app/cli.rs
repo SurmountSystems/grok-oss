@@ -16,6 +16,8 @@ const PERMISSION_MODE_CLI_VALUES: &[&str] = &[
 ];
 /// Plan-panel touch labels remaining on `grok-oss eyes touch`. There is no `approve`.
 const EYES_TOUCH_LABELS: &[&str] = &["revise", "comment", "exit"];
+/// Plan-panel touch labels on `grok-oss bus touch`. Includes `approve`.
+const BUS_TOUCH_LABELS: &[&str] = &["revise", "comment", "exit", "approve"];
 use clap_complete::Shell;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -255,7 +257,7 @@ pub enum McpServeCommand {
     Bus,
 }
 
-/// Session-bus verbs. Plan-panel Approve has no bus path.
+/// Session-bus verbs. `bus touch approve` parses; runtime gating is config/act.
 #[derive(Debug, Subcommand, Clone)]
 pub enum BusCommand {
     /// Print live L1 sockets: id, title, act_armed, binary_version, binary_built_at. Use resolve to pick one live id.
@@ -338,14 +340,14 @@ pub enum BusCommand {
         #[arg(long, env = "GROK_BUS_CLIENT")]
         client: String,
     },
-    /// Drive Isolated Preview by visible label. There is no `approve`.
+    /// Drive Isolated Preview by visible label. `approve` is a bus touch label.
     Touch {
         /// Live L1 name or session id.
         session: String,
-        /// Visible label. `revise`, `comment`, and `exit` are the plan targets.
+        /// Visible label. `revise`, `comment`, `exit`, and `approve` are the plan targets.
         #[arg(
             value_name = "LABEL",
-            value_parser = clap::builder::PossibleValuesParser::new(EYES_TOUCH_LABELS)
+            value_parser = clap::builder::PossibleValuesParser::new(BUS_TOUCH_LABELS)
         )]
         label: String,
         /// Client name. Falls back to `GROK_BUS_CLIENT`.
@@ -2195,6 +2197,88 @@ mod tests {
         for label in EYES_TOUCH_LABELS {
             assert!(help.contains(label), "touch help must list {label}: {help}");
         }
+    }
+
+    /// Eyes clap rejects `approve`. Bus clap accepts `approve`. Runtime
+    /// `touch("approve")` with `allow_plan_approve` false is `PlanApproveHasNoBusPath`.
+    #[test]
+    fn bus_touch_approve_is_rejected_when_allow_plan_approve_is_false() {
+        use xai_grok_shell::session_bus::act::{self, ActError, ActRequest};
+        use xai_grok_shell::session_bus::config::load_bus_config;
+        use xai_grok_shell::session_bus::listen::SessionLayer;
+
+        let eyes_error = PagerArgs::try_parse_from(["grok-oss", "eyes", "touch", "approve"])
+            .expect_err("grok-oss eyes touch approve must fail");
+        assert_ne!(
+            eyes_error.kind(),
+            clap::error::ErrorKind::DisplayHelp,
+            "eyes touch approve must be a value reject, not help: {eyes_error}"
+        );
+
+        let bus = PagerArgs::try_parse_from([
+            "grok-oss", "bus", "touch", "sess", "approve", "--client", "e2e",
+        ])
+        .expect("bus touch approve must parse");
+        match bus.command {
+            Some(Command::Bus(bus)) => match bus.command {
+                BusCommand::Touch { label, .. } => assert_eq!(label, "approve"),
+                other => panic!("expected Bus Touch, got {other:?}"),
+            },
+            other => panic!("expected Bus, got {other:?}"),
+        }
+
+        assert!(
+            !EYES_TOUCH_LABELS.contains(&"approve"),
+            "EYES_TOUCH_LABELS must stay without approve"
+        );
+        for label in BUS_TOUCH_LABELS {
+            let parsed = PagerArgs::try_parse_from([
+                "grok-oss", "bus", "touch", "sess", label, "--client", "e2e",
+            ])
+            .unwrap_or_else(|err| panic!("bus touch {label} must parse: {err}"));
+            match parsed.command {
+                Some(Command::Bus(bus)) => match bus.command {
+                    BusCommand::Touch { label: got, .. } => assert_eq!(&got, label),
+                    other => panic!("expected Bus Touch, got {other:?}"),
+                },
+                other => panic!("expected Bus, got {other:?}"),
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let grok_home = std::env::temp_dir().join(format!(
+            "grok-plan-approve-false-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&grok_home).expect("plan-approve-false home");
+        std::fs::write(
+            grok_home.join("config.toml"),
+            "[bus]\nallow_act = true\nallow_plan_approve = false\n",
+        )
+        .expect("plan-approve-false config");
+        assert!(
+            !load_bus_config(&grok_home).allow_plan_approve,
+            "allow_plan_approve false is the runtime gate"
+        );
+        let err = act::touch(ActRequest {
+            xdg_runtime_dir: &grok_home,
+            grok_home: &grok_home,
+            xdg_state_home: &grok_home,
+            session_id: "sess",
+            client: "e2e",
+            origin_id: "origin-plan-approve-false",
+            text: "approve",
+            target_layer: SessionLayer::L1,
+        })
+        .expect_err("touch approve with allow_plan_approve false must fail");
+        assert!(
+            matches!(err, ActError::PlanApproveHasNoBusPath),
+            "runtime touch approve with flag false must be PlanApproveHasNoBusPath, got {err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&grok_home);
     }
 
     fn bus_arg_matches(argv: &[&str]) -> clap::ArgMatches {

@@ -68,6 +68,12 @@ impl ReasoningStallMap {
     pub(crate) fn get(&self, subagent_id: &str) -> Option<&ReasoningStallEntry> {
         self.entries.get(subagent_id)
     }
+
+    /// Drop the stall clock for a finished child so a later tick of the same
+    /// id starts fresh.
+    pub(crate) fn forget(&mut self, subagent_id: &str) {
+        self.entries.remove(subagent_id);
+    }
 }
 
 pub(crate) struct ReasoningStallTick<'a> {
@@ -81,6 +87,10 @@ pub(crate) struct ReasoningStallTick<'a> {
     pub info: &'a mut SubagentAttemptInfo,
     /// Non-reasoning output length when the child view is already readable.
     pub non_reasoning_output_len: Option<usize>,
+    /// True while the child is running a tool, writing a tool call, or
+    /// waiting on a running nested L3. Resets the stall clock and sends no
+    /// nudge or kill.
+    pub busy_with_work: bool,
 }
 
 /// Watchdog step. Real progress is `tool_call_count`, `turn_count`, or
@@ -108,7 +118,8 @@ pub(crate) fn tick_reasoning_stall(
             last_non_reasoning_output_len: output,
         });
 
-    let progressed = count_advanced(entry.last_tool_call_count, tools)
+    let progressed = tick.busy_with_work
+        || count_advanced(entry.last_tool_call_count, tools)
         || count_advanced(entry.last_turn_count, turns)
         || output_advanced(entry.last_non_reasoning_output_len, output);
     if progressed {
@@ -226,6 +237,16 @@ mod tests {
         info: &mut SubagentAttemptInfo,
         output_len: Option<usize>,
     ) -> Vec<Effect> {
+        tick_busy(map, now, info, output_len, false)
+    }
+
+    fn tick_busy(
+        map: &mut ReasoningStallMap,
+        now: Instant,
+        info: &mut SubagentAttemptInfo,
+        output_len: Option<usize>,
+        busy_with_work: bool,
+    ) -> Vec<Effect> {
         tick_reasoning_stall(
             map,
             ReasoningStallTick {
@@ -236,8 +257,24 @@ mod tests {
                 subagent_id: SUBAGENT,
                 info,
                 non_reasoning_output_len: output_len,
+                busy_with_work,
             },
         )
+    }
+
+    fn assert_no_nudge_or_kill(effects: &[Effect], child: &acp::SessionId) {
+        assert_eq!(
+            send_interject_count(effects, child),
+            0,
+            "must not SendInterject while the stall clock is disarmed or fresh, got {effects:?}"
+        );
+        assert!(
+            effects
+                .iter()
+                .all(|effect| !matches!(effect, Effect::KillSubagent { .. })),
+            "must not KillSubagent while the stall clock is disarmed or fresh, got {effects:?}"
+        );
+        assert_eq!(send_prompt_count(effects), 0);
     }
 
     fn send_interject_count(effects: &[Effect], child: &acp::SessionId) -> usize {
@@ -422,5 +459,158 @@ mod tests {
         );
         assert!(!info.pending_kill);
         assert!(info.kill_requested_at.is_none());
+    }
+
+    #[test]
+    fn reasoning_stall_does_not_nudge_or_kill_while_a_tool_is_running() {
+        let t0 = Instant::now();
+        let mut info = attempt(t0);
+        info.activity_label = Some("Running: cargo".into());
+        let mut map = ReasoningStallMap::default();
+        let child = child_sid();
+
+        let at_start = tick_busy(&mut map, t0, &mut info, Some(0), true);
+        assert_no_nudge_or_kill(&at_start, &child);
+
+        let t_nudge = t0 + NUDGE_AFTER;
+        info.last_progress_at = t_nudge;
+        let at_nudge = tick_busy(&mut map, t_nudge, &mut info, Some(0), true);
+        assert_no_nudge_or_kill(&at_nudge, &child);
+
+        let t_kill = t0 + KILL_AFTER;
+        info.last_progress_at = t_kill;
+        let at_kill = tick_busy(&mut map, t_kill, &mut info, Some(0), true);
+        assert_no_nudge_or_kill(&at_kill, &child);
+        assert!(
+            !info.pending_kill,
+            "a child running a tool must not be pending_kill"
+        );
+        assert!(
+            info.kill_requested_at.is_none(),
+            "a child running a tool must not stamp kill_requested_at"
+        );
+    }
+
+    #[test]
+    fn reasoning_stall_does_not_nudge_or_kill_while_an_l3_is_running() {
+        let t0 = Instant::now();
+        let mut info = attempt(t0);
+        info.depth = Some(2);
+        info.activity_label = Some("Waiting on nested specialist".into());
+        let mut map = ReasoningStallMap::default();
+        let child = child_sid();
+
+        let at_start = tick_busy(&mut map, t0, &mut info, Some(0), true);
+        assert_no_nudge_or_kill(&at_start, &child);
+
+        let t_nudge = t0 + NUDGE_AFTER;
+        info.last_progress_at = t_nudge;
+        let at_nudge = tick_busy(&mut map, t_nudge, &mut info, Some(0), true);
+        assert_no_nudge_or_kill(&at_nudge, &child);
+
+        let t_kill = t0 + KILL_AFTER;
+        info.last_progress_at = t_kill;
+        let at_kill = tick_busy(&mut map, t_kill, &mut info, Some(0), true);
+        assert_no_nudge_or_kill(&at_kill, &child);
+        assert!(
+            !info.pending_kill,
+            "a child waiting on a running L3 must not be pending_kill"
+        );
+        assert!(
+            info.kill_requested_at.is_none(),
+            "a child waiting on a running L3 must not stamp kill_requested_at"
+        );
+    }
+
+    #[test]
+    fn reasoning_stall_still_kills_a_child_that_only_reasons_after_earlier_tool_calls() {
+        let t0 = Instant::now();
+        let mut info = attempt(t0);
+        info.tool_call_count = Some(1);
+        info.turn_count = Some(1);
+        let mut map = ReasoningStallMap::default();
+        let child = child_sid();
+        let parent = parent_sid();
+
+        let at_start = tick(&mut map, t0, &mut info, Some(0));
+        assert_no_nudge_or_kill(&at_start, &child);
+
+        let t_tool = t0 + Duration::from_secs(30);
+        info.tool_call_count = Some(2);
+        info.last_progress_at = t_tool;
+        let at_tool = tick(&mut map, t_tool, &mut info, Some(0));
+        assert_no_nudge_or_kill(&at_tool, &child);
+
+        let t_nudge = t_tool + NUDGE_AFTER;
+        info.last_progress_at = t_nudge;
+        let nudged = tick(&mut map, t_nudge, &mut info, Some(0));
+        assert_eq!(
+            send_interject_count(&nudged, &child),
+            1,
+            "after earlier tool calls, a reasoning-only stall still nudges at 10 minutes from last real progress"
+        );
+        assert!(
+            nudged
+                .iter()
+                .all(|effect| !matches!(effect, Effect::KillSubagent { .. })),
+            "kill is at 15 minutes from last real progress, not at the nudge"
+        );
+
+        let t_kill = t_tool + KILL_AFTER;
+        info.last_progress_at = t_kill;
+        let killed = tick(&mut map, t_kill, &mut info, Some(0));
+        let attempt_id = info.lifecycle.current_attempt_id().map(str::to_owned);
+        assert!(
+            killed
+                .iter()
+                .any(|effect| kill_matches(effect, &parent, attempt_id.as_deref())),
+            "earlier tool calls do not grant a forever exemption; kill after 15 minutes of reasoning-only stall, got {killed:?}"
+        );
+        assert!(
+            info.pending_kill,
+            "kill stamps pending_kill like dispatch_kill_subagent"
+        );
+        assert_eq!(
+            info.kill_requested_at,
+            Some(t_kill),
+            "kill stamps kill_requested_at like dispatch_kill_subagent"
+        );
+    }
+
+    #[test]
+    fn reasoning_stall_forgets_finished_children() {
+        let t0 = Instant::now();
+        let mut info = attempt(t0);
+        let mut map = ReasoningStallMap::default();
+        let child = child_sid();
+        let parent = parent_sid();
+
+        let at_start = tick(&mut map, t0, &mut info, Some(0));
+        assert_no_nudge_or_kill(&at_start, &child);
+
+        map.forget(SUBAGENT);
+
+        let t_later = t0 + KILL_AFTER;
+        info.last_progress_at = t_later;
+        let after_forget = tick(&mut map, t_later, &mut info, Some(0));
+        assert_no_nudge_or_kill(&after_forget, &child);
+        assert!(
+            !info.pending_kill,
+            "a later tick after forget must start a fresh clock and must not inherit the old elapsed time"
+        );
+        assert!(info.kill_requested_at.is_none());
+
+        let t_kill = t_later + KILL_AFTER;
+        info.last_progress_at = t_kill;
+        let killed = tick(&mut map, t_kill, &mut info, Some(0));
+        let attempt_id = info.lifecycle.current_attempt_id().map(str::to_owned);
+        assert!(
+            killed
+                .iter()
+                .any(|effect| kill_matches(effect, &parent, attempt_id.as_deref())),
+            "after forget, the fresh clock still kills after a full stall, got {killed:?}"
+        );
+        assert!(info.pending_kill);
+        assert_eq!(info.kill_requested_at, Some(t_kill));
     }
 }

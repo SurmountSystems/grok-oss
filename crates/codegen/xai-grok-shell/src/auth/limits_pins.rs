@@ -1283,6 +1283,9 @@ fn inject_stored_console_keys_into_failover(config: &mut xai_grok_sampler::Sampl
         if t.is_empty() || t == active || (!sess.is_empty() && t == sess) {
             continue;
         }
+        if xai_grok_sampler::is_credential_exhausted(t) {
+            continue;
+        }
         if config.failover_api_keys.iter().any(|k| k.trim() == t) {
             continue;
         }
@@ -1926,6 +1929,60 @@ preferred_method = "api_key"
             !home.path().join("config.toml").exists(),
             "use-console must not write [auth] preferred_method"
         );
+    }
+
+    /// Named contract: inject_stored_console_keys_into_failover skips keys
+    /// already memoized exhausted. A live stored key is still injected.
+    #[test]
+    #[serial_test::serial]
+    fn inject_stored_console_keys_skips_memoized_dead_keys() {
+        use grok_rate_limit::fingerprint_secret;
+
+        let home = TempDir::new().expect("temp grok home");
+        let _env = EnvGuard::set("GROK_HOME", home.path());
+        let _force = EnvGuard::set(crate::auth::credentials_store::FORCE_FILE_ENV, "1");
+        let _xai = EnvGuard::unset("XAI_API_KEY");
+        let _legacy = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
+        xai_grok_sampler::clear_all_including_durable();
+
+        let session = "inject-skip-session-jwt";
+        let dead = "inject-skip-dead-console-key";
+        let live = "inject-skip-live-console-key";
+        let store = crate::auth::credentials_store::CredentialsStore::at_grok_home(home.path());
+        crate::auth::store_console_api_key(&store, dead).expect("store dead console key");
+        assert!(
+            crate::auth::add_console_api_key(&store, live).expect("store live console key"),
+            "live console key must be newly stored"
+        );
+
+        xai_grok_sampler::mark_exhausted(&fingerprint_secret(dead));
+        assert!(
+            xai_grok_sampler::is_credential_exhausted(dead),
+            "precondition: dead console key is memoized exhausted"
+        );
+        assert!(
+            !xai_grok_sampler::is_credential_exhausted(live),
+            "precondition: live console key is not exhausted"
+        );
+
+        let mut config = dual_auth_sampler(session, "not-a-stored-key");
+        config.failover_api_keys.clear();
+        assert!(
+            config.failover_api_keys.is_empty(),
+            "precondition: no console candidate in failover"
+        );
+        inject_stored_console_keys_into_failover(&mut config);
+
+        assert!(
+            !config.failover_api_keys.iter().any(|k| k == dead),
+            "inject must skip a memoized-exhausted stored console key"
+        );
+        assert!(
+            config.failover_api_keys.iter().any(|k| k == live),
+            "inject must still add a live stored console key"
+        );
+
+        xai_grok_sampler::clear_all_including_durable();
     }
 
     fn seed_personal_and_team_auth(home: &std::path::Path) {

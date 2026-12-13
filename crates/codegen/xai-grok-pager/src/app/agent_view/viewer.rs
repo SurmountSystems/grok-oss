@@ -449,6 +449,18 @@ impl AgentView {
         self.activate_selected_plan_cta(choice)
     }
 
+    /// Same living click as Isolated Preview Approve: parked review, or the
+    /// painted Approve footer after `/view-plan` with no waiter.
+    pub(crate) fn bus_approve_plan(&mut self) -> InputOutcome {
+        if self.plan_approval_view.is_some() {
+            return self.click_plan_cta(SelectedPlanCta::Approve);
+        }
+        if self.is_plan_viewer() {
+            return self.approve_unmounted_plan_footer();
+        }
+        InputOutcome::Unchanged
+    }
+
     /// Enter (and a second click) run the marked idle CTA.
     fn activate_selected_plan_cta(&mut self, choice: SelectedPlanCta) -> InputOutcome {
         // Operator: "I can't even revise plans now... exit won't work too.

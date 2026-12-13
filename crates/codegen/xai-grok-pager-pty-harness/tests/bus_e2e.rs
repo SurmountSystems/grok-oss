@@ -35,6 +35,10 @@ const TURN_TIMEOUT: Duration = Duration::from_secs(30);
 const CHIP_TIMEOUT: Duration = Duration::from_secs(15);
 const SUN_PATH: usize = 108;
 const BUS_FALSE_CONFIG: &str = "[bus]\nallow_act = false\nallow_approve = false\n";
+const BUS_PLAN_APPROVE_OFF_CONFIG: &str =
+    "[bus]\nallow_act = true\nallow_approve = true\nallow_plan_approve = false\n";
+const BUS_PLAN_APPROVE_ON_CONFIG: &str =
+    "[bus]\nallow_act = true\nallow_approve = true\nallow_plan_approve = true\n";
 
 struct BusE2e {
     content: ContentController,
@@ -636,8 +640,9 @@ fn quit_gracefully(mut harness: PtyHarness) {
 }
 
 /// Step 9 e2e: temp GROK_HOME with `[bus] allow_act` and `allow_approve`, connect
-/// by title `--client e2e`, look / type / key Tab / scroll / expect, then an
-/// operator keystroke disarms and the next act is `preempted`.
+/// by title `--client e2e`, look / type / key Tab / scroll / expect. One `j`
+/// leaves `◉ e2e`. A following different key leaves it. `j` twice within 2
+/// seconds removes it and the next act is `preempted`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bus_e2e_second_process_connects_by_title_looks_types_scrolls_expects_and_operator_key_disarms()
  {
@@ -687,9 +692,21 @@ async fn bus_e2e_second_process_connects_by_title_looks_types_scrolls_expects_an
     let expect = env.bus(&["expect", TITLE, MOCK_RESPONSE]);
     assert_toon_ok(&expect, "bus expect");
 
-    tui.inject_keys(b"j").expect("simulated operator keystroke");
+    tui.inject_keys(b"j").expect("one j");
+    tui.update(Duration::from_millis(400));
+    tui.wait_for_text(CONNECTED_CHIP, Duration::from_secs(2))
+        .expect("one j leaves ◉ e2e chip");
+
+    tui.inject_keys(b"k").expect("following different key");
+    tui.update(Duration::from_millis(400));
+    tui.wait_for_text(CONNECTED_CHIP, Duration::from_secs(2))
+        .expect("a following different key leaves ◉ e2e chip");
+
+    tui.inject_keys(b"j").expect("first of two j");
+    tui.update(Duration::from_millis(80));
+    tui.inject_keys(b"j").expect("second of two j within 2s");
     tui.wait_for_text_absent(CONNECTED_CHIP, CHIP_TIMEOUT)
-        .expect("operator keystroke disarms; status bar no longer shows ◉ e2e");
+        .expect("j twice within 2 seconds removes ◉ e2e");
 
     let next_act = env.bus(&["type", TITLE, "AFTERPREEMPT", "--client", CLIENT]);
     assert_preempted(&next_act);
@@ -1287,10 +1304,10 @@ async fn bus_e2e_tool_permission_approve_and_deny_over_socket() {
     assert_toon_ok(&connect, "bus connect before approve");
 
     let touch = env.bus(&["touch", title, "approve", "--client", CLIENT]);
-    let touch_dump = stdout_stderr(&touch);
-    assert!(
-        !touch.status.success(),
-        "plan-panel Approve has no bus path; touch approve must fail, got {touch_dump}"
+    assert_toon_error_stdout(
+        &touch,
+        "error: plan_approve_has_no_bus_path",
+        "default config: plan-panel Approve has no bus path",
     );
 
     let approve = env.bus(&["approve", title, "--client", CLIENT]);
@@ -1316,6 +1333,96 @@ async fn bus_e2e_tool_permission_approve_and_deny_over_socket() {
         deny_out.contains("v: 1"),
         "bus deny prints TOON v: 1, got {deny_dump}"
     );
+
+    quit_gracefully(tui);
+}
+
+/// Flag off: `touch approve` still fails with `PlanApproveHasNoBusPath`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bus_e2e_touch_approve_fails_with_plan_approve_has_no_bus_path_when_allow_plan_approve_is_false()
+ {
+    let env = BusE2e::start().await;
+    env.write_bus_config(BUS_PLAN_APPROVE_OFF_CONFIG);
+    let title = "plan-approve-off";
+    let project = env
+        .content
+        .sandbox()
+        .temp_dir()
+        .join("e2e-plan-approve-off");
+    let mut tui = env.spawn_tui(&project);
+    let ids = wait_bound_session_socks(&mut tui, &env.xdg, 1, WELCOME_TIMEOUT);
+    env.assert_bind_fits_sun_path(&ids[0]);
+    submit_rename(&mut tui, title);
+    let connect = env.bus(&["connect", title, "--client", CLIENT]);
+    assert_toon_ok(&connect, "bus connect");
+    tui.wait_for_text(CONNECTED_CHIP, CHIP_TIMEOUT)
+        .expect("connected chip");
+
+    let session_dir = session_dir_under(&env.grok_home(), &mut tui);
+    let _plan_path = seed_two_paragraph_plan(&session_dir);
+    tui.update(Duration::from_millis(400));
+
+    let touch = env.bus(&["touch", title, "approve", "--client", CLIENT]);
+    assert_toon_error_stdout(
+        &touch,
+        "error: plan_approve_has_no_bus_path",
+        "flag-off touch approve still fails with PlanApproveHasNoBusPath",
+    );
+
+    quit_gracefully(tui);
+}
+
+/// Flag on: parked plan, `touch approve` Approves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bus_touch_approve_approves_parked_plan_when_allow_plan_approve_is_true() {
+    let env = BusE2e::start().await;
+    env.write_bus_config(BUS_PLAN_APPROVE_ON_CONFIG);
+    env.content.set_response(MOCK_RESPONSE);
+    let title = "plan-approve-on";
+    let project = env.content.sandbox().temp_dir().join("e2e-plan-approve-on");
+    let mut tui = env.spawn_tui(&project);
+    let ids = wait_bound_session_socks(&mut tui, &env.xdg, 1, WELCOME_TIMEOUT);
+    env.assert_bind_fits_sun_path(&ids[0]);
+    submit_rename(&mut tui, title);
+    let connect = env.bus(&["connect", title, "--client", CLIENT]);
+    assert_toon_ok(&connect, "bus connect");
+    tui.wait_for_text(CONNECTED_CHIP, CHIP_TIMEOUT)
+        .expect("connected chip");
+
+    let session_dir = session_dir_under(&env.grok_home(), &mut tui);
+    let _plan_path = seed_two_paragraph_plan(&session_dir);
+    tui.update(Duration::from_millis(400));
+    inject_keys_paced(&mut tui, b"/view-plan");
+    tui.inject_keys(b"\r").expect("submit /view-plan");
+    tui.wait_for_text("First paragraph of the parked plan", CHIP_TIMEOUT)
+        .expect("parked plan body in Isolated Preview");
+
+    let touch = env.bus(&["touch", title, "approve", "--client", CLIENT]);
+    assert_toon_ok(&touch, "bus touch approve with allow_plan_approve");
+
+    tui.wait_for_text("The user approved the plan", TURN_TIMEOUT)
+        .expect("touch approve Approves the parked plan");
+    let deadline = Instant::now() + CHIP_TIMEOUT;
+    loop {
+        let plan_mode = fs::read_to_string(session_dir.join("plan_mode.json")).unwrap_or_default();
+        let plan_decision_resolved = serde_json::from_str::<serde_json::Value>(&plan_mode)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("plan_decision_resolved")
+                    .and_then(serde_json::Value::as_bool)
+            })
+            == Some(true);
+        if plan_decision_resolved {
+            break;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "parked plan Approves: plan_mode.json plan_decision_resolved true, got {plan_mode}"
+            );
+        }
+        tui.update(Duration::from_millis(100));
+    }
 
     quit_gracefully(tui);
 }

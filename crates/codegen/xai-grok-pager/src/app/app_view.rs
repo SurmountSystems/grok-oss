@@ -2422,9 +2422,10 @@ impl AppView {
             Event::Key(k) if k.kind != KeyEventKind::Release => Some(k),
             _ => None,
         };
-        if key_event.is_some() && origin != crate::app::bus_origin::InputOrigin::Bus {
-            crate::app::eyes::on_operator_tui_key(self);
-            crate::app::bus_adapter::disarm_on_operator_keystroke(self);
+        if let Some(key_event) = key_event
+            && origin != crate::app::bus_origin::InputOrigin::Bus
+        {
+            crate::app::bus_adapter::disarm_on_operator_keystroke(self, key_event, arrived_at);
         }
         if let Event::Resize(_, rows) = ev {
             for agent in self.agents.values_mut() {
@@ -5437,7 +5438,6 @@ impl AppView {
     /// Called at a fixed rate (~30fps) from the event loop.
     /// Produces redraws when there are running entries with animated accents.
     pub fn tick(&mut self) -> bool {
-        crate::app::eyes::sync_live_leader(self);
         self.fps_hud.note_tick();
         let mut needs_redraw = false;
         needs_redraw |= self.minimal_state.needs_frames();
@@ -5511,13 +5511,35 @@ impl AppView {
                             continue;
                         };
                         if !info.is_running() {
+                            let subagent_id = info.subagent_id.to_string();
+                            map.forget(&subagent_id);
                             continue;
                         }
+                        let child_session_id = info.child_session_id.clone();
                         let output_len = agent.subagent_views.get(&child_sid).map(|view| {
                             crate::app::subagent::reasoning_stall::non_reasoning_output_len(
                                 &view.scrollback,
                             )
                         });
+                        let activity_busy = agent
+                            .subagent_views
+                            .get(&child_sid)
+                            .and_then(|view| view.resolve_turn_activity())
+                            .is_some_and(|activity| {
+                                matches!(
+                                    activity,
+                                    crate::acp::tracker::TurnActivity::ToolRunning { .. }
+                                        | crate::acp::tracker::TurnActivity::WritingToolCall(_)
+                                )
+                            });
+                        let nested_busy = agent.subagent_sessions.values().any(|nested| {
+                            nested.is_running()
+                                && (nested.attempt.parent_session_id.as_deref()
+                                    == Some(child_sid.as_str())
+                                    || nested.attempt.parent_session_id.as_deref()
+                                        == Some(child_session_id.as_ref()))
+                        });
+                        let busy_with_work = activity_busy || nested_busy;
                         let Some(info) = agent.subagent_sessions.get_mut(&child_sid) else {
                             continue;
                         };
@@ -5533,6 +5555,7 @@ impl AppView {
                                     subagent_id: &subagent_id,
                                     info: &mut info.attempt,
                                     non_reasoning_output_len: output_len,
+                                    busy_with_work,
                                 },
                             ),
                         );

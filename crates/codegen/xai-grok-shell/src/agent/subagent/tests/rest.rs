@@ -3098,23 +3098,24 @@ async fn subagent_override_provider_model_spawns_cache_only_credentials() {
     assert_eq!(config.base_url, "https://gateway.example/v1");
 }
 #[test]
-fn key_prefix_truncates_to_8_chars() {
-    let key = Some("eyJ0eXAiOiJhbGciOiJSUzI1NiJ9".to_string());
-    assert_eq!(key_prefix(&key), "eyJ0eXAi");
+fn key_suffix_uses_bearer_tail() {
+    let raw = "eyJ0eXAiOiJhbGciOiJSUzI1NiJ9";
+    let key = Some(raw.to_string());
+    assert_eq!(key_suffix(&key), xai_grok_auth::bearer_suffix(raw));
 }
 #[test]
-fn key_prefix_short_key_not_truncated() {
+fn key_suffix_short_key_not_truncated() {
     let key = Some("abc".to_string());
-    assert_eq!(key_prefix(&key), "abc");
+    assert_eq!(key_suffix(&key), "abc");
 }
 #[test]
-fn key_prefix_none_returns_placeholder() {
-    assert_eq!(key_prefix(&None), "<none>");
+fn key_suffix_none_returns_placeholder() {
+    assert_eq!(key_suffix(&None), "<none>");
 }
 #[test]
-fn key_prefix_empty_string() {
+fn key_suffix_empty_string() {
     let key = Some(String::new());
-    assert_eq!(key_prefix(&key), "");
+    assert_eq!(key_suffix(&key), "");
 }
 #[test]
 fn non_cursor_persona_injected_as_system_reminder() {

@@ -2378,9 +2378,8 @@ pub(crate) async fn run(
                     }
                     presenter.request(false);
                 } else {
-                    // Pulse is not ORed into ticked. A pulse-only tick paints
-                    // the modem-light without presenter.request, so a static
-                    // screen does not snap follow-bottom.
+                    // AppView::tick already ORs bus chip pulses into ticked.
+                    // request_chip_pulse is the fallback.
                     let ticked = app.tick() || bus_changed;
                     let pulse = super::bus_pulse_paint::take_any_pulse_paint(&mut app);
                     if ticked || notice_shown {

@@ -92,7 +92,7 @@ Act verbs need a connected session (`allow_act`, then `bus connect`). They send 
 |------|---------|-------|
 | `type` | `grok-oss bus type SESSION TEXT... --client NAME` | Insert text into the composer. Does not press Enter unless `--submit`. `--stdin` reads the typed text from stdin. |
 | `key` | `grok-oss bus key SESSION KEY --client NAME` | Send one named key. Enter submits. Tab moves focus. Escape goes back. |
-| `touch` | `grok-oss bus touch SESSION LABEL --client NAME` | Activate a visible control. Plan labels are `revise`, `comment`, and `exit`. |
+| `touch` | `grok-oss bus touch SESSION LABEL --client NAME` | Activate a visible control. Plan labels are `revise`, `comment`, and `exit`. `approve` needs `[bus] allow_plan_approve = true`. |
 | `scroll` | `grok-oss bus scroll SESSION N --client NAME` | Move the plan body or the transcript by a signed line count. |
 | `interject` | `grok-oss bus interject SESSION TEXT --client NAME` | Inject a follow-up into a live L1 or a watched L2. |
 | `queue` | `grok-oss bus queue SESSION TEXT --client NAME` | Queue a prompt on that session. |
@@ -104,9 +104,9 @@ Act verbs need a connected session (`allow_act`, then `bus connect`). They send 
 | `approve` | `grok-oss bus approve SESSION --client NAME` | Answer a tool-permission prompt on a connected session. Needs `[bus] allow_approve` as well as the act gate. |
 | `deny` | `grok-oss bus deny SESSION --client NAME` | Same gates as `approve`. |
 
-Plan-panel Approve has no bus path. The Operator still clicks Approve in the plan panel.
+Plan-panel Approve needs `[bus] allow_plan_approve = true`. Then `grok-oss bus touch SESSION approve --client NAME` clicks Approve, including Isolated Preview after `/view-plan` of a parked plan.md. Default is false, so `touch approve` is rejected. The Operator can still click Approve in the plan panel.
 
-`grok-oss bus` also has `resolve`, `subagents`, `transcript --since`, `owns`, `score`, `subscribe`, `events-since` (also `events_since`), `approve`, and `deny`. Connect arms that session for that client. Plan-panel Approve has no bus path: `touch approve` is rejected. Tool-permission `approve` and `deny` go over the live socket. `grok-oss mcp-serve bus` is stdio JSON-RPC only.
+`grok-oss bus` also has `resolve`, `subagents`, `transcript --since`, `owns`, `score`, `subscribe`, `events-since` (also `events_since`), `approve`, and `deny`. Connect arms that session for that client. Plan-panel Approve needs `[bus] allow_plan_approve = true`; otherwise `touch approve` is rejected. Tool-permission `approve` and `deny` go over the live socket. `grok-oss mcp-serve bus` is stdio JSON-RPC only.
 
 Exact session id always wins. Two same-titled sessions use compile-time `binary_built_at` for the title tie. Ambiguous names print TOON `v: 1` / `error: ambiguous` and list both ids. `allow_act = false` prints `v: 1` / `error: act_disabled` on stdout and exits nonzero. TOON errors do not duplicate `bus: ...` on stderr.
 
@@ -215,7 +215,7 @@ error: not_found
 | `ambiguous` | Several live sessions matched a title. Nothing is armed. The reply lists each match's `id`, `binary_version`, and `binary_built_at`. An exact id is never this code. |
 | `act_disabled` | `[bus] allow_act` is false. Connect and other act verbs are refused. |
 | `not_armed` | The session is not connected, or the act's client does not match the connected client. This plan does not add a `not_connected` code. |
-| `preempted` | The operator's first keystroke disarmed the session. Acts fail until the next `bus connect`. No auto re-arm. |
+| `preempted` | One Operator key leaves the `◉ <client>` chip. Pressing the same key twice within 2 seconds takes control back, clears the status bar, and disarms the session. Keys from bus `type` / `key` / `scroll` / `touch` do not count. Acts then fail with `preempted` until the next `bus connect`. No auto re-arm. |
 | `readonly` | The session is read-only for this client. Act tier is refused. `look` still works. |
 | `peer_rejected` | Peer credentials on the session socket did not match this user. |
 | `bad_frame` | The socket frame was not TOON `v: 1`, was malformed, or exceeded 64 KiB. |
@@ -225,12 +225,13 @@ error: not_found
 
 ## Connect an elephant.
 
-The operator adds these two `[bus]` lines to `~/.grok/config.toml` themselves. Never edit `~/.grok/config.toml` from this tree or from a nested agent.
+The operator adds these `[bus]` lines to `~/.grok/config.toml` themselves. Never edit `~/.grok/config.toml` from this tree or from a nested agent.
 
 ```toml
 [bus]
 allow_act = true
 allow_approve = true
+allow_plan_approve = true
 ```
 
 Example TOON reply when those flags are still false:
@@ -272,8 +273,8 @@ The elephant then runs `bus connect NAME --client NAME`. `--client` falls back t
 
 The TUI status bar shows a compact agent-magenta modem-light chip `◉ <client>` while that session is armed. Bus reads and acts pulse the chip for about 500 ms between `◉` and `◎`, then it settles to filled `◉ <client>`.
 
-The operator's first keystroke takes control back and clears the status bar. Acts then fail with `preempted` until the next connect. No auto re-arm. No immediate re-attach.
+Pressing the same key twice within 2 seconds takes control back, clears the status bar, and acts then fail with `preempted` until the next connect. No auto re-arm. No immediate re-attach.
 
-The elephant runs `bus disconnect NAME` to disarm without waiting for a keystroke.
+The elephant runs `bus disconnect NAME` to disarm without waiting for the operator to press the same key twice within 2 seconds.
 
 Grok Bot writes `/connect-session` from this section. The elephant runs connect only when the operator tells it to, via that skill. This tree does not write that skill.

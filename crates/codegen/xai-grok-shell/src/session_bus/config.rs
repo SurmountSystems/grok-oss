@@ -1,5 +1,5 @@
-//! `[bus]` in `~/.grok/config.toml`. `allow_act`, `allow_approve`, and
-//! `readonly` default false.
+//! `[bus]` in `~/.grok/config.toml`. `allow_act`, `allow_approve`,
+//! `allow_plan_approve`, and `readonly` default false.
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -11,6 +11,8 @@ pub struct BusConfig {
     pub allow_act: bool,
     #[serde(default)]
     pub allow_approve: bool,
+    #[serde(default)]
+    pub allow_plan_approve: bool,
     #[serde(default)]
     pub readonly: bool,
 }
@@ -37,4 +39,140 @@ pub fn load_bus_config(grok_home: &Path) -> BusConfig {
         return BusConfig::default();
     };
     parse_bus_config(&text)
+}
+
+#[cfg(test)]
+mod parse_tests {
+    use super::*;
+
+    #[test]
+    fn missing_allow_plan_approve_key_defaults_false() {
+        let cfg = parse_bus_config("[bus]\nallow_act = true\n");
+        assert!(
+            !cfg.allow_plan_approve,
+            "missing allow_plan_approve must default false"
+        );
+    }
+
+    #[test]
+    fn allow_plan_approve_false_is_explicit() {
+        let cfg = parse_bus_config("[bus]\nallow_plan_approve = false\n");
+        assert!(!cfg.allow_plan_approve);
+        let copy: BusConfig = cfg;
+        assert!(!copy.allow_plan_approve);
+    }
+
+    #[test]
+    fn allow_plan_approve_true_parses() {
+        let cfg = parse_bus_config("[bus]\nallow_plan_approve = true\n");
+        assert!(cfg.allow_plan_approve);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod plan_approve_touch_tests {
+    use crate::session_bus::act::{self, ActError, ActRequest};
+    use crate::session_bus::listen::{
+        BindRequest, SessionLayer, SessionListener, bind_session_socket, set_session_act_armed,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    fn unique_xdg() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "grok-bus-plan-approve-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let grok = dir.join("grok-oss");
+        std::fs::create_dir_all(&grok).expect("mkdir grok-oss");
+        std::fs::set_permissions(&grok, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        dir
+    }
+
+    fn write_config(grok_home: &Path, body: &str) {
+        std::fs::create_dir_all(grok_home).expect("home");
+        std::fs::write(grok_home.join("config.toml"), body).expect("config");
+    }
+
+    fn act_request<'a>(
+        xdg: &'a Path,
+        grok_home: &'a Path,
+        session_id: &'a str,
+        origin_id: &'a str,
+        text: &'a str,
+    ) -> ActRequest<'a> {
+        ActRequest {
+            xdg_runtime_dir: xdg,
+            grok_home,
+            xdg_state_home: xdg,
+            session_id,
+            client: "plan-approve",
+            origin_id,
+            text,
+            target_layer: SessionLayer::L1,
+        }
+    }
+
+    fn bind_armed(xdg: &Path, session_id: &str) -> SessionListener {
+        let listener = bind_session_socket(BindRequest {
+            xdg_runtime_dir: xdg,
+            session_id,
+            layer: SessionLayer::L1,
+        })
+        .expect("bind");
+        set_session_act_armed(session_id, true).expect("armed");
+        listener
+    }
+
+    #[test]
+    fn plan_approve_has_no_bus_path() {
+        let xdg = unique_xdg();
+        let grok_home = xdg.join("home");
+        write_config(
+            &grok_home,
+            "[bus]\nallow_act = true\nallow_plan_approve = false\n",
+        );
+        let session_id = format!("plan-approve-false-{}", std::process::id());
+        let _listener = bind_armed(&xdg, &session_id);
+        let err = act::touch(act_request(
+            &xdg,
+            &grok_home,
+            &session_id,
+            "origin-plan-approve-false",
+            "approve",
+        ))
+        .expect_err("plan-panel Approve has no bus path");
+        assert!(
+            matches!(err, ActError::PlanApproveHasNoBusPath),
+            "plan-panel Approve must stay plan_approve_has_no_bus_path, got {err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&xdg);
+    }
+
+    #[test]
+    fn allow_plan_approve_true_accepts_touch_approve() {
+        let xdg = unique_xdg();
+        let grok_home = xdg.join("home");
+        write_config(
+            &grok_home,
+            "[bus]\nallow_act = true\nallow_plan_approve = true\n",
+        );
+        let session_id = format!("plan-approve-true-{}", std::process::id());
+        let _listener = bind_armed(&xdg, &session_id);
+        let accepted = act::touch(act_request(
+            &xdg,
+            &grok_home,
+            &session_id,
+            "origin-plan-approve-true",
+            "approve",
+        ))
+        .expect("allow_plan_approve accepts touch approve");
+        assert_eq!(accepted.text, "approve");
+        let _ = std::fs::remove_dir_all(&xdg);
+    }
 }

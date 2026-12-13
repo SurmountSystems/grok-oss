@@ -1,22 +1,24 @@
 //! S5 red tests: bus type / key / touch / scroll drive the real TUI.
 //!
-//! `bus_injected_keys_do_not_trip_operator_preemption` lives in
-//! `bus_origin_tests.rs` (S0 inject). Do not duplicate it here.
-//! Connecting is the arm. Plan-panel Approve has no bus path.
+//! Connect records the client; disconnect clears it. Plan-panel Approve is
+//! gated by `allow_plan_approve` (default false).
 
 use crate::app::agent::AgentId;
 use crate::app::agent_view::ActivePane;
 use crate::app::app_view::tests::test_app_with_agent;
-use crate::app::app_view::{ActiveView, AppView};
-use crate::app::cli::PagerArgs;
+use crate::app::app_view::{ActiveView, AppView, PasteProvenance};
+use crate::app::bus_origin::InputOrigin;
+use crate::app::cli::{BusCommand, Command, PagerArgs};
 use crate::app::eyes::SessionUiState;
 use crate::scrollback::RenderBlock;
 use crate::views::file_search::line_viewer::SelectedPlanCta;
 use clap::Parser;
+use crossterm::event::{Event, KeyCode, KeyModifiers};
 use serial_test::serial;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use xai_grok_shell::session_bus::act::{self, ActRequest};
+use std::time::{Duration, Instant};
+use xai_grok_shell::session_bus::act::{self, ActError, ActRequest};
 use xai_grok_shell::session_bus::listen::{
     BindRequest, SessionLayer, SessionListener, bind_session_socket,
 };
@@ -192,6 +194,30 @@ fn arm_app(app: &mut AppView, session_id: &str) {
     arm_named_agent(app, active_agent_id(app), session_id);
 }
 
+fn terminal_char_event(ch: char) -> Event {
+    Event::Key(crossterm::event::KeyEvent::new(
+        KeyCode::Char(ch),
+        KeyModifiers::NONE,
+    ))
+}
+
+fn send_terminal_char(app: &mut AppView, ch: char, at: Instant) {
+    let _ = app.handle_input_at_with_paste_provenance(
+        &terminal_char_event(ch),
+        at,
+        PasteProvenance::Terminal,
+        InputOrigin::Terminal,
+    );
+}
+
+fn bus_is_armed(app: &AppView) -> bool {
+    app.agents
+        .get(&active_agent_id(app))
+        .expect("agent")
+        .bus_arm
+        .is_armed()
+}
+
 fn arm_named_agent(app: &mut AppView, id: AgentId, session_id: &str) {
     let agent = app.agents.get_mut(&id).expect("agent");
     agent.session.session_id = Some(agent_client_protocol::v1::schema::SessionId::new(
@@ -200,7 +226,7 @@ fn arm_named_agent(app: &mut AppView, id: AgentId, session_id: &str) {
     agent
         .bus_arm
         .connect(session_id, CLIENT, true)
-        .expect("Connecting is the arm");
+        .expect("Connect records the client; disconnect clears it");
     agent.active_pane = ActivePane::Prompt;
 }
 
@@ -297,7 +323,7 @@ fn bus_type_inserts_into_the_real_composer_without_enter() {
     );
 }
 
-/// S5: bus key Enter submits the real prompt when armed. Connecting is the arm.
+/// S5: bus key Enter submits the real prompt when armed. Connect records the client; disconnect clears it.
 #[test]
 #[serial(eyes_live_grok_home)]
 fn bus_key_enter_submits_the_real_prompt_when_armed() {
@@ -541,20 +567,24 @@ fn bus_touch_revise_comment_exit_drive_the_real_plan_panel() {
     }
 }
 
-/// S5: bus touch Approve is rejected; plan Approve has no bus path.
+/// Eyes clap rejects `approve`. Bus clap accepts `approve`. Runtime flag-false
+/// is `PlanApproveHasNoBusPath`.
 #[test]
 #[serial(eyes_live_grok_home)]
 fn bus_touch_approve_is_rejected_and_plan_approve_has_no_bus_path() {
     let clap_err = PagerArgs::try_parse_from(["grok-oss", "eyes", "touch", "approve"]);
-    assert!(
-        clap_err.is_err(),
-        "eyes touch approve must not parse; plan Approve has no bus path"
-    );
-    let bus_clap = PagerArgs::try_parse_from(["grok-oss", "bus", "touch", "approve"]);
-    assert!(
-        bus_clap.is_err(),
-        "bus touch approve must not parse; plan Approve has no bus path"
-    );
+    assert!(clap_err.is_err(), "eyes touch approve must not parse");
+    let bus_clap = PagerArgs::try_parse_from([
+        "grok-oss", "bus", "touch", "sess", "approve", "--client", "e2e",
+    ]);
+    let bus = bus_clap.expect("bus touch approve must parse");
+    match bus.command {
+        Some(Command::Bus(bus)) => match bus.command {
+            BusCommand::Touch { label, .. } => assert_eq!(label, "approve"),
+            other => panic!("expected Bus Touch, got {other:?}"),
+        },
+        other => panic!("expected Bus, got {other:?}"),
+    }
 
     let home = TempDir::new("approve-home");
     let runtime = TempDir::new("approve-run");
@@ -562,7 +592,11 @@ fn bus_touch_approve_is_rejected_and_plan_approve_has_no_bus_path() {
     let _g1 = EnvGuard::set("GROK_HOME", &home.0);
     let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime.0);
     let _g3 = EnvGuard::set("XDG_STATE_HOME", &state.0);
-    write_bus_config(&home.0, true);
+    std::fs::write(
+        home.0.join("config.toml"),
+        "[bus]\nallow_act = true\nallow_approve = false\nallow_plan_approve = false\n",
+    )
+    .unwrap();
     let session_id = unique_session_id("a");
     let _listener = bind_l1(&runtime.0, &home.0, &session_id);
 
@@ -579,11 +613,10 @@ fn bus_touch_approve_is_rejected_and_plan_approve_has_no_bus_path() {
         &origin,
         "approve",
     ))
-    .expect_err("bus touch Approve must be rejected; plan Approve has no bus path");
-    let msg = err.to_string().to_ascii_lowercase();
+    .expect_err("bus touch Approve with allow_plan_approve false must fail");
     assert!(
-        msg.contains("approve"),
-        "rejection must name Approve, not a generic miss: {err}"
+        matches!(err, ActError::PlanApproveHasNoBusPath),
+        "flag-false touch approve must be PlanApproveHasNoBusPath, got {err:?}"
     );
     assert!(
         !crate::app::bus_adapter::poll(&mut app),
@@ -592,11 +625,67 @@ fn bus_touch_approve_is_rejected_and_plan_approve_has_no_bus_path() {
     let agent = app.active_agent().expect("agent");
     assert!(
         !agent.plan_decision_resolved,
-        "plan Approve has no bus path"
+        "flag-false touch approve must not resolve the plan"
     );
     assert!(
         agent.plan_approval_view.is_some(),
         "rejected Approve must leave Isolated Preview parked"
+    );
+}
+
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_touch_approve_approves_parked_plan_when_allow_plan_approve_is_true() {
+    let home = TempDir::new("approve-on-home");
+    let runtime = TempDir::new("approve-on-run");
+    let state = TempDir::new("approve-on-state");
+    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime.0);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state.0);
+    std::fs::write(
+        home.0.join("config.toml"),
+        "[bus]\nallow_act = true\nallow_approve = true\nallow_plan_approve = true\n",
+    )
+    .unwrap();
+    let session_id = unique_session_id("approve-on");
+    let _listener = bind_l1(&runtime.0, &home.0, &session_id);
+
+    let mut app = test_app_with_agent();
+    arm_app(&mut app, &session_id);
+    park_isolated_preview(&mut app);
+    let id = active_agent_id(&app);
+    app.agents.get_mut(&id).expect("agent").plan_approval_view = None;
+    assert!(
+        app.agents.get(&id).expect("agent").is_plan_viewer(),
+        "fixture is Isolated Preview without a live waiter, like /view-plan"
+    );
+
+    act::touch(act_request(
+        &runtime.0,
+        &home.0,
+        &state.0,
+        &session_id,
+        &origin_id(&session_id, "approve-on"),
+        "approve",
+    ))
+    .expect("allow_plan_approve true must accept bus touch approve");
+    assert!(
+        crate::app::bus_adapter::poll(&mut app),
+        "touch approve must drain"
+    );
+    let agent = app.agents.get(&id).expect("agent");
+    assert!(
+        agent.plan_decision_resolved,
+        "bus touch approve must Approve the parked Isolated Preview"
+    );
+    assert!(
+        !agent.is_plan_viewer(),
+        "Approve must leave Isolated Preview"
+    );
+    let dump = format!("{:?} {:?}", app.pending_effects, app.queued_prompts());
+    assert!(
+        dump.contains("The user approved the plan"),
+        "Approve must send the implement sentence, got {dump}"
     );
 }
 
@@ -768,5 +857,102 @@ fn bus_adapter_poll_requests_redraw_after_note_activity_without_chip_string_chan
     assert!(
         crate::app::bus_adapter::poll(&mut app),
         "a bus read on an armed session must make poll request a redraw; poll_connects returning pulsing must not be discarded"
+    );
+}
+
+#[test]
+fn one_operator_press_keeps_the_bus_armed() {
+    let mut app = test_app_with_agent();
+    arm_app(&mut app, SESSION);
+    let at = Instant::now();
+    send_terminal_char(&mut app, 'a', at);
+    assert!(
+        bus_is_armed(&app),
+        "one Operator press must keep the bus armed"
+    );
+}
+
+#[test]
+fn same_operator_key_twice_within_2s_disarms() {
+    let mut app = test_app_with_agent();
+    arm_app(&mut app, SESSION);
+    let at = Instant::now();
+    send_terminal_char(&mut app, 'a', at);
+    assert!(
+        bus_is_armed(&app),
+        "one Operator press must keep the bus armed"
+    );
+    send_terminal_char(&mut app, 'a', at + Duration::from_secs(1));
+    let id = active_agent_id(&app);
+    let arm = &app.agents.get(&id).expect("agent").bus_arm;
+    assert!(
+        !arm.is_armed(),
+        "same Operator key twice within 2s must disarm"
+    );
+    let err = arm
+        .refuse_act_if_not_armed()
+        .expect_err("same key twice must refuse acts");
+    assert_eq!(err, crate::app::bus_arm::BusArmError::Preempted);
+}
+
+#[test]
+fn different_operator_key_stays_armed() {
+    let mut app = test_app_with_agent();
+    arm_app(&mut app, SESSION);
+    let at = Instant::now();
+    send_terminal_char(&mut app, 'a', at);
+    send_terminal_char(&mut app, 'b', at + Duration::from_secs(1));
+    assert!(
+        bus_is_armed(&app),
+        "a different Operator key must keep the bus armed"
+    );
+}
+
+#[test]
+fn bus_origin_same_key_twice_within_2s_stays_armed() {
+    let mut app = test_app_with_agent();
+    arm_app(&mut app, SESSION);
+    let at = Instant::now();
+    let ev = terminal_char_event('a');
+    let _ = app.handle_input_at_with_paste_provenance(
+        &ev,
+        at,
+        PasteProvenance::Terminal,
+        InputOrigin::Bus,
+    );
+    assert!(
+        bus_is_armed(&app),
+        "first bus-origin press must keep the bus armed"
+    );
+    let _ = app.handle_input_at_with_paste_provenance(
+        &ev,
+        at + Duration::from_secs(1),
+        PasteProvenance::Terminal,
+        InputOrigin::Bus,
+    );
+    assert!(
+        bus_is_armed(&app),
+        "same bus-origin key twice within 2s must keep the bus armed"
+    );
+}
+
+#[test]
+fn operator_j_action_then_forward_same_instant_leaves_chip() {
+    let mut app = test_app_with_agent();
+    arm_app(&mut app, SESSION);
+    let id = active_agent_id(&app);
+    app.agents.get_mut(&id).expect("agent").active_pane = ActivePane::Scrollback;
+    let at = Instant::now();
+    send_terminal_char(&mut app, 'j', at);
+    send_terminal_char(&mut app, 'j', at);
+    assert!(
+        bus_is_armed(&app),
+        "one Operator j plus ActionThenForward replay at the same Instant must leave the chip"
+    );
+    send_terminal_char(&mut app, 'j', at + Duration::from_millis(80));
+    let arm = &app.agents.get(&id).expect("agent").bus_arm;
+    assert!(
+        !arm.is_armed(),
+        "the same Operator key twice within 2s must still disarm"
     );
 }

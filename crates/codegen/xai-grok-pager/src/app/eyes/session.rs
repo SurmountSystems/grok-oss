@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 #[cfg(unix)]
 use portable_pty::MasterPty;
 use serde::{Deserialize, Serialize};
+use xai_grok_shell::session_bus::methods::SessionLookState;
 
 use crate::app::cli::EyesCommand;
 
@@ -134,58 +135,36 @@ impl super::SessionUiState for EyesSession {
     }
 }
 
+/// Map session-bus look (goal/plan/todos) to composer/plan/queue. Transcript stays empty.
+pub(super) fn eyes_session_from_bus(state: SessionLookState) -> EyesSession {
+    let status = "Idle".to_string();
+    let ready = status != super::STARTING_STATUS;
+    let queue = state.todos;
+    let prompt_was_queued = !queue.is_empty();
+    let plan = state.plan.map(|line| vec![line]).unwrap_or_default();
+    EyesSession {
+        kind: super::live_leader::LIVE_KIND.to_string(),
+        pty_name: "live-leader".to_string(),
+        status,
+        ready,
+        composer: state.goal.unwrap_or_default(),
+        focus: Focus::Composer,
+        caret: true,
+        queue,
+        prompt_was_queued,
+        transcript: Vec::new(),
+        transcript_origin: 0,
+        plan,
+        plan_origin: 0,
+        controls: default_controls(),
+        last_touch: None,
+    }
+}
+
 impl EyesSession {
     fn start_new() -> Result<Self, EyesError> {
         let pty_name = open_eyes_pty()?;
         Ok(Self::from_pty(pty_name))
-    }
-
-    pub(super) fn from_live_snapshot(snap: super::live_leader::LiveLookSnapshot) -> Self {
-        let focus = if snap.composer_focused {
-            Focus::Composer
-        } else {
-            Focus::Transcript
-        };
-        let plan = snap.plan.map(|line| vec![line]).unwrap_or_default();
-        let prompt_was_queued = !snap.queue.is_empty();
-        let ready = snap.status != super::STARTING_STATUS;
-        Self {
-            kind: super::live_leader::LIVE_KIND.to_string(),
-            pty_name: "live-leader".to_string(),
-            status: snap.status,
-            ready,
-            composer: snap.composer,
-            focus,
-            caret: snap.composer_caret,
-            queue: snap.queue,
-            prompt_was_queued,
-            transcript: snap.transcript,
-            transcript_origin: 0,
-            plan,
-            plan_origin: 0,
-            controls: default_controls(),
-            last_touch: None,
-        }
-    }
-
-    pub(super) fn into_live_snapshot(
-        self,
-        generation: u64,
-        eyes_live: bool,
-    ) -> super::live_leader::LiveLookSnapshot {
-        use super::SessionUiState;
-        super::live_leader::LiveLookSnapshot {
-            kind: super::live_leader::LIVE_KIND.to_string(),
-            status: self.status_text(),
-            composer: self.composer.clone(),
-            composer_focused: self.composer_focused(),
-            composer_caret: self.composer_caret(),
-            queue: self.queue.clone(),
-            transcript: visible_lines(&self.transcript, self.transcript_origin),
-            plan: self.plan_line(),
-            eyes_live,
-            generation,
-        }
     }
 
     fn from_pty(pty_name: String) -> Self {
@@ -624,6 +603,7 @@ mod tests {
     use crate::app::cli::{Command, EyesCommand, PagerArgs};
     use crate::app::eyes::SessionUiState;
     use clap::Parser;
+    use xai_grok_shell::session_bus::methods::SessionLookState;
 
     fn look_of(session: &EyesSession) -> String {
         crate::app::eyes::short_toon_look(session)
@@ -1316,5 +1296,29 @@ mod tests {
         assert!(look.contains("composer_caret: false"), "{look}");
         assert!(session.queue.is_empty());
         assert!(!session.caret);
+    }
+
+    #[test]
+    fn bus_look_maps_goal_plan_and_todos_without_a_live_snapshot() {
+        let session = eyes_session_from_bus(SessionLookState {
+            goal: Some("composer from goal".to_string()),
+            plan: Some("plan from bus".to_string()),
+            todos: vec!["queued from todos".to_string()],
+            ..SessionLookState::default()
+        });
+        assert_eq!(session.kind, super::super::live_leader::LIVE_KIND);
+        assert!(!session.is_pty_simulation());
+        assert_eq!(session.composer, "composer from goal");
+        assert_eq!(session.queue, vec!["queued from todos".to_string()]);
+        assert_eq!(session.plan_line(), Some("plan from bus".to_string()));
+        assert!(session.transcript.is_empty());
+        assert_eq!(session.status_text(), "Idle");
+        assert!(session.composer_focused());
+        assert!(session.composer_caret());
+        let look = look_of(&session);
+        assert!(look.contains("composer: composer from goal"), "{look}");
+        assert!(look.contains("queue: queued from todos"), "{look}");
+        assert!(look.contains("plan: plan from bus"), "{look}");
+        assert!(!look.contains("simulation:"), "{look}");
     }
 }

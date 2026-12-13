@@ -567,6 +567,35 @@ async fn apply_retry_decision(
         return true;
     }
 
+    // HTTP 400 invalid API key is an auth error; classify_error would
+    // EmitToSession. Rotate first so a remaining identity can finish the turn.
+    if err.is_auth_error()
+        && matches!(
+            err,
+            SamplingError::Api {
+                status: reqwest::StatusCode::BAD_REQUEST,
+                ..
+            }
+        )
+        && let Some(hop_reason) = try_rotate_to_failover_key(
+            config,
+            client,
+            crate::exhausted_identity::HopCause::CredentialRejected,
+        )
+    {
+        *retry_count += 1;
+        emit_retrying_with_reason(
+            event_tx,
+            request_id,
+            *retry_count,
+            max_retries,
+            err,
+            config,
+            hop_reason,
+        );
+        return true;
+    }
+
     let rate_limit_threshold = config
         .rate_limit_retry_threshold
         .unwrap_or(retry_policy.rate_limit_retry_threshold);
@@ -2814,6 +2843,77 @@ mod tests {
                 assert!(
                     config.base_url.contains("api.x.ai"),
                     "this-request 402 must switch to console host: {}",
+                    config.base_url
+                );
+                assert!(matches!(
+                    event_rx.recv().await,
+                    Some(SamplingEvent::Retrying { .. })
+                ));
+            });
+        });
+    }
+
+    /// HTTP 400 Incorrect API key on the console key hops back to the SuperGrok
+    /// session primary before classify_error. Do not abort the turn.
+    #[test]
+    fn bad_console_key_400_rotates_to_primary_session() {
+        crate::exhausted_identity::with_memo_lock(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime");
+            rt.block_on(async {
+                let session = "bad-console-400-session-jwt";
+                let console = "bad-console-400-console-key";
+                let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+                let (completion_tx, _completion_rx) = oneshot::channel();
+                let mut completion = CompletionState::new(Some(completion_tx));
+                let mut retry_count = 0;
+                let mut request = ConversationRequest::default();
+                let mut config = SamplerConfig {
+                    api_key: Some(console.into()),
+                    failover_api_keys: vec![session.into()],
+                    base_url: "https://api.x.ai/v1".into(),
+                    model: "grok-4".into(),
+                    session_identity_key: Some(session.into()),
+                    failover_base_url: Some("https://api.x.ai/v1".into()),
+                    session_base_url: Some("https://cli-chat-proxy.grok.com/v1".into()),
+                    ..Default::default()
+                };
+                let mut client = SamplingClient::new(config.clone()).expect("client");
+                let error = SamplingError::Api {
+                    status: reqwest::StatusCode::BAD_REQUEST,
+                    message: "invalid-argument: Incorrect API key provided".into(),
+                    model_metadata: None,
+                    retry_after_secs: None,
+                    should_retry: None,
+                    error_code: Some(ApiErrorCode::Other("invalid_api_key".into())),
+                };
+
+                let should_continue = apply_retry_decision(
+                    &error,
+                    &mut retry_count,
+                    2,
+                    &RetryPolicy::default(),
+                    &event_tx,
+                    &RequestId::from("bad-console-400"),
+                    &mut request,
+                    &mut client,
+                    &mut config,
+                    &CancellationToken::new(),
+                    &mut completion,
+                    &tracing::Span::none(),
+                )
+                .await;
+
+                assert!(
+                    should_continue,
+                    "HTTP 400 Incorrect API key must rotate to the session, not abort the turn"
+                );
+                assert_eq!(config.api_key.as_deref(), Some(session));
+                assert!(
+                    config.base_url.contains("cli-chat-proxy"),
+                    "400 invalid console key must hop back to SuperGrok host: {}",
                     config.base_url
                 );
                 assert!(matches!(

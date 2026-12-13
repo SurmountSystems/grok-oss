@@ -5372,3 +5372,50 @@ async fn spawn_admits_one_review_at_implement_loop_effort(effort: u8) {
     let _ = harness.finish.send(());
     harness.actor.abort();
 }
+
+#[tokio::test]
+async fn deliver_completion_notice_without_finish_does_not_mark_record_completed() {
+    let mut harness = harness_l2_omits_own_report();
+    let l2_backend = spawn_child(&mut harness, false).await;
+    let mut l3 = request("l3", true);
+    l3.runtime_overrides.spawn_depth = Some(2);
+    l3.runtime_overrides.immediate_parent_session_id = Some("child".to_owned());
+    let spawn_l3 = spawn_nested(&mut harness, &l2_backend, l3).await;
+    assert_eq!(harness.started.recv().await.as_deref(), Some("l3"));
+
+    let _ = harness.finish_one.send("child".to_owned());
+    let notice = tokio::time::timeout(std::time::Duration::from_secs(2), harness.completions.recv())
+        .await
+        .expect(
+            "completion notice must arrive while the L3 is still running; an unbounded wait is a failure",
+        );
+    assert!(notice.is_some(), "completion channel open");
+
+    let running = harness
+        .backend
+        .query("child", false, None)
+        .await
+        .expect("L2 stays queryable");
+    assert!(
+        matches!(running.status, SubagentSnapshotStatus::Running { .. }),
+        "deliver_completion_notice_without_finish must not mark the L2 completed, got {:?}",
+        running.status
+    );
+    let nested = harness
+        .backend
+        .query("l3", false, None)
+        .await
+        .expect("nested specialist stays queryable");
+    assert!(
+        nested.is_running(),
+        "the nested specialist remains running after the L2 completion notice"
+    );
+    assert_eq!(
+        harness.backend.registry_counts().await.completed,
+        0,
+        "the L2 record must not be in completed after the notice"
+    );
+
+    spawn_l3.abort();
+    harness.actor.abort();
+}

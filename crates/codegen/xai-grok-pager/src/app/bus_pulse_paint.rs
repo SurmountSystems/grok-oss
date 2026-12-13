@@ -2,7 +2,7 @@
 //!
 //! A full `presenter.request` runs `prepare_layout` / `handle_follow_mode`.
 //! Pulse-only ticks clone the last presented buffer, rewrite the chip glyph,
-//! and flush that diff. Connecting is the arm. Plan-panel Approve has no bus
+//! and flush that diff. Connect records the client; disconnect clears it. Plan-panel Approve has no bus
 //! path.
 
 use std::time::Instant;

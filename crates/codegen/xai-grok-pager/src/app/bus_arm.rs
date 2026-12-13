@@ -1,9 +1,14 @@
-//! Per-session bus arm. Connecting is the arm. There is no `/bus arm` or `/bus off`.
+//! Per-session bus arm. Connect records the client; disconnect clears it.
+//! There is no `/bus arm` or `/bus off`.
 //!
 //! `status_chip` maps a recorded client to compact status text `◉ <client>`.
 //! Hollow `◎` is render-only while the 500 ms activity pulse is open.
-//! Connect arms. Disconnect disarms. Operator first keystroke disarms until the next connect.
+//! Two matching Operator Press events within [`OPERATOR_TAKEOVER_WINDOW`]
+//! disarm until the next connect. A replay at the same Instant (the
+//! `ActionThenForward` re-handle of one physical key) is not a second press.
+//! Bus-origin keys never call this path.
 
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::time::{Duration, Instant};
 
 /// Wire code for a refused connect or act. TOON `error: <code>`.
@@ -13,7 +18,7 @@ pub(crate) enum BusArmError {
     NotArmed,
     /// `connect` when `allow_act` is false.
     ActDisabled,
-    /// Operator first keystroke disarmed; acts fail until the next connect.
+    /// Operator takeover disarmed; acts fail until the next connect.
     Preempted,
 }
 
@@ -42,10 +47,14 @@ impl std::error::Error for BusArmError {}
 pub(crate) struct BusArm {
     connected_client: Option<String>,
     connected_session: Option<String>,
-    /// Operator first keystroke while armed. `refuse_act_if_not_armed` then
-    /// returns `preempted`, not `not_armed`, until the next connect.
-    /// Disconnect clears this so a later act is `not_armed`.
+    /// Two matching Operator presses within the takeover window while armed.
+    /// `refuse_act_if_not_armed` then returns `preempted`, not `not_armed`,
+    /// until the next connect. Disconnect clears this so a later act is
+    /// `not_armed`.
     preempted: bool,
+    /// First matching Operator Press while armed. Connect, disconnect, and a
+    /// successful disarm clear this.
+    pending: Option<(KeyCode, KeyModifiers, Instant)>,
     /// Last connect or `note_activity` stamp. Render pulses for 500 ms after this.
     /// Disconnect, Operator preemption, and connect-reject clear it. `None` is idle.
     pub(crate) last_activity_at: Option<Instant>,
@@ -69,6 +78,9 @@ pub(crate) struct BusArm {
 
 /// How long the status-bar modem-light toggles after bus activity.
 pub(crate) const BUS_CHIP_PULSE: Duration = Duration::from_millis(500);
+
+/// Two matching Operator Press events within this window disarm the live client.
+pub(crate) const OPERATOR_TAKEOVER_WINDOW: Duration = Duration::from_secs(2);
 
 impl BusArm {
     #[allow(dead_code)] // S6 tests and later connect CLI read the client.
@@ -188,7 +200,7 @@ impl BusArm {
         }
     }
 
-    /// Connecting is the arm. `allow_act == false` does not record session or client.
+    /// Connect records the client. `allow_act == false` does not record session or client.
     /// It clears pulse-dirty so there is no settle redraw.
     #[allow(dead_code)]
     pub(crate) fn connect(
@@ -197,6 +209,7 @@ impl BusArm {
         client: &str,
         allow_act: bool,
     ) -> Result<(), BusArmError> {
+        self.pending = None;
         if !allow_act {
             self.pulse_dirty = false;
             self.pulse_poll_pending = false;
@@ -228,22 +241,50 @@ impl BusArm {
         self.pulse_paint = false;
         self.chip_cell = None;
         self.typed_awaiting_enter = None;
+        self.pending = None;
     }
 
-    /// First Operator keystroke while armed disarms until the next connect.
-    pub(crate) fn on_operator_keystroke(&mut self) {
-        if self.connected_client.is_none() {
-            return;
+    /// Count only [`KeyEventKind::Press`]. Repeat, Release, and modifier-only
+    /// keys leave `pending` unchanged and do not disarm.
+    /// First Press stores `pending` and stays armed.
+    /// A second Press with the same [`KeyCode`] and [`KeyModifiers`] within
+    /// [`OPERATOR_TAKEOVER_WINDOW`] disarms and returns true.
+    /// A replay at the same Instant is the same physical key, not a second
+    /// press (`ActionThenForward` re-handles `j` after FocusPrompt).
+    /// Any other Press becomes the new first pending press.
+    pub(crate) fn on_operator_keystroke(&mut self, key: &KeyEvent, now: Instant) -> bool {
+        if key.kind != KeyEventKind::Press {
+            return false;
         }
-        self.connected_session = None;
-        self.connected_client = None;
-        self.preempted = true;
-        self.last_activity_at = None;
-        self.pulse_dirty = false;
-        self.pulse_poll_pending = false;
-        self.pulse_paint = false;
-        self.chip_cell = None;
-        self.typed_awaiting_enter = None;
+        if matches!(key.code, KeyCode::Modifier(_)) {
+            return false;
+        }
+        if self.connected_client.is_none() {
+            return false;
+        }
+        if let Some((code, modifiers, instant)) = self.pending {
+            if key.code == code && key.modifiers == modifiers {
+                let elapsed = now.saturating_duration_since(instant);
+                if elapsed.is_zero() {
+                    return false;
+                }
+                if elapsed <= OPERATOR_TAKEOVER_WINDOW {
+                    self.connected_session = None;
+                    self.connected_client = None;
+                    self.preempted = true;
+                    self.last_activity_at = None;
+                    self.pulse_dirty = false;
+                    self.pulse_poll_pending = false;
+                    self.pulse_paint = false;
+                    self.chip_cell = None;
+                    self.typed_awaiting_enter = None;
+                    self.pending = None;
+                    return true;
+                }
+            }
+        }
+        self.pending = Some((key.code, key.modifiers, now));
+        false
     }
 
     /// Remember composer text after a bus `type` act.
@@ -284,7 +325,7 @@ impl BusArm {
         }
     }
 
-    /// Connecting is the arm. Wrong client is `not_armed` without dropping the live arm.
+    /// Connect records the client. Wrong client is `not_armed` without dropping the live arm.
     pub(crate) fn refuse_act_for_client(&self, client: &str) -> Result<(), BusArmError> {
         self.refuse_act_if_not_armed()?;
         if self.connected_client.as_deref() != Some(client) {

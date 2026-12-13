@@ -1,9 +1,10 @@
-//! S6 red tests: connecting is the arm. There is no `/bus arm` or `/bus off`.
+//! S6 red tests: Connect records the client; disconnect clears it. There is no `/bus arm` or `/bus off`.
 //!
 //! These tests call `BusArm` only. They do not go through `bus_cmd`, CLI, or
 //! render. Wired from `bus_arm.rs` via `#[path]` so `app/mod.rs` is unchanged.
 
 use super::{BUS_CHIP_PULSE, BusArm, BusArmError};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKeyCode};
 use std::time::{Duration, Instant};
 
 const HOLLOW_CHIP: &str = "◎ e2e";
@@ -11,6 +12,27 @@ const HOLLOW_CHIP: &str = "◎ e2e";
 const SESSION: &str = "sess-e2e-1";
 const CLIENT: &str = "e2e";
 const CONNECTED_CHIP: &str = "◉ e2e";
+
+fn press(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn press_mods(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+    KeyEvent::new(code, modifiers)
+}
+
+fn with_kind(code: KeyCode, kind: KeyEventKind) -> KeyEvent {
+    let mut key = KeyEvent::new(code, KeyModifiers::NONE);
+    key.kind = kind;
+    key
+}
+
+fn connect_armed() -> BusArm {
+    let mut arm = BusArm::default();
+    arm.connect(SESSION, CLIENT, true)
+        .expect("connect with allow_act must succeed");
+    arm
+}
 
 #[test]
 fn bus_connect_arms_the_named_session_and_status_bar_shows_connected() {
@@ -49,22 +71,29 @@ fn bus_act_without_connect_is_refused_with_not_armed() {
 }
 
 #[test]
-fn operator_first_keystroke_disarms_until_next_connect() {
-    let mut arm = BusArm::default();
-    arm.connect(SESSION, CLIENT, true)
-        .expect("connect with allow_act must succeed");
+fn operator_same_key_twice_disarms_until_next_connect() {
+    let mut arm = connect_armed();
     assert!(
         arm.is_armed(),
         "connect must arm before the Operator keystroke"
     );
-    arm.on_operator_keystroke();
+    let base = Instant::now();
+    let key = press(KeyCode::Char('a'));
+    assert!(
+        !arm.on_operator_keystroke(&key, base),
+        "first press stays armed"
+    );
+    assert!(
+        arm.on_operator_keystroke(&key, base + Duration::from_secs(1)),
+        "second same press within 2s disarms"
+    );
     assert!(
         !arm.is_armed(),
-        "first Operator keystroke disarms until the next connect"
+        "same Operator key twice within 2s disarms until the next connect"
     );
     let err = arm
         .refuse_act_if_not_armed()
-        .expect_err("act after Operator keystroke must be refused until the next connect");
+        .expect_err("act after Operator takeover must be refused until the next connect");
     assert_eq!(err, BusArmError::Preempted);
     assert_eq!(err.code(), "preempted");
     arm.connect(SESSION, CLIENT, true)
@@ -114,20 +143,21 @@ fn bus_disconnect_disarms_and_clears_the_status_bar() {
 }
 
 #[test]
-fn operator_first_keystroke_clears_the_status_bar() {
-    let mut arm = BusArm::default();
-    arm.connect(SESSION, CLIENT, true)
-        .expect("connect with allow_act must succeed");
+fn operator_same_key_twice_clears_the_status_bar() {
+    let mut arm = connect_armed();
     assert_eq!(
         arm.status_chip().as_deref(),
         Some(CONNECTED_CHIP),
         "status bar shows connected before the Operator keystroke"
     );
-    arm.on_operator_keystroke();
+    let base = Instant::now();
+    let key = press(KeyCode::Char('a'));
+    assert!(!arm.on_operator_keystroke(&key, base));
+    assert!(arm.on_operator_keystroke(&key, base + Duration::from_secs(1)));
     assert_eq!(
         arm.status_chip(),
         None,
-        "first Operator keystroke clears the status bar"
+        "same Operator key twice within 2s clears the status bar"
     );
 }
 
@@ -219,14 +249,15 @@ fn disconnect_clears_last_activity_at() {
 
 #[test]
 fn operator_preemption_clears_last_activity_at() {
-    let mut arm = BusArm::default();
-    arm.connect(SESSION, CLIENT, true)
-        .expect("connect with allow_act must succeed");
+    let mut arm = connect_armed();
     assert!(
         arm.last_activity_at.is_some(),
         "connect counts as activity before the Operator keystroke"
     );
-    arm.on_operator_keystroke();
+    let base = Instant::now();
+    let key = press(KeyCode::Char('a'));
+    assert!(!arm.on_operator_keystroke(&key, base));
+    assert!(arm.on_operator_keystroke(&key, base + Duration::from_secs(1)));
     assert_eq!(
         arm.last_activity_at, None,
         "Operator preemption must clear last_activity_at"
@@ -292,9 +323,7 @@ fn tick_pulse_false_after_disconnect_with_no_settle_redraw() {
 
 #[test]
 fn tick_pulse_false_after_operator_preemption_with_no_settle_redraw() {
-    let mut arm = BusArm::default();
-    arm.connect(SESSION, CLIENT, true)
-        .expect("connect with allow_act must succeed");
+    let mut arm = connect_armed();
     let at = arm
         .last_activity_at
         .expect("connect sets pulse-dirty via note_activity");
@@ -302,7 +331,10 @@ fn tick_pulse_false_after_operator_preemption_with_no_settle_redraw() {
         arm.tick_pulse(at),
         "pulse-dirty is set on connect before Operator preemption"
     );
-    arm.on_operator_keystroke();
+    let base = Instant::now();
+    let key = press(KeyCode::Char('a'));
+    assert!(!arm.on_operator_keystroke(&key, base));
+    assert!(arm.on_operator_keystroke(&key, base + Duration::from_secs(1)));
     assert!(
         !arm.tick_pulse(at),
         "Operator preemption must clear pulse-dirty immediately"
@@ -425,4 +457,258 @@ fn armed_idle_chip_is_solid_filled_and_tick_pulse_is_false() {
         !arm.tick_pulse(now + BUS_CHIP_PULSE),
         "idle armed must not request a settle redraw"
     );
+}
+
+#[test]
+fn operator_one_press_keeps_connection() {
+    let mut arm = connect_armed();
+    let base = Instant::now();
+    let key = press(KeyCode::Char('a'));
+    assert!(
+        !arm.on_operator_keystroke(&key, base),
+        "one press must not disarm"
+    );
+    assert!(arm.is_armed(), "one press keeps the connection");
+    assert_eq!(arm.connected_client(), Some(CLIENT));
+    assert_eq!(arm.status_chip().as_deref(), Some(CONNECTED_CHIP));
+    arm.refuse_act_if_not_armed()
+        .expect("act stays allowed after one press");
+}
+
+#[test]
+fn operator_same_instant_replay_does_not_disarm() {
+    let mut arm = connect_armed();
+    let base = Instant::now();
+    let key = press(KeyCode::Char('j'));
+    assert!(
+        !arm.on_operator_keystroke(&key, base),
+        "first press must not disarm"
+    );
+    assert!(
+        !arm.on_operator_keystroke(&key, base),
+        "ActionThenForward replay at the same Instant is the same physical key"
+    );
+    assert!(arm.is_armed(), "one real Operator j leaves the chip");
+    assert_eq!(arm.status_chip().as_deref(), Some(CONNECTED_CHIP));
+    assert!(
+        arm.on_operator_keystroke(&key, base + Duration::from_millis(80)),
+        "a later matching press still disarms"
+    );
+    assert!(!arm.is_armed());
+}
+
+#[test]
+fn operator_same_key_twice_within_2s_disarms() {
+    let mut arm = connect_armed();
+    let base = Instant::now();
+    let key = press(KeyCode::Char('a'));
+    assert!(!arm.on_operator_keystroke(&key, base));
+    assert!(
+        arm.on_operator_keystroke(&key, base + Duration::from_secs(1)),
+        "same key twice within 2s must disarm"
+    );
+    assert!(!arm.is_armed());
+    assert_eq!(arm.connected_client(), None);
+}
+
+#[test]
+fn operator_same_key_exactly_2s_disarms() {
+    let mut arm = connect_armed();
+    let base = Instant::now();
+    let at_2s = base + Duration::from_secs(2);
+    let key = press(KeyCode::Char('a'));
+    assert!(!arm.on_operator_keystroke(&key, base));
+    assert!(
+        arm.on_operator_keystroke(&key, at_2s),
+        "same key at exactly 2s must disarm"
+    );
+    assert!(!arm.is_armed());
+}
+
+#[test]
+fn operator_same_key_more_than_2s_does_not_disarm() {
+    let mut arm = connect_armed();
+    let base = Instant::now();
+    let after_window = base + Duration::from_secs(2) + Duration::from_nanos(1);
+    let key = press(KeyCode::Char('a'));
+    assert!(!arm.on_operator_keystroke(&key, base));
+    assert!(
+        !arm.on_operator_keystroke(&key, after_window),
+        "delay over 2s must not disarm; that press is the new first"
+    );
+    assert!(arm.is_armed(), "stays armed after a late same-key press");
+    assert_eq!(arm.connected_client(), Some(CLIENT));
+    assert!(
+        arm.on_operator_keystroke(&key, after_window + Duration::from_secs(1)),
+        "the late press is the new first, so a matching press within 2s then disarms"
+    );
+    assert!(!arm.is_armed());
+}
+
+#[test]
+fn operator_different_key_resets_pending() {
+    let mut arm = connect_armed();
+    let base = Instant::now();
+    let at_1s = base + Duration::from_secs(1);
+    let at_2s = base + Duration::from_secs(2);
+    let a = press(KeyCode::Char('a'));
+    let b = press(KeyCode::Char('b'));
+    assert!(!arm.on_operator_keystroke(&a, base));
+    assert!(
+        !arm.on_operator_keystroke(&b, at_1s),
+        "a different key must not disarm; it becomes the new first"
+    );
+    assert!(arm.is_armed());
+    assert!(
+        arm.on_operator_keystroke(&b, at_2s),
+        "a second matching press of the new key within 2s disarms"
+    );
+    assert!(!arm.is_armed());
+}
+
+#[test]
+fn operator_different_modifiers_reset_pending() {
+    let mut arm = connect_armed();
+    let base = Instant::now();
+    let at_1s = base + Duration::from_secs(1);
+    let at_2s = base + Duration::from_secs(2);
+    let plain = press(KeyCode::Char('a'));
+    let shifted = press_mods(KeyCode::Char('a'), KeyModifiers::SHIFT);
+    assert!(!arm.on_operator_keystroke(&plain, base));
+    assert!(
+        !arm.on_operator_keystroke(&shifted, at_1s),
+        "different modifiers must not disarm; that press is the new first"
+    );
+    assert!(arm.is_armed());
+    assert!(
+        arm.on_operator_keystroke(&shifted, at_2s),
+        "a second press with those modifiers within 2s disarms"
+    );
+    assert!(!arm.is_armed());
+}
+
+#[test]
+fn operator_repeat_is_ignored() {
+    let mut arm = connect_armed();
+    let base = Instant::now();
+    let at_1s = base + Duration::from_secs(1);
+    let at_2s = base + Duration::from_secs(2);
+    let down = press(KeyCode::Char('a'));
+    let repeat = with_kind(KeyCode::Char('a'), KeyEventKind::Repeat);
+    assert!(!arm.on_operator_keystroke(&repeat, base));
+    assert!(
+        arm.is_armed(),
+        "Repeat before any Press must not arm pending"
+    );
+    assert!(!arm.on_operator_keystroke(&down, base));
+    assert!(
+        !arm.on_operator_keystroke(&repeat, at_1s),
+        "Repeat must not disarm and must not change pending"
+    );
+    assert!(arm.is_armed());
+    assert!(
+        arm.on_operator_keystroke(&down, at_2s),
+        "the original Press is still pending after Repeat"
+    );
+    assert!(!arm.is_armed());
+}
+
+#[test]
+fn operator_release_is_ignored() {
+    let mut arm = connect_armed();
+    let base = Instant::now();
+    let at_1s = base + Duration::from_secs(1);
+    let at_2s = base + Duration::from_secs(2);
+    let down = press(KeyCode::Char('a'));
+    let up = with_kind(KeyCode::Char('a'), KeyEventKind::Release);
+    assert!(!arm.on_operator_keystroke(&up, base));
+    assert!(
+        arm.is_armed(),
+        "Release before any Press must not arm pending"
+    );
+    assert!(!arm.on_operator_keystroke(&down, base));
+    assert!(
+        !arm.on_operator_keystroke(&up, at_1s),
+        "Release must not disarm and must not change pending"
+    );
+    assert!(arm.is_armed());
+    assert!(
+        arm.on_operator_keystroke(&down, at_2s),
+        "the original Press is still pending after Release"
+    );
+    assert!(!arm.is_armed());
+}
+
+#[test]
+fn connect_after_first_press_clears_pending() {
+    let mut arm = connect_armed();
+    let base = Instant::now();
+    let at_1s = base + Duration::from_secs(1);
+    let key = press(KeyCode::Char('a'));
+    assert!(!arm.on_operator_keystroke(&key, base));
+    assert!(arm.is_armed());
+    arm.connect(SESSION, CLIENT, true)
+        .expect("connect after a first press must succeed");
+    assert!(
+        !arm.on_operator_keystroke(&key, at_1s),
+        "connect clears pending so the next press is a new first and does not disarm"
+    );
+    assert!(arm.is_armed());
+    assert_eq!(arm.connected_client(), Some(CLIENT));
+}
+
+#[test]
+fn disconnect_after_first_press_clears_pending() {
+    let mut arm = connect_armed();
+    let base = Instant::now();
+    let at_1s = base + Duration::from_secs(1);
+    let at_2s = base + Duration::from_secs(2);
+    let key = press(KeyCode::Char('a'));
+    assert!(!arm.on_operator_keystroke(&key, base));
+    assert!(arm.is_armed());
+    assert!(arm.pending.is_some(), "first press stores pending");
+    arm.disconnect();
+    assert!(
+        arm.pending.is_none(),
+        "disconnect after a first press must clear pending"
+    );
+    arm.connect(SESSION, CLIENT, true)
+        .expect("connect after disconnect must succeed");
+    assert!(
+        !arm.on_operator_keystroke(&key, at_1s),
+        "disconnect clears pending so the next press is a new first and does not disarm"
+    );
+    assert!(arm.is_armed());
+    assert_eq!(arm.connected_client(), Some(CLIENT));
+    assert!(
+        arm.on_operator_keystroke(&key, at_2s),
+        "the post-disconnect press is the new first, so a matching press within 2s then disarms"
+    );
+    assert!(!arm.is_armed());
+}
+
+#[test]
+fn operator_modifier_is_ignored() {
+    let mut arm = connect_armed();
+    let base = Instant::now();
+    let at_1s = base + Duration::from_secs(1);
+    let at_2s = base + Duration::from_secs(2);
+    let down = press(KeyCode::Char('a'));
+    let modifier = press(KeyCode::Modifier(ModifierKeyCode::LeftShift));
+    assert!(!arm.on_operator_keystroke(&modifier, base));
+    assert!(
+        arm.is_armed(),
+        "Modifier before any Press must not arm pending"
+    );
+    assert!(!arm.on_operator_keystroke(&down, base));
+    assert!(
+        !arm.on_operator_keystroke(&modifier, at_1s),
+        "Modifier must not disarm and must not change pending"
+    );
+    assert!(arm.is_armed());
+    assert!(
+        arm.on_operator_keystroke(&down, at_2s),
+        "the original Press is still pending after Modifier"
+    );
+    assert!(!arm.is_armed());
 }

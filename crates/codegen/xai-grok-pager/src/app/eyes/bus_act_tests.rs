@@ -1,7 +1,8 @@
 //! S5 red tests: eyes type and key reach the live TUI when allow_act is true.
 //!
-//! Connecting is the arm. Plan-panel Approve has no bus path. Eyes type and
-//! key append to `$XDG_STATE_HOME/grok-oss/bus-audit.jsonl`.
+//! Connect records the client; disconnect clears it. Plan-panel Approve has
+//! no bus path. Eyes type and key append to
+//! `$XDG_STATE_HOME/grok-oss/bus-audit.jsonl`.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -121,7 +122,7 @@ fn arm_app(app: &mut AppView, session_id: &str) {
     agent
         .bus_arm
         .connect(session_id, CLIENT, true)
-        .expect("Connecting is the arm");
+        .expect("Connect records the client; disconnect clears it");
     agent.active_pane = ActivePane::Prompt;
 }
 

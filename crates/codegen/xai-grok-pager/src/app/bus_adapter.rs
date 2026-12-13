@@ -1,6 +1,7 @@
 //! Drain accepted session-bus acts into the live TUI.
 //!
-//! Connect arms that session for that client. Plan-panel Approve has no bus path.
+//! Connect arms that session for that client. Plan-panel Approve drains only
+//! when `[bus] allow_plan_approve` is true.
 
 use std::path::Path;
 use std::time::Instant;
@@ -9,6 +10,7 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
 };
 use xai_grok_shell::session_bus::act_inbox::{self, PendingAct};
+use xai_grok_shell::session_bus::config::load_bus_config;
 use xai_grok_shell::session_bus::events::{RaiseEventRequest, raise_event};
 
 use super::actions::{Action, Effect};
@@ -23,13 +25,19 @@ use crate::views::plan_approval_view::PlanPromptIntent;
 
 /// Clear BusArm on a real Operator TTY key so `bus: connected <client>` drops.
 /// Call only for `InputOrigin::Terminal`. Bus-injected keys must not call this.
-/// Raises 0015 4.10 `error`/`preempted` for subscribers of the armed session.
-pub(crate) fn disarm_on_operator_keystroke(app: &mut AppView) {
+/// Raises 0015 4.10 `error`/`preempted` only after a successful disarm.
+pub(crate) fn disarm_on_operator_keystroke(
+    app: &mut AppView,
+    key: &crossterm::event::KeyEvent,
+    arrived_at: std::time::Instant,
+) {
     let Some(agent) = mut_agent(app) else {
         return;
     };
     let session_id = agent.bus_arm.connected_session().map(str::to_owned);
-    agent.bus_arm.on_operator_keystroke();
+    if !agent.bus_arm.on_operator_keystroke(key, arrived_at) {
+        return;
+    }
     if let Some(session_id) = session_id {
         raise_preempted(&session_id);
     }
@@ -53,7 +61,7 @@ fn raise_preempted(session_id: &str) {
 /// one act was applied, or `poll_connects` reports pulsing. Pulse after
 /// connect is not an act. A bus read stamps activity without changing the
 /// chip string; that pulsing still requests a redraw.
-/// Plan-panel Approve has no bus path.
+/// Plan-panel Approve drains only when `[bus] allow_plan_approve` is true.
 pub(crate) fn poll(app: &mut AppView) -> bool {
     #[cfg(unix)]
     let (connected, pulsing) = {
@@ -202,7 +210,16 @@ fn drain_touch(app: &mut AppView, label: &str) -> bool {
         "revise" => SelectedPlanCta::Revise,
         "comment" => SelectedPlanCta::Comment,
         "exit" => SelectedPlanCta::Exit,
-        "approve" => return false,
+        "approve" => {
+            if !load_bus_config(&live_bus_home()).allow_plan_approve {
+                return false;
+            }
+            let Some(outcome) = mut_agent(app).map(|agent| agent.bus_approve_plan()) else {
+                return false;
+            };
+            apply_outcome(app, &Event::Key(parse_bus_key("enter")), outcome, 0);
+            return true;
+        }
         _ => return false,
     };
     // Tests have no CTA rects. (0, 0) is not a plan-panel hit. Call the
@@ -535,4 +552,11 @@ fn mut_agent(app: &mut AppView) -> Option<&mut AgentView> {
         return None;
     };
     app.agents.get_mut(&id)
+}
+
+/// `$GROK_HOME` at drain time, then the process cache. Tests set the env.
+fn live_bus_home() -> std::path::PathBuf {
+    std::env::var_os("GROK_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(xai_grok_config::grok_home)
 }

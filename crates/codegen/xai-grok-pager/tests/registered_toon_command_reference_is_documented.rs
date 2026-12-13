@@ -293,7 +293,7 @@ fn registered_toon_command_reference_is_documented() {
             "magenta",
             "◉ <client>",
             "500 ms",
-            "first keystroke",
+            "same key twice within 2 seconds",
             "takes control back",
             "clears the status bar",
             "bus disconnect NAME",

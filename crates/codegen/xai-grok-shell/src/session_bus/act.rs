@@ -164,7 +164,9 @@ pub fn key(request: ActRequest<'_>) -> Result<ActAccepted, ActError> {
 
 /// Send a touch through the bus.
 pub fn touch(request: ActRequest<'_>) -> Result<ActAccepted, ActError> {
-    if request.text.trim().eq_ignore_ascii_case("approve") {
+    if request.text.trim().eq_ignore_ascii_case("approve")
+        && !load_bus_config(request.grok_home).allow_plan_approve
+    {
         return Err(ActError::PlanApproveHasNoBusPath);
     }
     accept(request, "touch", false)

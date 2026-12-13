@@ -125,7 +125,8 @@ pub fn primary_is_memoized_credit_exhausted(config: &SamplerConfig) -> bool {
 /// Pop the next distinct live failover key and switch API host / bearer with it.
 /// Returns switch reason (no secrets). Does **not** rebuild a client.
 ///
-/// For [`HopCause::CreditExhausted`], marks the left identity exhausted.
+/// For [`HopCause::CreditExhausted`] and [`HopCause::CredentialRejected`],
+/// marks the left identity exhausted.
 pub(crate) fn rotate_identity_config(
     config: &mut SamplerConfig,
     cause: HopCause,
@@ -160,6 +161,9 @@ pub(crate) fn rotate_identity_config(
             "out of allowance on active credential; switching to next identity"
         }
         HopCause::RateLimited => "rate limited on active credential; switching to next identity",
+        HopCause::CredentialRejected => {
+            "credentials rejected on active key; switching to next identity"
+        }
     };
     tracing::info!(
         target: crate::sampling_log::TARGET,
@@ -211,9 +215,12 @@ pub(crate) fn rotate_identity_config(
     let to_label = credential_label(config, &next_trim, next_is_session);
     let hop_reason = exhausted_identity::format_hop_reason(from_label, to_label, cause);
 
-    // Credit / allowance only: 1h memo so subsequent turns stay off dead keys.
+    // Credit / allowance and rejected keys: 1h memo so later turns skip dead keys.
     // Rate-limit switches rely on shared cooldown, not this memo.
-    if matches!(cause, HopCause::CreditExhausted) {
+    if matches!(
+        cause,
+        HopCause::CreditExhausted | HopCause::CredentialRejected
+    ) {
         if !active_fp.is_empty() {
             exhausted_identity::mark_exhausted(&active_fp);
         }

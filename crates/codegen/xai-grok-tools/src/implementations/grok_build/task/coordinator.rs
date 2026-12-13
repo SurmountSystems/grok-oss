@@ -1965,6 +1965,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             waiter_delivered,
             explicitly_killed,
             should_surface,
+            parked: false,
         };
         let finished_session = completed.child_session_id.clone();
         self.completed.insert(id.to_owned(), completed);
@@ -2126,6 +2127,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             waiter_delivered: false,
             explicitly_killed,
             should_surface,
+            parked: true,
         };
         self.buffer_completion(&request, &result, &snapshot);
         self.runner.on_completed(

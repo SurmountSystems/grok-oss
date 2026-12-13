@@ -159,14 +159,14 @@ fn elide_plan_write_arguments(arguments: &str) -> Arc<str> {
     let Some(object) = value.as_object_mut() else {
         return Arc::<str>::from(SUPERSEDED_PLAN_WRITE_PLACEHOLDER);
     };
-    for key in ["content", "old_string", "new_string"] {
-        if object.contains_key(key) {
-            object.insert(
-                key.to_string(),
-                serde_json::Value::String(SUPERSEDED_PLAN_WRITE_PLACEHOLDER.to_string()),
-            );
-        }
+    if object.contains_key("content") {
+        object.insert(
+            "content".to_string(),
+            serde_json::Value::String(SUPERSEDED_PLAN_WRITE_PLACEHOLDER.to_string()),
+        );
     }
+    object.remove("old_string");
+    object.remove("new_string");
     Arc::<str>::from(value.to_string())
 }
 
@@ -256,6 +256,30 @@ mod tests {
         panic!("missing tool call {call_id}")
     }
 
+    /// Issue 287: superseded `search_replace` JSON omits `old_string` and
+    /// `new_string`, keeps `file_path`, and must not carry the live marker.
+    fn assert_elided_search_replace_omits_old_and_new(args: &str) {
+        let value: serde_json::Value =
+            serde_json::from_str(args).expect("elided search_replace args stay JSON");
+        let object = value
+            .as_object()
+            .expect("elided search_replace args stay a JSON object");
+        assert!(
+            object.contains_key("file_path"),
+            "elided search_replace must keep file_path, got {args}"
+        );
+        for key in ["old_string", "new_string"] {
+            assert!(
+                !object.contains_key(key),
+                "elided search_replace must omit {key} from JSON, got {args}"
+            );
+        }
+        assert!(
+            !args.contains(SUPERSEDED_PLAN_WRITE_PLACEHOLDER),
+            "elided search_replace must not leave SUPERSEDED_PLAN_WRITE_PLACEHOLDER in old_string or new_string, got {args}"
+        );
+    }
+
     fn reasoning_parts(conversation: &[ConversationItem], id: &str) -> (String, Option<String>) {
         for item in conversation {
             let ConversationItem::Reasoning(r) = item else {
@@ -321,6 +345,7 @@ mod tests {
             !older_replace.contains(MID_PLAN_NEW),
             "superseded search_replace new_string must be elided, got {older_replace}"
         );
+        assert_elided_search_replace_omits_old_and_new(&older_replace);
 
         let other = args_for(&conversation, "other");
         assert!(
@@ -551,19 +576,7 @@ mod tests {
             !older_replace.contains(LEGACY_SUPERSEDED_PLAN_WRITE_OMITTED),
             "elided search_replace must not emit the old copyable literal, got {older_replace}"
         );
-        let replace_json: serde_json::Value =
-            serde_json::from_str(&older_replace).expect("elided search_replace args stay JSON");
-        for key in ["old_string", "new_string"] {
-            let field = replace_json.get(key).and_then(|v| v.as_str()).unwrap_or("");
-            assert_eq!(
-                field, SUPERSEDED_PLAN_WRITE_PLACEHOLDER,
-                "elided {key} must be the live metadata marker, got {field:?}"
-            );
-            assert!(
-                field.starts_with("<!--") && field.ends_with("-->"),
-                "elided {key} must be HTML-comment metadata, got {field:?}"
-            );
-        }
+        assert_elided_search_replace_omits_old_and_new(&older_replace);
 
         let latest = args_for(&conversation, "latest");
         assert!(
@@ -634,6 +647,7 @@ mod tests {
             !older_replace.contains(MID_PLAN_NEW),
             "superseded plan-<ulid>.md search_replace new_string must be elided, got {older_replace}"
         );
+        assert_elided_search_replace_omits_old_and_new(&older_replace);
 
         let other = args_for(&conversation, "other");
         assert!(
@@ -645,6 +659,47 @@ mod tests {
         assert!(
             latest.contains(LATEST_PLAN_BODY),
             "latest plan-<ulid>.md write must stay intact, got {latest}"
+        );
+    }
+
+    /// Product `elide_plan_args` (not the test-only reasoning combo): superseded
+    /// `search_replace` omits `old_string` and `new_string` so the live marker
+    /// cannot sit in those fields for the model to copy.
+    #[test]
+    fn elide_plan_args_search_replace_does_not_leave_placeholder_in_old_or_new_string() {
+        let mut conversation = vec![
+            ConversationItem::assistant_tool_calls(vec![search_replace_call(
+                "old_sr",
+                SESSION_PLAN,
+                MID_PLAN_OLD,
+                MID_PLAN_NEW,
+            )]),
+            ConversationItem::assistant_tool_calls(vec![write_call(
+                "latest",
+                SESSION_PLAN,
+                LATEST_PLAN_BODY,
+            )]),
+        ];
+        elide_plan_args(&mut conversation, &PruningConfig::default());
+
+        let older_replace = args_for(&conversation, "old_sr");
+        assert_elided_search_replace_omits_old_and_new(&older_replace);
+        let replace_json: serde_json::Value =
+            serde_json::from_str(&older_replace).expect("elided search_replace args stay JSON");
+        assert_eq!(
+            replace_json.get("file_path").and_then(|v| v.as_str()),
+            Some(SESSION_PLAN),
+            "elided search_replace file_path must stay the session plan path, got {older_replace}"
+        );
+
+        let latest = args_for(&conversation, "latest");
+        assert!(
+            latest.contains(LATEST_PLAN_BODY),
+            "latest plan write must stay intact, got {latest}"
+        );
+        assert!(
+            !latest.contains(SUPERSEDED_PLAN_WRITE_PLACEHOLDER),
+            "latest plan write must not be the live marker, got {latest}"
         );
     }
 }

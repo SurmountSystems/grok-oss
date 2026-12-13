@@ -144,6 +144,7 @@ pub struct CompletionDisposition {
     pub waiter_delivered: bool,
     pub explicitly_killed: bool,
     pub should_surface: bool,
+    pub parked: bool,
 }
 
 /// Terminal event delivered to the runtime adapter after state is committed.

@@ -145,9 +145,15 @@ const LONG_PHRASE_CHARS: usize = 48;
 const SMEAR_BLOCK_CHARS: usize = 64;
 /// Reasoning-only blank-line paragraph window. Exact-repeat still uses [`WINDOW_CHARS`].
 pub(crate) const REASONING_PARAGRAPH_WINDOW_BYTES: usize = 4096;
-/// Jaccard on lowercased word 3-grams. Four consecutive near-duplicates trip.
-const REASONING_PARAGRAPH_JACCARD: f64 = 0.05;
+/// Lowercased single-word Jaccard. Adjacent PARA_1..PARA_6 pairs score
+/// 0.41-0.71; unrelated adjacent pairs score 0.18-0.26; shared-opener
+/// adjacent pairs score 0.14-0.15. 0.35 sits strictly between unrelated
+/// prose (must not trip) and paraphrase pairs (must trip four-in-a-row).
+const REASONING_PARAGRAPH_JACCARD: f64 = 0.35;
 const REASONING_NEAR_DUP_PARAS: usize = 4;
+/// Paragraphs shorter than this many alphanumeric words are not compared
+/// and neither count nor reset the four-in-a-row run.
+const MIN_REASONING_PARAGRAPH_WORDS: usize = 20;
 
 /// Per-stream accumulator. Text and thought are scored separately so a
 /// repeated heading in the answer cannot be blamed on a thought dump.
@@ -193,7 +199,12 @@ impl StreamRepetitionGuard {
         let channel_name = channel.as_str();
         let buf = self.buf(channel);
         let hit = detect_repetition(buf);
-        append_repetition_stop_log(channel_name, chunk_index, buf, hit);
+        let paragraph = if hit.is_none() && channel == SamplingChannel::Reasoning {
+            reasoning_paragraph_dup(&self.reasoning_paragraphs)
+        } else {
+            None
+        };
+        append_repetition_stop_log(channel_name, chunk_index, buf, hit, paragraph);
         SamplingError::RepetitiveGeneration {
             channel: channel_name.to_string(),
             aborted_at_chunk: Some(chunk_index),
@@ -246,6 +257,11 @@ fn normalize_words(paragraph: &str) -> Vec<String> {
     words
 }
 
+fn word_unigrams(paragraph: &str) -> HashSet<String> {
+    normalize_words(paragraph).into_iter().collect()
+}
+
+#[cfg(test)]
 fn word_trigrams(paragraph: &str) -> HashSet<String> {
     let words = normalize_words(paragraph);
     if words.len() < 3 {
@@ -279,40 +295,52 @@ fn jaccard_shingles(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
     inter as f64 / union as f64
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ReasoningParagraphDup {
+    paragraph_count: usize,
+    highest_similarity: f64,
+}
+
 fn reasoning_paragraphs_near_duplicate(text: &str) -> bool {
+    reasoning_paragraph_dup(text).is_some()
+}
+
+fn reasoning_paragraph_dup(text: &str) -> Option<ReasoningParagraphDup> {
     let paras: Vec<&str> = text
         .split("\n\n")
         .map(str::trim)
-        .filter(|p| !p.is_empty())
+        .filter(|p| !p.is_empty() && normalize_words(p).len() >= MIN_REASONING_PARAGRAPH_WORDS)
         .collect();
     if paras.len() < REASONING_NEAR_DUP_PARAS {
-        return false;
+        return None;
     }
-    let shingles: Vec<HashSet<String>> = paras.iter().copied().map(word_trigrams).collect();
+    let unigrams: Vec<HashSet<String>> = paras.iter().copied().map(word_unigrams).collect();
     let mut streak = 1usize;
-    for pair in shingles.windows(2) {
+    let mut highest = 0.0f64;
+    for pair in unigrams.windows(2) {
         let Some((prev, rest)) = pair.split_first() else {
             continue;
         };
         let Some((next, _)) = rest.split_first() else {
             continue;
         };
-        if jaccard_shingles(prev, next) >= REASONING_PARAGRAPH_JACCARD {
+        let score = jaccard_shingles(prev, next);
+        if score > highest {
+            highest = score;
+        }
+        if score >= REASONING_PARAGRAPH_JACCARD {
             streak += 1;
             if streak >= REASONING_NEAR_DUP_PARAS {
-                return true;
+                return Some(ReasoningParagraphDup {
+                    paragraph_count: paras.len(),
+                    highest_similarity: highest,
+                });
             }
         } else {
             streak = 1;
         }
     }
-    shingles.windows(REASONING_NEAR_DUP_PARAS).any(|window| {
-        let Some((proto, rest)) = window.split_first() else {
-            return false;
-        };
-        rest.iter()
-            .all(|s| jaccard_shingles(proto, s) >= REASONING_PARAGRAPH_JACCARD)
-    })
+    None
 }
 
 /// Structured match from [`detect_repetition`]. Offsets are bytes in
@@ -691,6 +719,7 @@ fn append_repetition_stop_log(
     chunk_index: u64,
     buf: &str,
     hit: Option<RepetitionHit>,
+    paragraph: Option<ReasoningParagraphDup>,
 ) {
     let Some(home) = std::env::var_os("HOME") else {
         return;
@@ -706,26 +735,39 @@ fn append_repetition_stop_log(
         return;
     };
     let timestamp = jiff::Timestamp::now().to_string();
-    let rec = match hit {
-        Some(hit) => serde_json::json!({
+    let rec = if let Some(paragraph) = paragraph {
+        serde_json::json!({
             "timestamp": timestamp,
             "channel": channel,
             "chunk_index": chunk_index,
-            "rule": hit.rule,
-            "matched": hit.matched,
-            "repeat_count": hit.repeat_count,
-            "threshold": hit.threshold,
-            "byte_offsets": hit.byte_offsets,
-            "buf_len": buf.len(),
-            "tail_window": hit.tail_window,
-        }),
-        None => serde_json::json!({
-            "timestamp": timestamp,
-            "channel": channel,
-            "chunk_index": chunk_index,
+            "rule": "reasoning_paragraph_near_duplicate",
+            "paragraph_count": paragraph.paragraph_count,
+            "highest_similarity": paragraph.highest_similarity,
             "buf_len": buf.len(),
             "tail_window": tail_window(buf),
-        }),
+        })
+    } else {
+        match hit {
+            Some(hit) => serde_json::json!({
+                "timestamp": timestamp,
+                "channel": channel,
+                "chunk_index": chunk_index,
+                "rule": hit.rule,
+                "matched": hit.matched,
+                "repeat_count": hit.repeat_count,
+                "threshold": hit.threshold,
+                "byte_offsets": hit.byte_offsets,
+                "buf_len": buf.len(),
+                "tail_window": hit.tail_window,
+            }),
+            None => serde_json::json!({
+                "timestamp": timestamp,
+                "channel": channel,
+                "chunk_index": chunk_index,
+                "buf_len": buf.len(),
+                "tail_window": tail_window(buf),
+            }),
+        }
     };
     if let Ok(mut bytes) = serde_json::to_vec(&rec) {
         bytes.push(b'\n');

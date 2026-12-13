@@ -12,7 +12,6 @@ use crate::app::app_view::{ActiveView, AppView};
 mod eyes_toon_dump;
 mod live_leader;
 pub use eyes_toon_dump::{json_to_toon_dump, short_toon_look};
-pub(crate) use live_leader::{enable_live_publisher, on_operator_tui_key, sync_live_leader};
 
 const TRANSCRIPT_TAIL: usize = 3;
 pub(super) const STARTING_STATUS: &str = "Starting session...";
