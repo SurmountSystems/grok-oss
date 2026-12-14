@@ -922,6 +922,8 @@ pub fn load_supergrok_session_candidates(
     let Ok(map) = read_auth_json(&path) else {
         return Vec::new();
     };
+    let refused = crate::session_bus::config::load_bus_config(grok_home).refused_sign_in_emails;
+    let map = super::model::auth_store_for_grok_oss_use(&map, &refused);
     // identity_id → (is_multi, auth chosen for that principal).
     let mut by_id: BTreeMap<String, (bool, GrokAuth)> = BTreeMap::new();
     for (scope, auth) in &map {

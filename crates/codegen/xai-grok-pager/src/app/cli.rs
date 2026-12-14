@@ -81,6 +81,9 @@ pub enum Command {
         /// Field is always present so match arms stay feature-unification-safe; clap registers `--devbox` only when that feature is enabled (`arg(skip)` otherwise → always false).
         #[arg(skip)]
         devbox: bool,
+        /// Store this SuperGrok account in the grok-oss failover pool.
+        #[arg(long = "pool")]
+        pool: bool,
     },
     /// Manage MCP server configurations
     Mcp(crate::mcp_cmd::McpArgs),
@@ -1577,6 +1580,25 @@ pub fn run_gui_remote_enqueue(
     Ok(crate::util::ignore_broken_pipe(written)?)
 }
 
+/// Operator grok home used by `grok-oss login` (respects `GROK_HOME`).
+pub fn grok_home_for_login() -> std::path::PathBuf {
+    xai_grok_shell::util::grok_home::grok_home()
+}
+
+/// `[bus] refused_sign_in_emails` from `$GROK_HOME/config.toml`. Missing/empty refuses nothing.
+pub fn refused_sign_in_emails_from_bus(grok_home: &std::path::Path) -> Vec<String> {
+    xai_grok_shell::session_bus::config::load_bus_config(grok_home).refused_sign_in_emails
+}
+
+/// Store a completed `grok-oss login --pool` account. Listed emails are refused.
+pub fn store_pool_login(
+    grok_home: &std::path::Path,
+    auth: &xai_grok_login::GrokAuth,
+    refused: &[String],
+) -> Result<xai_grok_login::PoolSlot, xai_grok_login::PoolError> {
+    xai_grok_login::SuperGrokPool::open(grok_home).add_account(auth, refused)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2747,6 +2769,122 @@ mod tests {
         assert!(
             !help.contains("Connecting is the arm"),
             "bus connect --help must not say Connecting is the arm, got {help}"
+        );
+    }
+
+    #[test]
+    fn refused_list_reaches_login_through_caller_without_login_depending_on_shell() {
+        let dir = tempfile::tempdir().expect("temp grok home");
+        let grok_home = dir.path();
+        std::fs::write(
+            grok_home.join("config.toml"),
+            "[bus]\nrefused_sign_in_emails = [\"user@example.com\"]\n",
+        )
+        .expect("write config.toml");
+
+        let refused = refused_sign_in_emails_from_bus(grok_home);
+        assert!(
+            xai_grok_login::email_is_refused("user@example.com", &refused),
+            "bus list from the pager caller must refuse the listed example.com address"
+        );
+        assert!(
+            !xai_grok_login::email_is_refused("other@example.com", &refused),
+            "unlisted example.com is not refused"
+        );
+
+        let listed = xai_grok_login::GrokAuth {
+            email: Some("user@example.com".into()),
+            user_id: "listed-user".into(),
+            key: "test-session-token".into(),
+            ..xai_grok_login::GrokAuth::default()
+        };
+        assert!(
+            xai_grok_login::flow::refuse_completed_login(&listed, &refused).is_err(),
+            "ordinary login must refuse the listed address"
+        );
+        let pool_err = store_pool_login(grok_home, &listed, &refused)
+            .expect_err("pool login must refuse the listed address");
+        assert!(
+            matches!(pool_err, xai_grok_login::PoolError::Refused),
+            "pool add must be PoolError::Refused, got {pool_err:?}"
+        );
+
+        let empty_home = tempfile::tempdir().expect("empty config home");
+        let empty = refused_sign_in_emails_from_bus(empty_home.path());
+        assert!(empty.is_empty(), "missing list refuses nothing");
+        xai_grok_login::flow::refuse_completed_login(&listed, &empty)
+            .expect("empty list must not refuse ordinary login");
+
+        let parsed = PagerArgs::try_parse_from(["grok-oss", "login", "--pool"])
+            .expect("login --pool must parse");
+        match parsed.command {
+            Some(Command::Login { pool, .. }) => {
+                assert!(pool, "login --pool must set pool");
+            }
+            other => panic!("expected Login, got {other:?}"),
+        }
+
+        let login_cargo =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../xai-grok-login/Cargo.toml");
+        let cargo = std::fs::read_to_string(&login_cargo).expect("read login Cargo.toml");
+        let has_shell_package = cargo.lines().any(|line| {
+            let t = line.trim();
+            t.starts_with("xai-grok-shell =") || t == "[dependencies.xai-grok-shell]"
+        });
+        assert!(
+            !has_shell_package,
+            "xai-grok-login must not depend on the xai-grok-shell package"
+        );
+    }
+
+    #[test]
+    fn refused_email_list_comes_from_config_and_empty_list_refuses_nothing() {
+        use xai_grok_shell::session_bus::config::{load_bus_config, parse_bus_config};
+
+        let dir = tempfile::tempdir().expect("temp grok home");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[bus]\nrefused_sign_in_emails = [\"user@example.com\"]\n",
+        )
+        .expect("write config.toml");
+        let loaded = load_bus_config(dir.path());
+        assert!(
+            xai_grok_login::email_is_refused("user@example.com", &loaded.refused_sign_in_emails),
+            "config.toml list must refuse the listed example.com address"
+        );
+        assert!(
+            !xai_grok_login::email_is_refused("other@example.com", &loaded.refused_sign_in_emails),
+            "unlisted example.com is not refused"
+        );
+
+        let missing_home = tempfile::tempdir().expect("missing config home");
+        let missing = load_bus_config(missing_home.path());
+        assert!(
+            missing.refused_sign_in_emails.is_empty(),
+            "missing config.toml refuses nothing"
+        );
+        assert!(
+            !xai_grok_login::email_is_refused("user@example.com", &missing.refused_sign_in_emails),
+            "missing list refuses nothing"
+        );
+
+        let empty_parsed = parse_bus_config("");
+        assert!(empty_parsed.refused_sign_in_emails.is_empty());
+        assert!(
+            !xai_grok_login::email_is_refused(
+                "user@example.com",
+                &empty_parsed.refused_sign_in_emails
+            ),
+            "empty parse refuses nothing"
+        );
+        let empty_arr = parse_bus_config("[bus]\nrefused_sign_in_emails = []\n");
+        assert!(empty_arr.refused_sign_in_emails.is_empty());
+        assert!(
+            !xai_grok_login::email_is_refused(
+                "user@example.com",
+                &empty_arr.refused_sign_in_emails
+            ),
+            "empty array refuses nothing"
         );
     }
 }

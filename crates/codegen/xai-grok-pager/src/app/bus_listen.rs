@@ -7,9 +7,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-#[cfg(unix)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
 use crate::acp::tracker::TurnActivity;
@@ -21,7 +19,9 @@ use xai_grok_shell::session_bus::listen::{
     set_session_act_armed,
 };
 use xai_grok_shell::session_bus::{
-    BgCommandRow, DescendantRow, SubagentsSnapshot, descendant_layer,
+    BgCommandRow, ConsiderLookChange, DescendantRow, EmitSessionEnd, SubagentsSnapshot,
+    consider_look_change, descendant_layer, emit_session_end, maybe_flush_outbox,
+    occupancy_path_is_nested, should_skip_ingest,
 };
 use xai_grok_tools::implementations::editor_infra::format_soft_assignment_reminder;
 
@@ -30,8 +30,22 @@ use super::agent_view::AgentView;
 use super::app_view::AppView;
 use super::subagent::SubagentInfo;
 
+#[derive(Clone)]
+struct IngestSessionCtx {
+    is_child: bool,
+    occupancy: Option<PathBuf>,
+    turn_id: Option<String>,
+    session_title: Option<String>,
+    plan_path: Option<String>,
+    state: String,
+    prev_state: String,
+    pending_approval: Option<String>,
+}
+
 thread_local! {
     static LISTENERS: RefCell<HashMap<String, SessionListener>> = RefCell::new(HashMap::new());
+    static PREV_LOOK: RefCell<HashMap<String, SessionLookState>> = RefCell::new(HashMap::new());
+    static INGEST_CTX: RefCell<HashMap<String, IngestSessionCtx>> = RefCell::new(HashMap::new());
 }
 
 pub(crate) fn publish_live_sessions(app: &AppView) {
@@ -70,14 +84,16 @@ pub(crate) fn publish_live_sessions(app: &AppView) {
                 .or(agent.generated_session_title.as_deref())
                 .map(str::trim)
                 .filter(|t| !t.is_empty());
+            let next_look = look_state_from_agent(agent);
             if let Some(listener) = map.get_mut(&id) {
                 if let Some(title) = title {
                     listener.set_title(title);
                 }
-                listener.set_look_state(look_state_from_agent(agent));
+                listener.set_look_state(next_look.clone());
                 listener.set_transcript_turns(transcript_turns_from_agent(agent));
                 publish_write_paths(listener, agent);
             }
+            ingest_look_if_changed(agent, &next_look);
         }
     });
 }
@@ -870,6 +886,181 @@ pub(crate) fn unbind_live_session(session_id: &str) {
     LISTENERS.with(|cell| {
         cell.borrow_mut().remove(session_id);
     });
+    PREV_LOOK.with(|cell| {
+        cell.borrow_mut().remove(session_id);
+    });
+    INGEST_CTX.with(|cell| {
+        cell.borrow_mut().remove(session_id);
+    });
+}
+
+fn occupancy_path_for_agent(agent: &AgentView) -> Option<PathBuf> {
+    let cwd = agent.session.cwd.as_path();
+    if occupancy_path_is_nested(cwd) {
+        return Some(cwd.to_path_buf());
+    }
+    let sid = agent.session.session_id.as_ref()?.to_string();
+    let link = agent.child_link()?;
+    Some(
+        xai_grok_shell::util::grok_home::sessions_cwd_dir(&cwd.to_string_lossy())
+            .join(link.parent_session_id().to_string())
+            .join("subagents")
+            .join(sid),
+    )
+}
+
+fn skip_ingest_agent(agent: &AgentView) -> bool {
+    should_skip_ingest(
+        agent.child_link().is_some(),
+        occupancy_path_for_agent(agent).as_deref(),
+    )
+}
+
+fn ingest_session_title(agent: &AgentView) -> Option<String> {
+    agent
+        .display_name
+        .as_deref()
+        .or(agent.generated_session_title.as_deref())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+}
+
+fn ingest_plan_path(agent: &AgentView) -> Option<PathBuf> {
+    let sid = agent.session.session_id.as_ref()?.to_string();
+    Some(
+        xai_grok_shell::util::grok_home::sessions_cwd_dir(&agent.session.cwd.to_string_lossy())
+            .join(sid)
+            .join("plan.md"),
+    )
+}
+
+fn remember_ingest_ctx(agent: &AgentView, next: &SessionLookState) {
+    let Some(id) = agent.session.session_id.as_ref() else {
+        return;
+    };
+    let id = id.to_string();
+    let prev_state = PREV_LOOK.with(|cell| {
+        cell.borrow()
+            .get(&id)
+            .map(|look| look.state.clone())
+            .unwrap_or_default()
+    });
+    INGEST_CTX.with(|cell| {
+        cell.borrow_mut().insert(
+            id,
+            IngestSessionCtx {
+                is_child: agent.child_link().is_some(),
+                occupancy: occupancy_path_for_agent(agent),
+                turn_id: agent.session.ingest_turn_id().map(str::to_owned),
+                session_title: ingest_session_title(agent),
+                plan_path: ingest_plan_path(agent).map(|p| p.to_string_lossy().into_owned()),
+                state: next.state.clone(),
+                prev_state,
+                pending_approval: next.pending_approval.clone(),
+            },
+        );
+    });
+}
+
+fn ingest_look_if_changed(agent: &AgentView, next: &SessionLookState) {
+    remember_ingest_ctx(agent, next);
+    if skip_ingest_agent(agent) {
+        return;
+    }
+    let Some(session_id) = agent.session.session_id.as_ref() else {
+        return;
+    };
+    let session_id = session_id.to_string();
+    let previous = PREV_LOOK.with(|cell| cell.borrow().get(&session_id).cloned());
+    if previous.as_ref() == Some(next) {
+        return;
+    }
+    let grok_home = xai_grok_config::grok_home();
+    let occupancy = occupancy_path_for_agent(agent);
+    let session_title = ingest_session_title(agent);
+    let plan_path = ingest_plan_path(agent);
+    let plan_path_s = plan_path.as_ref().map(|p| p.to_string_lossy().into_owned());
+    consider_look_change(ConsiderLookChange {
+        grok_home: &grok_home,
+        session_id: &session_id,
+        session_title: session_title.as_deref(),
+        turn_id: agent.session.ingest_turn_id(),
+        is_child: agent.child_link().is_some(),
+        occupancy_path: occupancy.as_deref(),
+        previous: previous.as_ref(),
+        next,
+        plan_path: plan_path_s.as_deref(),
+    });
+    maybe_flush_outbox(&grok_home);
+    PREV_LOOK.with(|cell| {
+        cell.borrow_mut().insert(session_id, next.clone());
+    });
+}
+
+/// Queue `session_end` for one session id. Skips `AgentRole::Child` and `/subagents/` occupancy.
+pub(crate) fn emit_ingest_session_end(session_id: &str) {
+    let ctx = INGEST_CTX.with(|cell| cell.borrow().get(session_id).cloned());
+    let is_child = ctx.as_ref().is_some_and(|c| c.is_child);
+    let occupancy = ctx.as_ref().and_then(|c| c.occupancy.clone());
+    if should_skip_ingest(is_child, occupancy.as_deref()) {
+        return;
+    }
+    let grok_home = xai_grok_config::grok_home();
+    emit_session_end(EmitSessionEnd {
+        grok_home: &grok_home,
+        session_id,
+        session_title: ctx.as_ref().and_then(|c| c.session_title.as_deref()),
+        turn_id: ctx.as_ref().and_then(|c| c.turn_id.as_deref()),
+        is_child,
+        occupancy_path: occupancy.as_deref(),
+        state: ctx.as_ref().map(|c| c.state.as_str()).unwrap_or(""),
+        prev_state: ctx.as_ref().map(|c| c.prev_state.as_str()).unwrap_or(""),
+        plan_path: ctx.as_ref().and_then(|c| c.plan_path.as_deref()),
+        pending_approval: ctx.as_ref().and_then(|c| c.pending_approval.as_deref()),
+    });
+    maybe_flush_outbox(&grok_home);
+}
+
+fn emit_ingest_session_end_for_agent(agent: &AgentView) {
+    let Some(id) = agent.session.session_id.as_ref() else {
+        return;
+    };
+    if skip_ingest_agent(agent) {
+        return;
+    }
+    let grok_home = xai_grok_config::grok_home();
+    let occupancy = occupancy_path_for_agent(agent);
+    let session_id = id.to_string();
+    let session_title = ingest_session_title(agent);
+    let plan_path = ingest_plan_path(agent);
+    let plan_path_s = plan_path.as_ref().map(|p| p.to_string_lossy().into_owned());
+    let look = look_state_from_agent(agent);
+    let prev = PREV_LOOK.with(|cell| cell.borrow().get(&session_id).cloned());
+    let prev_state = prev
+        .as_ref()
+        .map(|p| p.state.as_str())
+        .unwrap_or(look.state.as_str());
+    emit_session_end(EmitSessionEnd {
+        grok_home: &grok_home,
+        session_id: &session_id,
+        session_title: session_title.as_deref(),
+        turn_id: agent.session.ingest_turn_id(),
+        is_child: agent.child_link().is_some(),
+        occupancy_path: occupancy.as_deref(),
+        state: look.state.as_str(),
+        prev_state,
+        plan_path: plan_path_s.as_deref(),
+        pending_approval: look.pending_approval.as_deref(),
+    });
+    maybe_flush_outbox(&grok_home);
+}
+
+/// Queue `session_end` for every non-child live agent on TUI/process exit.
+pub(crate) fn emit_ingest_session_ends(app: &AppView) {
+    for agent in app.agents.values() {
+        emit_ingest_session_end_for_agent(agent);
+    }
 }
 
 #[cfg(test)]
@@ -2076,5 +2267,76 @@ mod look_stream_d_activity_tests {
                 "Stream D {kind} on an armed session must make poll request a redraw"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod ingest_wiring_tests {
+    use super::{occupancy_path_for_agent, skip_ingest_agent};
+    use crate::app::agent_view::ChildLink;
+    use crate::app::agent_view::test_fixtures::make_agent;
+    use agent_client_protocol::v1::schema as acp;
+    use std::path::Path;
+    use xai_grok_shell::session_bus::should_skip_ingest;
+
+    #[test]
+    fn look_publish_handler_calls_consider_look_change() {
+        let src = include_str!("bus_listen.rs");
+        let idx = src
+            .find("fn publish_live_sessions")
+            .expect("publish_live_sessions");
+        let body = &src[idx..idx.saturating_add(2500)];
+        assert!(
+            body.contains("ingest_look_if_changed"),
+            "look-state publish must call ingest_look_if_changed"
+        );
+        assert!(
+            src.contains("consider_look_change("),
+            "look ingest must call consider_look_change"
+        );
+        assert!(
+            src.contains("maybe_flush_outbox("),
+            "look ingest must flush the outbox"
+        );
+    }
+
+    #[test]
+    fn skip_ingest_skips_child_views() {
+        let mut parent = make_agent();
+        parent.session.session_id = Some(acp::SessionId::new("parent"));
+        let mut child = make_agent();
+        child.session.session_id = Some(acp::SessionId::new("child"));
+        parent.insert_subagent_view(
+            "child".into(),
+            Box::new(child),
+            ChildLink::unaddressable(acp::SessionId::new("parent")),
+        );
+        let child = parent.subagent_view("child").expect("inserted child view");
+        assert!(
+            skip_ingest_agent(child),
+            "AgentRole::Child must skip ingest"
+        );
+        assert!(
+            !skip_ingest_agent(&parent),
+            "root views must not skip ingest"
+        );
+        let occupancy = occupancy_path_for_agent(child).expect("child occupancy");
+        assert!(
+            occupancy.to_string_lossy().contains("/subagents/"),
+            "child occupancy must include /subagents/, got {occupancy:?}"
+        );
+    }
+
+    #[test]
+    fn skip_ingest_skips_occupancy_under_subagents() {
+        let path = Path::new("/tmp/sessions/sid/subagents/child/nested_occupancy.json");
+        assert!(
+            should_skip_ingest(false, Some(path)),
+            "occupancy path containing /subagents/ must skip ingest"
+        );
+        assert!(
+            !should_skip_ingest(false, None),
+            "root occupancy None must not skip"
+        );
     }
 }

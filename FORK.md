@@ -257,21 +257,61 @@ identifier that has no matching `fn`.
 - [x] **OpenRouter**: separate model option (`openrouter-grok-4.5`);
   login/logout; secret store; optional Zed credential probe (read-only).
   Neighbor (not class 1): `referer_is_surmount_*`, `title_is_grok_oss`.
-- [x] **SuperGrok session secrets use the existing grok-build secret store**:
-  This is not the OpenRouter key. A new or refreshed OIDC or web-login
-  session secret (`key` and `refresh_token`) is stored in `CredentialsStore`.
-  The OS service label stays `grok-build`. `auth.json` stays a parseable
-  `AuthStore`. Account id, user id, auth mode, and the other non-secret
-  fields stay, and the field names stay, so Grok Build can parse the file.
-  A Grok Build file that still has `key` or `refresh_token` still loads.
-  After the store write succeeds, those secret strings are omitted from
-  the file, and a later read restores them from the store. A failed store
-  write leaves the file bytes unchanged, secret included. `write_auth_json`
-  returns Ok after a successful store write. It does not return an error
-  solely because a secret was present. Tests:
+- [x] **SuperGrok session secrets use Secret Service only**:
+  This is not the OpenRouter key. grok-oss uses Secret Service (service
+  `grok-build`). Items: `supergrok-session:{account}`,
+  `supergrok-session:{account}#refresh_token`, `supergrok-pool:{user_id}`,
+  `supergrok-pool:{user_id}#refresh_token`. A leftover file secret moves
+  to Secret Service, is read back, then the leftover file secret is
+  dropped. grok-oss does not keep SuperGrok `key` or `refresh_token` in
+  the `auth.json` blob. grok-oss does not use a file mirror of
+  `CredentialsStore`. grok-oss does not keep a kernel keyring fallback.
+  Grok Build still reads `xai::api_key` from `auth.json`. `auth.json`
+  stays a parseable `AuthStore`. Account id, user id, auth mode, and the
+  other non-secret fields stay, and the field names stay, so Grok Build
+  can parse the file. A Grok Build file that still has `key` or
+  `refresh_token` still loads. After the store write succeeds, those
+  secret strings are omitted from the file, and a later read restores
+  them from Secret Service. A failed store write leaves the file bytes
+  unchanged, secret included. `write_auth_json` returns Ok after a
+  successful store write. It does not return an error solely because a
+  secret was present. Crate: `xai-grok-login` `credentials_store.rs`.
+  Tests: `secret_service_round_trip_session_key`,
+  `secret_service_round_trip_refresh_token`,
+  `secret_service_down_fails_loudly`,
+  `one_time_file_secret_moves_to_secret_service_then_file_is_gone`,
+  `empty_provider_credentials_json_still_loads`,
+  `kernel_keyring_fallback_is_gone`,
+  `grok_build_still_reads_console_api_key_from_auth_json`, plus
   `supergrok_session_secret_is_not_written_to_auth_json` in
   `xai-grok-login` and in the duplicate writer
   `xai-grok-shell` `src/auth/storage.rs` (not a re-export).
+- [x] **SuperGrok login pool and refused emails**: SuperGrok is paid.
+  `xai-grok-login` `pool.rs`, `model.rs` `email_is_refused`, `flow.rs`
+  refused slice. Pool details live in `$GROK_HOME/supergrok_pool.json`.
+  Secrets live in Secret Service, not in `auth.json`. Cap is four
+  accounts. pager-bin / pager CLI `Login { pool }`: `grok-oss login
+  --pool` writes the pool file and Secret Service items; `grok-oss
+  login` without `--pool` is the personal slot; `grok-oss login
+  --api-key` is the console key. Listed emails are refused and skipped
+  for grok-oss use; those store items are not deleted. Empty list
+  refuses nothing. grok-oss does not put `{base}::pool::` keys in
+  `auth.json`. pager test:
+  `refused_list_reaches_login_through_caller_without_login_depending_on_shell`.
+  Pool tests: `pool_stores_four_accounts_and_refuses_a_fifth`,
+  `pool_and_login_refuse_listed_email`,
+  `refused_email_list_comes_from_config_and_empty_list_refuses_nothing`,
+  `refused_email_skip_leaves_auth_json_entry_untouched`,
+  `pool_load_skips_listed_email`, `pool_rotates_on_rate_limit`,
+  `pool_skips_limited_account_until_reset`,
+  `pool_all_accounts_limited_names_earliest_reset`,
+  `pool_reads_old_auth_json_without_changes`,
+  `pool_refresh_does_not_overwrite_another_account`,
+  `pool_is_not_in_auth_json`, `email_is_refused_trims_and_ignores_case`.
+  Bus parse:
+  `refused_sign_in_emails_missing_or_empty_parses_as_empty_vec`.
+  `accounts_tab.rs` fixture is `user@example.com` (named test
+  `accounts_tab_lists_every_stored_oauth_identity_and_the_console_api_key`).
 - [x] **Multi-key OpenRouter**: comma lists / failover keys for credit +
   rate-limit rotation. FORK claims; not a land class.
 - [x] **Dual-auth hop after included SuperGrok period limits are full**:
@@ -652,6 +692,14 @@ identifier that has no matching `fn`.
   `peer_process_does_not_sample_during_shared_rate_limit_cooldown`
   (`xai-grok-sampler` `--test peer_process_rate_limit`). Do not fold this
   into the exhausted-credit hop. Matching `nextReset` is not a shared pool.
+- [x] **Rate-limit hop: pool, then console, then return to session**:
+  Distinct from included SuperGrok period limits hop and from crate
+  `grok-rate-limit` peer cooldown. SuperGrok is paid. `xai-grok-shell`
+  `limits_pins.rs` `failover_api_keys` is pool then console; skip listed
+  emails. Sampler `prefer_live_primary.rs` / `actor/request_task.rs`
+  rotate-to-end returns to the session credential. Tests:
+  `rate_limit_hop_then_console_400_returns_to_session`,
+  `rate_limit_hop_then_both_rejected_fails_with_clear_message`.
 - [x] **Updates**: no xAI auto-update channel by default (wrong product).
   `grok-oss update --check` compares to Surmount `main` using **git object
   ids** (40-hex SHA-1 on today's repos, or a future git SHA-256 object id).
@@ -3068,6 +3116,56 @@ A named home `.agents/plans/` path is writable in plan mode. Named test: `named_
 
 A repo `.agents/reports/` path stays refused in plan mode. Named test: `repo_agents_reports_path_stays_refused_in_plan_mode`.
 
+**SuperGrok login pool, refused emails, Secret Service, and rate-limit hop (this wave).** These sentences say what those checks must do. Do not reshape the asserts to match the code. SuperGrok is paid. Fixtures use example.com only.
+
+Pager caller passes the bus refused list into login without `xai-grok-login` depending on `xai-grok-shell`. `login --pool` parses. Named test: `refused_list_reaches_login_through_caller_without_login_depending_on_shell`.
+
+After a rate-limit hop, HTTP 400 on the new key is not a rate limit: return to the session credential. The session credential stays in rotation and is not dropped from stores. Named test: `rate_limit_hop_then_console_400_returns_to_session`.
+
+After a rate-limit hop, if the console key and then the session credential are both rejected, fail with a message that names both labels. The session credential is not dropped from stores. Named test: `rate_limit_hop_then_both_rejected_fails_with_clear_message`.
+
+Pool cap is four accounts. A fifth is a clear pool-full error. Named test: `pool_stores_four_accounts_and_refuses_a_fifth`.
+
+Pool add and ordinary login refuse a listed email. Persist leaves the map empty. Empty refused list stores the same email. Named test: `pool_and_login_refuse_listed_email`.
+
+Empty refused slice refuses nothing. Listed addresses match after trim and case fold. Named test: `refused_email_list_comes_from_config_and_empty_list_refuses_nothing`.
+
+Skip of a listed email does not delete, rewrite, or move the `auth.json` entry. Named test: `refused_email_skip_leaves_auth_json_entry_untouched`.
+
+Pool load skips a listed email for grok-oss use and does not delete the stored pool row or Secret Service items. Named test: `pool_load_skips_listed_email`.
+
+On rate limit, pool pick moves to the next usable account. Named test: `pool_rotates_on_rate_limit`.
+
+A limited account is skipped until reset, then eligible again. Named test: `pool_skips_limited_account_until_reset`.
+
+When every pool account is limited, the error names the earliest reset. Named test: `pool_all_accounts_limited_names_earliest_reset`.
+
+Pool load does not rewrite an old `auth.json` that has no `{base}::pool::` keys. Named test: `pool_reads_old_auth_json_without_changes`.
+
+Refresh of one pool account does not overwrite another. Named test: `pool_refresh_does_not_overwrite_another_account`.
+
+Pool details live in `supergrok_pool.json`. Secrets live under `supergrok-pool:{user_id}` and `supergrok-pool:{user_id}#refresh_token`. `auth.json` does not grow `{base}::pool::` keys. Named test: `pool_is_not_in_auth_json`.
+
+Missing or empty `refused_sign_in_emails` parses as an empty vec. Named test: `refused_sign_in_emails_missing_or_empty_parses_as_empty_vec`.
+
+`email_is_refused` trims and ignores case. A blank list entry refuses nothing. Named test: `email_is_refused_trims_and_ignores_case`.
+
+Secret Service round-trip for session key `supergrok-session:user@example.com`. Service label `grok-build`. Named test: `secret_service_round_trip_session_key`.
+
+Secret Service round-trip for refresh token `supergrok-session:user@example.com#refresh_token`. Named test: `secret_service_round_trip_refresh_token`.
+
+Secret Service down fails loudly on read and write. The secret does not land on disk. Named test: `secret_service_down_fails_loudly`.
+
+A leftover file secret moves to Secret Service, is read back, then the leftover file is gone. Named test: `one_time_file_secret_moves_to_secret_service_then_file_is_gone`.
+
+Empty `provider_credentials.json` still loads. Named test: `empty_provider_credentials_json_still_loads`.
+
+Kernel keyring fallback is gone. Named test: `kernel_keyring_fallback_is_gone`.
+
+Grok Build still reads the console API key from the `xai::api_key` `auth.json` scope. Named test: `grok_build_still_reads_console_api_key_from_auth_json`.
+
+Accounts tab fixture is `user@example.com`. Named test: `accounts_tab_lists_every_stored_oauth_identity_and_the_console_api_key`.
+
 **Rules (not product class numbers):**
 
 - **`FORK_PATHS` restore is docs and scripts only.** Product seams inside
@@ -3383,6 +3481,22 @@ proof of a shared pool. Named test:
 `peer_process_does_not_sample_during_shared_rate_limit_cooldown`.
 Disable shared coordination with `GROK_DISABLE_SHARED_RATE_LIMIT=1`.
 
+**Pool then console then session.** After a SuperGrok HTTP 429, grok-oss
+tries the next usable pool account, then the console API key, then
+returns to the session credential (rotate-to-end). Skip listed emails
+and currently limited accounts. Remember limited until reset. If every
+pool account is limited, name the earliest reset. Console HTTP 400 after
+that hop is not a rate limit: return to session and skip remaining
+failovers. If the session credential is also rejected, fail with a clear
+message. The session credential stays in rotation and is not dropped from
+`auth.json` or Secret Service. This is not the included SuperGrok period
+limits hop, not leftover SuperGrok HTTP 402 credit hop, and not the
+`grok-rate-limit` peer-process flock cooldown. Named tests:
+`rate_limit_hop_then_console_400_returns_to_session`,
+`rate_limit_hop_then_both_rejected_fails_with_clear_message`,
+`pool_rotates_on_rate_limit`, `pool_skips_limited_account_until_reset`,
+`pool_all_accounts_limited_names_earliest_reset`.
+
 Product HTTP paths that wait before send and observe on 429 (403 only when a
 retry hint such as `Retry-After` is present):
 
@@ -3406,6 +3520,27 @@ hardcoded tier tables. Public docs (accessed 2026-08-03):
   `Retry-After` / `X-RateLimit-*` on 429)
 - [GitHub REST rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)
   (primary + secondary; `Retry-After` / `x-ratelimit-reset`)
+
+## Secrets
+
+grok-oss uses Secret Service (service `grok-build`). Items:
+`supergrok-session:{account}`, `supergrok-session:{account}#refresh_token`,
+`supergrok-pool:{user_id}`, `supergrok-pool:{user_id}#refresh_token`.
+A leftover file secret moves to Secret Service, is read back, then the
+leftover file secret is dropped.
+
+grok-oss does not keep SuperGrok `key` or `refresh_token` in the
+`auth.json` blob. Grok Build still reads `xai::api_key` from `auth.json`.
+grok-oss does not use a file mirror of `CredentialsStore`. grok-oss does
+not keep a kernel keyring fallback.
+
+`grok-oss login --pool` writes the pool file and Secret Service items.
+`grok-oss login` without `--pool` is the personal slot.
+`grok-oss login --api-key` is the console key.
+
+grok-oss refuses listed emails and skips them for grok-oss use; it does
+not delete those store items. grok-oss does not put `{base}::pool::` keys
+in `auth.json`.
 
 ## Canonical repo
 

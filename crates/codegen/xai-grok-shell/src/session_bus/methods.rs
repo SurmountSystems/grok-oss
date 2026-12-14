@@ -518,8 +518,9 @@ mod wave1_live_socket_tests {
         let turns = transcript_over_socket(&xdg, &session_id, Some("t1"))
             .expect("transcript over the live socket");
         assert_eq!(turns.len(), 1);
-        assert_eq!(turns[0].id, "t2");
-        assert_eq!(turns[0].text, "keep-1 <withheld:SECRET>");
+        let turn = turns.first().expect("one remaining turn");
+        assert_eq!(turn.id, "t2");
+        assert_eq!(turn.text, "keep-1 <withheld:SECRET>");
         drop(listener);
         let _ = std::fs::remove_dir_all(&xdg);
     }

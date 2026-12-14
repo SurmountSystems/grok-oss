@@ -390,6 +390,7 @@ pub(crate) fn test_app_with_agent() -> AppView {
             in_flight_prompt: None,
             compact_held_prompt: None,
             current_prompt_id: None,
+            last_prompt_id: None,
             created_via_new: false,
             session_notes: crate::app::agent::SessionNotes::default(),
         },
@@ -599,6 +600,7 @@ fn idle_child_view(app: &AppView, id_n: usize, sid: &str) -> Box<AgentView> {
         in_flight_prompt: None,
         compact_held_prompt: None,
         current_prompt_id: None,
+        last_prompt_id: None,
         created_via_new: false,
         session_notes: crate::app::agent::SessionNotes::default(),
     };

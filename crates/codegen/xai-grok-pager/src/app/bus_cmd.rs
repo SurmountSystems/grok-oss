@@ -97,26 +97,44 @@ fn current_opts(depth: u32) -> RenderOptions {
     }
 }
 
-fn emit_stdout(text: String) {
+/// Outcome of a bus stdout write. A closed pipe is success, not a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BusWrite {
+    Written,
+    Closed,
+}
+
+/// Write bus stdout. `BrokenPipe` is a clean stop (exit 0, nothing on stderr).
+/// Any other write error is nonzero with a short message.
+fn write_bus_stdout(out: &mut impl Write, bytes: &[u8]) -> Result<BusWrite> {
+    match out.write_all(bytes).and_then(|_| out.flush()) {
+        Ok(()) => Ok(BusWrite::Written),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(BusWrite::Closed),
+        Err(e) => Err(e).context("stdout write failed"),
+    }
+}
+
+fn emit_stdout(text: String) -> Result<BusWrite> {
     if text.is_empty() {
-        return;
+        return Ok(BusWrite::Written);
     }
-    if text.ends_with('\n') {
-        print!("{text}");
-    } else {
-        println!("{text}");
+    let mut line = text;
+    if !line.ends_with('\n') {
+        line.push('\n');
     }
+    write_bus_stdout(&mut io::stdout(), line.as_bytes())
 }
 
-fn print_reply(method: &str, fields: Value, depth: u32) {
-    emit_stdout(render_reply(method, fields, &current_opts(depth)));
+fn print_reply(method: &str, fields: Value, depth: u32) -> Result<()> {
+    emit_stdout(render_reply(method, fields, &current_opts(depth)))?;
+    Ok(())
 }
 
-fn print_ok(method: &str) {
-    print_ok_fields(method, json!({}), 0);
+fn print_ok(method: &str) -> Result<()> {
+    print_ok_fields(method, json!({}), 0)
 }
 
-fn print_ok_fields(method: &str, extra: Value, depth: u32) {
+fn print_ok_fields(method: &str, extra: Value, depth: u32) -> Result<()> {
     let mut fields = match extra {
         Value::Object(map) => map,
         other => {
@@ -128,7 +146,7 @@ fn print_ok_fields(method: &str, extra: Value, depth: u32) {
     fields
         .entry("ok".to_owned())
         .or_insert_with(|| json!(method));
-    print_reply(method, Value::Object(fields), depth);
+    print_reply(method, Value::Object(fields), depth)
 }
 
 fn print_err(code: &str) -> Result<()> {
@@ -136,8 +154,19 @@ fn print_err(code: &str) -> Result<()> {
 }
 
 fn print_err_fields(code: &str, extra: Value) -> Result<()> {
-    emit_stdout(render_error(code, extra, &current_opts(0)));
-    fail_printed(format!("error: {code}"))
+    match emit_stdout(render_error(code, extra, &current_opts(0)))? {
+        BusWrite::Closed => Ok(()),
+        BusWrite::Written => fail_printed(format!("error: {code}")),
+    }
+}
+
+fn emit_plan_body(body: &str) -> Result<()> {
+    if body.is_empty() {
+        return Ok(());
+    }
+    emit_stdout("\n".to_owned())?;
+    emit_stdout(body.to_owned())?;
+    Ok(())
 }
 
 fn connected_client_map() -> &'static Mutex<HashMap<String, String>> {
@@ -248,7 +277,7 @@ pub fn run_mcp_serve(args: &McpServeArgs) -> Result<()> {
 }
 
 /// Success reply for `grok-oss bus connect`. Connect arms that session for that client.
-fn print_connect_ok(session_id: &str, client: &str) {
+fn print_connect_ok(session_id: &str, client: &str) -> Result<()> {
     print_ok_fields(
         "connect",
         json!({
@@ -257,12 +286,12 @@ fn print_connect_ok(session_id: &str, client: &str) {
             "connected_client": client,
         }),
         0,
-    );
+    )
 }
 
 /// Success reply for `grok-oss bus sessions`. Connect arms that session for that client; this list
 /// does not record the client. Field order matches the user-guide table.
-fn print_sessions_ok(rows: &[BusSessionRow]) {
+fn print_sessions_ok(rows: &[BusSessionRow]) -> Result<()> {
     let sessions: Vec<Value> = rows
         .iter()
         .map(|row| {
@@ -275,7 +304,7 @@ fn print_sessions_ok(rows: &[BusSessionRow]) {
             })
         })
         .collect();
-    print_ok_fields("sessions", json!({ "sessions": sessions }), 0);
+    print_ok_fields("sessions", json!({ "sessions": sessions }), 0)
 }
 
 fn look_turn_value(turn: &TurnSummary) -> Value {
@@ -380,8 +409,7 @@ fn run_wait(session: &str, state: Option<&str>, timeout: Option<u64>) -> Result<
             timeout: slice,
         }) {
             Ok(_) => {
-                print_ok("wait");
-                return Ok(());
+                return print_ok("wait");
             }
             Err(BusWaitError::NoSession { .. }) => {
                 return print_err("no_session");
@@ -389,8 +417,7 @@ fn run_wait(session: &str, state: Option<&str>, timeout: Option<u64>) -> Result<
             Err(BusWaitError::Timeout) => {
                 if let Ok(snap) = send_look(&xdg, &session_id) {
                     if snap.turns.len() > initial_n {
-                        print_ok("wait");
-                        return Ok(());
+                        return print_ok("wait");
                     }
                 }
             }
@@ -408,8 +435,7 @@ fn wait_for_look_state(
     let wanted = normalize_look_state(wanted);
     loop {
         if look_state_token(xdg, grok_home, session_id).as_deref() == Some(wanted) {
-            print_ok("wait");
-            return Ok(());
+            return print_ok("wait");
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -447,17 +473,8 @@ fn run_plan(session: &str) -> Result<()> {
         grok_home: &grok_home,
         session_id: &session_id,
     });
-    print_ok_fields("plan", json!({ "path": path.display().to_string() }), 0);
-    if body.is_empty() {
-        return Ok(());
-    }
-    println!();
-    let mut stdout = io::stdout();
-    stdout.write_all(body.as_bytes())?;
-    if !body.ends_with('\n') {
-        stdout.write_all(b"\n")?;
-    }
-    Ok(())
+    print_ok_fields("plan", json!({ "path": path.display().to_string() }), 0)?;
+    emit_plan_body(&body)
 }
 
 fn run_typed_act(name: &str, client: &str, method: &str, text: &str) -> Result<()> {
@@ -473,10 +490,7 @@ fn run_typed_act(name: &str, client: &str, method: &str, text: &str) -> Result<(
     // session socket, same length-prefixed TOON as connect and look. Do not
     // check a process-local map.
     match send_type(&xdg, &session_id, method, client, &origin_id, text) {
-        Ok(()) => {
-            print_ok(method);
-            Ok(())
-        }
+        Ok(()) => print_ok(method),
         Err(err) => print_err(err.code()),
     }
 }
@@ -488,10 +502,7 @@ fn run_expect(name: &str, needles: &[String], _client: Option<&str>) -> Result<(
     let (xdg, grok_home) = runtime_paths()?;
     let session_id = resolve_unique_session(&xdg, &grok_home, name)?;
     match send_expect(&xdg, &session_id, needles) {
-        Ok(()) => {
-            print_ok("expect");
-            Ok(())
-        }
+        Ok(()) => print_ok("expect"),
         Err(err) => print_err(err.code()),
     }
 }
@@ -523,8 +534,7 @@ fn run_sessions() -> Result<()> {
     .context("bus sessions")?;
     fill_empty_binary_identity(&mut rows);
     fill_empty_titles(&mut rows, &grok_home);
-    print_sessions_ok(&rows);
-    Ok(())
+    print_sessions_ok(&rows)
 }
 
 fn run_connect(name: &str, client: &str) -> Result<()> {
@@ -544,8 +554,7 @@ fn run_connect(name: &str, client: &str) -> Result<()> {
         |row| row.act_armed || row.connected_client.as_deref() == Some(client),
         Duration::from_secs(8),
     )?;
-    print_connect_ok(&session_id, client);
-    Ok(())
+    print_connect_ok(&session_id, client)
 }
 
 fn run_disconnect(name: &str) -> Result<()> {
@@ -569,8 +578,7 @@ fn run_disconnect(name: &str) -> Result<()> {
             "act_armed": false,
         }),
         0,
-    );
-    Ok(())
+    )
 }
 
 fn resolve_unique_session(xdg: &Path, grok_home: &Path, name: &str) -> Result<String> {
@@ -863,8 +871,7 @@ fn run_look(session: Option<&str>, depth: u32) -> Result<()> {
             }
         },
     };
-    print_ok_fields("look", look_reply_fields(&session_id, &snap), depth);
-    Ok(())
+    print_ok_fields("look", look_reply_fields(&session_id, &snap), depth)
 }
 
 fn look_request<'a>(xdg: &'a Path, grok_home: &'a Path, session_id: &'a str) -> LookRequest<'a> {
@@ -878,8 +885,7 @@ fn look_request<'a>(xdg: &'a Path, grok_home: &'a Path, session_id: &'a str) -> 
 fn run_resolve(name: &str) -> Result<()> {
     let (xdg, grok_home) = runtime_paths()?;
     let session_id = resolve_unique_session(&xdg, &grok_home, name)?;
-    print_ok_fields("resolve", json!({ "id": session_id }), 0);
-    Ok(())
+    print_ok_fields("resolve", json!({ "id": session_id }), 0)
 }
 
 fn run_subagents(session: &str, depth: u32) -> Result<()> {
@@ -895,8 +901,7 @@ fn run_subagents(session: &str, depth: u32) -> Result<()> {
             "note": "nested L2 and L3 agents have no socket of their own",
         }),
         depth,
-    );
-    Ok(())
+    )
 }
 
 fn load_subagents_snapshot(xdg: &Path, grok_home: &Path, session_id: &str) -> SubagentsSnapshot {
@@ -937,8 +942,7 @@ fn run_transcript(session: &str, since: Option<&str>) -> Result<()> {
                     "turns": turns,
                 }),
                 0,
-            );
-            Ok(())
+            )
         }
         Err(err) => print_err(err.code()),
     }
@@ -964,8 +968,7 @@ fn run_owns(session: &str, path: &str) -> Result<()> {
             "write_set": path,
         }),
         0,
-    );
-    Ok(())
+    )
 }
 
 fn owns_layer_name(layer: xai_grok_shell::session_bus::listen::SessionLayer) -> &'static str {
@@ -980,8 +983,7 @@ fn run_score(session: &str) -> Result<()> {
     let (xdg, grok_home) = runtime_paths()?;
     let session_id = resolve_unique_session(&xdg, &grok_home, session)?;
     let scored = score(look_request(&xdg, &grok_home, &session_id)).unwrap_or(0);
-    print_ok_fields("score", json!({ "score": scored }), 0);
-    Ok(())
+    print_ok_fields("score", json!({ "score": scored }), 0)
 }
 
 fn run_subscribe(
@@ -998,8 +1000,7 @@ fn run_subscribe(
         max_tokens_per_min,
         since_seq,
     });
-    print_ok_fields("subscribe", json!({ "seq": since_seq.unwrap_or(0) }), 0);
-    Ok(())
+    print_ok_fields("subscribe", json!({ "seq": since_seq.unwrap_or(0) }), 0)
 }
 
 fn run_events_since(session: &str, since_seq: &str) -> Result<()> {
@@ -1025,8 +1026,7 @@ fn run_events_since(session: &str, since_seq: &str) -> Result<()> {
                     "events": rows,
                 }),
                 0,
-            );
-            Ok(())
+            )
         }
         Err(EventsSinceError::NoSession { .. }) => print_err("no_session"),
     }
@@ -1057,10 +1057,7 @@ fn run_tool_permission(session: &str, client: &str, is_approve: bool) -> Result<
         deny(request)
     };
     match result {
-        Ok(_) => {
-            print_ok(method);
-            Ok(())
-        }
+        Ok(_) => print_ok(method),
         Err(err) => print_err(err.code()),
     }
 }
@@ -1156,8 +1153,9 @@ fn send_kind_frame(xdg: &Path, session_id: &str, kind: &str) -> Result<()> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::{
-        MAX_MESSAGE_BYTES, encode_act_frame, run, run_act, run_args, run_command,
-        wait_for_session_row_or_fail,
+        MAX_MESSAGE_BYTES, emit_plan_body, encode_act_frame, print_ok, print_ok_fields,
+        print_reply, run, run_act, run_args, run_command, wait_for_session_row_or_fail,
+        write_bus_stdout,
     };
     use crate::app::cli::{BusArgs, BusCommand, Command, PagerArgs};
     use crate::test_util::EnvVarGuard;
@@ -1289,6 +1287,94 @@ mod tests {
         let mut buf = String::new();
         tmp.read_to_string(&mut buf).expect("read capture");
         (result, buf)
+    }
+
+    fn run_with_closed_stdout(
+        f: impl FnOnce() -> anyhow::Result<()>,
+    ) -> (anyhow::Result<()>, String, bool) {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        use std::os::unix::io::AsRawFd;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let (pipe_read, pipe_write) = std::io::pipe().expect("closed stdout pipe");
+        drop(pipe_read);
+        let mut stderr_tmp = tempfile::tempfile().expect("stderr capture file");
+
+        let stdout = std::io::stdout();
+        let mut stdout_handle = stdout.lock();
+        let _ = stdout_handle.flush();
+        let stdout_fd = stdout_handle.as_raw_fd();
+        let saved_stdout = unsafe { libc::dup(stdout_fd) };
+        assert!(saved_stdout >= 0, "dup stdout");
+        let rc = unsafe { libc::dup2(pipe_write.as_raw_fd(), stdout_fd) };
+        assert!(rc >= 0, "dup2 closed pipe onto stdout");
+        drop(stdout_handle);
+
+        let stderr = std::io::stderr();
+        let mut stderr_handle = stderr.lock();
+        let _ = stderr_handle.flush();
+        let stderr_fd = stderr_handle.as_raw_fd();
+        let saved_stderr = unsafe { libc::dup(stderr_fd) };
+        assert!(saved_stderr >= 0, "dup stderr");
+        let rc = unsafe { libc::dup2(stderr_tmp.as_raw_fd(), stderr_fd) };
+        assert!(rc >= 0, "dup2 capture file onto stderr");
+        drop(stderr_handle);
+
+        let panicked_result = catch_unwind(AssertUnwindSafe(f));
+
+        let stdout = std::io::stdout();
+        let mut stdout_handle = stdout.lock();
+        let _ = stdout_handle.flush();
+        let rc = unsafe { libc::dup2(saved_stdout, stdout_fd) };
+        assert!(rc >= 0, "restore stdout");
+        unsafe {
+            libc::close(saved_stdout);
+        }
+        drop(stdout_handle);
+
+        let stderr = std::io::stderr();
+        let mut stderr_handle = stderr.lock();
+        let _ = stderr_handle.flush();
+        let rc = unsafe { libc::dup2(saved_stderr, stderr_fd) };
+        assert!(rc >= 0, "restore stderr");
+        unsafe {
+            libc::close(saved_stderr);
+        }
+        drop(stderr_handle);
+        drop(pipe_write);
+
+        stderr_tmp.seek(SeekFrom::Start(0)).expect("rewind stderr");
+        let mut stderr_buf = String::new();
+        stderr_tmp
+            .read_to_string(&mut stderr_buf)
+            .expect("read stderr");
+
+        match panicked_result {
+            Ok(result) => (result, stderr_buf, false),
+            Err(_) => (
+                Err(anyhow::anyhow!("bus stdout write panicked")),
+                stderr_buf,
+                true,
+            ),
+        }
+    }
+
+    fn assert_closed_stdout_is_clean(result: anyhow::Result<()>, stderr: &str, panicked: bool) {
+        assert!(!panicked, "closed pipe must not panic; stderr {stderr:?}");
+        assert!(
+            result.is_ok(),
+            "closed pipe is exit 0, got {result:?}; stderr {stderr:?}"
+        );
+        assert!(
+            !stderr.to_ascii_lowercase().contains("broken pipe"),
+            "stderr must not mention broken pipe, got {stderr:?}"
+        );
+    }
+
+    fn write_bus_stdout_to_closed_pipe(bytes: &[u8]) -> anyhow::Result<()> {
+        let (reader, mut writer) = std::io::pipe().expect("pipe");
+        drop(reader);
+        write_bus_stdout(&mut writer, bytes).map(|_| ())
     }
 
     fn nested_snapshot(l1_id: &str) -> SubagentsSnapshot {
@@ -2919,6 +3005,94 @@ mod tests {
         assert!(
             !stdout.contains("ok: wait"),
             "wait --state idle must not print ok: wait while children_running, got {stdout:?}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(bus_b1c_cli)]
+    fn bus_stdout_broken_pipe_on_listen_exits_zero() {
+        let (result, stderr, panicked) = run_with_closed_stdout(|| {
+            print_reply(
+                "look",
+                serde_json::json!({ "session_id": "sess-listen" }),
+                0,
+            )
+        });
+        assert_closed_stdout_is_clean(result, &stderr, panicked);
+    }
+
+    #[test]
+    #[serial_test::serial(bus_b1c_cli)]
+    fn bus_stdout_broken_pipe_on_get_exits_zero() {
+        let (result, stderr, panicked) = run_with_closed_stdout(|| print_ok("wait"));
+        assert_closed_stdout_is_clean(result, &stderr, panicked);
+    }
+
+    #[test]
+    #[serial_test::serial(bus_b1c_cli)]
+    fn bus_stdout_broken_pipe_on_send_exits_zero() {
+        let (result, stderr, panicked) =
+            run_with_closed_stdout(|| print_ok_fields("type", serde_json::json!({}), 0));
+        assert_closed_stdout_is_clean(result, &stderr, panicked);
+    }
+
+    #[test]
+    #[serial_test::serial(bus_b1c_cli)]
+    fn bus_stdout_broken_pipe_on_plan_exits_zero() {
+        let (result, stderr, panicked) = run_with_closed_stdout(|| {
+            print_ok_fields("plan", serde_json::json!({ "path": "/tmp/plan.md" }), 0)?;
+            emit_plan_body("# Plan\n\nbody")
+        });
+        assert_closed_stdout_is_clean(result, &stderr, panicked);
+    }
+
+    #[test]
+    #[serial_test::serial(bus_b1c_cli)]
+    fn bus_command_with_stdout_already_closed_exits_zero_without_panic() {
+        let xdg = TempDir::new().expect("xdg runtime dir");
+        let grok_home = TempDir::new().expect("grok home");
+        prepare_runtime(xdg.path(), grok_home.path());
+        let session_id = unique_session_id("closed-stdout");
+        let _listener =
+            bind_session_socket(l1_bind(xdg.path(), &session_id)).expect("bind session");
+        let _xdg_env = EnvVarGuard::set("XDG_RUNTIME_DIR", xdg.path());
+        let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
+        let (result, stderr, panicked) =
+            run_with_closed_stdout(|| run_command(&BusCommand::Sessions));
+        assert_closed_stdout_is_clean(result, &stderr, panicked);
+    }
+
+    #[test]
+    fn bus_stdout_broken_pipe_on_reply_ok_plan_header_plan_body_is_clean_exit() {
+        let reply = b"v: 1\nok: look\n";
+        let ok = b"v: 1\nok: wait\n";
+        let plan_header = b"v: 1\nok: plan\npath: /tmp/plan.md\n";
+        let plan_body = b"# Plan\n\nbody\n";
+        write_bus_stdout_to_closed_pipe(reply).expect("BrokenPipe on reply is a clean exit");
+        write_bus_stdout_to_closed_pipe(ok).expect("BrokenPipe on ok is a clean exit");
+        write_bus_stdout_to_closed_pipe(plan_header)
+            .expect("BrokenPipe on plan header is a clean exit");
+        write_bus_stdout_to_closed_pipe(plan_body)
+            .expect("BrokenPipe on plan body is a clean exit");
+
+        struct Denied;
+        impl std::io::Write for Denied {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "denied",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let err =
+            write_bus_stdout(&mut Denied, b"x\n").expect_err("any other write error is nonzero");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("stdout write failed"),
+            "other write errors use a short message, got {text}"
         );
     }
 }

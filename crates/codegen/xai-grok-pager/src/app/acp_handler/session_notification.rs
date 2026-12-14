@@ -971,6 +971,7 @@ pub(super) fn handle_session_notification_with_origin(
                     in_flight_prompt: None,
                     compact_held_prompt: None,
                     current_prompt_id: None,
+                    last_prompt_id: None,
                     created_via_new: false,
                     session_notes: crate::app::agent::SessionNotes::default(),
                 };
@@ -2166,6 +2167,7 @@ fn ensure_subagent_child_view(agent: &mut AgentView, child_sid: &str) {
         in_flight_prompt: None,
         compact_held_prompt: None,
         current_prompt_id: None,
+        last_prompt_id: None,
         created_via_new: false,
         session_notes: crate::app::agent::SessionNotes::default(),
     };

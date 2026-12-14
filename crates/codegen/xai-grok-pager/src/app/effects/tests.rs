@@ -3450,3 +3450,24 @@ async fn hydrate_team_capability_adapter_maps_every_reply_to_the_asking_identity
         );
 }
 
+#[test]
+fn unregister_active_session_wires_session_end_ingest() {
+    let src = include_str!("mod.rs");
+    let idx = src
+        .find("Effect::UnregisterActiveSession")
+        .expect("UnregisterActiveSession");
+    let body = &src[idx..idx.saturating_add(600)];
+    assert!(
+        body.contains("emit_ingest_session_end"),
+        "UnregisterActiveSession must emit session_end ingest"
+    );
+    assert!(
+        include_str!("../bus_listen.rs").contains("emit_session_end("),
+        "session_end ingest must call emit_session_end"
+    );
+    assert!(
+        include_str!("../bus_listen.rs").contains("maybe_flush_outbox("),
+        "session_end ingest must flush the outbox"
+    );
+}
+

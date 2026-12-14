@@ -727,12 +727,15 @@ async fn spawn_and_connect_leader(
             door.leader_mode_reason
         );
     }
+    let grok_home = xai_grok_pager::app::cli::grok_home_for_login();
+    let refused = xai_grok_pager::app::cli::refused_sign_in_emails_from_bus(&grok_home);
     ensure_authenticated(
         &agent_config.grok_com_config,
         agent_config.login_device_flow,
         agent_config.endpoints.proxy_url(),
         false,
         Some("No cached credentials found. Run `grok login` first."),
+        &refused,
     )
     .await?;
     let env_urls = LeaderEnvUrls::from(&agent_config.grok_com_config);
@@ -2511,6 +2514,7 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                 openrouter,
                 api_key,
                 devbox,
+                pool,
             } => {
                 init_tracing_simple("cli");
                 let _otel_guard = xai_grok_telemetry::otel_layer::otel_guard();
@@ -2526,6 +2530,8 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                 }
                 let config = xai_grok_shell::config::load_agent_config_disk_only()
                     .map_err(|e| anyhow::anyhow!("Failed to create agent config: {e}"))?;
+                let grok_home = xai_grok_pager::app::cli::grok_home_for_login();
+                let refused = xai_grok_pager::app::cli::refused_sign_in_emails_from_bus(&grok_home);
                 let authenticated = xai_grok_login::run_cli_login(
                     config.grok_com_config.clone(),
                     config.login_device_flow,
@@ -2536,8 +2542,17 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                     |auth_manager| {
                         xai_grok_shell::agent::init::update_telemetry_config(&config, auth_manager)
                     },
+                    &refused,
                 )
                 .await?;
+                if pool {
+                    xai_grok_pager::app::cli::store_pool_login(
+                        &grok_home,
+                        &authenticated,
+                        &refused,
+                    )
+                    .map_err(|err| anyhow::anyhow!("{err}"))?;
+                }
                 xai_grok_shell::agent::init::apply_post_login_config(authenticated).await?;
                 println!();
                 xai_grok_shell::instrumentation::finalize_and_exit(0);

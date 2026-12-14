@@ -1009,6 +1009,14 @@ impl AuthManagerRankAlign for std::sync::Arc<xai_grok_login::AuthManager> {
         if !crate::auth::is_supergrok_session_mode(auth.auth_mode) {
             return false;
         }
+        if let Some(email) = xai_grok_login::model::stored_account_email(&auth)
+            && xai_grok_login::email_is_refused(
+                &email,
+                &crate::session_bus::config::load_bus_config(home).refused_sign_in_emails,
+            )
+        {
+            return false;
+        }
         let scope = self.grok_com_config().auth_scope();
         crate::auth::upsert_supergrok_session(&mut map, &scope, auth.clone());
         if let Err(err) = xai_grok_login::storage::write_auth_json(path, &map) {

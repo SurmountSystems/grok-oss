@@ -54,6 +54,7 @@ impl AuthBackend for GrokAuthBackend {
             req.url_tx,
             req.code_rx,
             req.login_override,
+            req.refused,
         )
         .await
     }

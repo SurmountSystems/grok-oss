@@ -451,6 +451,11 @@ pub fn apply_limits_pins_to_sampler_config(config: &mut xai_grok_sampler::Sample
     if xai_grok_sampler::withhold_model_request_when_both_refused(config) {
         return;
     }
+    apply_limits_pins_body(config);
+    inject_pool_then_console_into_failover(config);
+}
+
+fn apply_limits_pins_body(config: &mut xai_grok_sampler::SamplerConfig) {
     let pins = load_limits_pins();
     // Stock `preferred_method = "api_key"` must not block this switch.
     // An explicit `use_console` pin stays as it is.
@@ -1188,11 +1193,17 @@ pub fn included_period_and_console_api_credits_both_refused() -> bool {
 
 fn stored_included_period_session_key(home: &Path) -> Option<String> {
     let map = super::read_auth_json(&home.join("auth.json")).ok()?;
+    let refused = crate::session_bus::config::load_bus_config(home).refused_sign_in_emails;
     map.iter().find_map(|(scope, auth)| {
         if scope.as_str() == super::model::API_KEY_SCOPE {
             return None;
         }
         if !super::model::is_supergrok_session_mode(auth.auth_mode) {
+            return None;
+        }
+        if let Some(email) = super::model::stored_account_email(auth)
+            && super::email_is_refused(&email, &refused)
+        {
             return None;
         }
         let key = auth.key.trim();
@@ -1256,6 +1267,117 @@ fn failover_has_console_candidate(config: &xai_grok_sampler::SamplerConfig) -> b
         let t = k.trim();
         !t.is_empty() && t != active && (sess.is_empty() || t != sess)
     })
+}
+
+/// Failover keys: usable SuperGrok pool accounts, then console. Skip listed
+/// emails and currently limited accounts. Does not delete store items.
+fn pool_key_rate_limit_remaining(
+    config: &xai_grok_sampler::SamplerConfig,
+    key: &str,
+) -> std::time::Duration {
+    let token = key.trim();
+    if token.is_empty() {
+        return std::time::Duration::ZERO;
+    }
+    let rate_key = grok_rate_limit::ProviderKey::from_base_url_and_key_fingerprint(
+        &config.base_url,
+        &grok_rate_limit::fingerprint_secret(token),
+    );
+    crate::shared_http_rate_limit::shared_store().remaining(&rate_key)
+}
+
+fn inject_pool_then_console_into_failover(config: &mut xai_grok_sampler::SamplerConfig) {
+    let home = grok_home_path();
+    let refused = crate::session_bus::config::load_bus_config(&home).refused_sign_in_emails;
+    let pool = super::SuperGrokPool::open(&home);
+    let now = jiff::Timestamp::now();
+    let mut pool_keys = Vec::new();
+    let mut earliest_reset: Option<jiff::Timestamp> = None;
+    let mut considered = 0usize;
+    let mut limited = 0usize;
+    if let Ok(accounts) = pool.load_for_use(&refused) {
+        for account in accounts {
+            considered += 1;
+            let exhausted = xai_grok_sampler::is_credential_exhausted(account.key.trim());
+            let until_reset = account.slot.reset_time.is_some_and(|reset| reset > now);
+            let wait = pool_key_rate_limit_remaining(config, &account.key);
+            if exhausted && !until_reset {
+                let _ = pool.observe_limited_wait(&account.slot.user_id, super::DEFAULT_LIMIT_WAIT);
+            } else if !wait.is_zero() {
+                let _ = pool.observe_limited_wait(&account.slot.user_id, wait);
+            }
+            if exhausted || until_reset || !wait.is_zero() {
+                limited += 1;
+                if let Some(reset) = account.slot.reset_time.filter(|reset| *reset > now) {
+                    earliest_reset = Some(match earliest_reset {
+                        Some(current) if current <= reset => current,
+                        _ => reset,
+                    });
+                } else {
+                    let secs = i64::try_from(super::DEFAULT_LIMIT_WAIT.as_secs()).unwrap_or(60);
+                    let implied = now + jiff::SignedDuration::from_secs(secs);
+                    earliest_reset = Some(match earliest_reset {
+                        Some(current) if current <= implied => current,
+                        _ => implied,
+                    });
+                }
+                continue;
+            }
+            if !account.key.trim().is_empty() {
+                pool_keys.push(account.key);
+            }
+        }
+    }
+    if considered > 0 && limited == considered {
+        if let Some(reset) = earliest_reset {
+            tracing::warn!(
+                earliest_reset = %reset,
+                "every pool account is rate-limited. Earliest reset: {reset}"
+            );
+        }
+    }
+
+    let active = config.api_key.as_deref().unwrap_or("").trim().to_owned();
+    let sess = config
+        .session_identity_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_owned();
+    let mut ordered: Vec<String> = Vec::new();
+    let mut push_unique = |key: String| -> bool {
+        let t = key.trim();
+        if t.is_empty() || t == active || (!sess.is_empty() && t == sess) {
+            return false;
+        }
+        if ordered.iter().any(|existing| existing.trim() == t) {
+            return false;
+        }
+        ordered.push(key);
+        true
+    };
+    for key in pool_keys {
+        push_unique(key);
+    }
+    let console_keys = stored_console_keys_for_use_console();
+    let mut added_console = false;
+    for key in &console_keys {
+        if xai_grok_sampler::is_credential_exhausted(key.trim()) {
+            continue;
+        }
+        if push_unique(key.clone()) {
+            added_console = true;
+        }
+    }
+    let existing = std::mem::take(&mut config.failover_api_keys);
+    for key in existing {
+        push_unique(key);
+    }
+    config.failover_api_keys = ordered;
+    if added_console && config.failover_base_url.is_none() {
+        config.failover_base_url = Some(super::xai_console::XAI_CONSOLE_API_URL.to_owned());
+    }
 }
 
 /// Put stored console keys onto the sampler failover list when live failover

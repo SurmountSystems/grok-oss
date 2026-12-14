@@ -344,12 +344,13 @@ pub async fn run_login_flow(
     config: &GrokComConfig,
     auth_manager: &Arc<AuthManager>,
     channels: Option<super::super::flow::AuthChannels>,
+    refused: &[String],
 ) -> anyhow::Result<(GrokAuth, bool)> {
     let oidc = config
         .oidc
         .as_ref()
         .ok_or_else(|| anyhow::Error::new(OidcError::NotConfigured))?;
-    run_login_flow_with_config(oidc, auth_manager, channels).await
+    run_login_flow_with_config(oidc, auth_manager, channels, refused).await
 }
 
 /// Run the OIDC login flow with an explicit [`OidcAuthConfig`]. Also used by the OAuth2 provider path via [`OAuth2ProviderConfig::as_oidc`].
@@ -359,6 +360,7 @@ pub async fn run_login_flow_with_config(
     oidc: &OidcAuthConfig,
     auth_manager: &Arc<AuthManager>,
     channels: Option<super::super::flow::AuthChannels>,
+    refused: &[String],
 ) -> anyhow::Result<(GrokAuth, bool)> {
     tracing::info!(issuer = %oidc.issuer, client_id = %oidc.client_id, "OIDC: starting login flow");
 
@@ -514,6 +516,7 @@ pub async fn run_login_flow_with_config(
 
     let mut auth = build_grok_auth(tokens, user_info, &oidc.issuer, &oidc.client_id);
     auth_manager.enrich_auth_inline(&mut auth).await;
+    crate::flow::refuse_completed_login(&auth, refused)?;
     let auth = auth_manager
         .update(auth)
         .await

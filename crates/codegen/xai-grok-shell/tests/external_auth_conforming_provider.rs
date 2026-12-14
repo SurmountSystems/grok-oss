@@ -132,6 +132,7 @@ async fn a_provider_that_declines_the_headless_run_can_still_sign_the_user_in() 
             xai_grok_shell::agent::config::CLI_CHAT_PROXY_BASE_URL_DEFAULT.to_string(),
             false,
             None,
+            &[],
         ),
     )
     .await

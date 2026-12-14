@@ -459,19 +459,22 @@ mod tests {
             "session must emit events with increasing seq, got {events:?}"
         );
         for window in events.windows(2) {
+            let (Some(prev), Some(next)) = (window.first(), window.get(1)) else {
+                panic!("windows(2) must yield two events");
+            };
             assert!(
-                window[1].seq > window[0].seq,
+                next.seq > prev.seq,
                 "seq must increase within a session, got {} then {}",
-                window[0].seq,
-                window[1].seq
+                prev.seq,
+                next.seq
             );
             assert_eq!(
-                window[1].seq,
-                window[0].seq + 1,
+                next.seq,
+                prev.seq + 1,
                 "seq must increase consecutively within a session; a hole is a gap"
             );
-            assert_eq!(window[0].session, session_id);
-            assert_eq!(window[1].session, session_id);
+            assert_eq!(prev.session, session_id);
+            assert_eq!(next.session, session_id);
         }
         drop(listener);
     }

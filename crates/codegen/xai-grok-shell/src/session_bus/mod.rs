@@ -1,7 +1,7 @@
 //! Session bus helpers in `xai-grok-shell`.
 //!
 //! [`resolve`] is the pure name matcher. Socket, frames, methods,
-//! transcript, owns, events, and `[bus]` config live in sibling modules.
+//! transcript, owns, events, ingest, and `[bus]` config live in sibling modules.
 
 pub mod act;
 pub mod act_inbox;
@@ -10,6 +10,7 @@ pub mod audit;
 pub mod config;
 pub mod events;
 pub mod frames;
+pub mod ingest;
 pub mod listen;
 pub mod look_contract;
 pub mod mcp_serve;
@@ -19,6 +20,10 @@ pub mod owns;
 pub mod resolve;
 pub mod transcript;
 
+pub use ingest::{
+    ConsiderLookChange, EmitSessionEnd, consider_look_change, dedupe_key, emit_session_end,
+    ingest_dir, maybe_flush_outbox, occupancy_path_is_nested, should_skip_ingest, ssh_argv,
+};
 pub use look_contract::{
     BgCommandRow, DescendantRow, SubagentsSnapshot, descendant_layer, normalize_look_state,
 };

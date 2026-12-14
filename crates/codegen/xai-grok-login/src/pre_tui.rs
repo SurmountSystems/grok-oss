@@ -71,7 +71,7 @@ pub async fn run_pre_tui_external_login_with(
 ) -> anyhow::Result<PreTuiLoginOutcome> {
     let over_stale_credential = force_login || auth_manager.is_expired();
     let (auth, _) =
-        run_external_auth_provider(command, auth_manager, over_stale_credential, None).await?;
+        run_external_auth_provider(command, auth_manager, over_stale_credential, None, &[]).await?;
     report_signed_in(&auth);
     Ok(PreTuiLoginOutcome::SignedIn(Box::new(auth)))
 }

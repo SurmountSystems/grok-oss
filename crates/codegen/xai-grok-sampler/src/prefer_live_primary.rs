@@ -126,7 +126,11 @@ pub fn primary_is_memoized_credit_exhausted(config: &SamplerConfig) -> bool {
 /// Returns switch reason (no secrets). Does **not** rebuild a client.
 ///
 /// For [`HopCause::CreditExhausted`] and [`HopCause::CredentialRejected`],
-/// marks the left identity exhausted.
+/// marks the left identity exhausted and does not keep it in
+/// [`SamplerConfig::failover_api_keys`] (the used-up retain would drop it).
+/// For [`HopCause::RateLimited`], appends the left credential so a later
+/// non-rate-limit outcome can return to it. Does not write auth.json or
+/// Secret Service.
 pub(crate) fn rotate_identity_config(
     config: &mut SamplerConfig,
     cause: HopCause,
@@ -234,9 +238,76 @@ pub(crate) fn rotate_identity_config(
         {
             exhausted_identity::mark_exhausted(&fingerprint_secret(sess));
         }
+    } else if matches!(cause, HopCause::RateLimited) && !active.is_empty() {
+        // Return-to key: used-up retain would not drop this identity.
+        let already = config.failover_api_keys.iter().any(|k| k.trim() == active);
+        if !already {
+            config.failover_api_keys.push(active);
+        }
     }
 
     Some(hop_reason)
+}
+
+/// After a rate-limit hop, HTTP 400 on the new key is not a rate limit.
+/// Put the session credential first so rotate returns to it and skips any
+/// remaining failovers. No-op when the session is active, missing, or
+/// memoized used-up.
+pub(crate) fn prefer_session_return_after_non_rate_limit(config: &mut SamplerConfig) {
+    let Some(sess) = config
+        .session_identity_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    let active = config.api_key.as_deref().unwrap_or("").trim();
+    if sess == active {
+        return;
+    }
+    if exhausted_identity::is_exhausted(&fingerprint_secret(&sess)) {
+        return;
+    }
+    let Some(idx) = config
+        .failover_api_keys
+        .iter()
+        .position(|k| k.trim() == sess)
+    else {
+        return;
+    };
+    let session_key = config.failover_api_keys.remove(idx);
+    config.failover_api_keys.insert(0, session_key);
+}
+
+/// Memoize the live key as rejected when a 400 hop has no remaining identity.
+/// Does not delete the session credential from stores.
+pub(crate) fn mark_active_credential_rejected(config: &SamplerConfig) {
+    let active = config.api_key.as_deref().unwrap_or("").trim();
+    if !active.is_empty() {
+        exhausted_identity::mark_exhausted(&fingerprint_secret(active));
+    }
+    let active_is_session = is_session_identity(config, active) || config.bearer_resolver.is_some();
+    if active_is_session
+        && let Some(sess) = config
+            .session_identity_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != active)
+    {
+        exhausted_identity::mark_exhausted(&fingerprint_secret(sess));
+    }
+}
+
+/// Operator-facing copy when the session credential and the console key both
+/// fail after a hop. Names both labels. Does not mention secrets.
+pub(crate) fn both_identities_rejected_user_message() -> String {
+    format!(
+        "credentials rejected on {} and {}; no further request this turn",
+        CredentialLabel::SuperGrokSession.as_str(),
+        CredentialLabel::ConsoleKey.as_str(),
+    )
 }
 
 /// Drop blank, active-duplicate, and memoized-out-of-allowance keys from the

@@ -35,6 +35,48 @@ fn is_cached_credential_compatible(auth: &GrokAuth, grok_com_config: &GrokComCon
     }
     true
 }
+
+/// Ordinary login refuses a listed email. Empty `refused` refuses nothing.
+pub fn refuse_completed_login(auth: &GrokAuth, refused: &[String]) -> anyhow::Result<()> {
+    if let Some(email) = crate::model::stored_account_email(auth)
+        && crate::model::email_is_refused(&email, refused)
+    {
+        anyhow::bail!("this sign-in address is refused for grok-oss");
+    }
+    Ok(())
+}
+
+/// Persist a completed login into an in-memory auth store.
+/// A listed email is refused and the map is left unchanged.
+pub fn persist_auth_into_store(
+    map: &mut crate::model::AuthStore,
+    base: &str,
+    auth: GrokAuth,
+    refused: &[String],
+) -> anyhow::Result<()> {
+    refuse_completed_login(&auth, refused)?;
+    if crate::model::is_supergrok_session_mode(auth.auth_mode) {
+        crate::model::upsert_supergrok_session(map, base, auth);
+    } else {
+        map.insert(base.to_owned(), auth);
+    }
+    Ok(())
+}
+
+/// Persist a completed ordinary / OIDC login. Refuses a listed email before
+/// writing auth.json or Secret Service.
+pub async fn persist_completed_login(
+    auth_manager: &Arc<AuthManager>,
+    auth: GrokAuth,
+    refused: &[String],
+) -> anyhow::Result<GrokAuth> {
+    refuse_completed_login(&auth, refused)?;
+    auth_manager
+        .update(auth)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to save credentials: {e}"))
+}
+
 /// CLI-flag override for the interactive login transport.
 /// `--oauth` forces the loopback-callback flow; `--device-auth` forces the device flow.
 /// `None` falls through to env / config / default.
@@ -173,6 +215,7 @@ pub async fn run_external_auth_provider(
     auth_manager: &Arc<AuthManager>,
     over_stale_credential: bool,
     on_stderr: Option<StderrCallback>,
+    refused: &[String],
 ) -> anyhow::Result<(GrokAuth, bool)> {
     let inherit_stderr = on_stderr.is_none();
     tracing::info!(
@@ -241,8 +284,7 @@ pub async fn run_external_auth_provider(
         (true, Some(prev)) => auth.carry_user_profile_from(&prev),
         _ => auth_manager.enrich_auth_inline(&mut auth).await,
     }
-    let auth = auth_manager
-        .update(auth)
+    let auth = persist_completed_login(auth_manager, auth, refused)
         .await
         .map_err(|e| anyhow::anyhow!("failed to save external auth credentials: {e}"))?;
     tracing::info!(
@@ -261,6 +303,7 @@ pub async fn run_auth_flow_with_stderr_bridge(
     reauth: bool,
     force_interactive: bool,
     login_override: LoginTransportOverride,
+    refused: &[String],
 ) -> anyhow::Result<(GrokAuth, bool)> {
     let url_tx = Rc::new(RefCell::new(channels.url_tx));
     let stderr_lines: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
@@ -306,6 +349,7 @@ pub async fn run_auth_flow_with_stderr_bridge(
             Some(url_tx),
             Some(channels.code_rx),
             login_override,
+            refused,
         );
         tokio::select! {
             r = auth => r,
@@ -324,6 +368,7 @@ pub async fn run_auth_flow_with_stderr_bridge(
             Some(url_tx),
             Some(channels.code_rx),
             login_override,
+            refused,
         );
         tokio::select! {
             r = auth => r,
@@ -345,6 +390,7 @@ pub async fn run_auth_flow(
     url_tx: Option<Rc<RefCell<Option<oneshot::Sender<AuthUrlInfo>>>>>,
     code_rx: Option<mpsc::Receiver<String>>,
     login_override: LoginTransportOverride,
+    refused: &[String],
 ) -> anyhow::Result<(GrokAuth, bool)> {
     run_auth_flow_inner(
         auth_manager,
@@ -356,6 +402,7 @@ pub async fn run_auth_flow(
         url_tx,
         code_rx,
         login_override,
+        refused,
     )
     .await
 }
@@ -369,6 +416,7 @@ pub async fn run_auth_flow_interactive(
     url_tx: Option<Rc<RefCell<Option<oneshot::Sender<AuthUrlInfo>>>>>,
     code_rx: Option<mpsc::Receiver<String>>,
     login_override: LoginTransportOverride,
+    refused: &[String],
 ) -> anyhow::Result<(GrokAuth, bool)> {
     run_auth_flow_inner(
         auth_manager,
@@ -380,6 +428,7 @@ pub async fn run_auth_flow_interactive(
         url_tx,
         code_rx,
         login_override,
+        refused,
     )
     .await
 }
@@ -396,6 +445,7 @@ async fn run_auth_flow_inner(
     url_tx: Option<Rc<RefCell<Option<oneshot::Sender<AuthUrlInfo>>>>>,
     code_rx: Option<mpsc::Receiver<String>>,
     login_override: LoginTransportOverride,
+    refused: &[String],
 ) -> anyhow::Result<(GrokAuth, bool)> {
     refuse_withheld_login()?;
     let result = ActiveAuthBackend::default()
@@ -409,6 +459,7 @@ async fn run_auth_flow_inner(
             url_tx,
             code_rx,
             login_override,
+            refused,
         })
         .await;
     if let Err(err) = &result
@@ -416,7 +467,13 @@ async fn run_auth_flow_inner(
     {
         xai_grok_telemetry::session_ctx::log_event(event);
     }
-    result
+    match result {
+        Ok((auth, did_auth)) => {
+            refuse_completed_login(&auth, refused)?;
+            Ok((auth, did_auth))
+        }
+        Err(err) => Err(err),
+    }
 }
 /// `None` when nothing in the chain failed over HTTP (the user backed out, the loopback listener couldn't bind, the id_token didn't validate).
 /// Returning `None` beats inventing a transport verdict for those.
@@ -455,6 +512,7 @@ pub(super) async fn run_auth_flow_steps(
     url_tx: Option<Rc<RefCell<Option<oneshot::Sender<AuthUrlInfo>>>>>,
     code_rx: Option<mpsc::Receiver<String>>,
     login_override: LoginTransportOverride,
+    refused: &[String],
 ) -> anyhow::Result<(GrokAuth, bool)> {
     tracing::info!(
         has_oidc = grok_com_config.oidc.is_some(),
@@ -468,7 +526,9 @@ pub(super) async fn run_auth_flow_steps(
         let _ = auth_manager.remove_scope(LEGACY_AUTH_SCOPE);
     }
     if !force_interactive && let Some(auth) = auth_manager.current() {
-        if is_cached_credential_compatible(&auth, grok_com_config) {
+        if is_cached_credential_compatible(&auth, grok_com_config)
+            && refuse_completed_login(&auth, refused).is_ok()
+        {
             tracing::info!(auth_mode = ?auth.auth_mode, "auth: using cached credentials");
             xai_grok_telemetry::unified_log::info(
                 "auth: using cached credentials",
@@ -507,7 +567,9 @@ pub(super) async fn run_auth_flow_steps(
             })),
         );
         if disk_auth.as_ref().is_some_and(|d| {
-            !crate::is_expired(d) && is_cached_credential_compatible(d, grok_com_config)
+            !crate::is_expired(d)
+                && is_cached_credential_compatible(d, grok_com_config)
+                && refuse_completed_login(d, refused).is_ok()
         }) {
             xai_grok_telemetry::unified_log::info(
                 "auth run_auth_flow using valid disk token",
@@ -521,7 +583,10 @@ pub(super) async fn run_auth_flow_steps(
         }
         drop(file_lock);
         match auth_manager.auth().await {
-            Ok(fresh) => return Ok((fresh, false)),
+            Ok(fresh) if refuse_completed_login(&fresh, refused).is_ok() => {
+                return Ok((fresh, false));
+            }
+            Ok(_) => {}
             Err(e) => {
                 if let Some(d) = disk_auth.filter(|d| {
                     matches!(
@@ -530,6 +595,7 @@ pub(super) async fn run_auth_flow_steps(
                             crate::error::RefreshTokenError::Transient(_)
                         )
                     ) && d.refresh_token.is_some()
+                        && refuse_completed_login(d, refused).is_ok()
                 }) {
                     xai_grok_telemetry::unified_log::warn(
                         "auth run_auth_flow refresh failed, deferring to consumer refresh",
@@ -554,7 +620,14 @@ pub(super) async fn run_auth_flow_steps(
     }
     if let Some(ref cmd) = grok_com_config.auth_provider_command {
         let over_stale_credential = reauth || auth_manager.is_expired();
-        match run_external_auth_provider(cmd, auth_manager, over_stale_credential, on_stderr).await
+        match run_external_auth_provider(
+            cmd,
+            auth_manager,
+            over_stale_credential,
+            on_stderr,
+            refused,
+        )
+        .await
         {
             Ok(result) => return Ok(result),
             Err(e) => {
@@ -569,7 +642,7 @@ pub(super) async fn run_auth_flow_steps(
     let url_tx = url_tx.and_then(|rc| rc.borrow_mut().take());
     let mut channels = code_rx.map(|code_rx| AuthChannels { url_tx, code_rx });
     if crate::oidc::is_configured(grok_com_config) {
-        return crate::oidc::run_login_flow(grok_com_config, auth_manager, channels).await;
+        return crate::oidc::run_login_flow(grok_com_config, auth_manager, channels, refused).await;
     }
     if let Some(ref oauth2_cfg) = grok_com_config.oauth2 {
         if should_use_device_flow(
@@ -605,6 +678,7 @@ pub(super) async fn run_auth_flow_steps(
             &oauth2_cfg.as_oidc(),
             auth_manager,
             channels,
+            refused,
         )
         .await;
     }
@@ -699,7 +773,7 @@ pub async fn mint_session_noninteractive(auth_manager: &Arc<AuthManager>) -> Opt
         return None;
     }
     if let Some(cmd) = grok_com_config.auth_provider_command.as_deref() {
-        match run_external_auth_provider(cmd, auth_manager, false, None).await {
+        match run_external_auth_provider(cmd, auth_manager, false, None, &[]).await {
             Ok((auth, _)) => return Some(auth),
             Err(e) => {
                 tracing::debug!(error = %e, "mint_session_noninteractive: external provider failed");
@@ -737,6 +811,7 @@ pub async fn ensure_authenticated(
     proxy_base_url: String,
     reauth: bool,
     message_prefix: Option<&str>,
+    refused: &[String],
 ) -> anyhow::Result<GrokAuth> {
     ensure_authenticated_with_override(
         grok_com_config,
@@ -745,6 +820,7 @@ pub async fn ensure_authenticated(
         reauth,
         message_prefix,
         LoginTransportOverride::None,
+        refused,
     )
     .await
 }
@@ -757,6 +833,7 @@ pub async fn ensure_authenticated_with_override(
     reauth: bool,
     message_prefix: Option<&str>,
     login_override: LoginTransportOverride,
+    refused: &[String],
 ) -> anyhow::Result<GrokAuth> {
     let grok_home = grok_home::grok_home();
     let auth_manager = Arc::new(AuthManager::new_with_proxy_base_url(
@@ -784,6 +861,7 @@ pub async fn ensure_authenticated_with_override(
         None,
         None,
         login_override,
+        refused,
     )
     .await?;
     if did_auth {
@@ -799,6 +877,7 @@ pub async fn ensure_authenticated_or_noninteractive(
     proxy_base_url: String,
     has_noninteractive_auth: bool,
     message_prefix: Option<&str>,
+    refused: &[String],
 ) -> anyhow::Result<Option<GrokAuth>> {
     if has_noninteractive_auth {
         Ok(try_ensure_fresh_auth(grok_com_config, proxy_base_url).await)
@@ -809,6 +888,7 @@ pub async fn ensure_authenticated_or_noninteractive(
             proxy_base_url,
             false,
             message_prefix,
+            refused,
         )
         .await
         .map(Some)
@@ -825,6 +905,7 @@ pub async fn run_cli_login(
     device_auth: bool,
     devbox: bool,
     configure_telemetry: impl FnOnce(&AuthManager),
+    refused: &[String],
 ) -> anyhow::Result<GrokAuth> {
     refuse_withheld_login()?;
     let _ = devbox;
@@ -840,6 +921,7 @@ pub async fn run_cli_login(
         &auth_manager,
         oauth,
         device_auth,
+        refused,
     )
     .await;
     xai_grok_telemetry::session_ctx::drain_pending(xai_grok_telemetry::session_ctx::CLI_DRAIN)
@@ -852,6 +934,7 @@ async fn run_cli_login_steps(
     auth_manager: &Arc<AuthManager>,
     oauth: bool,
     device_auth: bool,
+    refused: &[String],
 ) -> anyhow::Result<GrokAuth> {
     let login_override = LoginTransportOverride::from_flags(oauth, device_auth);
     let authenticated = if cli_should_use_device(
@@ -873,6 +956,7 @@ async fn run_cli_login_steps(
             None,
             None,
             LoginTransportOverride::Preresolved(true),
+            refused,
         )
         .await?;
         if did_auth {
@@ -894,6 +978,7 @@ async fn run_cli_login_steps(
             None,
             None,
             LoginTransportOverride::Preresolved(false),
+            refused,
         )
         .await?;
         if did_auth {
@@ -1173,7 +1258,7 @@ mod tests {
             expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             ..oidc_session("stale-token", None)
         });
-        let (auth, _) = run_external_auth_provider(echo_env, &mgr, true, None)
+        let (auth, _) = run_external_auth_provider(echo_env, &mgr, true, None, &[])
             .await
             .expect("provider output must parse");
         assert_eq!(
@@ -1195,7 +1280,7 @@ mod tests {
             expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             ..oidc_session("stale-token", None)
         });
-        let (auth, _) = run_external_auth_provider(conforming, &mgr, true, None)
+        let (auth, _) = run_external_auth_provider(conforming, &mgr, true, None, &[])
             .await
             .expect("the sign-in run must reach the binary's interactive branch");
         assert_eq!(auth.key, "sso-token");
@@ -1211,7 +1296,7 @@ mod tests {
         );
         let cmd = format!("printf '%s' {}", team_jwt("team-wrong"));
         assert!(
-            run_external_auth_provider(&cmd, &mgr, false, None)
+            run_external_auth_provider(&cmd, &mgr, false, None, &[])
                 .await
                 .is_err(),
             "wrong-team external token must be rejected"
@@ -1235,7 +1320,7 @@ mod tests {
                 .with_proxy_base_url(&dead_proxy_url()),
         );
         let cmd = format!("printf '%s' {jwt}");
-        let (auth, _) = run_external_auth_provider(&cmd, &mgr, false, None)
+        let (auth, _) = run_external_auth_provider(&cmd, &mgr, false, None, &[])
             .await
             .expect("matching-team external token must be accepted");
         assert_eq!(auth.key, jwt);
@@ -1260,9 +1345,10 @@ mod tests {
                 .with_proxy_base_url(&format!("http://127.0.0.1:{port}")),
         );
         assert!(mgr.current_or_expired().is_none(), "precondition: no auth");
-        let (auth, _) = run_external_auth_provider("printf '%s' fresh-token", &mgr, true, None)
-            .await
-            .unwrap();
+        let (auth, _) =
+            run_external_auth_provider("printf '%s' fresh-token", &mgr, true, None, &[])
+                .await
+                .unwrap();
         assert_eq!(auth.key, "fresh-token");
         assert!(auth.is_zdr_team(), "flags must come from /user fetch");
         assert_eq!(auth.user_id, "u-1");
@@ -1279,9 +1365,10 @@ mod tests {
             organization_id: Some("org-1".into()),
             ..oidc_session("old-token", None)
         });
-        let (auth, _) = run_external_auth_provider("printf '%s' fresh-token", &mgr, true, None)
-            .await
-            .unwrap();
+        let (auth, _) =
+            run_external_auth_provider("printf '%s' fresh-token", &mgr, true, None, &[])
+                .await
+                .unwrap();
         assert_eq!(auth.key, "fresh-token");
         assert!(auth.is_zdr_team(), "flags must carry from previous auth");
         assert_eq!(auth.user_id, "test-user");
@@ -1315,6 +1402,7 @@ mod tests {
             None,
             None,
             LoginTransportOverride::ForceDevice,
+            &[],
         )
         .await
         .expect("external provider should satisfy login without device flow");
@@ -1668,6 +1756,7 @@ mod tests {
             None,
             None,
             LoginTransportOverride::None,
+            &[],
         )
         .await
         .unwrap();
@@ -1699,6 +1788,7 @@ mod tests {
             None,
             None,
             LoginTransportOverride::None,
+            &[],
         )
         .await
         .unwrap();
@@ -1735,6 +1825,7 @@ mod tests {
             None,
             None,
             LoginTransportOverride::None,
+            &[],
         )
         .await
         .unwrap();
@@ -1771,6 +1862,7 @@ mod tests {
             None,
             None,
             LoginTransportOverride::ForceDevice,
+            &[],
         )
         .await;
         let err = result.unwrap_err();
@@ -1814,7 +1906,7 @@ mod tests {
                 .with_proxy_base_url(&dead_proxy_url()),
         );
         let cmd = r#"sh -c 'i=0; while [ $i -lt 2000 ]; do printf "%s" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" >&2; i=$((i+1)); done; printf token'"#;
-        let (auth, _) = run_external_auth_provider(cmd, &mgr, false, None)
+        let (auth, _) = run_external_auth_provider(cmd, &mgr, false, None, &[])
             .await
             .expect("CLI path must inherit stderr so large stderr does not deadlock");
         assert_eq!(auth.key, "token");

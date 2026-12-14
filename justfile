@@ -1149,6 +1149,7 @@ test-clippy-all-targets:
     echo "test-clippy-all-targets: ok (instantiated quality buildPhase cargo check --all-targets)"
 
 # EXTRA_CLIPPY_TARGETS overrides the non-host target.
+# Skip a GNU/Linux extra target when its cross C compiler is not on PATH.
 test-clippy-targets:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -1157,6 +1158,15 @@ test-clippy-targets:
     for t in ${targets}; do
       if [[ "${t}" == "${host}" ]]; then
         echo "==> clippy target ${t}: skip (host, already in test-clippy)"
+        continue
+      fi
+      cc=""
+      case "${t}" in
+        aarch64-unknown-linux-gnu) cc="aarch64-linux-gnu-gcc" ;;
+        x86_64-unknown-linux-gnu) cc="x86_64-linux-gnu-gcc" ;;
+      esac
+      if [[ -n "${cc}" ]] && ! command -v "${cc}" >/dev/null 2>&1; then
+        echo "extra-target clippy skipped because the cross C compiler is not on PATH; of-record clippy is \`just check-remote\`."
         continue
       fi
       echo "==> cargo clippy --target ${t} --workspace --all-targets (-D warnings)"

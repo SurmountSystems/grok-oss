@@ -21,6 +21,8 @@ pub struct LoginRequest<'a> {
     pub url_tx: Option<Rc<RefCell<Option<oneshot::Sender<AuthUrlInfo>>>>>,
     pub code_rx: Option<mpsc::Receiver<String>>,
     pub login_override: LoginTransportOverride,
+    /// Listed emails are refused for grok-oss. Empty refuses nothing.
+    pub refused: &'a [String],
 }
 /// `?Send`: `url_tx` is an `Rc`, so a login future can never cross threads.
 #[async_trait::async_trait(?Send)]

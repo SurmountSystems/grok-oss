@@ -344,6 +344,8 @@ pub async fn run_headless(
     agent_config.mode = crate::agent::config::AgentMode::Headless;
     let ctx_login = crate::agent::config::to_login_grok_com(&agent_config.grok_com_config);
     let ctx = &ctx_login;
+    let refused =
+        crate::session_bus::config::load_bus_config(&grok_home::grok_home()).refused_sign_in_emails;
     let (mut auth, did_browser_flow) = if reauthenticate {
         let auth_manager = Arc::new(AuthManager::new_with_proxy_base_url(
             &grok_home::grok_home(),
@@ -359,6 +361,7 @@ pub async fn run_headless(
             None,
             None,
             xai_grok_login::LoginTransportOverride::None,
+            &refused,
         )
         .await?
     } else {
@@ -384,6 +387,7 @@ pub async fn run_headless(
             None,
             None,
             xai_grok_login::LoginTransportOverride::None,
+            &refused,
         )
         .await?
     };

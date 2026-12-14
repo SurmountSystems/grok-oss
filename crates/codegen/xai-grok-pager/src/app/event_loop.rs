@@ -3324,6 +3324,8 @@ fn finish_run_with_stall_flush(
 /// Summaries are fullscreen-only and always read the root agent.
 fn finish_run(app: &mut AppView) -> RunResult {
     app.abandon_startup();
+    #[cfg(unix)]
+    crate::app::bus_listen::emit_ingest_session_ends(app);
     let exit_info = app.active_agent().and_then(|agent| {
         let sid = agent.session.session_id.as_ref()?;
         let summary = if app.screen_mode.is_fullscreen() {
@@ -4227,6 +4229,24 @@ fn process_effects(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn finish_run_wires_session_end_ingest() {
+        let src = include_str!("event_loop.rs");
+        let idx = src.find("fn finish_run").expect("finish_run");
+        let body = &src[idx..idx.saturating_add(1500)];
+        assert!(
+            body.contains("emit_ingest_session_ends"),
+            "finish_run must emit session_end ingest"
+        );
+        assert!(
+            include_str!("bus_listen.rs").contains("emit_session_end("),
+            "session_end ingest must call emit_session_end"
+        );
+        assert!(
+            include_str!("bus_listen.rs").contains("maybe_flush_outbox("),
+            "session_end ingest must flush the outbox"
+        );
+    }
     fn nth<T>(xs: &[T], i: usize) -> &T {
         let Some(x) = xs.get(i) else {
             panic!("expected index {i}, len {}", xs.len());

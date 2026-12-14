@@ -1,11 +1,14 @@
 //! `[bus]` in `~/.grok/config.toml`. `allow_act`, `allow_approve`,
 //! `allow_plan_approve`, and `readonly` default false.
+//! `refused_sign_in_emails` defaults to an empty vec. Sending is on only
+//! when both ingest keys are Some after trim and neither is empty.
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 /// Session-bus gates. Flags stay false until config sets them true.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// `BusConfig` is Clone, not Copy: ingest strings and the refused list.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BusConfig {
     #[serde(default)]
     pub allow_act: bool,
@@ -15,6 +18,33 @@ pub struct BusConfig {
     pub allow_plan_approve: bool,
     #[serde(default)]
     pub readonly: bool,
+    #[serde(default)]
+    pub ingest_host: Option<String>,
+    #[serde(default)]
+    pub ingest_command: Option<String>,
+    /// Trimmed, case-insensitive compare at sign-in. Empty or missing refuses nothing.
+    #[serde(default)]
+    pub refused_sign_in_emails: Vec<String>,
+}
+
+impl BusConfig {
+    /// Sending is on only when both keys are present after trim and neither is empty.
+    #[must_use]
+    pub fn ingest_sending_is_on(&self) -> bool {
+        self.ingest_host_and_command().is_some()
+    }
+
+    /// Trimmed host and command when sending is on.
+    #[must_use]
+    pub fn ingest_host_and_command(&self) -> Option<(&str, &str)> {
+        let host = self.ingest_host.as_deref()?.trim();
+        let command = self.ingest_command.as_deref()?.trim();
+        if host.is_empty() || command.is_empty() {
+            None
+        } else {
+            Some((host, command))
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -58,7 +88,7 @@ mod parse_tests {
     fn allow_plan_approve_false_is_explicit() {
         let cfg = parse_bus_config("[bus]\nallow_plan_approve = false\n");
         assert!(!cfg.allow_plan_approve);
-        let copy: BusConfig = cfg;
+        let copy: BusConfig = cfg.clone();
         assert!(!copy.allow_plan_approve);
     }
 
@@ -66,6 +96,48 @@ mod parse_tests {
     fn allow_plan_approve_true_parses() {
         let cfg = parse_bus_config("[bus]\nallow_plan_approve = true\n");
         assert!(cfg.allow_plan_approve);
+    }
+
+    #[test]
+    fn refused_sign_in_emails_missing_or_empty_parses_as_empty_vec() {
+        let missing = parse_bus_config("[bus]\nallow_act = true\n");
+        assert!(
+            missing.refused_sign_in_emails.is_empty(),
+            "missing refused_sign_in_emails must default empty"
+        );
+        let empty_arr = parse_bus_config("[bus]\nrefused_sign_in_emails = []\n");
+        assert!(empty_arr.refused_sign_in_emails.is_empty());
+        let absent_table = parse_bus_config("");
+        assert!(absent_table.refused_sign_in_emails.is_empty());
+        let parsed = parse_bus_config(
+            "[bus]\nrefused_sign_in_emails = [\"user@example.com\", \"ops@example.com\"]\n",
+        );
+        assert_eq!(
+            parsed.refused_sign_in_emails,
+            vec!["user@example.com", "ops@example.com"]
+        );
+    }
+
+    #[test]
+    fn ingest_keys_missing_or_blank_turn_sending_off() {
+        let missing = parse_bus_config("[bus]\nallow_act = true\n");
+        assert!(!missing.ingest_sending_is_on());
+        let host_only = parse_bus_config("[bus]\ningest_host = \"example-host\"\n");
+        assert!(!host_only.ingest_sending_is_on());
+        let command_only = parse_bus_config("[bus]\ningest_command = \"example-ingest-command\"\n");
+        assert!(!command_only.ingest_sending_is_on());
+        let blank = parse_bus_config(
+            "[bus]\ningest_host = \"  \"\ningest_command = \"example-ingest-command\"\n",
+        );
+        assert!(!blank.ingest_sending_is_on());
+        let on = parse_bus_config(
+            "[bus]\ningest_host = \"example-host\"\ningest_command = \"example-ingest-command\"\n",
+        );
+        assert!(on.ingest_sending_is_on());
+        assert_eq!(
+            on.ingest_host_and_command(),
+            Some(("example-host", "example-ingest-command"))
+        );
     }
 }
 

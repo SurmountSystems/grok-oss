@@ -80,13 +80,6 @@ loom = { workspace = true, optional = true }
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
-# Kernel keyutils fallback when Secret Service times out or the login
-# collection is locked. No D-Bus Unlock or Prompt. Secrets stay in the
-# kernel keyring for the process/session, not in the process environment.
-[target.'cfg(target_os = "linux")'.dependencies]
-keyring-core = "1"
-linux-keyutils-keyring-store = "1"
-
 [target.'cfg(target_os = "windows")'.dependencies]
 # Win32_Security_Credentials: Zed Credential Manager interop (`CredReadW`).
 windows = { workspace = true, features = ["Win32_Security_Credentials"] }

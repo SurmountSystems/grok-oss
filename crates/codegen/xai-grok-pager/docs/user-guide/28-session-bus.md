@@ -2,7 +2,7 @@
 
 An outside process runs `grok-oss bus <method>` on the same machine as a live Grok OSS TUI, one process per call, and reads TOON `v: 1` on stdout by default (`--format toon`). `--format json` prints one JSON object with the same fields and rows. `--verbosity` is `quiet`, `normal` (default), or `full`. Connect arms that session for that client. There is no operator-typed `/bus arm` or `/bus off`. Arm state lives in that live session, not in a client lease file. Every call names the session or reads `GROK_BUS_SESSION`. Act verbs also send the client (`--client` or `GROK_BUS_CLIENT`). An act whose client does not match the connected client fails with `not_armed`.
 
-Frames on the socket are a 4-byte big-endian length plus TOON `v: 1`. L2 and L3 sessions have no socket. The bus does not use `leader.sock`. `grok-oss eyes` keeps the same verbs; when a bus session socket exists, eyes is a client of the bus.
+Frames on the socket are a 4-byte big-endian length plus TOON `v: 1`. L2 and L3 sessions have no socket. The bus does not use `leader.sock`. `grok-oss eyes` keeps the same verbs; when a bus session socket exists, eyes is a client of the bus. A closed stdout on `grok-oss bus` is a clean exit 0 with nothing on stderr.
 
 ---
 
@@ -376,14 +376,29 @@ JSON errors are one object with the same error code, for example `{"v":1,"error"
 
 ## Connect an elephant.
 
-The operator adds these `[bus]` lines to `~/.grok/config.toml` themselves. Never edit `~/.grok/config.toml` from this tree or from a nested agent.
+The operator adds these `[bus]` lines to `~/.grok/config.toml` themselves. Never edit `~/.grok/config.toml` from this tree or from a nested agent. The operator writes the ingest keys and the refused-email list.
 
 ```toml
 [bus]
 allow_act = true
 allow_approve = true
 allow_plan_approve = true
+ingest_host = "example-host"
+ingest_command = "example-ingest-command"
+refused_sign_in_emails = ["user@example.com", "other@example.com"]
 ```
+
+The elephant uses `ingest_host = "example-host"` and `ingest_command = "example-ingest-command"`. Sending look-state events off the machine is on only when both ingest keys are set and neither is empty after trim. Missing either key, or either value empty after trim, turns sending off.
+
+`refused_sign_in_emails` is a list of strings. Comparison is trimmed and ignores case. An empty or missing list refuses nothing.
+
+Only the live L1 TUI sends ingest events. Nested occupancy whose path contains `/subagents/` sends nothing. In-process nested views send nothing. There is no ingest daemon, no HTTP, no TCP listener, no port forward, no bash wrapper, and no environment-variable secrets.
+
+Events are `plan_ready`, `pending_approval`, `idle`, and `session_end`. `plan_ready` fires when look state becomes `plan_ready`. `pending_approval` fires when that field goes from empty to set, or changes to a different item. `idle` fires when look state becomes `idle`. Idle does not fire while descendants or background commands run. `session_end` fires when the L1 unregisters and on a normal grok-oss exit.
+
+Each event is one JSON object with fields `v`, `type`, `ts`, `session_id`, `turn_id`, and `summary`.
+
+Queued events live under `$GROK_HOME/bus-ingest/`. Drain uses a file lock. Send retries. A successful ssh drops the event. ssh runs with BatchMode and ConnectTimeout 5 to `ingest_host`, and runs `ingest_command` with no shell.
 
 Example TOON reply when those flags are still false:
 

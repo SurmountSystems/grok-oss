@@ -30,6 +30,7 @@ pub mod manager;
 pub mod model;
 pub mod oidc;
 pub mod openrouter;
+pub mod pool;
 pub mod pre_tui;
 pub mod recovery;
 pub mod refresh;
@@ -366,8 +367,12 @@ pub use manager::{
     AuthRemedy, CachedTokenState, Login, LoginChanges, LoginSnapshot, SilentRefresh,
 };
 pub use meta::{AuthMeta, GateInfo};
-pub use model::{AuthMode, GrokAuth, lookup_auth};
+pub use model::{AuthMode, GrokAuth, email_is_refused, lookup_auth};
 pub use model::{TOKEN_TTL, UserInfo, default_coding_data_retention_opt_out, is_expired};
+pub use pool::{
+    DEFAULT_LIMIT_WAIT, LoadedPoolAccount, POOL_CAP, POOL_FILE_NAME, PoolError, PoolSlot,
+    SuperGrokPool, pool_refresh_url, pool_secret_url,
+};
 pub use refresh::DiagnosticUploader;
 pub use side_call_bearer::{SharedAuthKeyProvider, shared_api_key_provider};
 pub use storage::auth_json_path;
