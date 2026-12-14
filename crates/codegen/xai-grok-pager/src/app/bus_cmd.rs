@@ -16,6 +16,9 @@ use xai_grok_shell::session_bus::events::{
     subscribe,
 };
 use xai_grok_shell::session_bus::listen::{send_connect, send_expect, send_look, send_type};
+use xai_grok_shell::session_bus::look_contract::{
+    BgCommandRow, DescendantRow, SubagentsSnapshot, normalize_look_state,
+};
 use xai_grok_shell::session_bus::mcp_serve::{McpServeRequest, start_stdio};
 use xai_grok_shell::session_bus::methods::{
     BusListContext, BusSessionRow, LookRequest, bus_sessions, look, plan, score, subagents,
@@ -77,7 +80,7 @@ fn recorded_client(session_id: &str) -> Option<String> {
 pub fn run(command: &BusCommand) -> Result<()> {
     match command {
         BusCommand::Sessions => run_sessions(),
-        BusCommand::Look { session } => run_look(session.as_deref()),
+        BusCommand::Look { session, depth } => run_look(session.as_deref(), *depth),
         BusCommand::Connect { name, client } => run_connect(name, client),
         BusCommand::Disconnect { name, client: _ } => run_disconnect(name),
         BusCommand::Type {
@@ -117,7 +120,11 @@ pub fn run(command: &BusCommand) -> Result<()> {
             text,
             client,
         } => run_expect(session, text, client.as_deref()),
-        BusCommand::Wait { session } => run_wait(session),
+        BusCommand::Wait {
+            session,
+            state,
+            timeout,
+        } => run_wait(session, state.as_deref(), *timeout),
         BusCommand::Plan { session } => run_plan(session),
         BusCommand::Resolve { name } => run_resolve(name),
         BusCommand::Subagents { session } => run_subagents(session),
@@ -189,6 +196,59 @@ fn toon_tabular_cell(value: &str) -> String {
     }
 }
 
+fn descendant_visible_at_depth(depth: u32, layer: &str) -> bool {
+    match depth {
+        0 => false,
+        1 => layer == "L2",
+        _ => layer == "L2" || layer == "L3",
+    }
+}
+
+fn print_depth_tables(
+    session_id: &str,
+    depth: u32,
+    descendants: &[DescendantRow],
+    bg_commands: &[BgCommandRow],
+) {
+    if depth == 0 {
+        return;
+    }
+    let descendants: Vec<&DescendantRow> = descendants
+        .iter()
+        .filter(|row| descendant_visible_at_depth(depth, &row.layer))
+        .collect();
+    println!(
+        "descendants[{}]{{id,layer,parent,state,tool,elapsed}}:",
+        descendants.len()
+    );
+    for row in &descendants {
+        println!(
+            "  {},{},{},{},{},{}",
+            toon_tabular_cell(&row.id),
+            toon_tabular_cell(&row.layer),
+            toon_tabular_cell(&row.parent),
+            toon_tabular_cell(&row.state),
+            toon_tabular_cell(&row.tool),
+            row.elapsed_secs
+        );
+    }
+    let bg: Vec<&BgCommandRow> = bg_commands
+        .iter()
+        .filter(|row| {
+            row.owner == session_id || descendants.iter().any(|child| child.id == row.owner)
+        })
+        .collect();
+    println!("bg_commands[{}]{{owner,command,elapsed}}:", bg.len());
+    for row in bg {
+        println!(
+            "  {},{},{}",
+            toon_tabular_cell(&row.owner),
+            toon_tabular_cell(&row.command),
+            row.elapsed_secs
+        );
+    }
+}
+
 fn unique_origin(method: &str) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -212,10 +272,13 @@ fn run_type(name: &str, client: &str, text: &[String], stdin: bool, submit: bool
     Ok(())
 }
 
-fn run_wait(session: &str) -> Result<()> {
+fn run_wait(session: &str, state: Option<&str>, timeout: Option<u64>) -> Result<()> {
     let (xdg, grok_home) = runtime_paths()?;
     let session_id = resolve_unique_session(&xdg, &grok_home, session)?;
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(timeout.unwrap_or(60));
+    if let Some(wanted) = state {
+        return wait_for_look_state(&xdg, &grok_home, &session_id, wanted, deadline);
+    }
     let initial_n = send_look(&xdg, &session_id)
         .map(|snap| snap.turns.len())
         .unwrap_or(0);
@@ -251,6 +314,49 @@ fn run_wait(session: &str) -> Result<()> {
             }
         }
     }
+}
+
+fn wait_for_look_state(
+    xdg: &Path,
+    grok_home: &Path,
+    session_id: &str,
+    wanted: &str,
+    deadline: Instant,
+) -> Result<()> {
+    let wanted = normalize_look_state(wanted);
+    loop {
+        if look_state_token(xdg, grok_home, session_id).as_deref() == Some(wanted) {
+            print_toon_ok("wait");
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            print_toon_error("timeout");
+            return fail_printed("error: timeout");
+        }
+        let slice = remaining.min(Duration::from_millis(200));
+        match bus_wait(BusWaitRequest {
+            xdg_runtime_dir: xdg,
+            grok_home,
+            session_id,
+            filter_kind: None,
+            timeout: slice,
+        }) {
+            Ok(_) => {}
+            Err(BusWaitError::NoSession { .. }) => {
+                print_toon_error("no_session");
+                return fail_printed("error: no_session");
+            }
+            Err(BusWaitError::Timeout) => {}
+        }
+    }
+}
+
+fn look_state_token(xdg: &Path, grok_home: &Path, session_id: &str) -> Option<String> {
+    send_look(xdg, session_id)
+        .ok()
+        .or_else(|| look(look_request(xdg, grok_home, session_id)).ok())
+        .map(|snap| normalize_look_state(&snap.state).to_owned())
 }
 
 fn run_plan(session: &str) -> Result<()> {
@@ -631,7 +737,7 @@ fn civil_from_unix_epoch_days(days_since_epoch: i64) -> (i32, u32, u32) {
     (y as i32, m, d)
 }
 
-fn run_look(session: Option<&str>) -> Result<()> {
+fn run_look(session: Option<&str>, depth: u32) -> Result<()> {
     let (xdg, grok_home) = runtime_paths()?;
     let session_id = match session {
         Some(name) => resolve_unique_session(&xdg, &grok_home, name)?,
@@ -670,19 +776,16 @@ fn run_look(session: Option<&str>) -> Result<()> {
         "pending_approval: {}",
         snap.pending_approval.as_deref().unwrap_or("")
     );
-    let state = match snap.state.trim() {
-        "thinking" | "tool_running" | "plan_ready" => snap.state.trim(),
-        _ => "idle",
-    };
-    println!("state: {state}");
+    println!("state: {}", normalize_look_state(&snap.state));
     println!("turns[{}]{{id,summary}}:", snap.turns.len());
-    for turn in snap.turns {
+    for turn in &snap.turns {
         println!(
             "  {},{}",
             toon_tabular_cell(&turn.id),
             toon_tabular_cell(&turn.summary)
         );
     }
+    print_depth_tables(&session_id, depth, &snap.descendants, &snap.bg_commands);
     Ok(())
 }
 
@@ -705,28 +808,35 @@ fn run_resolve(name: &str) -> Result<()> {
 fn run_subagents(session: &str) -> Result<()> {
     let (xdg, grok_home) = runtime_paths()?;
     let session_id = resolve_unique_session(&xdg, &grok_home, session)?;
-    let names = subagents(look_request(&xdg, &grok_home, &session_id)).unwrap_or_default();
+    let snap = load_subagents_snapshot(&xdg, &grok_home, &session_id);
+    let n = snap
+        .descendants
+        .iter()
+        .filter(|row| descendant_visible_at_depth(2, &row.layer))
+        .count();
     print_toon_ok("subagents");
-    println!("n: {}", names.len());
-    println!("subagents[{}]{{id,layer}}:", names.len());
-    for name in &names {
-        println!(
-            "  {},{}",
-            toon_tabular_cell(name),
-            layer_token_from_name(name)
-        );
-    }
-    println!("note: nested L2 and L3 have no socket");
+    println!("n: {n}");
+    print_depth_tables(&session_id, 2, &snap.descendants, &snap.bg_commands);
+    println!("note: nested L2 and L3 agents have no socket of their own");
     Ok(())
 }
 
-fn layer_token_from_name(name: &str) -> &'static str {
-    if name.contains("L3") {
-        "L3"
-    } else if name.contains("L2") {
-        "L2"
-    } else {
-        "L1"
+fn load_subagents_snapshot(xdg: &Path, grok_home: &Path, session_id: &str) -> SubagentsSnapshot {
+    let from_sub = subagents(look_request(xdg, grok_home, session_id)).ok();
+    if let Some(snap) = &from_sub {
+        if !snap.descendants.is_empty() || !snap.bg_commands.is_empty() {
+            return snap.clone();
+        }
+    }
+    match send_look(xdg, session_id)
+        .ok()
+        .or_else(|| look(look_request(xdg, grok_home, session_id)).ok())
+    {
+        Some(look) => SubagentsSnapshot {
+            descendants: look.descendants,
+            bg_commands: look.bg_commands,
+        },
+        None => from_sub.unwrap_or_default(),
     }
 }
 
@@ -984,8 +1094,13 @@ mod tests {
     use std::path::Path;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use tempfile::TempDir;
+    use xai_grok_shell::session_bus::events::{RaiseEventRequest, raise_event};
     use xai_grok_shell::session_bus::listen::{
-        AcceptedBus, BindRequest, SessionLayer, bind_session_socket, grok_oss_dir,
+        AcceptedBus, BindRequest, SessionLayer, SessionListener, SessionLookState, TurnSummary,
+        bind_session_socket, grok_oss_dir,
+    };
+    use xai_grok_shell::session_bus::look_contract::{
+        BgCommandRow, DescendantRow, SubagentsSnapshot, normalize_look_state,
     };
     use xai_grok_shell::session_bus::methods::{BusListContext, bus_sessions};
 
@@ -998,6 +1113,9 @@ mod tests {
     const INSTALLED_VERSION: &str = "1.0.45 (5e2ca35cbeef)";
     const OTHER_VERSION: &str = "1.0.45 (5e2ca35cbeef)";
     const _OTHER_BUILT_AT: &str = "2026-12-10T18:00:00Z";
+    // No L2/L3 substring: layer_token_from_name cannot guess the layer from these ids.
+    const NESTED_L2_ID: &str = "01nestedchildaaaa0000000001";
+    const NESTED_L3_ID: &str = "01nestedchildbbbb0000000002";
 
     fn chmod_0700(path: &Path) {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
@@ -1098,6 +1216,113 @@ mod tests {
         let mut buf = String::new();
         tmp.read_to_string(&mut buf).expect("read capture");
         (result, buf)
+    }
+
+    fn nested_snapshot(l1_id: &str) -> SubagentsSnapshot {
+        SubagentsSnapshot {
+            descendants: vec![
+                DescendantRow {
+                    id: NESTED_L2_ID.to_owned(),
+                    layer: "L2".to_owned(),
+                    parent: l1_id.to_owned(),
+                    state: "tool_running".to_owned(),
+                    tool: "bash".to_owned(),
+                    elapsed_secs: 570,
+                },
+                DescendantRow {
+                    id: NESTED_L3_ID.to_owned(),
+                    layer: "L3".to_owned(),
+                    parent: NESTED_L2_ID.to_owned(),
+                    state: "thinking".to_owned(),
+                    tool: String::new(),
+                    elapsed_secs: 3,
+                },
+            ],
+            bg_commands: vec![
+                BgCommandRow {
+                    owner: l1_id.to_owned(),
+                    command: "sleep 90".to_owned(),
+                    elapsed_secs: 8,
+                },
+                BgCommandRow {
+                    owner: NESTED_L2_ID.to_owned(),
+                    command: "cargo test".to_owned(),
+                    elapsed_secs: 4,
+                },
+                BgCommandRow {
+                    owner: NESTED_L3_ID.to_owned(),
+                    command: "npm install".to_owned(),
+                    elapsed_secs: 2,
+                },
+            ],
+        }
+    }
+
+    fn children_running_look(l1_id: &str) -> SessionLookState {
+        let snap = nested_snapshot(l1_id);
+        SessionLookState {
+            turns: vec![TurnSummary {
+                id: "t1".into(),
+                summary: "one turn".into(),
+            }],
+            goal: Some("goal-token".into()),
+            plan: Some("plan-token".into()),
+            pending_approval: Some("approval-token".into()),
+            state: "children_running".into(),
+            descendants: snap.descendants,
+            bg_commands: snap.bg_commands,
+            ..SessionLookState::default()
+        }
+    }
+
+    fn run_bus_argv(argv: &[&str]) -> (anyhow::Result<()>, String) {
+        let command = bus_command(
+            PagerArgs::try_parse_from(argv)
+                .unwrap_or_else(|err| panic!("expected clap parse of {argv:?}, got {err}")),
+        );
+        capture_stdout(|| run(&command))
+    }
+
+    fn look_state_line(stdout: &str) -> &str {
+        stdout
+            .lines()
+            .find(|line| line.starts_with("state:"))
+            .unwrap_or("")
+    }
+
+    fn line_has_cells(stdout: &str, cells: &[&str]) -> bool {
+        stdout
+            .lines()
+            .any(|line| cells.iter().all(|cell| line.contains(cell)))
+    }
+
+    struct NestedLookLive {
+        _xdg: TempDir,
+        grok_home: TempDir,
+        _listener: SessionListener,
+        session_id: String,
+        _xdg_env: EnvVarGuard,
+        _home_env: EnvVarGuard,
+    }
+
+    fn start_nested_look(tag: &str) -> NestedLookLive {
+        let xdg = TempDir::new().expect("xdg runtime dir");
+        let grok_home = TempDir::new().expect("grok home");
+        prepare_runtime(xdg.path(), grok_home.path());
+        let session_id = unique_session_id(tag);
+        let mut listener =
+            bind_session_socket(l1_bind(xdg.path(), &session_id)).expect("bind session");
+        listener.set_look_state(children_running_look(&session_id));
+        let xdg_env = EnvVarGuard::set("XDG_RUNTIME_DIR", xdg.path());
+        let home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
+        NestedLookLive {
+            grok_home,
+            _xdg: xdg,
+            _listener: listener,
+            session_id,
+            _xdg_env: xdg_env,
+            _home_env: home_env,
+        }
     }
 
     #[test]
@@ -1971,5 +2196,320 @@ mod tests {
             }
             other => panic!("expected bus events-since, got {other:?}"),
         }
+    }
+
+    #[test]
+    #[serial_test::serial(bus_b1c_cli)]
+    fn bus_look_default_omits_descendants_table() {
+        let live = start_nested_look("look-default");
+        let (result, stdout) = run_bus_argv(&["grok-oss", "bus", "look", live.session_id.as_str()]);
+        result.expect("bus look");
+        assert!(
+            !stdout.contains("descendants["),
+            "default look must omit the descendants table, got {stdout:?}"
+        );
+        assert!(
+            !stdout.contains("bg_commands["),
+            "default look must omit the background command table, got {stdout:?}"
+        );
+
+        let (zero_result, zero_out) = run_bus_argv(&[
+            "grok-oss",
+            "bus",
+            "look",
+            live.session_id.as_str(),
+            "--depth",
+            "0",
+        ]);
+        zero_result.expect("bus look --depth 0");
+        assert!(
+            !zero_out.contains("descendants["),
+            "look --depth 0 must omit the descendants table, got {zero_out:?}"
+        );
+        assert!(
+            !zero_out.contains("bg_commands["),
+            "look --depth 0 must omit the background command table, got {zero_out:?}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(bus_b1c_cli)]
+    fn bus_look_without_depth_output_is_unchanged() {
+        let live = start_nested_look("look-unchanged");
+        let (result, stdout) = run_bus_argv(&["grok-oss", "bus", "look", live.session_id.as_str()]);
+        result.expect("bus look");
+        assert!(stdout.contains("v: 1"), "look keeps v: 1, got {stdout:?}");
+        assert!(
+            stdout.contains("ok: look"),
+            "look keeps ok: look, got {stdout:?}"
+        );
+        assert!(
+            stdout.contains("n: 1"),
+            "look n is today's turn count, got {stdout:?}"
+        );
+        assert!(
+            stdout.contains("goal: goal-token"),
+            "look keeps goal, got {stdout:?}"
+        );
+        assert!(
+            stdout.contains("plan: plan-token"),
+            "look keeps plan, got {stdout:?}"
+        );
+        assert!(
+            stdout.contains("pending_approval: approval-token"),
+            "look keeps pending_approval, got {stdout:?}"
+        );
+        assert!(
+            stdout.contains("turns[1]{id,summary}:"),
+            "look keeps the turns table, got {stdout:?}"
+        );
+        assert_eq!(
+            normalize_look_state("children_running"),
+            "children_running",
+            "normalize_look_state must not map children_running to idle"
+        );
+        assert_eq!(
+            look_state_line(&stdout).trim(),
+            "state: children_running",
+            "look without --depth may print children_running, got {stdout:?}"
+        );
+        assert!(
+            !stdout.contains("descendants["),
+            "look without --depth must not print descendants, got {stdout:?}"
+        );
+        assert!(
+            !stdout.contains("bg_commands["),
+            "look without --depth must not print bg_commands, got {stdout:?}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(bus_b1c_cli)]
+    fn bus_look_depth_one_prints_l2_rows() {
+        let live = start_nested_look("look-depth-1");
+        let (result, stdout) = run_bus_argv(&[
+            "grok-oss",
+            "bus",
+            "look",
+            live.session_id.as_str(),
+            "--depth",
+            "1",
+        ]);
+        result.expect("bus look --depth 1");
+        assert!(
+            stdout.contains("descendants[1]{id,layer,parent,state,tool,elapsed}:"),
+            "depth 1 prints one L2 descendant row, got {stdout:?}"
+        );
+        assert!(
+            line_has_cells(
+                &stdout,
+                &[
+                    NESTED_L2_ID,
+                    "L2",
+                    live.session_id.as_str(),
+                    "tool_running",
+                    "bash",
+                    "570",
+                ],
+            ),
+            "depth 1 prints the L2 row, got {stdout:?}"
+        );
+        assert!(
+            !stdout.contains(NESTED_L3_ID),
+            "depth 1 must not print L3 rows, got {stdout:?}"
+        );
+        assert!(
+            stdout.contains("bg_commands[2]{owner,command,elapsed}:"),
+            "depth 1 prints L1 and L2 background command rows, got {stdout:?}"
+        );
+        assert!(
+            line_has_cells(&stdout, &[live.session_id.as_str(), "sleep 90", "8"]),
+            "depth 1 includes L1 background commands, got {stdout:?}"
+        );
+        assert!(
+            line_has_cells(&stdout, &[NESTED_L2_ID, "cargo test", "4"]),
+            "depth 1 includes L2 background commands, got {stdout:?}"
+        );
+        assert!(
+            !stdout.contains("npm install"),
+            "depth 1 must not print L3-owned background commands, got {stdout:?}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(bus_b1c_cli)]
+    fn bus_look_depth_two_prints_l2_and_l3_rows() {
+        let live = start_nested_look("look-depth-2");
+        let (result, stdout) = run_bus_argv(&[
+            "grok-oss",
+            "bus",
+            "look",
+            live.session_id.as_str(),
+            "--depth",
+            "2",
+        ]);
+        result.expect("bus look --depth 2");
+        assert!(
+            stdout.contains("descendants[2]{id,layer,parent,state,tool,elapsed}:"),
+            "depth 2 prints L2 and L3 descendant rows, got {stdout:?}"
+        );
+        assert!(
+            line_has_cells(
+                &stdout,
+                &[
+                    NESTED_L2_ID,
+                    "L2",
+                    live.session_id.as_str(),
+                    "tool_running",
+                    "bash",
+                    "570",
+                ],
+            ),
+            "depth 2 prints the L2 row, got {stdout:?}"
+        );
+        assert!(
+            line_has_cells(
+                &stdout,
+                &[NESTED_L3_ID, "L3", NESTED_L2_ID, "thinking", "3"],
+            ),
+            "depth 2 prints the L3 row, got {stdout:?}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(bus_b1c_cli)]
+    fn bus_look_depth_prints_background_command_rows() {
+        let live = start_nested_look("look-bg");
+        let (result, stdout) = run_bus_argv(&[
+            "grok-oss",
+            "bus",
+            "look",
+            live.session_id.as_str(),
+            "--depth",
+            "2",
+        ]);
+        result.expect("bus look --depth 2");
+        assert!(
+            stdout.contains("bg_commands[3]{owner,command,elapsed}:"),
+            "depth 2 prints L1, L2, and L3 background command rows, got {stdout:?}"
+        );
+        assert!(
+            line_has_cells(&stdout, &[live.session_id.as_str(), "sleep 90", "8"]),
+            "background command elapsed is whole seconds, got {stdout:?}"
+        );
+        assert!(
+            line_has_cells(&stdout, &[NESTED_L2_ID, "cargo test", "4"]),
+            "depth 2 includes L2 background commands, got {stdout:?}"
+        );
+        assert!(
+            line_has_cells(&stdout, &[NESTED_L3_ID, "npm install", "2"]),
+            "depth 2 includes L3 background commands, got {stdout:?}"
+        );
+        assert!(
+            !stdout.contains("8.0"),
+            "elapsed is whole seconds, not a float, got {stdout:?}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(bus_b1c_cli)]
+    fn bus_subagents_prints_live_rows_and_drops_layer_token_from_name() {
+        let live = start_nested_look("subagents-live");
+        let (result, stdout) =
+            run_bus_argv(&["grok-oss", "bus", "subagents", live.session_id.as_str()]);
+        result.expect("bus subagents");
+        assert!(
+            stdout.contains("n: 2"),
+            "subagents n is the live descendant count, got {stdout:?}"
+        );
+        assert!(
+            stdout.contains("descendants[2]{id,layer,parent,state,tool,elapsed}:"),
+            "subagents prints the same descendant table as look --depth 2, got {stdout:?}"
+        );
+        assert!(
+            line_has_cells(
+                &stdout,
+                &[
+                    NESTED_L2_ID,
+                    "L2",
+                    live.session_id.as_str(),
+                    "tool_running",
+                    "bash",
+                    "570",
+                ],
+            ),
+            "subagents prints the L2 row from the snapshot, not a name guess, got {stdout:?}"
+        );
+        assert!(
+            line_has_cells(
+                &stdout,
+                &[NESTED_L3_ID, "L3", NESTED_L2_ID, "thinking", "3"],
+            ),
+            "subagents prints the L3 row from the snapshot, got {stdout:?}"
+        );
+        assert!(
+            !line_has_cells(&stdout, &[NESTED_L2_ID, "L1"]),
+            "subagents must not guess L1 from a name without L2, got {stdout:?}"
+        );
+        assert!(
+            stdout.contains("bg_commands[3]{owner,command,elapsed}:"),
+            "subagents prints the same background command table as look --depth 2, got {stdout:?}"
+        );
+        assert!(
+            stdout.contains("note: nested L2 and L3 agents have no socket of their own"),
+            "subagents keeps the nested-socket note, got {stdout:?}"
+        );
+        assert!(
+            !stdout.contains("subagents["),
+            "subagents must not print the name-and-guessed-layer table, got {stdout:?}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(bus_b1c_cli)]
+    fn bus_wait_state_idle_does_not_return_while_state_is_children_running() {
+        let live = start_nested_look("wait-idle");
+        assert_ne!(
+            normalize_look_state("children_running"),
+            "idle",
+            "wait --state idle uses the same idle rule as look"
+        );
+        let xdg = std::env::var("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR");
+        let grok_home = live.grok_home.path().to_path_buf();
+        let session_id = live.session_id.clone();
+        let xdg_path = std::path::PathBuf::from(xdg);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            let _ = raise_event(RaiseEventRequest {
+                xdg_runtime_dir: &xdg_path,
+                grok_home: &grok_home,
+                session_id: &session_id,
+                kind: "turn",
+                turn_id: Some("t1"),
+                summary: "event-while-children-running",
+            });
+        });
+        let (result, stdout) = run_bus_argv(&[
+            "grok-oss",
+            "bus",
+            "wait",
+            live.session_id.as_str(),
+            "--state",
+            "idle",
+            "--timeout",
+            "2",
+        ]);
+        assert!(
+            result.is_err(),
+            "wait --state idle must not return ok while look state is children_running, stdout {stdout:?}"
+        );
+        assert!(
+            stdout.contains("error: timeout"),
+            "wait --state idle times out while children_running, got {stdout:?}"
+        );
+        assert!(
+            !stdout.contains("ok: wait"),
+            "wait --state idle must not print ok: wait while children_running, got {stdout:?}"
+        );
     }
 }

@@ -1,6 +1,9 @@
 //! L1 session-bus Unix socket: 0600 socket, 0700 dir, file lock, bind temp then rename.
 
 use super::events::EventRing;
+pub use super::look_contract::{
+    BgCommandRow, DescendantRow, SubagentsSnapshot, normalize_look_state,
+};
 #[cfg(unix)]
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, HashMap};
@@ -28,17 +31,20 @@ pub struct TranscriptTurn {
     pub text: String,
 }
 
-/// Look payload: last turns, goal, plan, pending approval, todos, dirty files.
+/// Look payload: last turns, goal, plan, pending approval, todos, dirty files,
+/// descendant rows, and running background shell commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionLookState {
     pub turns: Vec<TurnSummary>,
     pub goal: Option<String>,
     pub plan: Option<String>,
     pub pending_approval: Option<String>,
-    /// idle, thinking, tool_running, or plan_ready.
+    /// idle, thinking, tool_running, plan_ready, or children_running.
     pub state: String,
     pub todos: Vec<String>,
     pub dirty_files: Vec<String>,
+    pub descendants: Vec<DescendantRow>,
+    pub bg_commands: Vec<BgCommandRow>,
 }
 
 impl Default for SessionLookState {
@@ -51,6 +57,8 @@ impl Default for SessionLookState {
             state: "idle".into(),
             todos: Vec::new(),
             dirty_files: Vec::new(),
+            descendants: Vec::new(),
+            bg_commands: Vec::new(),
         }
     }
 }
@@ -473,6 +481,79 @@ fn empty_to_none(value: Option<&String>) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+fn field_usize(fields: &BTreeMap<String, String>, key: &str) -> usize {
+    fields
+        .get(key)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0)
+}
+
+fn append_indexed_descendants(
+    payload: &mut String,
+    n_key: &str,
+    prefix: &str,
+    rows: &[DescendantRow],
+) {
+    payload.push_str(&format!("{n_key}: {}\n", rows.len()));
+    for (i, row) in rows.iter().enumerate() {
+        payload.push_str(&format!("{prefix}id{i}: {}\n", toon_line(&row.id)));
+        payload.push_str(&format!("{prefix}layer{i}: {}\n", toon_line(&row.layer)));
+        payload.push_str(&format!("{prefix}parent{i}: {}\n", toon_line(&row.parent)));
+        payload.push_str(&format!("{prefix}state{i}: {}\n", toon_line(&row.state)));
+        payload.push_str(&format!("{prefix}tool{i}: {}\n", toon_line(&row.tool)));
+        payload.push_str(&format!("{prefix}elapsed{i}: {}\n", row.elapsed_secs));
+    }
+}
+
+fn append_bg_command_rows(payload: &mut String, rows: &[BgCommandRow]) {
+    payload.push_str(&format!("bg_n: {}\n", rows.len()));
+    for (i, row) in rows.iter().enumerate() {
+        payload.push_str(&format!("bg_owner{i}: {}\n", toon_line(&row.owner)));
+        payload.push_str(&format!("bg_command{i}: {}\n", toon_line(&row.command)));
+        payload.push_str(&format!("bg_elapsed{i}: {}\n", row.elapsed_secs));
+    }
+}
+
+fn descendants_from_fields(
+    fields: &BTreeMap<String, String>,
+    n_key: &str,
+    prefix: &str,
+) -> Option<Vec<DescendantRow>> {
+    let n = field_usize(fields, n_key);
+    let mut rows = Vec::new();
+    for i in 0..n {
+        rows.push(DescendantRow {
+            id: fields.get(&format!("{prefix}id{i}"))?.clone(),
+            layer: fields.get(&format!("{prefix}layer{i}"))?.clone(),
+            parent: fields.get(&format!("{prefix}parent{i}"))?.clone(),
+            state: fields.get(&format!("{prefix}state{i}"))?.clone(),
+            tool: fields
+                .get(&format!("{prefix}tool{i}"))
+                .cloned()
+                .unwrap_or_default(),
+            elapsed_secs: fields
+                .get(&format!("{prefix}elapsed{i}"))
+                .and_then(|value| value.parse().ok())?,
+        });
+    }
+    Some(rows)
+}
+
+fn bg_commands_from_fields(fields: &BTreeMap<String, String>) -> Option<Vec<BgCommandRow>> {
+    let n = field_usize(fields, "bg_n");
+    let mut rows = Vec::new();
+    for i in 0..n {
+        rows.push(BgCommandRow {
+            owner: fields.get(&format!("bg_owner{i}"))?.clone(),
+            command: fields.get(&format!("bg_command{i}"))?.clone(),
+            elapsed_secs: fields
+                .get(&format!("bg_elapsed{i}"))
+                .and_then(|value| value.parse().ok())?,
+        });
+    }
+    Some(rows)
+}
+
 fn encode_look_ok_payload(look: Option<&SessionLookState>) -> String {
     let mut payload = String::from("v: 1\nkind: look.ok\n");
     let Some(state) = look else {
@@ -494,10 +575,7 @@ fn encode_look_ok_payload(look: Option<&SessionLookState>) -> String {
         payload.push_str(&toon_line(pending));
         payload.push('\n');
     }
-    let activity = match state.state.trim() {
-        "thinking" | "tool_running" | "plan_ready" => state.state.trim(),
-        _ => "idle",
-    };
+    let activity = normalize_look_state(&state.state);
     payload.push_str("state: ");
     payload.push_str(&toon_line(activity));
     payload.push('\n');
@@ -516,6 +594,20 @@ fn encode_look_ok_payload(look: Option<&SessionLookState>) -> String {
     for (i, path) in state.dirty_files.iter().enumerate() {
         payload.push_str(&format!("dirty{i}: {}\n", toon_line(path)));
     }
+    append_indexed_descendants(&mut payload, "sa_n", "sa_", &state.descendants);
+    append_bg_command_rows(&mut payload, &state.bg_commands);
+    payload
+}
+
+fn encode_subagents_ok_payload(look: Option<&SessionLookState>) -> String {
+    let mut payload = String::from("v: 1\nkind: subagents.ok\n");
+    match look {
+        Some(state) => {
+            append_indexed_descendants(&mut payload, "n", "", &state.descendants);
+            append_bg_command_rows(&mut payload, &state.bg_commands);
+        }
+        None => payload.push_str("n: 0\nbg_n: 0\n"),
+    }
     payload
 }
 
@@ -524,45 +616,36 @@ fn look_state_from_ok_frame(bytes: &[u8]) -> Option<SessionLookState> {
     if fields.get("kind").map(String::as_str) != Some("look.ok") {
         return None;
     }
-    let n = fields
-        .get("n")
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(0);
+    let n = field_usize(&fields, "n");
     let mut turns = Vec::new();
     for i in 0..n {
         let id = fields.get(&format!("id{i}"))?.clone();
         let summary = fields.get(&format!("summary{i}"))?.clone();
         turns.push(TurnSummary { id, summary });
     }
-    let tn = fields
-        .get("tn")
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(0);
+    let tn = field_usize(&fields, "tn");
     let mut todos = Vec::new();
     for i in 0..tn {
         todos.push(fields.get(&format!("todo{i}"))?.clone());
     }
-    let dn = fields
-        .get("dn")
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(0);
+    let dn = field_usize(&fields, "dn");
     let mut dirty_files = Vec::new();
     for i in 0..dn {
         dirty_files.push(fields.get(&format!("dirty{i}"))?.clone());
     }
+    let descendants = descendants_from_fields(&fields, "sa_n", "sa_")?;
+    let bg_commands = bg_commands_from_fields(&fields)?;
+    let raw_state = empty_to_none(fields.get("state"));
     Some(SessionLookState {
         turns,
         goal: empty_to_none(fields.get("goal")),
         plan: empty_to_none(fields.get("plan")),
         pending_approval: empty_to_none(fields.get("pending_approval")),
-        state: match empty_to_none(fields.get("state")).as_deref() {
-            Some("thinking") => "thinking".into(),
-            Some("tool_running") => "tool_running".into(),
-            Some("plan_ready") => "plan_ready".into(),
-            _ => "idle".into(),
-        },
+        state: normalize_look_state(raw_state.as_deref().unwrap_or("")).to_owned(),
         todos,
         dirty_files,
+        descendants,
+        bg_commands,
     })
 }
 
@@ -735,19 +818,24 @@ pub(crate) fn score_over_socket(xdg_runtime_dir: &Path, session_id: &str) -> io:
 pub(crate) fn subagents_over_socket(
     xdg_runtime_dir: &Path,
     session_id: &str,
-) -> io::Result<Vec<String>> {
+) -> io::Result<SubagentsSnapshot> {
     let fields = send_kind_and_read_ok(xdg_runtime_dir, session_id, "subagents", "subagents.ok")?;
-    let n = fields
-        .get("n")
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(0);
-    let mut names = Vec::new();
-    for i in 0..n {
-        if let Some(name) = fields.get(&format!("name{i}")) {
-            names.push(name.clone());
-        }
-    }
-    Ok(names)
+    let descendants = descendants_from_fields(&fields, "n", "").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "session bus subagents reply is missing descendant rows",
+        )
+    })?;
+    let bg_commands = bg_commands_from_fields(&fields).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "session bus subagents reply is missing background-command rows",
+        )
+    })?;
+    Ok(SubagentsSnapshot {
+        descendants,
+        bg_commands,
+    })
 }
 
 /// Listener-held turns after `unregister_live`. `None` means the session stored no transcript.
@@ -1067,8 +1155,11 @@ fn write_score_ok(stream: &mut std::os::unix::net::UnixStream) {
 }
 
 #[cfg(unix)]
-fn write_subagents_ok(stream: &mut std::os::unix::net::UnixStream) {
-    write_length_prefixed(stream, "v: 1\nkind: subagents.ok\nn: 0\n");
+fn write_subagents_ok(
+    stream: &mut std::os::unix::net::UnixStream,
+    look: Option<&SessionLookState>,
+) {
+    write_length_prefixed(stream, &encode_subagents_ok_payload(look));
 }
 
 #[cfg(unix)]
@@ -1213,7 +1304,8 @@ fn dispatch_complete_frame(
         return Some(AcceptedBus::Read);
     }
     if frame_kind_is(buf, "subagents") {
-        write_subagents_ok(&mut stream);
+        let look = snapshot_look_state(session_id);
+        write_subagents_ok(&mut stream, look.as_ref());
         return Some(AcceptedBus::Read);
     }
     if frame_kind_is(buf, "transcript") {
@@ -1828,8 +1920,7 @@ mod type_over_socket_tests {
             plan: Some("wave1-plan".into()),
             pending_approval: Some("pending-wave1".into()),
             state: "idle".into(),
-            todos: vec![],
-            dirty_files: vec![],
+            ..SessionLookState::default()
         };
         listener.set_look_state(expected.clone());
         let handle = std::thread::spawn(move || {
@@ -1946,6 +2037,303 @@ mod type_over_socket_tests {
             .expect("socket row");
         assert_eq!(row.binary_version, "1.0.45 (deadbeef)");
         assert_eq!(row.binary_built_at, "2026-12-11T00:00:00Z");
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&xdg);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod look_ok_wire_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn unique_xdg() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "grok-bus-look-ok-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let grok = grok_oss_dir(&dir);
+        std::fs::create_dir_all(&grok).expect("mkdir grok-oss");
+        std::fs::set_permissions(&grok, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod grok-oss");
+        dir
+    }
+
+    /// Short labels only. `unique_xdg` already unique-izes the runtime dir.
+    /// pid + nanos in the session id overflowed Unix `SUN_LEN` on
+    /// `$XDG_RUNTIME_DIR/grok-oss/<session>.sock`.
+    fn unique_session(label: &str) -> String {
+        label.to_string()
+    }
+
+    fn children_running_look(parent: &str) -> SessionLookState {
+        SessionLookState {
+            state: "children_running".into(),
+            dirty_files: vec!["src/foo.rs".into()],
+            descendants: vec![
+                DescendantRow {
+                    id: "l2-child".into(),
+                    layer: "L2".into(),
+                    parent: parent.into(),
+                    state: "tool_running".into(),
+                    tool: "run_terminal_command".into(),
+                    elapsed_secs: 570,
+                },
+                DescendantRow {
+                    id: "l3-child".into(),
+                    layer: "L3".into(),
+                    parent: "l2-child".into(),
+                    state: "thinking".into(),
+                    tool: String::new(),
+                    elapsed_secs: 12,
+                },
+            ],
+            bg_commands: vec![BgCommandRow {
+                owner: "l2-child".into(),
+                command: "just check-remote".into(),
+                elapsed_secs: 570,
+            }],
+            ..SessionLookState::default()
+        }
+    }
+
+    fn bind_with_look(xdg: &Path, session_id: &str, look: SessionLookState) -> SessionListener {
+        let mut listener = bind_session_socket(BindRequest {
+            xdg_runtime_dir: xdg,
+            session_id,
+            layer: SessionLayer::L1,
+        })
+        .expect("bind L1");
+        listener.set_look_state(look);
+        listener
+    }
+
+    fn payload_fields(payload: &str) -> BTreeMap<String, String> {
+        toon_fields_from_frame(&length_prefixed_payload(payload)).expect("look.ok fields")
+    }
+
+    #[test]
+    fn look_ok_round_trips_children_running_and_descendant_rows() {
+        assert_eq!(normalize_look_state("thinking"), "thinking");
+        assert_eq!(normalize_look_state("tool_running"), "tool_running");
+        assert_eq!(normalize_look_state("plan_ready"), "plan_ready");
+        assert_eq!(
+            normalize_look_state("children_running"),
+            "children_running",
+            "children_running must not be mapped to idle"
+        );
+        assert_eq!(normalize_look_state("idle"), "idle");
+        assert_eq!(normalize_look_state("unknown"), "idle");
+        assert_eq!(
+            normalize_look_state(" children_running "),
+            "children_running"
+        );
+
+        let none_payload = encode_look_ok_payload(None);
+        assert!(
+            none_payload.contains("state: idle"),
+            "write_look_ok still takes Option<&SessionLookState>; None is idle"
+        );
+
+        let parent = unique_session("look-sa");
+        let look = children_running_look(&parent);
+        let payload = encode_look_ok_payload(Some(&look));
+        assert!(
+            payload.contains("state: children_running"),
+            "look.ok must round-trip state: children_running and must not rewrite it to idle"
+        );
+        assert!(
+            !payload.lines().any(|line| line.trim() == "state: idle"),
+            "children_running must not be rewritten to idle"
+        );
+        let dn_at = payload.find("dn:").expect("dn / dirty*");
+        let sa_at = payload.find("sa_n:").expect("sa_n after dn / dirty*");
+        assert!(sa_at > dn_at, "sa_* fields come after dn / dirty*");
+
+        let fields = payload_fields(&payload);
+        assert_eq!(fields.get("sa_n").map(String::as_str), Some("2"));
+        assert_eq!(fields.get("sa_id0").map(String::as_str), Some("l2-child"));
+        assert_eq!(fields.get("sa_layer0").map(String::as_str), Some("L2"));
+        assert_eq!(
+            fields.get("sa_parent0").map(String::as_str),
+            Some(parent.as_str())
+        );
+        assert_eq!(
+            fields.get("sa_state0").map(String::as_str),
+            Some("tool_running")
+        );
+        assert_eq!(
+            fields.get("sa_tool0").map(String::as_str),
+            Some("run_terminal_command")
+        );
+        let sa_elapsed: u64 = fields
+            .get("sa_elapsed0")
+            .expect("sa_elapsed0")
+            .parse()
+            .expect("sa_elapsed0 is whole seconds u64");
+        assert_eq!(sa_elapsed, 570);
+        assert_eq!(fields.get("sa_id1").map(String::as_str), Some("l3-child"));
+        assert_eq!(fields.get("sa_layer1").map(String::as_str), Some("L3"));
+
+        let decoded = look_state_from_ok_frame(&length_prefixed_payload(&payload)).expect("decode");
+        assert_eq!(decoded.state, "children_running");
+        assert_eq!(decoded.descendants, look.descendants);
+
+        let xdg = unique_xdg();
+        let listener = bind_with_look(&xdg, &parent, look.clone());
+        let got = send_look(&xdg, &parent).expect("look over the socket");
+        assert_eq!(got.state, "children_running");
+        assert_eq!(got.descendants, look.descendants);
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&xdg);
+    }
+
+    #[test]
+    fn look_ok_round_trips_background_command_rows() {
+        let parent = unique_session("look-bg");
+        let look = children_running_look(&parent);
+        let payload = encode_look_ok_payload(Some(&look));
+        let sa_at = payload.find("sa_n:").expect("sa_n");
+        let bg_at = payload.find("bg_n:").expect("bg_n after sa_*");
+        assert!(bg_at > sa_at, "bg_* fields come after sa_*");
+        let fields = payload_fields(&payload);
+        assert_eq!(fields.get("bg_n").map(String::as_str), Some("1"));
+        assert_eq!(
+            fields.get("bg_owner0").map(String::as_str),
+            Some("l2-child")
+        );
+        assert_eq!(
+            fields.get("bg_command0").map(String::as_str),
+            Some("just check-remote")
+        );
+        let bg_elapsed: u64 = fields
+            .get("bg_elapsed0")
+            .expect("bg_elapsed0")
+            .parse()
+            .expect("bg_elapsed0 is whole seconds u64");
+        assert_eq!(bg_elapsed, 570);
+
+        let decoded = look_state_from_ok_frame(&length_prefixed_payload(&payload)).expect("decode");
+        assert_eq!(decoded.bg_commands, look.bg_commands);
+
+        let xdg = unique_xdg();
+        let listener = bind_with_look(&xdg, &parent, look.clone());
+        let got = send_look(&xdg, &parent).expect("look over the socket");
+        assert_eq!(got.bg_commands, look.bg_commands);
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&xdg);
+    }
+
+    #[test]
+    fn subagents_ok_encodes_the_same_descendant_rows_as_look() {
+        let parent = unique_session("subagents-same");
+        let look = children_running_look(&parent);
+        let look_fields = payload_fields(&encode_look_ok_payload(Some(&look)));
+        let xdg = unique_xdg();
+        let listener = bind_with_look(&xdg, &parent, look);
+        let sub_fields = send_kind_and_read_ok(&xdg, &parent, "subagents", "subagents.ok")
+            .expect("subagents.ok");
+        assert_eq!(sub_fields.get("v").map(String::as_str), Some("1"));
+        assert_eq!(
+            sub_fields.get("kind").map(String::as_str),
+            Some("subagents.ok")
+        );
+        assert_eq!(sub_fields.get("n"), look_fields.get("sa_n"));
+        let n: usize = look_fields
+            .get("sa_n")
+            .expect("sa_n")
+            .parse()
+            .expect("sa_n usize");
+        for i in 0..n {
+            assert_eq!(
+                sub_fields.get(&format!("id{i}")),
+                look_fields.get(&format!("sa_id{i}")),
+                "subagents.ok id{i} must match look.ok sa_id{i} order"
+            );
+            assert_eq!(
+                sub_fields.get(&format!("layer{i}")),
+                look_fields.get(&format!("sa_layer{i}"))
+            );
+            assert_eq!(
+                sub_fields.get(&format!("parent{i}")),
+                look_fields.get(&format!("sa_parent{i}"))
+            );
+            assert_eq!(
+                sub_fields.get(&format!("state{i}")),
+                look_fields.get(&format!("sa_state{i}"))
+            );
+            assert_eq!(
+                sub_fields.get(&format!("tool{i}")),
+                look_fields.get(&format!("sa_tool{i}"))
+            );
+            assert_eq!(
+                sub_fields.get(&format!("elapsed{i}")),
+                look_fields.get(&format!("sa_elapsed{i}"))
+            );
+        }
+        assert_eq!(sub_fields.get("layer0").map(String::as_str), Some("L2"));
+        assert_eq!(
+            sub_fields.get("state0").map(String::as_str),
+            Some("tool_running")
+        );
+        let elapsed: u64 = sub_fields
+            .get("elapsed0")
+            .expect("elapsed0")
+            .parse()
+            .expect("elapsed0 is whole seconds u64");
+        assert_eq!(elapsed, 570);
+        assert_eq!(sub_fields.get("bg_n"), look_fields.get("bg_n"));
+        let bg_n: usize = look_fields
+            .get("bg_n")
+            .expect("bg_n")
+            .parse()
+            .expect("bg_n usize");
+        for i in 0..bg_n {
+            assert_eq!(
+                sub_fields.get(&format!("bg_owner{i}")),
+                look_fields.get(&format!("bg_owner{i}")),
+                "subagents.ok bg_owner{i} must match look.ok bg_owner{i} order"
+            );
+            assert_eq!(
+                sub_fields.get(&format!("bg_command{i}")),
+                look_fields.get(&format!("bg_command{i}"))
+            );
+            assert_eq!(
+                sub_fields.get(&format!("bg_elapsed{i}")),
+                look_fields.get(&format!("bg_elapsed{i}"))
+            );
+        }
+        let bg_elapsed: u64 = sub_fields
+            .get("bg_elapsed0")
+            .expect("bg_elapsed0")
+            .parse()
+            .expect("bg_elapsed0 is whole seconds u64");
+        assert_eq!(bg_elapsed, 570);
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&xdg);
+    }
+
+    #[test]
+    fn subagents_over_socket_reads_id_layer_parent_state_tool_elapsed() {
+        let parent = unique_session("subagents-read");
+        let look = children_running_look(&parent);
+        let xdg = unique_xdg();
+        let listener = bind_with_look(&xdg, &parent, look.clone());
+        let snap: SubagentsSnapshot =
+            subagents_over_socket(&xdg, &parent).expect("subagents snapshot");
+        assert_eq!(snap.descendants, look.descendants);
+        assert_eq!(snap.bg_commands, look.bg_commands);
+        let row = snap.descendants.first().expect("id0 row");
+        assert_eq!(row.id, "l2-child");
+        assert_eq!(row.layer, "L2");
+        assert_eq!(row.parent, parent);
+        assert_eq!(row.state, "tool_running");
+        assert_eq!(row.tool, "run_terminal_command");
+        assert_eq!(row.elapsed_secs, 570);
         drop(listener);
         let _ = std::fs::remove_dir_all(&xdg);
     }

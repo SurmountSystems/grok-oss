@@ -77,7 +77,7 @@ fn bind_armed_l1(xdg: &Path, session_id: &str) -> SessionListener {
         pending_approval: Some("tool-permission-b6".into()),
         state: "idle".into(),
         todos: vec!["write B6 red tests".into()],
-        dirty_files: vec![],
+        ..SessionLookState::default()
     });
     listener
 }

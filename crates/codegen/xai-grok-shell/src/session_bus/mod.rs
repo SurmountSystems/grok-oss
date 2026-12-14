@@ -11,8 +11,13 @@ pub mod config;
 pub mod events;
 pub mod frames;
 pub mod listen;
+pub mod look_contract;
 pub mod mcp_serve;
 pub mod methods;
 pub mod owns;
 pub mod resolve;
 pub mod transcript;
+
+pub use look_contract::{
+    BgCommandRow, DescendantRow, SubagentsSnapshot, descendant_layer, normalize_look_state,
+};

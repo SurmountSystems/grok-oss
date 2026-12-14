@@ -59,18 +59,18 @@ Every verb takes the session as a name or id, or reads `GROK_BUS_SESSION`. Repli
 |------|---------|-------|
 | `sessions` | `grok-oss bus sessions` | Lists live L1s. Fields include `id`, `title`, `act_armed`, `binary_version` (crate version plus git short hash, recorded at process startup), and `binary_built_at` (RFC 3339, recorded at startup). Those two binary fields describe the binary that session is running, not a newer install. |
 | `resolve` | `grok-oss bus resolve NAME` | Returns one live session id. Does not arm. Case-insensitive: exact title, then unique title prefix or substring, then session-id prefix. Several matches is an error that lists them. |
-| `look` | `grok-oss bus look [SESSION]` | Last three allowed transcript lines, goal, plan, pending approval, and look `state` (`idle`, `thinking`, `tool_running`, or `plan_ready`). Isolated Preview or plan approval parked is plan_ready. A tool in flight is tool_running. A running turn with no tool is thinking. Otherwise idle. Output class stays denied by default; withheld rows are marked `<withheld:CLASS>`. |
+| `look` | `grok-oss bus look [SESSION] [--depth N]` | Last three allowed transcript lines, goal, plan, pending approval, and look `state` (`idle`, `thinking`, `tool_running`, `plan_ready`, or `children_running`). Isolated Preview or plan approval parked is `plan_ready`. A tool in flight is `tool_running`. A running turn with no tool is `thinking`. Nested L2 or L3 model work, or a still-running background shell command, is `children_running`. That token is valid even without --depth. Otherwise `idle`. `--depth` defaults to 0. Default look (no --depth / depth 0) omits both tables: it does not print a descendants table and does not print a background command table. `--depth 1` is L2 rows plus running background shell commands for the L1 and those L2s. `--depth 2` is L2 and L3 rows plus running background shell commands for the L1 and those descendants. Elapsed is whole seconds. Output class stays denied by default; withheld rows are marked `<withheld:CLASS>`. |
 | `expect` | `grok-oss bus expect SESSION TEXT...` | Fail unless the latest look contains every string. |
 | `score` | `grok-oss bus score SESSION` | Judge the latest look and change nothing. |
-| `subagents` | `grok-oss bus subagents SESSION` | Nested L2 and L3 roster for that L1. |
+| `subagents` | `grok-oss bus subagents SESSION` | Nested L2 and L3 roster for that L1. Prints `n` equal to the descendant row count, then both tables (`descendants` then `bg_commands`), then `note: nested L2 and L3 agents have no socket of their own`. |
 | `transcript` | `grok-oss bus transcript SESSION --since TURN_ID` | Deltas after that turn id, not the full session text. |
 | `owns` | `grok-oss bus owns SESSION PATH` | The layer that holds the write set for that path. |
 | `subscribe` | `grok-oss bus subscribe SESSION [--client NAME]` | Attach to the session event ring (1024 events). `--client` falls back to `GROK_BUS_CLIENT`. |
 | `events_since` | `grok-oss bus events_since SESSION SEQ` | Events after that sequence number. A missing seq emits `gap`. |
-| `wait` | `grok-oss bus wait SESSION` | Block until the next matching event. Client-side wait is `bus_wait`. Not a TUI socket method. |
-| `plan` | `grok-oss bus plan SESSION` | Print TOON ok, the canonical session plan.md path, a blank line, then the raw markdown with real newlines. Empty when no plan is open. |
+| `wait` | `grok-oss bus wait SESSION [--state STATE] [--timeout SECONDS]` | Block until the next matching event, or until look `state` matches `--state`. Client-side wait is `bus_wait`. Not a TUI socket method. `--state` is the same look-state wait as MCP `bus_wait`. `--timeout` is seconds. Default wait timeout stays 60 seconds. |
+| `plan` | `grok-oss bus plan SESSION` | Print TOON ok, the plan file path, a blank line, then the raw markdown with real newlines. Reads existing `plan.md` if that file exists in the session directory, else the newest `plan-<ULID>.md` (26 Crockford ULID) by ULID string (time order). Do not mint. Empty body is allowed if no plan file exists. |
 
-Example `look` TOON reply:
+Example `look` TOON reply (default look, no `--depth` / depth 0). This reply does not print a descendants table and does not print a background command table:
 
 ```
 v: 1
@@ -83,6 +83,73 @@ state: idle
 turns[1]{id,summary}:
   01JFTURN00000000000000000000,Operator asked for the bus reference
 ```
+
+`grok-oss bus look --depth N` adds descendant rows and background command rows. `--depth` is a `u32` flag, default 0. CLI look with no `--depth` (depth 0) omits both tables.
+
+`--depth 1` is L2 rows plus running background shell commands for the L1 and those L2s. `--depth 2` is L2 and L3 rows plus running background shell commands for the L1 and those descendants.
+
+Look `state` tokens are `idle`, `thinking`, `tool_running`, `plan_ready`, and `children_running`. `children_running` is valid even without --depth. A second process that trusts `grok-oss bus look` `state: idle` must not treat an L1 as idle while a nested agent is still making model calls or a background shell command is still running. `children_running` is the token for that.
+
+CLI `--depth 1` / `--depth 2` and `bus subagents` print these TOON tables. The elapsed column is whole seconds:
+
+```
+descendants[<n>]{id,layer,parent,state,tool,elapsed}:
+  <id>,L2,<parent>,tool_running,<tool>,570
+  <id>,L3,<parent>,thinking,<tool>,12
+bg_commands[<n>]{owner,command,elapsed}:
+  <owner>,<command>,570
+```
+
+Example `look` with `--depth 1` while nested work is running:
+
+```text
+grok-oss bus look SESSION --depth 1
+v: 1
+ok: look
+n: 1
+goal: land the TOON command reference
+plan: write 28-session-bus.md then enroll USER_GUIDE
+pending_approval:
+state: children_running
+turns[1]{id,summary}:
+  01JFTURN00000000000000000000,Operator asked for the bus reference
+descendants[1]{id,layer,parent,state,tool,elapsed}:
+  01JFL20000000000000000000000,L2,01JFL10000000000000000000000,tool_running,bash,570
+bg_commands[1]{owner,command,elapsed}:
+  01JFL20000000000000000000000,just check-remote,570
+```
+
+Example `look` with `--depth 2` while nested L2 and L3 work is running:
+
+```text
+grok-oss bus look SESSION --depth 2
+v: 1
+ok: look
+n: 1
+goal: land the TOON command reference
+plan: write 28-session-bus.md then enroll USER_GUIDE
+pending_approval:
+state: children_running
+turns[1]{id,summary}:
+  01JFTURN00000000000000000000,Operator asked for the bus reference
+descendants[2]{id,layer,parent,state,tool,elapsed}:
+  01JFL20000000000000000000000,L2,01JFL10000000000000000000000,tool_running,bash,570
+  01JFL30000000000000000000000,L3,01JFL20000000000000000000000,thinking,,12
+bg_commands[1]{owner,command,elapsed}:
+  01JFL20000000000000000000000,just check-remote,570
+```
+
+`bus subagents` prints `n` equal to the descendant row count, then both tables, then `note: nested L2 and L3 agents have no socket of their own`.
+
+`grok-oss bus wait --state` / `--timeout` wait for a look state or the next matching event. Default wait timeout stays 60 seconds.
+
+```text
+grok-oss bus wait SESSION --state idle --timeout 60
+```
+
+`grok-oss bus plan` reads existing `plan.md` if that file exists in the session directory, else the newest `plan-<ULID>.md` (26 Crockford ULID) by ULID string (time order). Do not mint. Empty body is allowed if no plan file exists.
+
+MCP look depth is an optional JSON number, default 0. Depth 0 omits both tables. Depth 1 / 2 include the same descendant and background command objects the CLI prints. MCP subagents returns an array of objects with `id`, `layer`, `parent`, `state`, `tool`, `elapsed`, plus `bg_commands` as an array of objects with `owner`, `command`, `elapsed`. MCP wait (`bus_wait`) takes an optional string `state` and uses the same look-state wait as the CLI. Existing tools only: look, subagents, wait/`bus_wait`, plan, and `mcp-serve bus`. No new MCP tool names.
 
 ### Act
 
@@ -142,9 +209,13 @@ act_armed: false
 grok-oss bus subagents SESSION
 v: 1
 ok: subagents
-n: 0
-subagents[0]{id,layer}:
-note: nested L2 and L3 have no socket
+n: 2
+descendants[2]{id,layer,parent,state,tool,elapsed}:
+  01JFL20000000000000000000000,L2,01JFL10000000000000000000000,tool_running,bash,570
+  01JFL30000000000000000000000,L3,01JFL20000000000000000000000,thinking,,12
+bg_commands[1]{owner,command,elapsed}:
+  01JFL20000000000000000000000,just check-remote,570
+note: nested L2 and L3 agents have no socket of their own
 ```
 
 ```text
@@ -197,6 +268,8 @@ ok: approve
 grok-oss mcp-serve bus
 # stdio JSON-RPC over stdin and stdout
 ```
+
+MCP look, MCP subagents, and MCP wait (`bus_wait`) are fields on those existing tools, not new MCP tool names. MCP look `depth` is an optional JSON number (default 0). MCP look depth 0 omits both tables. MCP subagents objects are an array of objects with `id`, `layer`, `parent`, `state`, `tool`, `elapsed`, plus `bg_commands` as an array of objects with `owner`, `command`, `elapsed`. Elapsed is whole seconds. MCP wait `state` is an optional string on existing `tool_bus_wait` and uses the same look-state wait as the CLI.
 
 ---
 

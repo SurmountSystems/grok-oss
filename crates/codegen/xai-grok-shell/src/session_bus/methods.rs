@@ -1,6 +1,7 @@
 //! `grok-oss bus sessions` / `look` / `transcript` / `owns` / `subscribe` / `events_since` / `bus_wait` / same live L1 ids as `grok-oss running`.
 
 use super::listen::{self, grok_oss_dir, live_meta};
+use super::look_contract::SubagentsSnapshot;
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -110,24 +111,74 @@ fn look_from_live_meta(session_id: &str) -> Result<SessionLookState, LookError> 
     Ok(state)
 }
 
-/// Canonical session `plan.md` path and body. Empty body when no plan is open.
+/// Session plan path and body.
+///
+/// Walks `$GROK_HOME/sessions/<encoded-cwd>/<session_id>/` as today. Inside
+/// that directory: `plan.md` if that path is a file; else the maximum
+/// `plan-<26 Crockford chars>.md` basename (alphabet
+/// `0123456789ABCDEFGHJKMNPQRSTVWXYZ`); else `plan.md` with an empty body.
+/// Does not mint a ULID. If the chosen path is a file and read fails, the
+/// command fails. Empty body is allowed when no plan file exists.
 pub fn plan(request: LookRequest<'_>) -> (PathBuf, String) {
-    let path = session_plan_md_path(request.grok_home, request.session_id);
-    let body = std::fs::read_to_string(&path).unwrap_or_default();
+    let path = session_plan_file_path(request.grok_home, request.session_id);
+    let body = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(_) if !path.is_file() => String::new(),
+        Err(err) => panic!("failed to read session plan file {}: {err}", path.display()),
+    };
     (path, body)
 }
 
-fn session_plan_md_path(grok_home: &Path, session_id: &str) -> PathBuf {
+fn session_plan_file_path(grok_home: &Path, session_id: &str) -> PathBuf {
     let sessions = grok_home.join("sessions");
     if let Ok(outer) = std::fs::read_dir(&sessions) {
         for cwd_dir in outer.flatten() {
             let dir = cwd_dir.path().join(session_id);
             if dir.is_dir() {
-                return dir.join("plan.md");
+                return plan_file_in_session_dir(&dir);
             }
         }
     }
     sessions.join(session_id).join("plan.md")
+}
+
+fn plan_file_in_session_dir(dir: &Path) -> PathBuf {
+    let plan_md = dir.join("plan.md");
+    if plan_md.is_file() {
+        return plan_md;
+    }
+    let mut newest: Option<String> = None;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !is_plan_ulid_basename(&name) || !entry.path().is_file() {
+                continue;
+            }
+            match &newest {
+                Some(current) if name.as_str() <= current.as_str() => {}
+                _ => newest = Some(name),
+            }
+        }
+    }
+    match newest {
+        Some(name) => dir.join(name),
+        None => plan_md,
+    }
+}
+
+/// Crockford alphabet: 26 chars after `plan-` and before `.md`.
+const PLAN_ULID_CROCKFORD: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+fn is_plan_ulid_basename(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix("plan-")
+        .and_then(|s| s.strip_suffix(".md"))
+    else {
+        return false;
+    };
+    rest.len() == 26 && rest.bytes().all(|b| PLAN_ULID_CROCKFORD.contains(&b))
 }
 
 /// Live-socket score. A second process queries the session over its `.sock`.
@@ -152,16 +203,16 @@ pub fn score(request: LookRequest<'_>) -> Result<i64, LookError> {
 }
 
 /// Live-socket nested-agent list. A second process queries the session over its `.sock`.
-pub fn subagents(request: LookRequest<'_>) -> Result<Vec<String>, LookError> {
+pub fn subagents(request: LookRequest<'_>) -> Result<SubagentsSnapshot, LookError> {
     let _ = request.grok_home;
     match listen::subagents_over_socket(request.xdg_runtime_dir, request.session_id) {
-        Ok(names) => Ok(names),
+        Ok(snapshot) => Ok(snapshot),
         Err(err)
             if err.kind() == io::ErrorKind::NotFound
                 || err.kind() == io::ErrorKind::ConnectionRefused =>
         {
             if live_meta(request.session_id).is_some() {
-                Ok(Vec::new())
+                Ok(SubagentsSnapshot::default())
             } else {
                 Err(LookError::NoSession {
                     session_id: request.session_id.to_owned(),
@@ -422,8 +473,7 @@ mod wave1_live_socket_tests {
             plan: Some("wave1-plan".into()),
             pending_approval: Some("pending-wave1".into()),
             state: "idle".into(),
-            todos: vec![],
-            dirty_files: vec![],
+            ..SessionLookState::default()
         });
         unregister_live(&session_id);
 
@@ -567,5 +617,147 @@ mod wave1_live_socket_tests {
         );
         drop(listener);
         let _ = std::fs::remove_dir_all(&xdg);
+    }
+}
+
+#[cfg(test)]
+mod bus_plan_tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    /// Crockford alphabet: 26 chars after `plan-` and before `.md`.
+    const CROCKFORD: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    const OLDER_ULID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    const NEWER_ULID: &str = "01M9RC9A7JSZTJMY5H34SN6RBA";
+
+    struct PlanFixture {
+        xdg: TempDir,
+        grok_home: TempDir,
+        session_id: String,
+        session_dir: PathBuf,
+    }
+
+    fn is_crockford_ulid(text: &str) -> bool {
+        text.len() == 26 && text.bytes().all(|b| CROCKFORD.contains(&b))
+    }
+
+    fn is_plan_ulid_basename(name: &str) -> bool {
+        let Some(rest) = name
+            .strip_prefix("plan-")
+            .and_then(|s| s.strip_suffix(".md"))
+        else {
+            return false;
+        };
+        is_crockford_ulid(rest)
+    }
+
+    fn plan_ulid_basenames(dir: &Path) -> Vec<String> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(dir).expect("session dir") {
+            let name = entry.expect("entry").file_name();
+            let name = name.to_string_lossy();
+            if is_plan_ulid_basename(&name) {
+                names.push(name.into_owned());
+            }
+        }
+        names.sort();
+        names
+    }
+
+    fn plan_fixture() -> PlanFixture {
+        assert!(is_crockford_ulid(OLDER_ULID));
+        assert!(is_crockford_ulid(NEWER_ULID));
+        assert!(NEWER_ULID > OLDER_ULID, "ULID string order is time order");
+        let xdg = TempDir::new().expect("xdg");
+        let grok_home = TempDir::new().expect("grok home");
+        let session_id = format!("bus-plan-{}", std::process::id());
+        let session_dir = grok_home
+            .path()
+            .join("sessions")
+            .join("%2Ftmp%2Fworkspace")
+            .join(&session_id);
+        fs::create_dir_all(&session_dir).expect("session dir");
+        PlanFixture {
+            xdg,
+            grok_home,
+            session_id,
+            session_dir,
+        }
+    }
+
+    fn look_request(fx: &PlanFixture) -> LookRequest<'_> {
+        LookRequest {
+            xdg_runtime_dir: fx.xdg.path(),
+            grok_home: fx.grok_home.path(),
+            session_id: &fx.session_id,
+        }
+    }
+
+    #[test]
+    fn bus_plan_reads_newest_plan_ulid_file_when_plan_md_is_missing() {
+        let fx = plan_fixture();
+        let plan_md = fx.session_dir.join("plan.md");
+        assert!(!plan_md.exists(), "fixture must not have a plan.md file");
+        let older_path = fx.session_dir.join(format!("plan-{OLDER_ULID}.md"));
+        let newer_path = fx.session_dir.join(format!("plan-{NEWER_ULID}.md"));
+        fs::write(&older_path, "older ulid plan body\n").expect("older ulid plan");
+        fs::write(&newer_path, "newest ulid plan body\n").expect("newer ulid plan");
+        fs::write(
+            fx.session_dir.join("plan-not-a-ulid.md"),
+            "decoy must not win\n",
+        )
+        .expect("non-Crockford decoy");
+
+        let (path, body) = plan(look_request(&fx));
+        assert_eq!(
+            path, newer_path,
+            "plan() must read the maximum plan-<26 Crockford ULID chars>.md basename when plan.md is missing"
+        );
+        assert_eq!(body, "newest ulid plan body\n");
+    }
+
+    #[test]
+    fn bus_plan_reads_plan_md_in_older_sessions() {
+        let fx = plan_fixture();
+        let plan_md = fx.session_dir.join("plan.md");
+        let ulid_path = fx.session_dir.join(format!("plan-{NEWER_ULID}.md"));
+        fs::write(&plan_md, "legacy plan.md body\n").expect("plan.md");
+        fs::write(&ulid_path, "ulid plan must not win\n").expect("ulid plan");
+
+        let (path, body) = plan(look_request(&fx));
+        assert_eq!(
+            path, plan_md,
+            "when plan.md exists as a file, plan() must use that path even if ULID-named plan-*.md files also exist"
+        );
+        assert_eq!(body, "legacy plan.md body\n");
+    }
+
+    #[test]
+    fn bus_plan_does_not_mint_a_ulid() {
+        let fx = plan_fixture();
+        assert!(
+            !fx.session_dir.join("plan.md").is_file(),
+            "fixture has no plan file"
+        );
+        let before = plan_ulid_basenames(&fx.session_dir);
+        assert!(before.is_empty(), "fixture must not start with a ULID plan");
+
+        let (path, body) = plan(look_request(&fx));
+
+        assert_eq!(
+            path,
+            fx.session_dir.join("plan.md"),
+            "when no plan file exists, the chosen path is plan.md"
+        );
+        assert!(
+            body.is_empty(),
+            "empty body is allowed when no plan file exists"
+        );
+        let after = plan_ulid_basenames(&fx.session_dir);
+        assert!(
+            after.is_empty(),
+            "plan() must not mint a ULID or create a new plan-<ulid>.md"
+        );
     }
 }

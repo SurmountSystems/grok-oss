@@ -12,10 +12,12 @@ use std::path::Path;
 
 use tempfile::TempDir;
 use xai_grok_shell::session_bus::listen::{
-    BindRequest, SessionLayer, SessionListener, SessionLookState, bind_session_socket, grok_oss_dir,
+    BgCommandRow, BindRequest, DescendantRow, SessionLayer, SessionListener, SessionLookState,
+    bind_session_socket, grok_oss_dir,
 };
 use xai_grok_shell::session_bus::mcp_serve::{
-    McpServeNetworkListener, McpServeRequest, McpServeTransport, start_stdio,
+    McpServe, McpServeError, McpServeNetworkListener, McpServeRequest, McpServeTransport,
+    start_stdio,
 };
 
 const LOOK_GOAL: &str = "MCP_SERVE_LOOK_GOAL_TOKEN";
@@ -163,6 +165,7 @@ fn mcp_serve_bus_exposes_look_sessions_transcript_owns_as_tools() {
     assert_tool_named(&tools, "sessions");
     assert_tool_named(&tools, "transcript");
     assert_tool_named(&tools, "owns");
+    assert_tool_named(&tools, "subagents");
 }
 
 #[test]
@@ -254,4 +257,295 @@ fn mcp_tool_results_are_toon() {
         result.contains(LOOK_GOAL),
         "look through stdio must return the live L1 look as TOON, got {result:?}"
     );
+}
+
+fn children_running_fixture(session_id: &str) -> SessionLookState {
+    SessionLookState {
+        state: "children_running".into(),
+        descendants: vec![
+            DescendantRow {
+                id: "l2-a".into(),
+                layer: "L2".into(),
+                parent: session_id.into(),
+                state: "tool_running".into(),
+                tool: "bash".into(),
+                elapsed_secs: 570,
+            },
+            DescendantRow {
+                id: "l3-a".into(),
+                layer: "L3".into(),
+                parent: "l2-a".into(),
+                state: "thinking".into(),
+                tool: String::new(),
+                elapsed_secs: 12,
+            },
+        ],
+        bg_commands: vec![
+            BgCommandRow {
+                owner: session_id.into(),
+                command: "sleep 600".into(),
+                elapsed_secs: 570,
+            },
+            BgCommandRow {
+                owner: "l2-a".into(),
+                command: "cargo test".into(),
+                elapsed_secs: 10,
+            },
+            BgCommandRow {
+                owner: "l3-a".into(),
+                command: "wait".into(),
+                elapsed_secs: 5,
+            },
+        ],
+        ..SessionLookState::default()
+    }
+}
+
+fn start_stdio_serve(xdg: &TempDir, grok_home: &TempDir) -> McpServe {
+    start_stdio(McpServeRequest {
+        xdg_runtime_dir: xdg.path(),
+        grok_home: grok_home.path(),
+    })
+    .expect("mcp-serve stdio over the session bus")
+}
+
+fn assert_toon_v1_not_json(result: &str) {
+    let trimmed = result.trim_start();
+    assert!(
+        !trimmed.starts_with('{') && !trimmed.starts_with('['),
+        "MCP tool results must be TOON with v: 1, not JSON, got {result:?}"
+    );
+    match toon_v1_value(result) {
+        Some("1") => {}
+        other => panic!("MCP tool results must be TOON with v: 1, got v={other:?} in {result:?}"),
+    }
+}
+
+fn assert_elapsed_whole_seconds(result: &str, seconds: u64) {
+    let token = seconds.to_string();
+    assert!(
+        result.contains(&token),
+        "elapsed must be whole seconds {token}, not a duration string, got {result:?}"
+    );
+    assert!(
+        !result.contains(&format!("{seconds}s")),
+        "elapsed must be whole seconds {token}, not a duration string, got {result:?}"
+    );
+}
+
+fn assert_no_duration_elapsed(result: &str) {
+    assert!(
+        !result.contains("elapsed_secs"),
+        "MCP/TOON field name is elapsed (whole seconds), not elapsed_secs, got {result:?}"
+    );
+    assert!(
+        !result.contains("9m") && !result.contains("00:09:30") && !result.contains("PT570S"),
+        "elapsed must be whole seconds, not a duration string, got {result:?}"
+    );
+}
+
+fn assert_omits_descendant_and_bg_tables(result: &str) {
+    for needle in ["descendants", "bg_commands", "l2-a", "l3-a"] {
+        assert!(
+            !result.contains(needle),
+            "look depth 0 must omit descendants and bg_commands tables even when the snapshot has rows, got {result:?}"
+        );
+    }
+}
+
+fn assert_descendant_objects_not_id_strings(result: &str) {
+    let tabular = result.contains("{id,layer,parent,state,tool,elapsed}");
+    let expanded = ["id:", "layer:", "parent:", "state:", "tool:", "elapsed:"]
+        .iter()
+        .all(|key| result.contains(key));
+    assert!(
+        tabular || expanded,
+        "descendant rows must be objects with id, layer, parent, state, tool, elapsed, not a string list of ids, got {result:?}"
+    );
+}
+
+fn assert_bg_command_objects(result: &str) {
+    let tabular = result.contains("{owner,command,elapsed}");
+    let expanded = ["owner:", "command:", "elapsed:"]
+        .iter()
+        .all(|key| result.contains(key));
+    assert!(
+        tabular || expanded,
+        "bg_commands must be objects with owner, command, elapsed, got {result:?}"
+    );
+}
+
+fn assert_l2_descendant_row(result: &str, session_id: &str) {
+    for needle in ["l2-a", "L2", session_id, "tool_running", "bash"] {
+        assert!(
+            result.contains(needle),
+            "must include L2 descendant object fields, missing {needle:?} in {result:?}"
+        );
+    }
+    assert_elapsed_whole_seconds(result, 570);
+}
+
+fn assert_l3_descendant_row(result: &str) {
+    for needle in ["l3-a", "L3", "thinking"] {
+        assert!(
+            result.contains(needle),
+            "must include L3 descendant object fields, missing {needle:?} in {result:?}"
+        );
+    }
+    assert_elapsed_whole_seconds(result, 12);
+}
+
+fn assert_no_l3_rows(result: &str) {
+    assert!(
+        !result.contains("l3-a") && !result.contains("L3"),
+        "depth 1 must omit L3 descendant and L3-owned bg_commands, got {result:?}"
+    );
+}
+
+#[test]
+fn mcp_serve_look_depth_matches_cli_rows() {
+    let session_id = "sess-mcp-look-depth";
+    let (xdg, grok_home, mut listener) = live_l1(session_id);
+    listener.set_look_state(children_running_fixture(session_id));
+    let serve = start_stdio_serve(&xdg, &grok_home);
+    let tools = serve.list_tools();
+    assert_tool_named(&tools, "look");
+    assert_tool_named(&tools, "subagents");
+    assert_tool_named(&tools, "bus_wait");
+
+    let omitted = format!(r#"{{"session_id":"{session_id}"}}"#);
+    let depth0 = format!(r#"{{"session_id":"{session_id}","depth":0}}"#);
+    let depth1 = format!(r#"{{"session_id":"{session_id}","depth":1}}"#);
+    let depth2 = format!(r#"{{"session_id":"{session_id}","depth":2}}"#);
+
+    let omitted_look = serve
+        .call_tool("look", &omitted)
+        .expect("look with omitted depth");
+    assert_toon_v1_not_json(&omitted_look);
+    assert_omits_descendant_and_bg_tables(&omitted_look);
+
+    let depth0_look = serve.call_tool("look", &depth0).expect("look with depth 0");
+    assert_toon_v1_not_json(&depth0_look);
+    assert_omits_descendant_and_bg_tables(&depth0_look);
+
+    let depth1_look = serve.call_tool("look", &depth1).expect("look with depth 1");
+    assert_toon_v1_not_json(&depth1_look);
+    assert!(
+        depth1_look.contains("descendants"),
+        "look depth 1 must include descendants objects, got {depth1_look:?}"
+    );
+    assert!(
+        depth1_look.contains("bg_commands"),
+        "look depth 1 must include bg_commands objects, got {depth1_look:?}"
+    );
+    assert_descendant_objects_not_id_strings(&depth1_look);
+    assert_bg_command_objects(&depth1_look);
+    assert_l2_descendant_row(&depth1_look, session_id);
+    assert!(
+        depth1_look.contains("sleep 600") && depth1_look.contains("cargo test"),
+        "look depth 1 must include L1-owned and L2-owned bg_commands, got {depth1_look:?}"
+    );
+    assert_elapsed_whole_seconds(&depth1_look, 10);
+    assert_no_l3_rows(&depth1_look);
+    assert_no_duration_elapsed(&depth1_look);
+
+    let depth2_look = serve.call_tool("look", &depth2).expect("look with depth 2");
+    assert_toon_v1_not_json(&depth2_look);
+    assert!(
+        depth2_look.contains("descendants") && depth2_look.contains("bg_commands"),
+        "look depth 2 must include descendants and bg_commands objects, got {depth2_look:?}"
+    );
+    assert_descendant_objects_not_id_strings(&depth2_look);
+    assert_bg_command_objects(&depth2_look);
+    assert_l2_descendant_row(&depth2_look, session_id);
+    assert_l3_descendant_row(&depth2_look);
+    assert!(
+        depth2_look.contains("sleep 600")
+            && depth2_look.contains("cargo test")
+            && depth2_look.contains("wait"),
+        "look depth 2 must include L1, L2, and L3-owned bg_commands, got {depth2_look:?}"
+    );
+    assert_elapsed_whole_seconds(&depth2_look, 10);
+    assert_elapsed_whole_seconds(&depth2_look, 5);
+    assert_no_duration_elapsed(&depth2_look);
+}
+
+#[test]
+fn mcp_serve_subagents_returns_objects_with_id_layer_parent_state_tool_elapsed() {
+    let session_id = "sess-mcp-subagents-objects";
+    let (xdg, grok_home, mut listener) = live_l1(session_id);
+    listener.set_look_state(children_running_fixture(session_id));
+    let serve = start_stdio_serve(&xdg, &grok_home);
+    let tools = serve.list_tools();
+    assert_tool_named(&tools, "look");
+    assert_tool_named(&tools, "subagents");
+    assert_tool_named(&tools, "bus_wait");
+
+    let arguments = format!(r#"{{"session_id":"{session_id}"}}"#);
+    let result = serve
+        .call_tool("subagents", &arguments)
+        .expect("an MCP client can call subagents through stdio");
+    assert_toon_v1_not_json(&result);
+    assert!(
+        result.contains(session_id),
+        "subagents keeps session_id in the MCP envelope, got {result:?}"
+    );
+    assert!(
+        result.contains("subagents"),
+        "subagents tool must return a subagents object list, not a string list of ids, got {result:?}"
+    );
+    assert!(
+        result.contains("bg_commands"),
+        "subagents tool must return bg_commands objects, got {result:?}"
+    );
+    assert_descendant_objects_not_id_strings(&result);
+    assert_l2_descendant_row(&result, session_id);
+    assert_l3_descendant_row(&result);
+    assert_bg_command_objects(&result);
+    assert!(
+        result.contains("sleep 600") && result.contains("cargo test") && result.contains("wait"),
+        "subagents must include bg_commands objects for L1, L2, and L3 owners, got {result:?}"
+    );
+    assert_elapsed_whole_seconds(&result, 570);
+    assert_elapsed_whole_seconds(&result, 12);
+    assert_elapsed_whole_seconds(&result, 10);
+    assert_elapsed_whole_seconds(&result, 5);
+    assert_no_duration_elapsed(&result);
+}
+
+#[test]
+fn mcp_serve_bus_wait_state_matches_cli() {
+    let session_id = "sess-mcp-bus-wait-state";
+    let (xdg, grok_home, mut listener) = live_l1(session_id);
+    listener.set_look_state(children_running_fixture(session_id));
+    let serve = start_stdio_serve(&xdg, &grok_home);
+    let tools = serve.list_tools();
+    assert_tool_named(&tools, "look");
+    assert_tool_named(&tools, "subagents");
+    assert_tool_named(&tools, "bus_wait");
+
+    let arguments = format!(r#"{{"session_id":"{session_id}","state":"idle","timeout_ms":200}}"#);
+    match serve.call_tool("bus_wait", &arguments) {
+        Err(McpServeError::ToolFailed { name, detail }) => {
+            assert_eq!(name, "bus_wait");
+            let lower = detail.to_ascii_lowercase();
+            assert!(
+                lower.contains("timed out") || lower.contains("timeout"),
+                "bus_wait state idle must timeout while look state is children_running, detail={detail:?}"
+            );
+        }
+        other => panic!(
+            "bus_wait state idle must Err(ToolFailed) with a timeout while children_running, got {other:?}"
+        ),
+    }
+
+    listener.set_look_state(SessionLookState {
+        state: "idle".into(),
+        ..SessionLookState::default()
+    });
+    serve
+        .call_tool("bus_wait", &arguments)
+        .expect(
+            "bus_wait state idle must Ok once look state is idle (poll look, do not wait for a bus event)",
+        );
 }

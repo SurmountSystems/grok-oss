@@ -266,6 +266,9 @@ pub enum BusCommand {
     Look {
         /// Session id. Optional when exactly one L1 is live.
         session: Option<String>,
+        /// Nested descendant and background-command tables. 0 omits them.
+        #[arg(long, default_value_t = 0)]
+        depth: u32,
     },
     /// Attach to a named live L1. Connect arms that session for that client. Waits for TUI TOON with act_armed true.
     Connect {
@@ -381,10 +384,16 @@ pub enum BusCommand {
         #[arg(required = true, num_args = 1.., value_name = "TEXT")]
         text: Vec<String>,
     },
-    /// Block until the next matching event. Client-side. Not a TUI socket method.
+    /// Block until the next matching event, or until look state matches `--state`.
     Wait {
         /// Live L1 name or session id.
         session: String,
+        /// Look state token. Same idle rule as `bus look`.
+        #[arg(long)]
+        state: Option<String>,
+        /// Seconds to wait. Default 60.
+        #[arg(long)]
+        timeout: Option<u64>,
     },
     /// Print TOON ok, the canonical session plan.md path, a blank line, then the raw markdown.
     Plan {
@@ -2385,6 +2394,102 @@ mod tests {
         assert!(
             format!("{command:?}").starts_with("Wait"),
             "expected Wait, got {command:?}"
+        );
+    }
+
+    #[test]
+    fn bus_look_parses_depth_flag() {
+        let parsed = PagerArgs::try_parse_from(["grok-oss", "bus", "look", "sess", "--depth", "2"])
+            .expect("bus look --depth 2 must parse");
+        match parsed.command {
+            Some(Command::Bus(BusArgs {
+                command: BusCommand::Look { session, .. },
+            })) => {
+                assert_eq!(session.as_deref(), Some("sess"));
+            }
+            other => panic!("expected bus look, got {other:?}"),
+        }
+        let matches = bus_arg_matches(&["grok-oss", "bus", "look", "sess", "--depth", "2"]);
+        let (verb, verb_matches) = bus_verb(&matches);
+        assert_eq!(verb, "look");
+        assert_eq!(
+            verb_matches.get_one::<u32>("depth").copied(),
+            Some(2),
+            "look --depth 2 stores depth as u32 2"
+        );
+
+        let depth_one = bus_arg_matches(&["grok-oss", "bus", "look", "sess", "--depth", "1"]);
+        let (_, depth_one_matches) = bus_verb(&depth_one);
+        assert_eq!(
+            depth_one_matches.get_one::<u32>("depth").copied(),
+            Some(1),
+            "look --depth 1 stores depth as u32 1"
+        );
+
+        let default_matches = bus_arg_matches(&["grok-oss", "bus", "look", "sess"]);
+        let (_, default_verb_matches) = bus_verb(&default_matches);
+        assert_eq!(
+            default_verb_matches.get_one::<u32>("depth").copied(),
+            Some(0),
+            "look without --depth defaults to 0"
+        );
+    }
+
+    #[test]
+    fn bus_wait_parses_state_and_timeout_flags() {
+        let parsed = PagerArgs::try_parse_from([
+            "grok-oss",
+            "bus",
+            "wait",
+            "sess",
+            "--state",
+            "idle",
+            "--timeout",
+            "5",
+        ])
+        .expect("bus wait --state idle --timeout 5 must parse");
+        match parsed.command {
+            Some(Command::Bus(BusArgs {
+                command: BusCommand::Wait { session, .. },
+            })) => {
+                assert_eq!(session, "sess");
+            }
+            other => panic!("expected bus wait, got {other:?}"),
+        }
+        let matches = bus_arg_matches(&[
+            "grok-oss",
+            "bus",
+            "wait",
+            "sess",
+            "--state",
+            "idle",
+            "--timeout",
+            "5",
+        ]);
+        let (verb, verb_matches) = bus_verb(&matches);
+        assert_eq!(verb, "wait");
+        assert_eq!(
+            verb_matches.get_one::<String>("state").map(String::as_str),
+            Some("idle"),
+            "wait --state idle stores the look state token"
+        );
+        assert_eq!(
+            verb_matches.get_one::<u64>("timeout").copied(),
+            Some(5),
+            "wait --timeout 5 stores seconds as u64"
+        );
+
+        let bare = bus_arg_matches(&["grok-oss", "bus", "wait", "sess"]);
+        let (_, bare_matches) = bus_verb(&bare);
+        assert_eq!(
+            bare_matches.get_one::<String>("state"),
+            None,
+            "wait without --state has no state filter"
+        );
+        assert_eq!(
+            bare_matches.get_one::<u64>("timeout"),
+            None,
+            "wait without --timeout keeps the 60 second default in run_wait"
         );
     }
 

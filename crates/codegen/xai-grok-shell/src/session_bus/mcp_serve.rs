@@ -6,6 +6,7 @@
 use super::act::ActRequest;
 use super::approve::{approve, deny};
 use super::listen::SessionLayer;
+use super::look_contract::{BgCommandRow, DescendantRow, SubagentsSnapshot, normalize_look_state};
 use super::methods::{
     BusEvent, BusListContext, BusWaitRequest, EventsSinceRequest, LookRequest, OwnsRequest,
     SubscribeRequest, TranscriptRequest, bus_sessions, bus_wait, events_since, look, owns, score,
@@ -14,7 +15,7 @@ use super::methods::{
 use super::resolve::{ResolveSession, resolve_name};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const TOOL_NAMES: [&str; 12] = [
     "look",
@@ -117,12 +118,16 @@ impl McpServe {
     fn tool_look(&self, arguments: &str) -> Result<String, McpServeError> {
         let args = parse_object(arguments)?;
         let session_id = required_str(&args, "session_id")?;
+        let depth = optional_u64(&args, "depth", 0)?;
+        let depth = u32::try_from(depth).unwrap_or(u32::MAX);
         let state = look(LookRequest {
             xdg_runtime_dir: &self.xdg_runtime_dir,
             grok_home: &self.grok_home,
             session_id,
         })
         .map_err(|err| tool_failed("look", err))?;
+        let (descendants, bg_commands) =
+            filter_look_rows_by_depth(session_id, depth, &state.descendants, &state.bg_commands);
         let mut fields = Map::new();
         fields.insert(
             "session_id".to_owned(),
@@ -162,6 +167,7 @@ impl McpServe {
                 .collect();
             fields.insert("turns".to_owned(), Value::Array(turns));
         }
+        insert_row_tables(&mut fields, descendants, bg_commands);
         toon_v1(fields)
     }
 
@@ -283,8 +289,11 @@ impl McpServe {
     fn tool_bus_wait(&self, arguments: &str) -> Result<String, McpServeError> {
         let args = parse_object(arguments)?;
         let session_id = required_str(&args, "session_id")?;
-        let filter_kind = optional_str(&args, "filter_kind")?;
         let timeout_ms = optional_u64(&args, "timeout_ms", DEFAULT_BUS_WAIT_MS)?;
+        if let Some(state) = optional_str(&args, "state")? {
+            return self.tool_bus_wait_state(session_id, state, timeout_ms);
+        }
+        let filter_kind = optional_str(&args, "filter_kind")?;
         let event = bus_wait(BusWaitRequest {
             xdg_runtime_dir: &self.xdg_runtime_dir,
             grok_home: &self.grok_home,
@@ -309,6 +318,41 @@ impl McpServe {
             }
         }
         toon_v1(fields)
+    }
+
+    fn tool_bus_wait_state(
+        &self,
+        session_id: &str,
+        requested: &str,
+        timeout_ms: u64,
+    ) -> Result<String, McpServeError> {
+        let want = normalize_look_state(requested);
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let state = look(LookRequest {
+                xdg_runtime_dir: &self.xdg_runtime_dir,
+                grok_home: &self.grok_home,
+                session_id,
+            })
+            .map_err(|err| tool_failed("bus_wait", err))?;
+            if normalize_look_state(&state.state) == want {
+                let mut fields = Map::new();
+                fields.insert(
+                    "session_id".to_owned(),
+                    Value::String(session_id.to_owned()),
+                );
+                fields.insert("state".to_owned(), Value::String(want.to_owned()));
+                return toon_v1(fields);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(McpServeError::ToolFailed {
+                    name: "bus_wait".to_owned(),
+                    detail: "timed out waiting for look state".to_owned(),
+                });
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(20)));
+        }
     }
 
     fn tool_resolve(&self, arguments: &str) -> Result<String, McpServeError> {
@@ -347,7 +391,7 @@ impl McpServe {
     fn tool_subagents(&self, arguments: &str) -> Result<String, McpServeError> {
         let args = parse_object(arguments)?;
         let session_id = required_str(&args, "session_id")?;
-        let rows = subagents(LookRequest {
+        let snapshot: SubagentsSnapshot = subagents(LookRequest {
             xdg_runtime_dir: &self.xdg_runtime_dir,
             grok_home: &self.grok_home,
             session_id,
@@ -360,7 +404,23 @@ impl McpServe {
         );
         fields.insert(
             "subagents".to_owned(),
-            Value::Array(rows.into_iter().map(Value::String).collect()),
+            Value::Array(
+                snapshot
+                    .descendants
+                    .into_iter()
+                    .map(descendant_object)
+                    .collect(),
+            ),
+        );
+        fields.insert(
+            "bg_commands".to_owned(),
+            Value::Array(
+                snapshot
+                    .bg_commands
+                    .into_iter()
+                    .map(bg_command_object)
+                    .collect(),
+            ),
         );
         toon_v1(fields)
     }
@@ -467,6 +527,71 @@ pub fn start_stdio(request: McpServeRequest<'_>) -> Result<McpServe, McpServeErr
         xdg_runtime_dir: request.xdg_runtime_dir.to_path_buf(),
         grok_home: request.grok_home.to_path_buf(),
     })
+}
+
+/// Depth 0 omits both tables even when the snapshot has rows. Depth 1 is L2
+/// plus bg rows owned by the L1 or those L2s. Depth 2+ is the full snapshot.
+fn filter_look_rows_by_depth(
+    session_id: &str,
+    depth: u32,
+    descendants: &[DescendantRow],
+    bg_commands: &[BgCommandRow],
+) -> (Vec<DescendantRow>, Vec<BgCommandRow>) {
+    if depth == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    if depth == 1 {
+        let descendants: Vec<DescendantRow> = descendants
+            .iter()
+            .filter(|row| row.layer == "L2")
+            .cloned()
+            .collect();
+        let bg_commands = bg_commands
+            .iter()
+            .filter(|row| row.owner == session_id || descendants.iter().any(|d| d.id == row.owner))
+            .cloned()
+            .collect();
+        return (descendants, bg_commands);
+    }
+    (descendants.to_vec(), bg_commands.to_vec())
+}
+
+fn descendant_object(row: DescendantRow) -> Value {
+    let mut object = Map::new();
+    object.insert("id".to_owned(), Value::String(row.id));
+    object.insert("layer".to_owned(), Value::String(row.layer));
+    object.insert("parent".to_owned(), Value::String(row.parent));
+    object.insert("state".to_owned(), Value::String(row.state));
+    object.insert("tool".to_owned(), Value::String(row.tool));
+    object.insert("elapsed".to_owned(), Value::from(row.elapsed_secs));
+    Value::Object(object)
+}
+
+fn bg_command_object(row: BgCommandRow) -> Value {
+    let mut object = Map::new();
+    object.insert("owner".to_owned(), Value::String(row.owner));
+    object.insert("command".to_owned(), Value::String(row.command));
+    object.insert("elapsed".to_owned(), Value::from(row.elapsed_secs));
+    Value::Object(object)
+}
+
+fn insert_row_tables(
+    fields: &mut Map<String, Value>,
+    descendants: Vec<DescendantRow>,
+    bg_commands: Vec<BgCommandRow>,
+) {
+    if !descendants.is_empty() {
+        fields.insert(
+            "descendants".to_owned(),
+            Value::Array(descendants.into_iter().map(descendant_object).collect()),
+        );
+    }
+    if !bg_commands.is_empty() {
+        fields.insert(
+            "bg_commands".to_owned(),
+            Value::Array(bg_commands.into_iter().map(bg_command_object).collect()),
+        );
+    }
 }
 
 fn parse_object(arguments: &str) -> Result<Map<String, Value>, McpServeError> {

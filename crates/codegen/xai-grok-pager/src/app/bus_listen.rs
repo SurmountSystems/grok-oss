@@ -6,11 +6,11 @@
 //! CLI `transcript` / `owns` read listener-held turns and write-paths.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use crate::acp::tracker::TurnActivity;
 use xai_grok_shell::session_bus::act::{self, ActRequest};
@@ -19,10 +19,15 @@ use xai_grok_shell::session_bus::listen::{
     AcceptedBus, BindRequest, PendingSocketAct, PendingSocketExpect, SessionLayer, SessionListener,
     SessionLookState, TranscriptTurn, TurnSummary, bind_session_socket, set_session_act_armed,
 };
+use xai_grok_shell::session_bus::{
+    BgCommandRow, DescendantRow, SubagentsSnapshot, descendant_layer,
+};
 use xai_grok_tools::implementations::editor_infra::format_soft_assignment_reminder;
 
+use super::agent::{BgTaskState, BgTaskStatus};
 use super::agent_view::AgentView;
 use super::app_view::AppView;
+use super::subagent::SubagentInfo;
 
 thread_local! {
     static LISTENERS: RefCell<HashMap<String, SessionListener>> = RefCell::new(HashMap::new());
@@ -289,9 +294,235 @@ fn append_non_user_prompt_searchable(agent: &AgentView, hay: &mut String) {
     }
 }
 
+fn agent_session_id(agent: &AgentView) -> String {
+    agent
+        .session
+        .session_id
+        .as_ref()
+        .map(|id| id.to_string())
+        .unwrap_or_default()
+}
+
+fn child_view<'a>(agent: &'a AgentView, id: &str) -> Option<&'a AgentView> {
+    agent.subagent_views.get(id).map(|boxed| boxed.as_ref())
+}
+
+fn view_is_live_running(view: &AgentView) -> bool {
+    view.session.state.is_turn_running() || view.session.has_running_bg_tasks()
+}
+
+/// Occupancy-restore rows stay out unless that child view is running a turn or a background shell.
+fn include_descendant(info: &SubagentInfo, view: Option<&AgentView>) -> bool {
+    if info.finished {
+        return false;
+    }
+    if info.from_occupancy_restore {
+        return view.is_some_and(view_is_live_running);
+    }
+    true
+}
+
+fn descendant_tool(view: Option<&AgentView>) -> String {
+    match view.and_then(|v| v.session.turn_activity()) {
+        Some(TurnActivity::ToolRunning { title, .. }) => title,
+        _ => String::new(),
+    }
+}
+
+fn descendant_has_running_tool(view: Option<&AgentView>) -> bool {
+    matches!(
+        view.and_then(|v| v.session.turn_activity()),
+        Some(TurnActivity::ToolRunning { .. } | TurnActivity::WritingToolCall(_))
+    )
+}
+
+fn descendant_row_state(view: Option<&AgentView>, has_running_nested: bool) -> String {
+    if descendant_has_running_tool(view) {
+        return "tool_running".into();
+    }
+    if has_running_nested || view.is_some_and(|v| v.session.has_running_bg_tasks()) {
+        return "children_running".into();
+    }
+    if view.is_some_and(|v| v.session.state.is_turn_running()) {
+        return "thinking".into();
+    }
+    "idle".into()
+}
+
+fn view_has_running_nested(view: &AgentView) -> bool {
+    for (id, info) in &view.subagent_sessions {
+        let nested = view.subagent_views.get(id).map(|boxed| boxed.as_ref());
+        if !include_descendant(info, nested) {
+            continue;
+        }
+        if nested.is_some_and(view_is_live_running) || nested.is_some_and(view_has_running_nested) {
+            return true;
+        }
+    }
+    false
+}
+
+fn included_has_running_nested(
+    parent_id: &str,
+    l1_id: &str,
+    included: &[(&SubagentInfo, Option<&AgentView>)],
+) -> bool {
+    included.iter().any(|(info, view)| {
+        let parent = info.attempt.parent_session_id.as_deref().unwrap_or(l1_id);
+        if parent != parent_id {
+            return false;
+        }
+        view.is_some_and(view_is_live_running)
+            || view.is_some_and(view_has_running_nested)
+            || included_has_running_nested(info.child_session_id.as_ref(), l1_id, included)
+    })
+}
+
+fn sort_descendants_parent_before_child(rows: Vec<(Instant, DescendantRow)>) -> Vec<DescendantRow> {
+    let mut l2s: Vec<(Instant, DescendantRow)> = rows
+        .iter()
+        .filter(|(_, row)| row.layer != "L3")
+        .cloned()
+        .collect();
+    l2s.sort_by_key(|(started, _)| *started);
+    let mut emitted_l3 = HashSet::new();
+    let mut out = Vec::with_capacity(rows.len());
+    for (_, l2) in &l2s {
+        let l2_id = l2.id.clone();
+        out.push(l2.clone());
+        let mut kids: Vec<(Instant, DescendantRow)> = rows
+            .iter()
+            .filter(|(_, row)| row.layer == "L3" && row.parent == l2_id)
+            .cloned()
+            .collect();
+        kids.sort_by_key(|(started, _)| *started);
+        for (_, kid) in kids {
+            emitted_l3.insert(kid.id.clone());
+            out.push(kid);
+        }
+    }
+    let mut leftovers: Vec<(Instant, DescendantRow)> = rows
+        .into_iter()
+        .filter(|(_, row)| row.layer == "L3" && !emitted_l3.contains(&row.id))
+        .collect();
+    leftovers.sort_by_key(|(started, _)| *started);
+    out.extend(leftovers.into_iter().map(|(_, row)| row));
+    out
+}
+
+fn push_running_bg<'a>(
+    out: &mut Vec<(usize, SystemTime, BgCommandRow)>,
+    owner: &str,
+    rank: usize,
+    tasks: impl IntoIterator<Item = &'a BgTaskState>,
+) {
+    for task in tasks {
+        if task.status != BgTaskStatus::Running {
+            continue;
+        }
+        out.push((
+            rank,
+            task.start_time,
+            BgCommandRow {
+                owner: owner.to_string(),
+                command: task
+                    .description
+                    .clone()
+                    .unwrap_or_else(|| task.command.clone()),
+                elapsed_secs: task.elapsed().as_secs(),
+            },
+        ));
+    }
+}
+
+fn look_live_from_agent(agent: &AgentView) -> SubagentsSnapshot {
+    let l1_id = agent_session_id(agent);
+    let included: Vec<(&SubagentInfo, Option<&AgentView>)> = agent
+        .subagent_sessions
+        .values()
+        .filter_map(|info| {
+            let id = info.child_session_id.as_ref();
+            let view =
+                child_view(agent, id).or_else(|| child_view(agent, info.subagent_id.as_ref()));
+            include_descendant(info, view).then_some((info, view))
+        })
+        .collect();
+
+    let pending: Vec<(Instant, DescendantRow)> = included
+        .iter()
+        .map(|(info, view)| {
+            let has_running_nested =
+                included_has_running_nested(info.child_session_id.as_ref(), &l1_id, &included)
+                    || view.is_some_and(view_has_running_nested);
+            let row = DescendantRow {
+                id: info.child_session_id.to_string(),
+                layer: descendant_layer(info.attempt.depth).to_string(),
+                parent: info
+                    .attempt
+                    .parent_session_id
+                    .as_deref()
+                    .unwrap_or(l1_id.as_str())
+                    .to_string(),
+                state: descendant_row_state(*view, has_running_nested),
+                tool: descendant_tool(*view),
+                elapsed_secs: info.attempt.started_at.elapsed().as_secs(),
+            };
+            (info.attempt.started_at, row)
+        })
+        .collect();
+    let descendants = sort_descendants_parent_before_child(pending);
+
+    let mut owner_rank: HashMap<String, usize> = HashMap::new();
+    owner_rank.insert(l1_id.clone(), 0);
+    for (i, row) in descendants.iter().enumerate() {
+        owner_rank.insert(row.id.clone(), i + 1);
+    }
+
+    let mut bg_pending = Vec::new();
+    push_running_bg(&mut bg_pending, &l1_id, 0, agent.session.bg_tasks.values());
+    for row in &descendants {
+        let Some(view) = child_view(agent, &row.id) else {
+            continue;
+        };
+        let rank = owner_rank.get(&row.id).copied().unwrap_or(usize::MAX);
+        push_running_bg(
+            &mut bg_pending,
+            &row.id,
+            rank,
+            view.session.bg_tasks.values(),
+        );
+    }
+    bg_pending.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let bg_commands = bg_pending.into_iter().map(|(_, _, row)| row).collect();
+
+    SubagentsSnapshot {
+        descendants,
+        bg_commands,
+    }
+}
+
+fn l1_look_state_token(agent: &AgentView, live: &SubagentsSnapshot) -> String {
+    if agent.plan_approval_view.is_some() || agent.is_plan_viewer() {
+        return "plan_ready".into();
+    }
+    match agent.session.turn_activity() {
+        Some(TurnActivity::ToolRunning { .. } | TurnActivity::WritingToolCall(_)) => {
+            return "tool_running".into();
+        }
+        _ if agent.session.state.is_turn_running() => return "thinking".into(),
+        _ => {}
+    }
+    if !live.descendants.is_empty() || !live.bg_commands.is_empty() {
+        return "children_running".into();
+    }
+    "idle".into()
+}
+
 /// Same last-three-turns, goal, plan, and pending sources as
 /// `look_haystack_from_agent`. Display name, generated title, and last-turn
-/// summary stay on the expect haystack and on `set_title`.
+/// summary stay on the expect haystack and on `set_title`. Nested rows and
+/// running background shells come from in-memory `subagent_sessions`,
+/// `subagent_views`, and `bg_tasks`.
 fn look_state_from_agent(agent: &AgentView) -> SessionLookState {
     use crate::scrollback::block::RenderBlock;
     let mut allowed_turns = Vec::new();
@@ -312,6 +543,7 @@ fn look_state_from_agent(agent: &AgentView) -> SessionLookState {
     if start > 0 {
         allowed_turns.drain(..start);
     }
+    let live = look_live_from_agent(agent);
     SessionLookState {
         turns: allowed_turns,
         goal: agent.goal_state.as_ref().map(|goal| goal.objective.clone()),
@@ -323,22 +555,15 @@ fn look_state_from_agent(agent: &AgentView) -> SessionLookState {
             .permission_queue
             .front()
             .map(|pending| pending.title.clone()),
-        state: look_activity_state(agent),
+        state: l1_look_state_token(agent, &live),
+        descendants: live.descendants,
+        bg_commands: live.bg_commands,
         ..SessionLookState::default()
     }
 }
 
 fn look_activity_state(agent: &AgentView) -> String {
-    if agent.plan_approval_view.is_some() || agent.is_plan_viewer() {
-        return "plan_ready".into();
-    }
-    match agent.session.turn_activity() {
-        Some(TurnActivity::ToolRunning { .. } | TurnActivity::WritingToolCall(_)) => {
-            "tool_running".into()
-        }
-        _ if agent.session.state.is_turn_running() => "thinking".into(),
-        _ => "idle".into(),
-    }
+    l1_look_state_token(agent, &look_live_from_agent(agent))
 }
 
 /// All allowed UserPrompt turns, not look's last three. `<withheld:CLASS>` stays intact.
@@ -871,6 +1096,603 @@ mod wave1_look_disconnect_tests {
         let mut buf = (payload.len() as u32).to_be_bytes().to_vec();
         buf.extend_from_slice(payload.get(..21).expect("kind: query.ok prefix"));
         assert_eq!(query_ok_connected_client(&buf), None);
+    }
+}
+
+/// Stream B look state: descendants and background shell commands from in-memory AgentView.
+/// Frozen types live in look_contract (Stream A). These tests call look_activity_state
+/// and look_state_from_agent; they must fail until those fill children_running, descendants,
+/// and bg_commands. No disk reads on that path.
+#[cfg(test)]
+mod look_children_running_tests {
+    use super::{look_activity_state, look_state_from_agent};
+    use crate::acp::tracker::TurnActivity;
+    use crate::app::agent::{AgentState, BgTaskState, BgTaskStatus};
+    use crate::app::agent_test_fixtures::running_bg_task;
+    use crate::app::agent_view::AgentView;
+    use crate::app::agent_view::test_fixtures::{make_agent, make_plan_approval_view_state};
+    use crate::app::subagent::{SubagentAttemptInfo, SubagentInfo, SubagentLifecycleState};
+    use agent_client_protocol::v1::schema as acp;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant, SystemTime};
+    use xai_grok_shell::session_bus::{
+        BgCommandRow, DescendantRow, descendant_layer, normalize_look_state,
+    };
+
+    const L1: &str = "l1-look";
+
+    fn instant_ago(secs: u64) -> Instant {
+        Instant::now()
+            .checked_sub(Duration::from_secs(secs))
+            .expect("instant")
+    }
+
+    fn system_ago(secs: u64) -> SystemTime {
+        SystemTime::now()
+            .checked_sub(Duration::from_secs(secs))
+            .expect("system time")
+    }
+
+    fn elapsed_near(actual: u64, started: Instant) {
+        let expected = started.elapsed().as_secs();
+        assert!(
+            actual.abs_diff(expected) <= 2,
+            "elapsed_secs {actual} is not within 2s of {expected}"
+        );
+    }
+
+    fn bg_elapsed_near(actual: u64, started: SystemTime) {
+        let expected = SystemTime::now()
+            .duration_since(started)
+            .unwrap_or(Duration::ZERO)
+            .as_secs();
+        assert!(
+            actual.abs_diff(expected) <= 2,
+            "bg elapsed_secs {actual} is not within 2s of {expected}"
+        );
+    }
+
+    fn idle_agent(session_id: &str) -> AgentView {
+        let mut agent = make_agent();
+        agent.session.session_id = Some(acp::SessionId::new(session_id));
+        agent
+    }
+
+    fn thinking_agent(session_id: &str) -> AgentView {
+        let mut agent = idle_agent(session_id);
+        agent.session.state = AgentState::TurnRunning;
+        agent
+    }
+
+    fn tool_agent(session_id: &str, title: &str) -> AgentView {
+        let mut agent = thinking_agent(session_id);
+        agent
+            .session
+            .set_compaction_activity(Some(TurnActivity::ToolRunning {
+                title: title.to_string(),
+                description: None,
+            }));
+        agent
+    }
+
+    fn nested_info(
+        child: &str,
+        parent: Option<&str>,
+        depth: Option<u32>,
+        started_at: Instant,
+    ) -> SubagentInfo {
+        SubagentInfo {
+            subagent_id: Arc::from(format!("sa-{child}")),
+            child_session_id: Arc::from(child),
+            description: Arc::from(child),
+            subagent_type: Arc::from("general-purpose"),
+            finished: false,
+            status: None,
+            from_occupancy_restore: false,
+            attempt: SubagentAttemptInfo {
+                lifecycle: SubagentLifecycleState::running_legacy_for_test(),
+                persona: None,
+                role: None,
+                model: None,
+                context_source: None,
+                resumed_from: None,
+                capability_mode: None,
+                workflow_run_id: None,
+                context_normalized: false,
+                parent_prompt_id: None,
+                parent_session_id: parent.map(Arc::from),
+                depth,
+                tokens_past: 0,
+                started_at,
+                last_progress_at: started_at,
+                status: None,
+                error: None,
+                duration_ms: None,
+                tool_calls: None,
+                turns: None,
+                turn_count: None,
+                tool_call_count: None,
+                tokens_used: None,
+                context_window_tokens: None,
+                context_usage_pct: None,
+                tools_used: Vec::new(),
+                error_count: None,
+                activity_label: None,
+                is_background: false,
+                pending_kill: false,
+                kill_requested_at: None,
+                scrollback_entry_id: None,
+                terminal_entry_id: None,
+            },
+            completed_attempt_tokens: 0,
+            sealed_attempt_tokens: Default::default(),
+            prompt: None,
+            child_cwd: None,
+            worktree_path: None,
+            transcript: Default::default(),
+        }
+    }
+
+    fn attach(parent: &mut AgentView, info: SubagentInfo, child: AgentView) {
+        let id = info.child_session_id.to_string();
+        parent.subagent_sessions.insert(id.clone(), info);
+        parent.insert_test_child(id, Box::new(child));
+    }
+
+    fn bg_task(
+        task_id: &str,
+        command: &str,
+        description: Option<&str>,
+        start: SystemTime,
+        status: BgTaskStatus,
+    ) -> BgTaskState {
+        let mut task = running_bg_task(task_id, false);
+        task.command = command.to_string();
+        task.description = description.map(str::to_string);
+        task.start_time = start;
+        task.status = status;
+        task
+    }
+
+    fn assert_l1_state(agent: &AgentView, expected: &str) {
+        assert_eq!(
+            look_activity_state(agent),
+            expected,
+            "look_activity_state must be {expected}"
+        );
+        let look = look_state_from_agent(agent);
+        assert_eq!(
+            look.state, expected,
+            "look_state_from_agent.state must be {expected}"
+        );
+        assert_eq!(normalize_look_state(&look.state), expected);
+    }
+
+    /// Unfinished idle L2 keeps L1 at children_running. parent_session_id None falls back to L1.
+    #[test]
+    fn look_state_is_children_running_when_a_nested_l2_is_running() {
+        let started = instant_ago(12);
+        let mut l1 = idle_agent(L1);
+        attach(
+            &mut l1,
+            nested_info("l2-idle", None, Some(1), started),
+            idle_agent("l2-idle"),
+        );
+
+        assert_l1_state(&l1, "children_running");
+        let look = look_state_from_agent(&l1);
+        assert_eq!(look.descendants.len(), 1);
+        assert_eq!(
+            look.descendants[0],
+            DescendantRow {
+                id: "l2-idle".into(),
+                layer: descendant_layer(Some(1)).into(),
+                parent: L1.into(),
+                state: "idle".into(),
+                tool: String::new(),
+                elapsed_secs: look.descendants[0].elapsed_secs,
+            }
+        );
+        elapsed_near(look.descendants[0].elapsed_secs, started);
+        assert!(look.bg_commands.is_empty());
+    }
+
+    /// L2 between turns with a running L3 is children_running on the L2 row and on L1.
+    #[test]
+    fn look_state_is_children_running_when_a_nested_l2_waits_on_a_running_l3() {
+        let l2_started = instant_ago(20);
+        let l3_started = instant_ago(8);
+        let l3_info = nested_info("l3-run", Some("l2-wait"), Some(2), l3_started);
+        let mut l2 = idle_agent("l2-wait");
+        attach(&mut l2, l3_info.clone(), thinking_agent("l3-run"));
+
+        let mut l1 = idle_agent(L1);
+        attach(
+            &mut l1,
+            nested_info("l2-wait", Some(L1), Some(1), l2_started),
+            l2,
+        );
+        attach(&mut l1, l3_info, thinking_agent("l3-run"));
+
+        assert_l1_state(&l1, "children_running");
+        let look = look_state_from_agent(&l1);
+        let ids: Vec<&str> = look.descendants.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, vec!["l2-wait", "l3-run"]);
+        assert_eq!(look.descendants[0].layer, "L2");
+        assert_eq!(look.descendants[0].state, "children_running");
+        assert_eq!(look.descendants[0].parent, L1);
+        assert_eq!(look.descendants[1].layer, descendant_layer(Some(2)));
+        assert_eq!(look.descendants[1].state, "thinking");
+        assert_eq!(look.descendants[1].parent, "l2-wait");
+        assert_eq!(look.descendants[1].tool, "");
+        elapsed_near(look.descendants[0].elapsed_secs, l2_started);
+        elapsed_near(look.descendants[1].elapsed_secs, l3_started);
+    }
+
+    /// A running L1 background shell is children_running when the L1 turn is otherwise idle.
+    #[test]
+    fn look_state_is_children_running_when_a_background_shell_is_running() {
+        let start = system_ago(9);
+        let mut l1 = idle_agent(L1);
+        l1.session.bg_tasks.insert(
+            "bg-1".into(),
+            bg_task(
+                "bg-1",
+                "sleep 99",
+                Some("wait for compile"),
+                start,
+                BgTaskStatus::Running,
+            ),
+        );
+
+        assert_l1_state(&l1, "children_running");
+        let look = look_state_from_agent(&l1);
+        assert!(look.descendants.is_empty());
+        assert_eq!(look.bg_commands.len(), 1);
+        assert_eq!(
+            look.bg_commands[0],
+            BgCommandRow {
+                owner: L1.into(),
+                command: "wait for compile".into(),
+                elapsed_secs: look.bg_commands[0].elapsed_secs,
+            }
+        );
+        bg_elapsed_near(look.bg_commands[0].elapsed_secs, start);
+    }
+
+    /// plan_ready stays first when a nested L2 is still unfinished.
+    #[test]
+    fn look_state_stays_plan_ready_when_a_nested_l2_is_running() {
+        let mut l1 = idle_agent(L1);
+        l1.plan_approval_view = Some(make_plan_approval_view_state());
+        attach(
+            &mut l1,
+            nested_info("l2-plan", Some(L1), Some(1), instant_ago(5)),
+            idle_agent("l2-plan"),
+        );
+
+        assert_l1_state(&l1, "plan_ready");
+        assert_ne!(look_activity_state(&l1), "children_running");
+        let look = look_state_from_agent(&l1);
+        assert_eq!(look.descendants.len(), 1);
+        assert_eq!(look.descendants[0].id, "l2-plan");
+        assert_eq!(look.descendants[0].state, "idle");
+    }
+
+    /// finished == true descendants are skipped. L1 is idle.
+    #[test]
+    fn look_state_is_idle_when_nested_agents_are_finished() {
+        let mut info = nested_info("l2-done", Some(L1), Some(1), instant_ago(15));
+        info.finished = true;
+        info.status = Some(Arc::from("completed"));
+        let mut l1 = idle_agent(L1);
+        attach(&mut l1, info, thinking_agent("l2-done"));
+
+        assert_l1_state(&l1, "idle");
+        let look = look_state_from_agent(&l1);
+        assert!(
+            look.descendants.is_empty(),
+            "finished descendants must be skipped: {:?}",
+            look.descendants
+        );
+        assert!(look.bg_commands.is_empty());
+    }
+
+    /// Occupancy-restore rows do not keep L1 at children_running unless that child is actually running.
+    #[test]
+    fn look_state_is_idle_when_only_an_occupancy_restore_row_remains() {
+        let mut info = nested_info("l2-occ", Some(L1), Some(1), instant_ago(40));
+        info.from_occupancy_restore = true;
+        let mut l1 = idle_agent(L1);
+        attach(&mut l1, info, idle_agent("l2-occ"));
+
+        assert_l1_state(&l1, "idle");
+        let look = look_state_from_agent(&l1);
+        assert!(
+            look.descendants.is_empty(),
+            "idle occupancy-restore rows must be skipped: {:?}",
+            look.descendants
+        );
+        assert!(look.bg_commands.is_empty());
+    }
+
+    /// Descendant rows come from in-memory subagent_sessions and subagent_views. Parent-before-child sort.
+    /// Occupancy-restore is kept when that child's view has a running turn or a running background shell.
+    #[test]
+    fn look_state_from_agent_fills_descendant_rows_from_subagent_sessions() {
+        assert_eq!(descendant_layer(None), "L2");
+        assert_eq!(descendant_layer(Some(0)), "L2");
+        assert_eq!(descendant_layer(Some(1)), "L2");
+        assert_eq!(descendant_layer(Some(2)), "L3");
+        assert_eq!(descendant_layer(Some(3)), "L3");
+
+        let t_l2_older = instant_ago(50);
+        let t_l3_older = instant_ago(40);
+        let t_finished = instant_ago(35);
+        let t_l2_newer = instant_ago(30);
+        let t_l3_newer = instant_ago(20);
+        let t_occ_turn = instant_ago(15);
+        let t_occ_bg = instant_ago(10);
+        let t_occ_idle = instant_ago(5);
+
+        let l3_older_info = nested_info("l3-older", Some("l2-older"), Some(2), t_l3_older);
+        let mut l2_older = idle_agent("l2-older");
+        attach(
+            &mut l2_older,
+            l3_older_info.clone(),
+            thinking_agent("l3-older"),
+        );
+
+        let l3_newer_info = nested_info("l3-newer", Some("l2-newer"), Some(2), t_l3_newer);
+        let mut l2_newer = idle_agent("l2-newer");
+        attach(
+            &mut l2_newer,
+            l3_newer_info.clone(),
+            tool_agent("l3-newer", "search_replace"),
+        );
+
+        let mut finished = nested_info("l2-finished", Some(L1), Some(1), t_finished);
+        finished.finished = true;
+
+        let mut occ_turn = nested_info("l2-occ-turn", Some(L1), Some(1), t_occ_turn);
+        occ_turn.from_occupancy_restore = true;
+        let mut occ_bg = nested_info("l2-occ-bg", Some(L1), Some(1), t_occ_bg);
+        occ_bg.from_occupancy_restore = true;
+        let mut occ_idle = nested_info("l2-occ-idle", Some(L1), Some(1), t_occ_idle);
+        occ_idle.from_occupancy_restore = true;
+
+        let mut occ_bg_view = idle_agent("l2-occ-bg");
+        occ_bg_view.session.bg_tasks.insert(
+            "occ-bg".into(),
+            bg_task(
+                "occ-bg",
+                "sleep 3",
+                None,
+                system_ago(3),
+                BgTaskStatus::Running,
+            ),
+        );
+
+        let mut l1 = idle_agent(L1);
+        attach(
+            &mut l1,
+            nested_info("l2-older", Some(L1), Some(1), t_l2_older),
+            l2_older,
+        );
+        attach(&mut l1, l3_older_info, thinking_agent("l3-older"));
+        attach(&mut l1, finished, thinking_agent("l2-finished"));
+        attach(
+            &mut l1,
+            nested_info("l2-newer", Some(L1), Some(1), t_l2_newer),
+            l2_newer,
+        );
+        attach(
+            &mut l1,
+            l3_newer_info,
+            tool_agent("l3-newer", "search_replace"),
+        );
+        attach(&mut l1, occ_turn, thinking_agent("l2-occ-turn"));
+        attach(&mut l1, occ_bg, occ_bg_view);
+        attach(&mut l1, occ_idle, idle_agent("l2-occ-idle"));
+
+        assert_l1_state(&l1, "children_running");
+        let look = look_state_from_agent(&l1);
+        let ids: Vec<&str> = look.descendants.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "l2-older",
+                "l3-older",
+                "l2-newer",
+                "l3-newer",
+                "l2-occ-turn",
+                "l2-occ-bg",
+            ],
+            "parent-before-child: each L2 then that L2's L3s in started_at order; skip finished and idle occupancy-restore"
+        );
+        assert_eq!(look.descendants[0].layer, "L2");
+        assert_eq!(look.descendants[0].parent, L1);
+        assert_eq!(look.descendants[0].state, "children_running");
+        assert_eq!(look.descendants[0].tool, "");
+        elapsed_near(look.descendants[0].elapsed_secs, t_l2_older);
+
+        assert_eq!(look.descendants[1].layer, "L3");
+        assert_eq!(look.descendants[1].parent, "l2-older");
+        assert_eq!(look.descendants[1].state, "thinking");
+        elapsed_near(look.descendants[1].elapsed_secs, t_l3_older);
+
+        assert_eq!(look.descendants[2].layer, "L2");
+        assert_eq!(look.descendants[2].parent, L1);
+        assert_eq!(look.descendants[2].state, "children_running");
+
+        assert_eq!(look.descendants[3].layer, "L3");
+        assert_eq!(look.descendants[3].parent, "l2-newer");
+        assert_eq!(look.descendants[3].state, "tool_running");
+        assert_eq!(look.descendants[3].tool, "search_replace");
+        elapsed_near(look.descendants[3].elapsed_secs, t_l3_newer);
+
+        assert_eq!(look.descendants[4].id, "l2-occ-turn");
+        assert_eq!(look.descendants[4].layer, "L2");
+        assert_eq!(look.descendants[4].state, "thinking");
+        elapsed_near(look.descendants[4].elapsed_secs, t_occ_turn);
+
+        assert_eq!(look.descendants[5].id, "l2-occ-bg");
+        assert_eq!(look.descendants[5].layer, "L2");
+        assert_eq!(look.descendants[5].state, "children_running");
+        elapsed_near(look.descendants[5].elapsed_secs, t_occ_bg);
+
+        assert!(
+            look.descendants.iter().all(|row| row.id != "l2-finished"),
+            "finished descendants must not appear"
+        );
+        assert!(
+            look.descendants.iter().all(|row| row.id != "l2-occ-idle"),
+            "idle occupancy-restore descendants must not appear"
+        );
+    }
+
+    /// Only Running bg tasks. command is description if Some, else command. L1 first, then descendant-row order.
+    #[test]
+    fn look_state_from_agent_lists_running_background_shell_commands() {
+        let l2b_started = instant_ago(40);
+        let l3b_started = instant_ago(30);
+        let l2a_started = instant_ago(20);
+        let l3a_started = instant_ago(10);
+
+        let l1_old = system_ago(25);
+        let l1_new = system_ago(18);
+        let l2b_bg = system_ago(12);
+        let l2a_bg = system_ago(8);
+        let l3a_bg = system_ago(4);
+
+        let l3b_info = nested_info("l3-b", Some("l2-b"), Some(2), l3b_started);
+        let mut l2b = idle_agent("l2-b");
+        l2b.session.bg_tasks.insert(
+            "l2b-run".into(),
+            bg_task("l2b-run", "rg older", None, l2b_bg, BgTaskStatus::Running),
+        );
+        l2b.session.bg_tasks.insert(
+            "l2b-fail".into(),
+            bg_task(
+                "l2b-fail",
+                "should-omit",
+                None,
+                system_ago(11),
+                BgTaskStatus::Failed,
+            ),
+        );
+        attach(&mut l2b, l3b_info.clone(), idle_agent("l3-b"));
+
+        let l3a_info = nested_info("l3-a", Some("l2-a"), Some(2), l3a_started);
+        let mut l3a = idle_agent("l3-a");
+        l3a.session.bg_tasks.insert(
+            "l3a-run".into(),
+            bg_task(
+                "l3a-run",
+                "cargo test",
+                Some("named tests"),
+                l3a_bg,
+                BgTaskStatus::Running,
+            ),
+        );
+        let mut l2a = idle_agent("l2-a");
+        l2a.session.bg_tasks.insert(
+            "l2a-run".into(),
+            bg_task("l2a-run", "rg newer", None, l2a_bg, BgTaskStatus::Running),
+        );
+        attach(&mut l2a, l3a_info.clone(), l3a);
+
+        let mut l1 = idle_agent(L1);
+        l1.session.bg_tasks.insert(
+            "l1-done".into(),
+            bg_task(
+                "l1-done",
+                "echo done",
+                None,
+                system_ago(40),
+                BgTaskStatus::Done,
+            ),
+        );
+        l1.session.bg_tasks.insert(
+            "l1-old".into(),
+            bg_task("l1-old", "sleep 30", None, l1_old, BgTaskStatus::Running),
+        );
+        l1.session.bg_tasks.insert(
+            "l1-new".into(),
+            bg_task(
+                "l1-new",
+                "sleep 99",
+                Some("wait for compile"),
+                l1_new,
+                BgTaskStatus::Running,
+            ),
+        );
+        attach(
+            &mut l1,
+            nested_info("l2-b", Some(L1), Some(1), l2b_started),
+            l2b,
+        );
+        attach(&mut l1, l3b_info, idle_agent("l3-b"));
+        attach(
+            &mut l1,
+            nested_info("l2-a", Some(L1), Some(1), l2a_started),
+            l2a,
+        );
+        let mut l3a_on_l1 = idle_agent("l3-a");
+        l3a_on_l1.session.bg_tasks.insert(
+            "l3a-run".into(),
+            bg_task(
+                "l3a-run",
+                "cargo test",
+                Some("named tests"),
+                l3a_bg,
+                BgTaskStatus::Running,
+            ),
+        );
+        attach(&mut l1, l3a_info, l3a_on_l1);
+
+        assert_l1_state(&l1, "children_running");
+        let look = look_state_from_agent(&l1);
+        let desc_ids: Vec<&str> = look.descendants.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(desc_ids, vec!["l2-b", "l3-b", "l2-a", "l3-a"]);
+
+        let owners: Vec<&str> = look
+            .bg_commands
+            .iter()
+            .map(|row| row.owner.as_str())
+            .collect();
+        assert_eq!(
+            owners,
+            vec![L1, L1, "l2-b", "l2-a", "l3-a"],
+            "bg_commands: L1 first, then descendant-row order, then start_time within an owner"
+        );
+        let commands: Vec<&str> = look
+            .bg_commands
+            .iter()
+            .map(|row| row.command.as_str())
+            .collect();
+        assert_eq!(
+            commands,
+            vec![
+                "sleep 30",
+                "wait for compile",
+                "rg older",
+                "rg newer",
+                "named tests",
+            ]
+        );
+        assert!(
+            look.bg_commands
+                .iter()
+                .all(|row| row.command != "should-omit" && row.command != "echo done"),
+            "only BgTaskStatus::Running rows: {:?}",
+            look.bg_commands
+        );
+        bg_elapsed_near(look.bg_commands[0].elapsed_secs, l1_old);
+        bg_elapsed_near(look.bg_commands[1].elapsed_secs, l1_new);
+        bg_elapsed_near(look.bg_commands[2].elapsed_secs, l2b_bg);
+        bg_elapsed_near(look.bg_commands[3].elapsed_secs, l2a_bg);
+        bg_elapsed_near(look.bg_commands[4].elapsed_secs, l3a_bg);
     }
 }
 

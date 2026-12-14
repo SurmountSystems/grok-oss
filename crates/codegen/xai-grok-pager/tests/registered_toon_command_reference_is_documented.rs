@@ -3,7 +3,11 @@
 //! Live registrar is `USER_GUIDE` in `src/docs.rs` (extract writes `NN-*.md` from
 //! that table). Enroll `28-session-bus.md` with a direct `include_str!` like
 //! `27-grok-clone.md` so gazelle sees the path. This test is red until that
-//! sibling of `17-sessions.md` exists with the required section order.
+//! sibling of `17-sessions.md` exists with the required section order, including
+//! Stream F look `--depth`, wait `--state` / `--timeout`, plan ULID fallback,
+//! and MCP look depth / subagents objects / wait state (no new MCP tool names).
+//! Worked `look --depth 2` and `subagents` TOON examples must include a concrete
+//! L3 descendant row plus a `bg_commands` table, not only an L2-shaped template.
 
 use xai_grok_pager::docs::USER_GUIDE;
 
@@ -59,6 +63,39 @@ const ERROR_CODES: &[&str] = &[
     "bad_frame",
     "withheld",
 ];
+
+/// Look `state` tokens, including Stream F `children_running`.
+const LOOK_STATE_TOKENS: &[&str] = &[
+    "idle",
+    "thinking",
+    "tool_running",
+    "plan_ready",
+    "children_running",
+];
+
+/// CLI `--depth` 1 / 2 and `bus subagents` descendant table header.
+const DESCENDANTS_TOON_HEADER: &str = "descendants[<n>]{id,layer,parent,state,tool,elapsed}:";
+
+/// Concrete or template descendants header keys (worked examples use `descendants[2]{...}`).
+const DESCENDANTS_TOON_KEYS: &str = "{id,layer,parent,state,tool,elapsed}:";
+
+/// Background command table header (same CLI `--depth` 1 / 2 and `bus subagents`).
+const BG_COMMANDS_TOON_HEADER: &str = "bg_commands[<n>]{owner,command,elapsed}:";
+
+/// Concrete or template bg_commands header keys (worked examples use `bg_commands[1]{...}`).
+const BG_COMMANDS_TOON_KEYS: &str = "{owner,command,elapsed}:";
+
+/// Frozen L3 descendant template row. Elapsed is whole seconds.
+const L3_DESCENDANT_TEMPLATE_ROW: &str = "<id>,L3,<parent>,thinking,<tool>,12";
+
+/// TOON layer cell for an L3 descendant row (not prose "L2 and L3").
+const L3_LAYER_CELL: &str = ",L3,";
+
+/// Lines of prose immediately above a fence that still count as "near" the TOON.
+const TOON_EXAMPLE_NEAR_PREFIX_LINES: usize = 8;
+
+/// `bus subagents` nested-socket note after `n:` and both tables.
+const NESTED_NO_SOCKET_NOTE: &str = "note: nested L2 and L3 agents have no socket of their own";
 
 fn user_guide_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -137,6 +174,101 @@ fn collapsed_no_ticks(s: &str) -> String {
         .filter(|c| !c.is_whitespace() && *c != '`')
         .collect::<String>()
         .to_ascii_lowercase()
+}
+
+fn contains_in_order(haystack: &str, needles: &[&str]) -> bool {
+    let mut from = 0usize;
+    for needle in needles {
+        let rest = haystack.get(from..).unwrap_or("");
+        match rest.find(needle) {
+            Some(rel) => from += rel + needle.len(),
+            None => return false,
+        }
+    }
+    true
+}
+
+/// Opening ``` fences in `markdown`, each with up to `prefix_lines` of prose above.
+fn fenced_blocks_with_prefix(markdown: &str, prefix_lines: usize) -> Vec<(String, String)> {
+    let lines: Vec<&str> = markdown.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        if lines[i].trim_start().starts_with("```") {
+            let open = i;
+            i += 1;
+            let mut body = Vec::new();
+            while i < lines.len() && !lines[i].trim_start().starts_with("```") {
+                body.push(lines[i]);
+                i += 1;
+            }
+            if i < lines.len() {
+                i += 1;
+            }
+            let prefix_start = open.saturating_sub(prefix_lines);
+            out.push((lines[prefix_start..open].join("\n"), body.join("\n")));
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// `look --depth 2` or `grok-oss bus look --depth 2`, including `bus look SESSION --depth 2`.
+/// Markdown table rows that mention both `look` and `--depth 2` in notes do not count.
+fn haystack_has_look_depth_2_command(haystack: &str) -> bool {
+    haystack.contains("look --depth 2")
+        || haystack.contains("grok-oss bus look --depth 2")
+        || haystack.lines().any(|line| {
+            let t = line.trim();
+            if t.starts_with('|') {
+                return false;
+            }
+            t.contains("--depth 2")
+                && (t.contains("bus look") || t.contains("look --depth 2") || t.contains("`look`"))
+        })
+}
+
+fn haystack_has_subagents_example_command(haystack: &str) -> bool {
+    haystack.contains("grok-oss bus subagents") || haystack.contains("ok: subagents")
+}
+
+/// Concrete descendant row: `id,L3,parent,state,tool,elapsed` (elapsed whole seconds).
+fn line_is_concrete_l3_descendant_row(line: &str) -> bool {
+    let t = line.trim();
+    if t.contains('<') || t.contains('>') {
+        return false;
+    }
+    let parts: Vec<&str> = t.split(',').map(str::trim).collect();
+    let elapsed = parts.last().copied().unwrap_or("");
+    parts.len() >= 6
+        && parts[1] == "L3"
+        && elapsed.chars().all(|c| c.is_ascii_digit())
+        && !elapsed.is_empty()
+}
+
+fn fence_has_l3_descendants_and_bg_commands(body: &str) -> bool {
+    body.lines().any(line_is_concrete_l3_descendant_row)
+        && contains_in_order(
+            body,
+            &[
+                "descendants[",
+                DESCENDANTS_TOON_KEYS,
+                L3_LAYER_CELL,
+                "bg_commands[",
+                BG_COMMANDS_TOON_KEYS,
+            ],
+        )
+}
+
+fn fence_is_look_depth2_l3_example(prefix: &str, body: &str) -> bool {
+    let near = format!("{prefix}\n{body}");
+    haystack_has_look_depth_2_command(&near) && fence_has_l3_descendants_and_bg_commands(body)
+}
+
+fn fence_is_subagents_l3_example(prefix: &str, body: &str) -> bool {
+    let near = format!("{prefix}\n{body}");
+    haystack_has_subagents_example_command(&near) && fence_has_l3_descendants_and_bg_commands(body)
 }
 
 #[test]
@@ -309,6 +441,211 @@ fn registered_toon_command_reference_is_documented() {
     assert!(
         elephant_body.contains("v: 1"),
         "Connect an elephant. must include example TOON replies"
+    );
+
+    // Stream F: look --depth, wait --state/--timeout, plan ULID, MCP fields.
+    // Last ## heading and allow_act-before-allow_approve stay required above.
+    for token in LOOK_STATE_TOKENS {
+        let marked = format!("`{token}`");
+        assert!(
+            rest_body.contains(&marked) || rest_body.contains(*token),
+            "rest-of-verbs look state tokens must include `{token}` \
+             (idle, thinking, tool_running, plan_ready, children_running). \
+             `children_running` is valid even without --depth"
+        );
+    }
+
+    assert!(
+        rest_body.contains("--depth"),
+        "rest-of-verbs must document CLI `grok-oss bus look --depth N` \
+         (flag `depth`, default 0)"
+    );
+    assert!(
+        rest_body.contains("--depth 1"),
+        "rest-of-verbs must document look `--depth 1` (L2 rows plus running \
+         background shell commands for the L1 and those L2s)"
+    );
+    assert!(
+        rest_body.contains("--depth 2"),
+        "rest-of-verbs must document look `--depth 2` (L2 and L3 rows plus \
+         running background shell commands for the L1 and those descendants)"
+    );
+    assert!(
+        rest_body.contains("children_running"),
+        "rest-of-verbs must name look state token `children_running`"
+    );
+    assert!(
+        rest_body.contains("even without --depth") || rest_body.contains("without --depth"),
+        "rest-of-verbs must say look state may be children_running even without --depth"
+    );
+    assert!(
+        rest_body.contains("depth 0")
+            || rest_body.contains("default 0")
+            || rest_body.contains("no --depth")
+            || rest_body.contains("without --depth"),
+        "CLI look with no --depth / depth 0 must omit the descendants table \
+         and the background command table"
+    );
+    assert!(
+        rest_body.contains("omits")
+            || rest_body.contains("does not print")
+            || rest_body.contains("no descendants table"),
+        "default look (no --depth / depth 0) does not print a descendants table \
+         and does not print a background command table"
+    );
+
+    assert!(
+        rest_body.contains(DESCENDANTS_TOON_HEADER),
+        "rest-of-verbs must document descendant rows with keys id, layer, parent, \
+         state, tool, elapsed as `{DESCENDANTS_TOON_HEADER}`"
+    );
+    assert!(
+        rest_body.contains(BG_COMMANDS_TOON_HEADER),
+        "rest-of-verbs must document background command rows with keys owner, \
+         command, elapsed as `{BG_COMMANDS_TOON_HEADER}`"
+    );
+    assert!(
+        rest_body.contains("elapsed"),
+        "descendant and bg_commands tables must name field `elapsed`"
+    );
+    assert!(
+        rest_body.contains("whole seconds"),
+        "elapsed column is whole seconds"
+    );
+    assert!(
+        rest_body.contains(NESTED_NO_SOCKET_NOTE),
+        "bus subagents must print `{NESTED_NO_SOCKET_NOTE}` after n: and both tables"
+    );
+
+    assert!(
+        rest_body.contains("--state"),
+        "rest-of-verbs must document CLI `grok-oss bus wait --state` (flag `state`)"
+    );
+    assert!(
+        rest_body.contains("--timeout"),
+        "rest-of-verbs must document CLI `grok-oss bus wait --timeout` (field `timeout`)"
+    );
+    assert!(
+        rest_body.contains("timeout"),
+        "rest-of-verbs must name wait field `timeout`"
+    );
+    assert!(
+        rest_body.contains("60 seconds"),
+        "default wait timeout stays 60 seconds"
+    );
+
+    assert!(
+        rest_body.contains("plan.md"),
+        "rest-of-verbs must document `grok-oss bus plan` reading existing plan.md"
+    );
+    assert!(
+        rest_body.contains("plan-<ULID>.md")
+            || rest_body.contains("plan-<ulid>.md")
+            || rest_body.contains("plan-<26 Crockford ULID>.md"),
+        "rest-of-verbs must document `grok-oss bus plan` falling back to the newest \
+         plan-<ULID>.md (26 Crockford ULID by ULID string / time order; do not mint)"
+    );
+    assert!(
+        rest_body.contains("ULID") || rest_body.contains("ulid") || rest_body.contains("Crockford"),
+        "plan fallback must name ULID (26 Crockford characters)"
+    );
+
+    let rest_collapsed = collapsed_no_ticks(&rest_body);
+    assert!(
+        rest_collapsed.contains("mcplook") && rest_body.contains("depth"),
+        "rest-of-verbs must document MCP look depth (optional JSON number, default 0; \
+         no new MCP tool names). Depth 0 omits both tables; depth 1 / 2 include the \
+         same descendant and background command objects the CLI prints"
+    );
+    assert!(
+        rest_body.contains("JSON number") || rest_collapsed.contains("jsonnumber"),
+        "MCP look depth is an optional JSON number (default 0)"
+    );
+    assert!(
+        rest_collapsed.contains("mcpsubagents")
+            && (rest_body.contains("objects") || rest_body.contains("array of objects")),
+        "rest-of-verbs must document MCP subagents objects (array of objects with \
+         id, layer, parent, state, tool, elapsed, plus bg_commands as an array of \
+         objects with owner, command, elapsed)"
+    );
+    assert!(
+        (rest_collapsed.contains("mcpwait") || rest_collapsed.contains("mcpbus_wait"))
+            && rest_body.contains("state"),
+        "rest-of-verbs must document MCP wait state (optional string `state` on \
+         bus_wait; same look-state wait as the CLI; no new MCP tool names)"
+    );
+    assert!(
+        rest_body.contains("optional string") || rest_collapsed.contains("optionalstring"),
+        "MCP wait / bus_wait `state` is an optional string"
+    );
+
+    // Stream F depth-2 worked examples: look --depth 2 and subagents must show
+    // a concrete L3 descendant row plus a bg_commands table, not only the L2
+    // template (`<id>,L2,<parent>,tool_running,<tool>,570`).
+    assert!(
+        rest_body.contains(L3_LAYER_CELL),
+        "rest-of-verbs must include an L3 descendant TOON row with layer cell \
+         `{L3_LAYER_CELL}` (frozen template `{L3_DESCENDANT_TEMPLATE_ROW}` and/or \
+         a concrete id,L3,parent,state,tool,elapsed row). Elapsed is whole seconds. \
+         Prose 'L2 and L3' is not a descendant row"
+    );
+
+    let fences = fenced_blocks_with_prefix(&rest_body, TOON_EXAMPLE_NEAR_PREFIX_LINES);
+    let look_depth2 = fences.iter().enumerate().find_map(|(idx, (prefix, body))| {
+        fence_is_look_depth2_l3_example(prefix, body).then_some(idx)
+    });
+    assert!(
+        look_depth2.is_some(),
+        "rest-of-verbs must include a worked `look --depth 2` (or \
+         `grok-oss bus look --depth 2`) TOON example near a descendants table \
+         `{DESCENDANTS_TOON_HEADER}` / `descendants[<n>]{{id,layer,parent,state,tool,elapsed}}:` \
+         that has a concrete L3 row (`{L3_LAYER_CELL}`, not only an L2-shaped \
+         template) and a `bg_commands` table `{BG_COMMANDS_TOON_HEADER}`. \
+         `grok-oss bus look SESSION --depth 2` inside the fence is the same command"
+    );
+
+    let subagents_l3 = fences.iter().enumerate().find_map(|(idx, (prefix, body))| {
+        fence_is_subagents_l3_example(prefix, body).then_some(idx)
+    });
+    assert!(
+        subagents_l3.is_some(),
+        "rest-of-verbs must include a `subagents` TOON example (`grok-oss bus \
+         subagents` / `ok: subagents`) with the same tables: descendants including \
+         a concrete L3 row (`{L3_LAYER_CELL}`) plus `{BG_COMMANDS_TOON_HEADER}` / \
+         `bg_commands[<n>]{{owner,command,elapsed}}:`"
+    );
+
+    let look_idx = look_depth2.expect("look --depth 2 L3 example fence");
+    let sub_idx = subagents_l3.expect("subagents L3 example fence");
+    assert_ne!(
+        look_idx, sub_idx,
+        "worked `look --depth 2` L3 example and `subagents` L3 example must be \
+         separate TOON blocks"
+    );
+
+    let look_body = &fences[look_idx].1;
+    require_in_order(
+        look_body,
+        &[
+            "descendants[",
+            DESCENDANTS_TOON_KEYS,
+            L3_LAYER_CELL,
+            "bg_commands[",
+            BG_COMMANDS_TOON_KEYS,
+        ],
+        "look --depth 2 worked TOON",
+    );
+    let sub_body = &fences[sub_idx].1;
+    require_in_order(
+        sub_body,
+        &[
+            "descendants[",
+            DESCENDANTS_TOON_KEYS,
+            L3_LAYER_CELL,
+            "bg_commands[",
+            BG_COMMANDS_TOON_KEYS,
+        ],
+        "subagents worked TOON",
     );
 }
 

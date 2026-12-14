@@ -188,7 +188,7 @@ fn inject_live_tui_on_bus(listener: &mut SessionListener, tui: &LiveTuiSurfaces)
         goal: Some(tui.composer.clone()),
         plan: tui.plan.clone(),
         todos: tui.queue.clone(),
-        ..Default::default()
+        ..SessionLookState::default()
     });
 }
 
