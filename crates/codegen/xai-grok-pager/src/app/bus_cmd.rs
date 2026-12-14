@@ -1,8 +1,10 @@
 //! `grok-oss bus` client: wait/print, clap verbs, and TOON errors on stdout.
 
 use crate::app::bus_arm::BusArmError;
-use crate::app::cli::{BusCommand, McpServeArgs, McpServeCommand};
+use crate::app::cli::{BusArgs, BusCommand, McpServeArgs, McpServeCommand};
 use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value, json};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
@@ -12,10 +14,13 @@ use xai_grok_shell::session_bus::act::ActRequest;
 use xai_grok_shell::session_bus::approve::{approve, deny};
 use xai_grok_shell::session_bus::config::load_bus_config;
 use xai_grok_shell::session_bus::events::{
-    BusWaitError, BusWaitRequest, EventsSinceRequest, SubscribeRequest, bus_wait, events_since,
-    subscribe,
+    BusWaitError, BusWaitRequest, EventsSinceError, EventsSinceRequest, SubscribeRequest, bus_wait,
+    events_since, subscribe,
 };
-use xai_grok_shell::session_bus::listen::{send_connect, send_expect, send_look, send_type};
+use xai_grok_shell::session_bus::frames::{MAX_MESSAGE_BYTES, encode_act_frame};
+use xai_grok_shell::session_bus::listen::{
+    SessionLookState, TranscriptTurn, TurnSummary, send_connect, send_expect, send_look, send_type,
+};
 use xai_grok_shell::session_bus::look_contract::{
     BgCommandRow, DescendantRow, SubagentsSnapshot, normalize_look_state,
 };
@@ -29,6 +34,9 @@ use xai_grok_shell::session_bus::resolve::{
     resolve_prefer_newest_binary,
 };
 use xai_grok_shell::session_bus::transcript::{TranscriptRequest, transcript};
+use xai_grok_shell::session_bus::{
+    OutputFormat, RenderOptions, Verbosity, render_error, render_reply,
+};
 
 /// Marker: stdout already has TOON `v: 1` / `error:`. Do not print `bus: ...` on stderr.
 #[derive(Debug)]
@@ -51,6 +59,85 @@ pub fn toon_already_on_stdout(error: &anyhow::Error) -> bool {
 
 fn fail_printed(message: impl std::fmt::Display) -> Result<()> {
     Err(anyhow::Error::new(PrintedToonError).context(message.to_string()))
+}
+
+thread_local! {
+    static OUTPUT_FORMAT: Cell<OutputFormat> = const { Cell::new(OutputFormat::Toon) };
+    static OUTPUT_VERBOSITY: Cell<Verbosity> = const { Cell::new(Verbosity::Normal) };
+}
+
+struct OutputGuard {
+    prev_format: OutputFormat,
+    prev_verbosity: Verbosity,
+}
+
+impl OutputGuard {
+    fn push(format: OutputFormat, verbosity: Verbosity) -> Self {
+        let prev_format = OUTPUT_FORMAT.with(|cell| cell.replace(format));
+        let prev_verbosity = OUTPUT_VERBOSITY.with(|cell| cell.replace(verbosity));
+        Self {
+            prev_format,
+            prev_verbosity,
+        }
+    }
+}
+
+impl Drop for OutputGuard {
+    fn drop(&mut self) {
+        OUTPUT_FORMAT.with(|cell| cell.set(self.prev_format));
+        OUTPUT_VERBOSITY.with(|cell| cell.set(self.prev_verbosity));
+    }
+}
+
+fn current_opts(depth: u32) -> RenderOptions {
+    RenderOptions {
+        format: OUTPUT_FORMAT.with(Cell::get),
+        verbosity: OUTPUT_VERBOSITY.with(Cell::get),
+        depth,
+    }
+}
+
+fn emit_stdout(text: String) {
+    if text.is_empty() {
+        return;
+    }
+    if text.ends_with('\n') {
+        print!("{text}");
+    } else {
+        println!("{text}");
+    }
+}
+
+fn print_reply(method: &str, fields: Value, depth: u32) {
+    emit_stdout(render_reply(method, fields, &current_opts(depth)));
+}
+
+fn print_ok(method: &str) {
+    print_ok_fields(method, json!({}), 0);
+}
+
+fn print_ok_fields(method: &str, extra: Value, depth: u32) {
+    let mut fields = match extra {
+        Value::Object(map) => map,
+        other => {
+            let mut map = Map::new();
+            map.insert("value".to_owned(), other);
+            map
+        }
+    };
+    fields
+        .entry("ok".to_owned())
+        .or_insert_with(|| json!(method));
+    print_reply(method, Value::Object(fields), depth);
+}
+
+fn print_err(code: &str) -> Result<()> {
+    print_err_fields(code, json!({}))
+}
+
+fn print_err_fields(code: &str, extra: Value) -> Result<()> {
+    emit_stdout(render_error(code, extra, &current_opts(0)));
+    fail_printed(format!("error: {code}"))
 }
 
 fn connected_client_map() -> &'static Mutex<HashMap<String, String>> {
@@ -76,8 +163,18 @@ fn recorded_client(session_id: &str) -> Option<String> {
     lock_connected_clients().get(session_id).cloned()
 }
 
-/// Dispatch `grok-oss bus <verb>`.
-pub fn run(command: &BusCommand) -> Result<()> {
+/// Dispatch `grok-oss bus` with `--format` and `--verbosity`.
+pub fn run(args: &BusArgs) -> Result<()> {
+    let _guard = OutputGuard::push(args.format, args.verbosity);
+    run_command(&args.command)
+}
+
+/// Dispatch `grok-oss bus` with `--format` and `--verbosity`.
+pub fn run_args(args: &BusArgs) -> Result<()> {
+    run(args)
+}
+
+fn run_command(command: &BusCommand) -> Result<()> {
     match command {
         BusCommand::Sessions => run_sessions(),
         BusCommand::Look { session, depth } => run_look(session.as_deref(), *depth),
@@ -127,7 +224,7 @@ pub fn run(command: &BusCommand) -> Result<()> {
         } => run_wait(session, state.as_deref(), *timeout),
         BusCommand::Plan { session } => run_plan(session),
         BusCommand::Resolve { name } => run_resolve(name),
-        BusCommand::Subagents { session } => run_subagents(session),
+        BusCommand::Subagents { session, depth } => run_subagents(session, *depth),
         BusCommand::Transcript { session, since } => run_transcript(session, since.as_deref()),
         BusCommand::Owns { session, path } => run_owns(session, path),
         BusCommand::Score { session } => run_score(session),
@@ -150,103 +247,90 @@ pub fn run_mcp_serve(args: &McpServeArgs) -> Result<()> {
     }
 }
 
-fn print_toon_ok(method: &str) {
-    println!("v: 1");
-    println!("ok: {method}");
-}
-
-fn print_toon_error(code: &str) {
-    println!("v: 1");
-    println!("error: {code}");
-}
-
 /// Success reply for `grok-oss bus connect`. Connect arms that session for that client.
 fn print_connect_ok(session_id: &str, client: &str) {
-    print_toon_ok("connect");
-    println!("id: {session_id}");
-    println!("act_armed: true");
-    println!("connected_client: {client}");
+    print_ok_fields(
+        "connect",
+        json!({
+            "id": session_id,
+            "act_armed": true,
+            "connected_client": client,
+        }),
+        0,
+    );
 }
 
 /// Success reply for `grok-oss bus sessions`. Connect arms that session for that client; this list
 /// does not record the client. Field order matches the user-guide table.
 fn print_sessions_ok(rows: &[BusSessionRow]) {
-    println!("v: 1");
-    println!(
-        "sessions[{}]{{id,title,act_armed,binary_version,binary_built_at}}:",
-        rows.len()
-    );
-    for row in rows {
-        let title = row.title.as_deref().unwrap_or("");
-        println!(
-            "  {},{},{},{},{}",
-            toon_tabular_cell(&row.id),
-            toon_tabular_cell(title),
-            row.act_armed,
-            toon_tabular_cell(&row.binary_version),
-            toon_tabular_cell(&row.binary_built_at),
-        );
-    }
-}
-
-fn toon_tabular_cell(value: &str) -> String {
-    match xai_grok_tools::toon_encode(&serde_json::Value::String(value.to_owned())) {
-        Ok(encoded) => encoded,
-        Err(_) => format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")),
-    }
-}
-
-fn descendant_visible_at_depth(depth: u32, layer: &str) -> bool {
-    match depth {
-        0 => false,
-        1 => layer == "L2",
-        _ => layer == "L2" || layer == "L3",
-    }
-}
-
-fn print_depth_tables(
-    session_id: &str,
-    depth: u32,
-    descendants: &[DescendantRow],
-    bg_commands: &[BgCommandRow],
-) {
-    if depth == 0 {
-        return;
-    }
-    let descendants: Vec<&DescendantRow> = descendants
+    let sessions: Vec<Value> = rows
         .iter()
-        .filter(|row| descendant_visible_at_depth(depth, &row.layer))
-        .collect();
-    println!(
-        "descendants[{}]{{id,layer,parent,state,tool,elapsed}}:",
-        descendants.len()
-    );
-    for row in &descendants {
-        println!(
-            "  {},{},{},{},{},{}",
-            toon_tabular_cell(&row.id),
-            toon_tabular_cell(&row.layer),
-            toon_tabular_cell(&row.parent),
-            toon_tabular_cell(&row.state),
-            toon_tabular_cell(&row.tool),
-            row.elapsed_secs
-        );
-    }
-    let bg: Vec<&BgCommandRow> = bg_commands
-        .iter()
-        .filter(|row| {
-            row.owner == session_id || descendants.iter().any(|child| child.id == row.owner)
+        .map(|row| {
+            json!({
+                "id": row.id,
+                "title": row.title.as_deref().unwrap_or(""),
+                "act_armed": row.act_armed,
+                "binary_version": row.binary_version,
+                "binary_built_at": row.binary_built_at,
+            })
         })
         .collect();
-    println!("bg_commands[{}]{{owner,command,elapsed}}:", bg.len());
-    for row in bg {
-        println!(
-            "  {},{},{}",
-            toon_tabular_cell(&row.owner),
-            toon_tabular_cell(&row.command),
-            row.elapsed_secs
-        );
+    print_ok_fields("sessions", json!({ "sessions": sessions }), 0);
+}
+
+fn look_turn_value(turn: &TurnSummary) -> Value {
+    let mut row = Map::new();
+    row.insert("id".to_owned(), json!(turn.id));
+    row.insert("summary".to_owned(), json!(turn.summary));
+    if let Some(started_at) = &turn.started_at {
+        row.insert("started_at".to_owned(), json!(started_at));
     }
+    Value::Object(row)
+}
+
+fn transcript_turn_value(turn: &TranscriptTurn) -> Value {
+    let mut row = Map::new();
+    row.insert("id".to_owned(), json!(turn.id));
+    row.insert("text".to_owned(), json!(turn.text));
+    if let Some(started_at) = &turn.started_at {
+        row.insert("started_at".to_owned(), json!(started_at));
+    }
+    Value::Object(row)
+}
+
+fn descendant_value(row: &DescendantRow) -> Value {
+    json!({
+        "id": row.id,
+        "layer": row.layer,
+        "parent": row.parent,
+        "state": row.state,
+        "tool": row.tool,
+        "elapsed": row.elapsed_secs,
+    })
+}
+
+fn bg_command_value(row: &BgCommandRow) -> Value {
+    json!({
+        "owner": row.owner,
+        "command": row.command,
+        "elapsed": row.elapsed_secs,
+    })
+}
+
+fn look_reply_fields(session_id: &str, snap: &SessionLookState) -> Value {
+    json!({
+        "session_id": session_id,
+        "n": snap.turns.len(),
+        "goal": snap.goal.as_deref().unwrap_or(""),
+        "plan": snap.plan.as_deref().unwrap_or(""),
+        "pending_approval": snap.pending_approval.as_deref().unwrap_or(""),
+        "state": normalize_look_state(&snap.state),
+        "turns": snap.turns.iter().map(look_turn_value).collect::<Vec<_>>(),
+        "descendants": snap.descendants.iter().map(descendant_value).collect::<Vec<_>>(),
+        "bg_commands": snap.bg_commands.iter().map(bg_command_value).collect::<Vec<_>>(),
+        "todos": snap.todos,
+        "dirty_files": snap.dirty_files,
+    })
 }
 
 fn unique_origin(method: &str) -> String {
@@ -285,8 +369,7 @@ fn run_wait(session: &str, state: Option<&str>, timeout: Option<u64>) -> Result<
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            print_toon_error("timeout");
-            return fail_printed("error: timeout");
+            return print_err("timeout");
         }
         let slice = remaining.min(Duration::from_millis(200));
         match bus_wait(BusWaitRequest {
@@ -297,17 +380,16 @@ fn run_wait(session: &str, state: Option<&str>, timeout: Option<u64>) -> Result<
             timeout: slice,
         }) {
             Ok(_) => {
-                print_toon_ok("wait");
+                print_ok("wait");
                 return Ok(());
             }
             Err(BusWaitError::NoSession { .. }) => {
-                print_toon_error("no_session");
-                return fail_printed("error: no_session");
+                return print_err("no_session");
             }
             Err(BusWaitError::Timeout) => {
                 if let Ok(snap) = send_look(&xdg, &session_id) {
                     if snap.turns.len() > initial_n {
-                        print_toon_ok("wait");
+                        print_ok("wait");
                         return Ok(());
                     }
                 }
@@ -326,13 +408,12 @@ fn wait_for_look_state(
     let wanted = normalize_look_state(wanted);
     loop {
         if look_state_token(xdg, grok_home, session_id).as_deref() == Some(wanted) {
-            print_toon_ok("wait");
+            print_ok("wait");
             return Ok(());
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            print_toon_error("timeout");
-            return fail_printed("error: timeout");
+            return print_err("timeout");
         }
         let slice = remaining.min(Duration::from_millis(200));
         match bus_wait(BusWaitRequest {
@@ -344,8 +425,7 @@ fn wait_for_look_state(
         }) {
             Ok(_) => {}
             Err(BusWaitError::NoSession { .. }) => {
-                print_toon_error("no_session");
-                return fail_printed("error: no_session");
+                return print_err("no_session");
             }
             Err(BusWaitError::Timeout) => {}
         }
@@ -362,13 +442,12 @@ fn look_state_token(xdg: &Path, grok_home: &Path, session_id: &str) -> Option<St
 fn run_plan(session: &str) -> Result<()> {
     let (xdg, grok_home) = runtime_paths()?;
     let session_id = resolve_unique_session(&xdg, &grok_home, session)?;
-    print_toon_ok("plan");
     let (path, body) = plan(LookRequest {
         xdg_runtime_dir: &xdg,
         grok_home: &grok_home,
         session_id: &session_id,
     });
-    println!("path: {}", path.display());
+    print_ok_fields("plan", json!({ "path": path.display().to_string() }), 0);
     if body.is_empty() {
         return Ok(());
     }
@@ -385,18 +464,20 @@ fn run_typed_act(name: &str, client: &str, method: &str, text: &str) -> Result<(
     let (xdg, grok_home) = runtime_paths()?;
     let session_id = resolve_unique_session(&xdg, &grok_home, name)?;
     let origin_id = unique_origin(method);
+    let frame = encode_act_frame(method, client, &origin_id, text);
+    let payload = frame.len().saturating_sub(4);
+    if payload > MAX_MESSAGE_BYTES {
+        return print_err("text_too_large");
+    }
     // Connect arms that session for that client. Type goes over the live
     // session socket, same length-prefixed TOON as connect and look. Do not
     // check a process-local map.
     match send_type(&xdg, &session_id, method, client, &origin_id, text) {
         Ok(()) => {
-            print_toon_ok(method);
+            print_ok(method);
             Ok(())
         }
-        Err(err) => {
-            print_toon_error(err.code());
-            fail_printed(format!("error: {}", err.code()))
-        }
+        Err(err) => print_err(err.code()),
     }
 }
 
@@ -408,13 +489,10 @@ fn run_expect(name: &str, needles: &[String], _client: Option<&str>) -> Result<(
     let session_id = resolve_unique_session(&xdg, &grok_home, name)?;
     match send_expect(&xdg, &session_id, needles) {
         Ok(()) => {
-            print_toon_ok("expect");
+            print_ok("expect");
             Ok(())
         }
-        Err(err) => {
-            print_toon_error(err.code());
-            fail_printed(format!("error: {}", err.code()))
-        }
+        Err(err) => print_err(err.code()),
     }
 }
 
@@ -452,8 +530,7 @@ fn run_sessions() -> Result<()> {
 fn run_connect(name: &str, client: &str) -> Result<()> {
     let (xdg, grok_home) = runtime_paths()?;
     if !load_bus_config(&grok_home).allow_act {
-        print_toon_error("act_disabled");
-        return fail_printed("error: act_disabled");
+        return print_err("act_disabled");
     }
     let session_id = resolve_unique_session(&xdg, &grok_home, name)?;
     set_session_act_armed(&session_id, true)?;
@@ -485,9 +562,14 @@ fn run_disconnect(name: &str) -> Result<()> {
         |row| !row.act_armed,
         Duration::from_secs(8),
     )?;
-    print_toon_ok("disconnect");
-    println!("id: {session_id}");
-    println!("act_armed: false");
+    print_ok_fields(
+        "disconnect",
+        json!({
+            "id": session_id,
+            "act_armed": false,
+        }),
+        0,
+    );
     Ok(())
 }
 
@@ -529,30 +611,39 @@ fn resolve_unique_session(xdg: &Path, grok_home: &Path, name: &str) -> Result<St
 fn fail_resolve(err: ResolveError) -> Result<String> {
     match err {
         ResolveError::NotFound { query } => {
-            print_toon_error("not_found");
+            let _ = print_err("not_found");
             fail_printed(format!(
                 "error: not_found\nno live session matched {query:?}"
             ))
             .map(|()| unreachable!())
         }
         other => {
-            print_toon_error("not_found");
+            let _ = print_err("not_found");
             fail_printed(other.to_string()).map(|()| unreachable!())
         }
     }
 }
 
 fn print_ambiguous_toon(query: &str, matches: &[ResolveMatch], rows: &[BusSessionRow]) {
-    print_toon_error("ambiguous");
-    println!("query: {query}");
-    for matched in matches {
-        let row = rows.iter().find(|row| row.id == matched.session_id);
-        let version = row.map(|row| row.binary_version.as_str()).unwrap_or("");
-        let built_at = row.map(|row| row.binary_built_at.as_str()).unwrap_or("");
-        println!("id: {}", matched.session_id);
-        println!("binary_version: {version}");
-        println!("binary_built_at: {built_at}");
-    }
+    let listed: Vec<Value> = matches
+        .iter()
+        .map(|matched| {
+            let row = rows.iter().find(|row| row.id == matched.session_id);
+            json!({
+                "id": matched.session_id,
+                "binary_version": row.map(|row| row.binary_version.as_str()).unwrap_or(""),
+                "binary_built_at": row.map(|row| row.binary_built_at.as_str()).unwrap_or(""),
+            })
+        })
+        .collect();
+    let _ = print_err_fields(
+        "ambiguous",
+        json!({
+            "query": query,
+            "n": listed.len(),
+            "matches": listed,
+        }),
+    );
 }
 
 fn row_to_resolve(row: &BusSessionRow, grok_home: &Path) -> ResolveSession {
@@ -598,16 +689,21 @@ fn disk_titles(grok_home: &Path, session_id: &str) -> DiskTitles {
 }
 
 fn fill_empty_titles(rows: &mut [BusSessionRow], grok_home: &Path) {
-    for row in rows {
-        if nonempty(row.title.clone()).is_some() {
-            continue;
+    // Independent per-row disk reads. Slice order is the sessions TOON order.
+    std::thread::scope(|scope| {
+        for row in rows {
+            if nonempty(row.title.clone()).is_some() {
+                continue;
+            }
+            scope.spawn(move || {
+                let disk = disk_titles(grok_home, &row.id);
+                row.title = disk
+                    .generated_title
+                    .or(disk.registry_title)
+                    .or(disk.session_summary);
+            });
         }
-        let disk = disk_titles(grok_home, &row.id);
-        row.title = disk
-            .generated_title
-            .or(disk.registry_title)
-            .or(disk.session_summary);
-    }
+    });
 }
 
 fn nonempty(title: Option<String>) -> Option<String> {
@@ -763,29 +859,11 @@ fn run_look(session: Option<&str>, depth: u32) -> Result<()> {
         }) {
             Ok(snap) => snap,
             Err(_) => {
-                print_toon_error("no_session");
-                return fail_printed("error: no_session");
+                return print_err("no_session");
             }
         },
     };
-    print_toon_ok("look");
-    println!("n: {}", snap.turns.len());
-    println!("goal: {}", snap.goal.as_deref().unwrap_or(""));
-    println!("plan: {}", snap.plan.as_deref().unwrap_or(""));
-    println!(
-        "pending_approval: {}",
-        snap.pending_approval.as_deref().unwrap_or("")
-    );
-    println!("state: {}", normalize_look_state(&snap.state));
-    println!("turns[{}]{{id,summary}}:", snap.turns.len());
-    for turn in &snap.turns {
-        println!(
-            "  {},{}",
-            toon_tabular_cell(&turn.id),
-            toon_tabular_cell(&turn.summary)
-        );
-    }
-    print_depth_tables(&session_id, depth, &snap.descendants, &snap.bg_commands);
+    print_ok_fields("look", look_reply_fields(&session_id, &snap), depth);
     Ok(())
 }
 
@@ -800,24 +878,24 @@ fn look_request<'a>(xdg: &'a Path, grok_home: &'a Path, session_id: &'a str) -> 
 fn run_resolve(name: &str) -> Result<()> {
     let (xdg, grok_home) = runtime_paths()?;
     let session_id = resolve_unique_session(&xdg, &grok_home, name)?;
-    print_toon_ok("resolve");
-    println!("id: {session_id}");
+    print_ok_fields("resolve", json!({ "id": session_id }), 0);
     Ok(())
 }
 
-fn run_subagents(session: &str) -> Result<()> {
+fn run_subagents(session: &str, depth: u32) -> Result<()> {
     let (xdg, grok_home) = runtime_paths()?;
     let session_id = resolve_unique_session(&xdg, &grok_home, session)?;
     let snap = load_subagents_snapshot(&xdg, &grok_home, &session_id);
-    let n = snap
-        .descendants
-        .iter()
-        .filter(|row| descendant_visible_at_depth(2, &row.layer))
-        .count();
-    print_toon_ok("subagents");
-    println!("n: {n}");
-    print_depth_tables(&session_id, 2, &snap.descendants, &snap.bg_commands);
-    println!("note: nested L2 and L3 agents have no socket of their own");
+    print_ok_fields(
+        "subagents",
+        json!({
+            "session_id": session_id,
+            "descendants": snap.descendants.iter().map(descendant_value).collect::<Vec<_>>(),
+            "bg_commands": snap.bg_commands.iter().map(bg_command_value).collect::<Vec<_>>(),
+            "note": "nested L2 and L3 agents have no socket of their own",
+        }),
+        depth,
+    );
     Ok(())
 }
 
@@ -844,54 +922,49 @@ fn run_transcript(session: &str, since: Option<&str>) -> Result<()> {
     let (xdg, grok_home) = runtime_paths()?;
     let session_id = resolve_unique_session(&xdg, &grok_home, session)?;
     let since_turn_id = since.unwrap_or("");
-    let slice = transcript(TranscriptRequest {
+    match transcript(TranscriptRequest {
         xdg_runtime_dir: &xdg,
         grok_home: &grok_home,
         session_id: &session_id,
         since_turn_id,
-    });
-    print_toon_ok("transcript");
-    match slice {
+    }) {
         Ok(slice) => {
-            println!("n: {}", slice.turns.len());
-            println!("turns[{}]{{id,text}}:", slice.turns.len());
-            for turn in slice.turns {
-                println!(
-                    "  {},{}",
-                    toon_tabular_cell(&turn.id),
-                    toon_tabular_cell(&turn.text)
-                );
-            }
+            let turns: Vec<Value> = slice.turns.iter().map(transcript_turn_value).collect();
+            print_ok_fields(
+                "transcript",
+                json!({
+                    "n": turns.len(),
+                    "turns": turns,
+                }),
+                0,
+            );
+            Ok(())
         }
-        Err(_) => {
-            println!("n: 0");
-            println!("turns[0]{{id,text}}:");
-        }
+        Err(err) => print_err(err.code()),
     }
-    Ok(())
 }
 
 fn run_owns(session: &str, path: &str) -> Result<()> {
     let (xdg, grok_home) = runtime_paths()?;
     let session_id = resolve_unique_session(&xdg, &grok_home, session)?;
-    print_toon_ok("owns");
-    println!("path: {path}");
     let path_buf = PathBuf::from(path);
-    match owns(OwnsRequest {
+    let layer = owns(OwnsRequest {
         xdg_runtime_dir: &xdg,
         grok_home: &grok_home,
         session_id: &session_id,
         path: &path_buf,
-    }) {
-        Ok(layer) => {
-            println!("layer: {}", owns_layer_name(layer));
-            println!("write_set: {path}");
-        }
-        Err(_) => {
-            println!("layer: L1");
-            println!("write_set: {path}");
-        }
-    }
+    })
+    .map(owns_layer_name)
+    .unwrap_or("L1");
+    print_ok_fields(
+        "owns",
+        json!({
+            "path": path,
+            "layer": layer,
+            "write_set": path,
+        }),
+        0,
+    );
     Ok(())
 }
 
@@ -907,8 +980,7 @@ fn run_score(session: &str) -> Result<()> {
     let (xdg, grok_home) = runtime_paths()?;
     let session_id = resolve_unique_session(&xdg, &grok_home, session)?;
     let scored = score(look_request(&xdg, &grok_home, &session_id)).unwrap_or(0);
-    print_toon_ok("score");
-    println!("score: {scored}");
+    print_ok_fields("score", json!({ "score": scored }), 0);
     Ok(())
 }
 
@@ -926,8 +998,7 @@ fn run_subscribe(
         max_tokens_per_min,
         since_seq,
     });
-    print_toon_ok("subscribe");
-    println!("seq: {}", since_seq.unwrap_or(0));
+    print_ok_fields("subscribe", json!({ "seq": since_seq.unwrap_or(0) }), 0);
     Ok(())
 }
 
@@ -935,8 +1006,6 @@ fn run_events_since(session: &str, since_seq: &str) -> Result<()> {
     let (xdg, grok_home) = runtime_paths()?;
     let session_id = resolve_unique_session(&xdg, &grok_home, session)?;
     let seq: u64 = since_seq.parse().unwrap_or(0);
-    print_toon_ok("events_since");
-    println!("seq: {seq}");
     match events_since(EventsSinceRequest {
         xdg_runtime_dir: &xdg,
         grok_home: &grok_home,
@@ -944,18 +1013,23 @@ fn run_events_since(session: &str, since_seq: &str) -> Result<()> {
         since_seq: seq,
     }) {
         Ok(events) => {
-            println!("n: {}", events.len());
-            println!("events[{}]{{seq,type}}:", events.len());
-            for event in events {
-                println!("  {},{}", event.seq, event.kind);
-            }
+            let rows: Vec<Value> = events
+                .into_iter()
+                .map(|event| json!({ "seq": event.seq, "type": event.kind }))
+                .collect();
+            print_ok_fields(
+                "events_since",
+                json!({
+                    "seq": seq,
+                    "n": rows.len(),
+                    "events": rows,
+                }),
+                0,
+            );
+            Ok(())
         }
-        Err(_) => {
-            println!("n: 0");
-            println!("events[0]{{seq,type}}:");
-        }
+        Err(EventsSinceError::NoSession { .. }) => print_err("no_session"),
     }
-    Ok(())
 }
 
 fn run_tool_permission(session: &str, client: &str, is_approve: bool) -> Result<()> {
@@ -984,13 +1058,10 @@ fn run_tool_permission(session: &str, client: &str, is_approve: bool) -> Result<
     };
     match result {
         Ok(_) => {
-            print_toon_ok(method);
+            print_ok(method);
             Ok(())
         }
-        Err(err) => {
-            print_toon_error(err.code());
-            fail_printed(format!("error: {}", err.code()))
-        }
+        Err(err) => print_err(err.code()),
     }
 }
 
@@ -1059,8 +1130,7 @@ where
     F: Fn(&BusSessionRow) -> bool,
 {
     if wait_for_session_row(xdg, grok_home, session_id, pred, timeout).is_none() {
-        print_toon_error("timeout");
-        return fail_printed("error: timeout");
+        return print_err("timeout");
     }
     Ok(())
 }
@@ -1085,7 +1155,10 @@ fn send_kind_frame(xdg: &Path, session_id: &str, kind: &str) -> Result<()> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{run, run_act, wait_for_session_row_or_fail};
+    use super::{
+        MAX_MESSAGE_BYTES, encode_act_frame, run, run_act, run_args, run_command,
+        wait_for_session_row_or_fail,
+    };
     use crate::app::cli::{BusArgs, BusCommand, Command, PagerArgs};
     use crate::test_util::EnvVarGuard;
     use clap::Parser;
@@ -1264,6 +1337,7 @@ mod tests {
             turns: vec![TurnSummary {
                 id: "t1".into(),
                 summary: "one turn".into(),
+                started_at: None,
             }],
             goal: Some("goal-token".into()),
             plan: Some("plan-token".into()),
@@ -1276,11 +1350,14 @@ mod tests {
     }
 
     fn run_bus_argv(argv: &[&str]) -> (anyhow::Result<()>, String) {
-        let command = bus_command(
-            PagerArgs::try_parse_from(argv)
-                .unwrap_or_else(|err| panic!("expected clap parse of {argv:?}, got {err}")),
-        );
-        capture_stdout(|| run(&command))
+        let args = match PagerArgs::try_parse_from(argv)
+            .unwrap_or_else(|err| panic!("expected clap parse of {argv:?}, got {err}"))
+            .command
+        {
+            Some(Command::Bus(args)) => args,
+            other => panic!("expected bus command, got {other:?}"),
+        };
+        capture_stdout(|| run(&args))
     }
 
     fn look_state_line(stdout: &str) -> &str {
@@ -1426,7 +1503,7 @@ mod tests {
         listener.set_binary_identity(RUNNING_VERSION, RUNNING_BUILT_AT);
         let _xdg_env = EnvVarGuard::set("XDG_RUNTIME_DIR", xdg.path());
         let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
-        let (result, stdout) = capture_stdout(|| run(&BusCommand::Sessions));
+        let (result, stdout) = capture_stdout(|| run_command(&BusCommand::Sessions));
         result.expect("bus sessions");
         assert!(
             stdout.contains("v: 1"),
@@ -1462,7 +1539,7 @@ mod tests {
         listener.set_title(DUP_TITLE);
         let _xdg_env = EnvVarGuard::set("XDG_RUNTIME_DIR", xdg.path());
         let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
-        run(&BusCommand::Connect {
+        run_command(&BusCommand::Connect {
             name: session_id.clone(),
             client: CLIENT.to_owned(),
         })
@@ -1487,7 +1564,7 @@ mod tests {
         second.set_title(DUP_TITLE);
         let _xdg_env = EnvVarGuard::set("XDG_RUNTIME_DIR", xdg.path());
         let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
-        run(&BusCommand::Connect {
+        run_command(&BusCommand::Connect {
             name: id_a.clone(),
             client: CLIENT.to_owned(),
         })
@@ -1535,7 +1612,7 @@ mod tests {
         .expect("write registry");
         let _xdg_env = EnvVarGuard::set("XDG_RUNTIME_DIR", xdg.path());
         let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
-        run(&BusCommand::Connect {
+        run_command(&BusCommand::Connect {
             name: "E2E Probe".to_owned(),
             client: CLIENT.to_owned(),
         })
@@ -1558,7 +1635,7 @@ mod tests {
         listener.set_title(DUP_TITLE);
         let _xdg_env = EnvVarGuard::set("XDG_RUNTIME_DIR", xdg.path());
         let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
-        run(&BusCommand::Connect {
+        run_command(&BusCommand::Connect {
             name: session_id.clone(),
             client: CLIENT.to_owned(),
         })
@@ -1567,7 +1644,7 @@ mod tests {
             row_armed(xdg.path(), grok_home.path(), &session_id),
             "connect arms before disconnect"
         );
-        run(&BusCommand::Disconnect {
+        run_command(&BusCommand::Disconnect {
             name: session_id.clone(),
             client: None,
         })
@@ -1594,7 +1671,7 @@ mod tests {
         second.set_binary_identity(OTHER_VERSION, RUNNING_BUILT_AT);
         let _xdg_env = EnvVarGuard::set("XDG_RUNTIME_DIR", xdg.path());
         let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
-        let err = run(&BusCommand::Connect {
+        let err = run_command(&BusCommand::Connect {
             name: DUP_TITLE.to_owned(),
             client: CLIENT.to_owned(),
         })
@@ -1648,7 +1725,7 @@ mod tests {
             bind_session_socket(l1_bind(xdg.path(), &session_id)).expect("bind session");
         let _xdg_env = EnvVarGuard::set("XDG_RUNTIME_DIR", xdg.path());
         let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
-        let err = run(&BusCommand::Connect {
+        let err = run_command(&BusCommand::Connect {
             name: session_id.clone(),
             client: CLIENT.to_owned(),
         })
@@ -1663,7 +1740,7 @@ mod tests {
             "refused connect arms nothing when allow_act is false"
         );
         write_bus_config(grok_home.path(), "");
-        let err = run(&BusCommand::Connect {
+        let err = run_command(&BusCommand::Connect {
             name: session_id.clone(),
             client: CLIENT.to_owned(),
         })
@@ -1691,7 +1768,7 @@ mod tests {
         let _xdg_env = EnvVarGuard::set("XDG_RUNTIME_DIR", xdg.path());
         let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
         let (result, connect_out) = capture_stdout(|| {
-            run(&BusCommand::Connect {
+            run_command(&BusCommand::Connect {
                 name: session_id.clone(),
                 client: CLIENT.to_owned(),
             })
@@ -1701,7 +1778,7 @@ mod tests {
             row_armed(xdg.path(), grok_home.path(), &session_id),
             "allow_act true connect arms that session"
         );
-        let (sessions_result, sessions_out) = capture_stdout(|| run(&BusCommand::Sessions));
+        let (sessions_result, sessions_out) = capture_stdout(|| run_command(&BusCommand::Sessions));
         sessions_result.expect("bus sessions");
         assert!(
             output_records_client(&connect_out, CLIENT)
@@ -1721,7 +1798,7 @@ mod tests {
             bind_session_socket(l1_bind(xdg.path(), &session_id)).expect("bind session");
         let _xdg_env = EnvVarGuard::set("XDG_RUNTIME_DIR", xdg.path());
         let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
-        run(&BusCommand::Connect {
+        run_command(&BusCommand::Connect {
             name: session_id.clone(),
             client: CLIENT.to_owned(),
         })
@@ -1731,7 +1808,7 @@ mod tests {
             "connect arms before allow_act is turned off"
         );
         write_bus_config(grok_home.path(), "[bus]\nallow_act = false\n");
-        run(&BusCommand::Disconnect {
+        run_command(&BusCommand::Disconnect {
             name: session_id.clone(),
             client: None,
         })
@@ -1758,7 +1835,7 @@ mod tests {
         let parsed = PagerArgs::try_parse_from(["grok-oss", "bus", "connect", session_id.as_str()])
             .expect("missing --client falls back to GROK_BUS_CLIENT");
         let command = match parsed.command {
-            Some(Command::Bus(BusArgs { command })) => command,
+            Some(Command::Bus(BusArgs { command, .. })) => command,
             other => panic!("expected bus connect, got {other:?}"),
         };
         let (name, client) = match command {
@@ -1770,7 +1847,7 @@ mod tests {
             "clap connect without --client reads GROK_BUS_CLIENT"
         );
         let (result, connect_out) = capture_stdout(|| {
-            run(&BusCommand::Connect {
+            run_command(&BusCommand::Connect {
                 name,
                 client: client.clone(),
             })
@@ -1780,7 +1857,7 @@ mod tests {
             row_armed(xdg.path(), grok_home.path(), &session_id),
             "env-client connect arms that session"
         );
-        let (sessions_result, sessions_out) = capture_stdout(|| run(&BusCommand::Sessions));
+        let (sessions_result, sessions_out) = capture_stdout(|| run_command(&BusCommand::Sessions));
         sessions_result.expect("bus sessions");
         assert!(
             output_records_client(&connect_out, ENV_CLIENT)
@@ -1791,7 +1868,7 @@ mod tests {
 
     fn bus_command(parsed: PagerArgs) -> BusCommand {
         match parsed.command {
-            Some(Command::Bus(BusArgs { command })) => command,
+            Some(Command::Bus(BusArgs { command, .. })) => command,
             other => panic!("expected bus command, got {other:?}"),
         }
     }
@@ -1967,13 +2044,13 @@ mod tests {
             }
             got_expect
         });
-        run(&BusCommand::Connect {
+        run_command(&BusCommand::Connect {
             name: session_id.clone(),
             client: CLIENT.to_owned(),
         })
         .expect("connect before expect");
         let (result, out) = capture_stdout(|| {
-            run(&BusCommand::Expect {
+            run_command(&BusCommand::Expect {
                 session: session_id.clone(),
                 text: vec!["MOCKRESPONSE".to_owned()],
                 client: None,
@@ -2053,7 +2130,7 @@ mod tests {
             bind_session_socket(l1_bind(xdg.path(), &session_id)).expect("bind session");
         let _xdg_env = EnvVarGuard::set("XDG_RUNTIME_DIR", xdg.path());
         let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
-        run(&BusCommand::Connect {
+        run_command(&BusCommand::Connect {
             name: session_id.clone(),
             client: CLIENT.to_owned(),
         })
@@ -2089,7 +2166,7 @@ mod tests {
         second.set_title(DUP_TITLE);
         let _xdg_env = EnvVarGuard::set("XDG_RUNTIME_DIR", xdg.path());
         let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
-        let err = run(&BusCommand::Connect {
+        let err = run_command(&BusCommand::Connect {
             name: DUP_TITLE.to_owned(),
             client: CLIENT.to_owned(),
         })
@@ -2125,6 +2202,8 @@ mod tests {
         match parsed.command {
             Some(Command::Bus(BusArgs {
                 command: BusCommand::Disconnect { name, client },
+                format: _,
+                verbosity: _,
             })) => {
                 assert_eq!(name, "sess-1");
                 assert_eq!(client.as_deref(), Some("e2e"));
@@ -2140,6 +2219,8 @@ mod tests {
         match parsed.command {
             Some(Command::Bus(BusArgs {
                 command: BusCommand::Resolve { name },
+                format: _,
+                verbosity: _,
             })) => assert_eq!(name, "sess-1"),
             other => panic!("expected bus resolve, got {other:?}"),
         }
@@ -2175,6 +2256,8 @@ mod tests {
                     BusCommand::Subscribe {
                         session, client, ..
                     },
+                format: _,
+                verbosity: _,
             })) => {
                 assert_eq!(session, "sess-1");
                 assert_eq!(client.as_deref(), Some("e2e"));
@@ -2190,6 +2273,8 @@ mod tests {
         match parsed.command {
             Some(Command::Bus(BusArgs {
                 command: BusCommand::EventsSince { session, since_seq },
+                format: _,
+                verbosity: _,
             })) => {
                 assert_eq!(session, "sess-1");
                 assert_eq!(since_seq, "0");
@@ -2281,6 +2366,330 @@ mod tests {
             !stdout.contains("bg_commands["),
             "look without --depth must not print bg_commands, got {stdout:?}"
         );
+    }
+
+    #[test]
+    #[serial_test::serial(bus_b1c_cli)]
+    fn bus_look_default_toon_matches_today() {
+        let live = start_nested_look("look-default-toon");
+        let args = BusArgs {
+            format: super::OutputFormat::Toon,
+            verbosity: super::Verbosity::Normal,
+            command: BusCommand::Look {
+                session: Some(live.session_id.clone()),
+                depth: 0,
+            },
+        };
+        let (result, stdout) = capture_stdout(|| run_args(&args));
+        result.expect("bus look");
+        let expected = concat!(
+            "v: 1\n",
+            "ok: look\n",
+            "n: 1\n",
+            "goal: goal-token\n",
+            "plan: plan-token\n",
+            "pending_approval: approval-token\n",
+            "state: children_running\n",
+            "turns[1]{id,summary}:\n",
+            "  t1,one turn\n",
+        );
+        assert_eq!(
+            stdout.as_bytes(),
+            expected.as_bytes(),
+            "default look TOON must be byte-identical to today, got {stdout:?}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(bus_b1c_cli)]
+    fn bus_look_subagents_transcript_sessions_cover_six_format_verbosity_pairs() {
+        let live = start_nested_look("six-pairs");
+        let session = live.session_id.clone();
+        let formats = [super::OutputFormat::Toon, super::OutputFormat::Json];
+        let verbosities = [
+            super::Verbosity::Quiet,
+            super::Verbosity::Normal,
+            super::Verbosity::Full,
+        ];
+        let mut outputs: Vec<(&str, super::OutputFormat, super::Verbosity, String)> = Vec::new();
+        for format in formats {
+            for verbosity in verbosities {
+                let commands = [
+                    (
+                        "look",
+                        BusCommand::Look {
+                            session: Some(session.clone()),
+                            depth: 0,
+                        },
+                    ),
+                    (
+                        "subagents",
+                        BusCommand::Subagents {
+                            session: session.clone(),
+                            depth: 2,
+                        },
+                    ),
+                    (
+                        "transcript",
+                        BusCommand::Transcript {
+                            session: session.clone(),
+                            since: None,
+                        },
+                    ),
+                    ("sessions", BusCommand::Sessions),
+                ];
+                for (verb, command) in commands {
+                    let (_result, stdout) = capture_stdout(|| {
+                        run_args(&BusArgs {
+                            format,
+                            verbosity,
+                            command,
+                        })
+                    });
+                    assert!(
+                        !stdout.is_empty(),
+                        "{verb} {format}/{verbosity} must produce output, got {stdout:?}"
+                    );
+                    outputs.push((verb, format, verbosity, stdout));
+                }
+            }
+        }
+        fn stdout_for<'a>(
+            rows: &'a [(&str, super::OutputFormat, super::Verbosity, String)],
+            verb: &str,
+            format: super::OutputFormat,
+            verbosity: super::Verbosity,
+        ) -> &'a str {
+            rows.iter()
+                .find(|(v, f, vb, _)| *v == verb && *f == format && *vb == verbosity)
+                .map(|(_, _, _, s)| s.as_str())
+                .expect("six-pair run")
+        }
+        for verb in ["look", "subagents", "transcript", "sessions"] {
+            let toon_quiet = stdout_for(
+                &outputs,
+                verb,
+                super::OutputFormat::Toon,
+                super::Verbosity::Quiet,
+            );
+            let toon_full = stdout_for(
+                &outputs,
+                verb,
+                super::OutputFormat::Toon,
+                super::Verbosity::Full,
+            );
+            let json_quiet = stdout_for(
+                &outputs,
+                verb,
+                super::OutputFormat::Json,
+                super::Verbosity::Quiet,
+            );
+            let json_full = stdout_for(
+                &outputs,
+                verb,
+                super::OutputFormat::Json,
+                super::Verbosity::Full,
+            );
+            assert_ne!(
+                toon_quiet, json_quiet,
+                "{verb}: renderer json vs toon must differ (quiet), toon={toon_quiet:?} json={json_quiet:?}"
+            );
+            assert_ne!(
+                toon_full, json_full,
+                "{verb}: renderer json vs toon must differ (full), toon={toon_full:?} json={json_full:?}"
+            );
+            // Error-only transcript (no live turns) uses render_error; verbosity does not change it.
+            let error_only = toon_quiet.contains("error:") || json_quiet.contains("\"error\"");
+            if !error_only {
+                assert_ne!(
+                    toon_quiet, toon_full,
+                    "{verb}: renderer quiet vs full must differ (toon), quiet={toon_quiet:?} full={toon_full:?}"
+                );
+                assert_ne!(
+                    json_quiet, json_full,
+                    "{verb}: renderer quiet vs full must differ (json), quiet={json_quiet:?} full={json_full:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(bus_b1c_cli)]
+    fn bus_transcript_prints_the_real_error_instead_of_n_zero() {
+        use std::io::Write;
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use xai_grok_shell::session_bus::listen::TranscriptTurn;
+
+        let formats = [super::OutputFormat::Toon, super::OutputFormat::Json];
+        let verbosity = super::Verbosity::Normal;
+
+        fn assert_code(result: &super::Result<()>, stdout: &str, code: &str) {
+            assert!(
+                result.is_err(),
+                "transcript {code} must return Err, stdout {stdout:?}"
+            );
+            assert!(
+                stdout.contains(code),
+                "stdout/stderr must contain {code}, got {stdout:?}"
+            );
+            assert!(
+                !stdout.contains("n: 0"),
+                "transcript {code} must not print n: 0, got {stdout:?}"
+            );
+        }
+
+        fn run_formats(
+            session: &str,
+            since: Option<String>,
+            code: &str,
+            formats: [super::OutputFormat; 2],
+            verbosity: super::Verbosity,
+        ) {
+            for format in formats {
+                let (result, stdout) = capture_stdout(|| {
+                    run_args(&BusArgs {
+                        format,
+                        verbosity,
+                        command: BusCommand::Transcript {
+                            session: session.to_owned(),
+                            since: since.clone(),
+                        },
+                    })
+                });
+                assert_code(&result, &stdout, code);
+            }
+        }
+
+        {
+            let xdg = TempDir::new().expect("xdg runtime dir");
+            let grok_home = TempDir::new().expect("grok home");
+            prepare_runtime(xdg.path(), grok_home.path());
+            let session_id = unique_session_id("no-session");
+            let sock = grok_oss_dir(xdg.path()).join(format!("{session_id}.sock"));
+            std::os::unix::fs::symlink("/no/such/session-bus.sock", &sock).expect("dangling sock");
+            let _xdg_env = EnvVarGuard::set("XDG_RUNTIME_DIR", xdg.path());
+            let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
+            run_formats(&session_id, None, "no_session", formats, verbosity);
+        }
+
+        {
+            let live = start_nested_look("no-transcript");
+            run_formats(&live.session_id, None, "no_transcript", formats, verbosity);
+        }
+
+        {
+            let xdg = TempDir::new().expect("xdg runtime dir");
+            let grok_home = TempDir::new().expect("grok home");
+            prepare_runtime(xdg.path(), grok_home.path());
+            let session_id = unique_session_id("unknown-turn");
+            let mut listener =
+                bind_session_socket(l1_bind(xdg.path(), &session_id)).expect("bind session");
+            listener.set_transcript_turns(vec![TranscriptTurn {
+                id: "t1".into(),
+                text: "hello".into(),
+                started_at: None,
+            }]);
+            let _xdg_env = EnvVarGuard::set("XDG_RUNTIME_DIR", xdg.path());
+            let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
+            run_formats(
+                &session_id,
+                Some("no-such-turn".into()),
+                "unknown_turn",
+                formats,
+                verbosity,
+            );
+        }
+
+        {
+            let xdg = TempDir::new().expect("xdg runtime dir");
+            let grok_home = TempDir::new().expect("grok home");
+            prepare_runtime(xdg.path(), grok_home.path());
+            let session_id = unique_session_id("too-large");
+            let sock = grok_oss_dir(xdg.path()).join(format!("{session_id}.sock"));
+            let listener = UnixListener::bind(&sock).expect("bind stub sock");
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking stub sock");
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_thread = Arc::clone(&stop);
+            let accept = listener.try_clone().expect("clone stub sock");
+            let handle = std::thread::spawn(move || {
+                while !stop_thread.load(Ordering::Relaxed) {
+                    match accept.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.write_all(
+                                &xai_grok_shell::session_bus::frames::encode_act_error_frame(
+                                    "transcript_too_large",
+                                ),
+                            );
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+            });
+            let _xdg_env = EnvVarGuard::set("XDG_RUNTIME_DIR", xdg.path());
+            let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
+            run_formats(
+                &session_id,
+                None,
+                "transcript_too_large",
+                formats,
+                verbosity,
+            );
+            stop.store(true, Ordering::Relaxed);
+            let _ = handle.join();
+            drop(listener);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(bus_b1c_cli)]
+    fn bus_type_over_the_size_limit_prints_text_too_large() {
+        let xdg = TempDir::new().expect("xdg runtime dir");
+        let grok_home = TempDir::new().expect("grok home");
+        prepare_runtime(xdg.path(), grok_home.path());
+        let session_id = unique_session_id("type-too-large");
+        let listener = bind_session_socket(l1_bind(xdg.path(), &session_id)).expect("bind session");
+        let _xdg_env = EnvVarGuard::set("XDG_RUNTIME_DIR", xdg.path());
+        let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
+        let text = "a".repeat(MAX_MESSAGE_BYTES);
+        let payload = encode_act_frame("type", CLIENT, "bus-type-probe", &text)
+            .len()
+            .saturating_sub(4);
+        assert!(
+            payload > MAX_MESSAGE_BYTES,
+            "fixture text must make encode_act_frame payload exceed MAX_MESSAGE_BYTES, payload={payload}"
+        );
+        let (result, stdout) = capture_stdout(|| {
+            run_args(&BusArgs {
+                format: super::OutputFormat::Toon,
+                verbosity: super::Verbosity::Normal,
+                command: BusCommand::Type {
+                    session: session_id.clone(),
+                    client: CLIENT.to_owned(),
+                    stdin: false,
+                    submit: false,
+                    text: vec![text],
+                },
+            })
+        });
+        assert!(
+            result.is_err(),
+            "oversize type must fail, stdout {stdout:?}"
+        );
+        assert!(
+            stdout.contains("text_too_large"),
+            "oversize type prints text_too_large, got {stdout:?}"
+        );
+        let mut sent = false;
+        while let Some(accepted) = listener.try_accept_bus() {
+            if matches!(accepted, AcceptedBus::Act(_)) {
+                sent = true;
+            }
+        }
+        assert!(!sent, "oversize type must not send on the session socket");
     }
 
     #[test]

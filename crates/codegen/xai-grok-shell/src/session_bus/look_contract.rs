@@ -1,12 +1,18 @@
 //! Frozen look / subagents descendant and background-command rows.
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+/// One nested L2 or L3 row. Product JSON/TOON names the seconds field `elapsed`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DescendantRow {
-    pub id: String,        // child session id
-    pub layer: String,     // "L2" or "L3"
-    pub parent: String,    // parent session id
-    pub state: String,     // thinking | tool_running | children_running | idle
-    pub tool: String,      // current tool title, empty when none
+    pub id: String,     // child session id
+    pub layer: String,  // "L2" or "L3"
+    pub parent: String, // parent session id
+    pub state: String,  // thinking | tool_running | children_running | idle
+    pub tool: String,   // current tool title, empty when none
+    #[serde(rename = "elapsed")]
     pub elapsed_secs: u64, // whole seconds since the child started
 }
 
@@ -25,11 +31,77 @@ pub fn descendant_layer(depth: Option<u32>) -> &'static str {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// One running background shell command. Product JSON/TOON names the seconds field `elapsed`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BgCommandRow {
-    pub owner: String,     // session id of the L1 or descendant that owns the command
-    pub command: String,   // BgTaskState.description if Some, else BgTaskState.command
+    pub owner: String,   // session id of the L1 or descendant that owns the command
+    pub command: String, // BgTaskState.description if Some, else BgTaskState.command
+    #[serde(rename = "elapsed")]
     pub elapsed_secs: u64, // whole seconds since BgTaskState.start_time
+}
+
+/// Depth 0 hides every descendant. Depth 1 is L2. Depth 2 or more is L2 and L3.
+pub(crate) fn descendant_visible_at_depth(depth: u32, layer: &str) -> bool {
+    match depth {
+        0 => false,
+        1 => layer == "L2",
+        _ => layer == "L2" || layer == "L3",
+    }
+}
+
+pub(crate) fn filter_descendants_by_depth(
+    rows: &[DescendantRow],
+    depth: u32,
+) -> Vec<DescendantRow> {
+    rows.iter()
+        .filter(|row| descendant_visible_at_depth(depth, &row.layer))
+        .cloned()
+        .collect()
+}
+
+/// Keep a background row when its owner is the L1, a visible descendant, or
+/// not among the snapshot descendants (L1-owned when `session_id` is omitted).
+pub(crate) fn filter_bg_commands_for_visible_owners(
+    bg_commands: &[BgCommandRow],
+    original_descendants: &[DescendantRow],
+    visible_descendants: &[DescendantRow],
+    session_id: Option<&str>,
+) -> Vec<BgCommandRow> {
+    bg_commands
+        .iter()
+        .filter(|row| {
+            session_id.is_some_and(|id| row.owner == id)
+                || visible_descendants.iter().any(|d| d.id == row.owner)
+                || original_descendants.iter().all(|d| d.id != row.owner)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Quiet rows are `{id,layer,state}`. Normal and full keep today's six fields.
+pub(crate) fn project_descendant_row(row: &DescendantRow, quiet: bool) -> Value {
+    let mut object = Map::new();
+    object.insert("id".to_owned(), Value::String(row.id.clone()));
+    object.insert("layer".to_owned(), Value::String(row.layer.clone()));
+    if quiet {
+        object.insert("state".to_owned(), Value::String(row.state.clone()));
+        return Value::Object(object);
+    }
+    object.insert("parent".to_owned(), Value::String(row.parent.clone()));
+    object.insert("state".to_owned(), Value::String(row.state.clone()));
+    object.insert("tool".to_owned(), Value::String(row.tool.clone()));
+    object.insert("elapsed".to_owned(), Value::from(row.elapsed_secs));
+    Value::Object(object)
+}
+
+/// Background-command rows are `{owner,command,elapsed}` at every verbosity that prints them.
+pub(crate) fn project_bg_command_row(row: &BgCommandRow) -> Value {
+    let mut object = Map::new();
+    object.insert("owner".to_owned(), Value::String(row.owner.clone()));
+    object.insert("command".to_owned(), Value::String(row.command.clone()));
+    object.insert("elapsed".to_owned(), Value::from(row.elapsed_secs));
+    Value::Object(object)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

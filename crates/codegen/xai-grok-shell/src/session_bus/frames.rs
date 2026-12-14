@@ -242,6 +242,107 @@ fn toon_line_value(raw: &str) -> String {
     raw.replace(['\n', '\r'], " ")
 }
 
+fn wire_text_needs_escape(raw: &str) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let mut chars = raw.chars();
+    let first = chars.next().expect("non-empty");
+    if first.is_whitespace() || raw.chars().next_back().is_some_and(char::is_whitespace) {
+        return true;
+    }
+    raw.chars().any(|c| c == '\\' || c.is_control())
+}
+
+fn escape_wire_char(c: char, at_edge: bool) -> String {
+    match c {
+        '\\' => "\\\\".to_owned(),
+        '\n' => "\\n".to_owned(),
+        '\r' => "\\r".to_owned(),
+        '\t' => "\\t".to_owned(),
+        ' ' if at_edge => "\\s".to_owned(),
+        c if c.is_control() => format!("\\u{{{:x}}}", u32::from(c)),
+        c if at_edge && c.is_whitespace() => format!("\\u{{{:x}}}", u32::from(c)),
+        c => c.to_string(),
+    }
+}
+
+/// Encode a TOON field value so it stays on one line (`enc: esc1`).
+///
+/// `\` → `\\`, LF → `\n`, CR → `\r`, tab → `\t`, a space at either end of the
+/// whole string → `\s`. Other edge whitespace and any control character
+/// become `\u{HEX}` with a lowercase hex codepoint. A value that needs no
+/// escape encodes to itself.
+#[must_use]
+pub fn wire_text_encode(raw: &str) -> String {
+    if !wire_text_needs_escape(raw) {
+        return raw.to_owned();
+    }
+    let count = raw.chars().count();
+    let mut out = String::with_capacity(raw.len() + 8);
+    for (i, c) in raw.chars().enumerate() {
+        out.push_str(&escape_wire_char(c, i == 0 || i + 1 == count));
+    }
+    out
+}
+
+fn decode_unicode_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, out: &mut String) {
+    if chars.peek() != Some(&'{') {
+        out.push('\\');
+        out.push('u');
+        return;
+    }
+    chars.next();
+    let mut hex = String::new();
+    loop {
+        match chars.next() {
+            Some('}') => break,
+            Some(h) => hex.push(h),
+            None => {
+                out.push_str("\\u{");
+                out.push_str(&hex);
+                return;
+            }
+        }
+    }
+    if let Ok(cp) = u32::from_str_radix(&hex, 16)
+        && let Some(ch) = char::from_u32(cp)
+    {
+        out.push(ch);
+        return;
+    }
+    out.push_str("\\u{");
+    out.push_str(&hex);
+    out.push('}');
+}
+
+/// Inverse of [`wire_text_encode`]. Used when the frame carries `enc: esc1`.
+#[must_use]
+pub fn wire_text_decode(encoded: &str) -> String {
+    let mut out = String::with_capacity(encoded.len());
+    let mut chars = encoded.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('s') => out.push(' '),
+            Some('u') => decode_unicode_escape(&mut chars, &mut out),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 /// One typed act from a second-process `grok-oss bus type` (or key/touch/scroll).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActFrame {
@@ -252,18 +353,30 @@ pub struct ActFrame {
 }
 
 /// Length-prefixed TOON typed act. Same framing as connect and look.
+///
+/// `enc: esc1` is written only when `text` needs escape. A no-escape
+/// single-line act is today's bytes: `toon_line_value` on method, client,
+/// and origin_id only. Act text is not flattened through `toon_line_value`.
 #[must_use]
 pub fn encode_act_frame(method: &str, client: &str, origin_id: &str, text: &str) -> Vec<u8> {
     let method = toon_line_value(method);
     let client = toon_line_value(client);
     let origin_id = toon_line_value(origin_id);
-    let text = toon_line_value(text);
-    let payload =
-        format!("v: 1\nkind: {method}\nclient: {client}\norigin_id: {origin_id}\ntext: {text}\n");
+    let payload = if wire_text_needs_escape(text) {
+        format!(
+            "v: 1\nkind: {method}\nclient: {client}\norigin_id: {origin_id}\nenc: esc1\ntext: {}\n",
+            wire_text_encode(text)
+        )
+    } else {
+        format!("v: 1\nkind: {method}\nclient: {client}\norigin_id: {origin_id}\ntext: {text}\n")
+    };
     length_prefixed(payload.as_bytes())
 }
 
 /// Parse a complete typed-act request frame.
+///
+/// `enc: esc1` unescapes `text`. Without that header, a literal backslash-n
+/// stays two characters.
 #[must_use]
 pub fn act_from_frame(bytes: &[u8]) -> Option<ActFrame> {
     let fields = complete_toon_fields(bytes)?;
@@ -279,12 +392,17 @@ pub fn act_from_frame(bytes: &[u8]) -> Option<ActFrame> {
     if origin_id.is_empty() {
         return None;
     }
-    let text = fields.get("text").map(|value| value.as_str()).unwrap_or("");
+    let raw = fields.get("text").map(String::as_str).unwrap_or("");
+    let text = if fields.get("enc").map(String::as_str) == Some("esc1") {
+        wire_text_decode(raw)
+    } else {
+        raw.to_owned()
+    };
     Some(ActFrame {
         method: method.to_owned(),
         client: client.to_owned(),
         origin_id: origin_id.to_owned(),
-        text: text.to_owned(),
+        text,
     })
 }
 
@@ -320,6 +438,48 @@ pub fn act_error_code_from_frame(bytes: &[u8]) -> Option<String> {
         return None;
     }
     Some(code.to_owned())
+}
+
+/// Length-prefixed TOON transcript request. `since` is omitted when absent or empty.
+///
+/// `enc: esc1` covers the `since` value only when that value needs escape.
+#[must_use]
+pub fn encode_transcript_frame(since: Option<&str>) -> Vec<u8> {
+    let mut payload = String::from("v: 1\nkind: transcript\n");
+    if let Some(since) = since.filter(|value| !value.is_empty()) {
+        if wire_text_needs_escape(since) {
+            payload.push_str("enc: esc1\n");
+            payload.push_str("since: ");
+            payload.push_str(&wire_text_encode(since));
+            payload.push('\n');
+        } else {
+            payload.push_str("since: ");
+            payload.push_str(since);
+            payload.push('\n');
+        }
+    }
+    length_prefixed(payload.as_bytes())
+}
+
+/// `since` from a complete transcript request. None when the field is absent or empty.
+///
+/// `enc: esc1` unescapes the `since` value.
+#[must_use]
+pub fn transcript_since_from_frame(bytes: &[u8]) -> Option<String> {
+    let fields = complete_toon_fields(bytes)?;
+    if fields.get("kind").map(String::as_str) != Some("transcript") {
+        return None;
+    }
+    let raw = fields.get("since")?;
+    if raw.is_empty() {
+        return None;
+    }
+    let since = if fields.get("enc").map(String::as_str) == Some("esc1") {
+        wire_text_decode(raw)
+    } else {
+        raw.clone()
+    };
+    if since.is_empty() { None } else { Some(since) }
 }
 
 fn complete_toon_fields(bytes: &[u8]) -> Option<BTreeMap<String, String>> {

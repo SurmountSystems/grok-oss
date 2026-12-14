@@ -8,6 +8,7 @@
   commonArgs,
   nativeBuildInputs,
   buildInputs,
+  grok-nix-helper,
 }:
 let
   # Full workspace cargo gate matching `just test` / `just check`:
@@ -174,6 +175,7 @@ let
         pkgs.git
         pkgs.ripgrep
         pkgs.rsync
+        grok-nix-helper
       ];
       # One workspace Cargo.lock (cargo-mem-guard and grok-nix-helper
       # are members). Do not vendor leftover crate-local locks.
@@ -238,7 +240,19 @@ let
         nextest_wall="$(($(date +%s) - nextest_t0))"
         unset MAKEFLAGS MFLAGS CARGO_MAKEFLAGS
         doctest_t0="$(date +%s)"
-        workspace_run_make_jobserver cargo test --workspace --doc --locked --profile "$CARGO_PROFILE" --jobs "$CARGO_BUILD_JOBS"
+        doctest_p_args=()
+        while IFS= read -r pkg; do
+          [ -z "$pkg" ] && continue
+          case "$pkg" in
+            \#*) continue ;;
+          esac
+          doctest_p_args+=(-p "$pkg")
+        done < <(${grok-nix-helper}/bin/grok-nix-helper doctest-crates --root "$PWD")
+        if [ "''${#doctest_p_args[@]}" -eq 0 ]; then
+          echo "workspace-cargo-quality: grok-nix-helper doctest-crates printed no crates" >&2
+          exit 2
+        fi
+        workspace_run_make_jobserver cargo test --doc --locked --profile "$CARGO_PROFILE" --jobs "$CARGO_BUILD_JOBS" "''${doctest_p_args[@]}"
         doctest_wall="$(($(date +%s) - doctest_t0))"
         summary="$(rg -a -F -n 'Summary [' "$nextest_log" | tail -n 1 || true)"
         if [ -z "$summary" ]; then
@@ -251,7 +265,7 @@ let
           echo "clippy: cargo check --workspace --all-targets (clippy-driver -D warnings) clippy_wall=''${clippy_wall}"
           echo "$summary"
           echo "nextest_wall=''${nextest_wall}"
-          echo "doctests: cargo test --workspace --doc doctest_wall=''${doctest_wall}"
+          echo "doctests: cargo test --doc -p (committed list) doctest_wall=''${doctest_wall}"
         } > "$NIX_BUILD_TOP/quality-summary.txt"
       '';
       installPhase = ''

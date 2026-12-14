@@ -4,6 +4,7 @@ use super::events::EventRing;
 pub use super::look_contract::{
     BgCommandRow, DescendantRow, SubagentsSnapshot, normalize_look_state,
 };
+use super::transcript::TranscriptError;
 #[cfg(unix)]
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, HashMap};
@@ -18,17 +19,119 @@ use std::time::Duration;
 pub const MAX_SUBSCRIBERS: usize = 8;
 
 /// One turn in a look snapshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TurnSummary {
     pub id: String,
     pub summary: String,
+    /// ISO 8601 UTC. Omit when the source has no real time.
+    pub started_at: Option<String>,
 }
 
 /// One full transcript turn. Not a look summary and not the whole session dump.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TranscriptTurn {
     pub id: String,
     pub text: String,
+    /// ISO 8601 UTC. Omit when the source has no real time.
+    pub started_at: Option<String>,
+}
+
+const SYSTEM_REMINDER_OPEN: &str = "<system-reminder>";
+const SYSTEM_REMINDER_CLOSE: &str = "</system-reminder>";
+
+/// Strip every `<system-reminder>...</system-reminder>` block, including nested tags.
+#[must_use]
+pub fn strip_system_reminder_blocks(text: &str) -> String {
+    let mut out = text.to_owned();
+    while let Some(close) = out.find(SYSTEM_REMINDER_CLOSE) {
+        let Some(head) = out.get(..close) else {
+            break;
+        };
+        let Some(open) = head.rfind(SYSTEM_REMINDER_OPEN) else {
+            break;
+        };
+        let end = close.saturating_add(SYSTEM_REMINDER_CLOSE.len());
+        out.replace_range(open..end, "");
+    }
+    out
+}
+
+/// Remaining operator text after reminder strip. `None` when the prompt is only reminders.
+#[must_use]
+pub fn bus_prompt_text(raw: &str) -> Option<String> {
+    let stripped = strip_system_reminder_blocks(raw);
+    if stripped.trim().is_empty() {
+        None
+    } else {
+        Some(stripped)
+    }
+}
+
+pub(crate) fn sanitize_look_turns(turns: &[TurnSummary]) -> Vec<TurnSummary> {
+    turns
+        .iter()
+        .filter_map(|turn| {
+            let summary = bus_prompt_text(&turn.summary)?;
+            Some(TurnSummary {
+                id: turn.id.clone(),
+                summary,
+                started_at: turn.started_at.clone(),
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn last_three_look_turns(turns: &[TurnSummary]) -> Vec<TurnSummary> {
+    let mut cleaned = sanitize_look_turns(turns);
+    let skip = cleaned.len().saturating_sub(3);
+    if skip > 0 {
+        cleaned.drain(..skip);
+    }
+    cleaned
+}
+
+pub(crate) fn sanitize_transcript_turns(turns: &[TranscriptTurn]) -> Vec<TranscriptTurn> {
+    turns
+        .iter()
+        .filter_map(|turn| {
+            let text = bus_prompt_text(&turn.text)?;
+            Some(TranscriptTurn {
+                id: turn.id.clone(),
+                text,
+                started_at: turn.started_at.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Turns strictly after `since`. Empty `since` is every turn. Unknown id is `Err(())`.
+pub(crate) fn turns_after_since(
+    turns: &[TranscriptTurn],
+    since: &str,
+) -> Result<Vec<TranscriptTurn>, ()> {
+    if since.is_empty() {
+        return Ok(turns.to_vec());
+    }
+    let Some(cursor) = turns.iter().position(|turn| turn.id == since) else {
+        return Err(());
+    };
+    Ok(turns
+        .iter()
+        .skip(cursor.saturating_add(1))
+        .cloned()
+        .collect())
+}
+
+fn summaries_need_wire_escape(turns: &[TurnSummary]) -> bool {
+    turns
+        .iter()
+        .any(|turn| super::frames::wire_text_encode(&turn.summary) != turn.summary)
+}
+
+fn texts_need_wire_escape(turns: &[TranscriptTurn]) -> bool {
+    turns
+        .iter()
+        .any(|turn| super::frames::wire_text_encode(&turn.text) != turn.text)
 }
 
 /// Look payload: last turns, goal, plan, pending approval, todos, dirty files,
@@ -554,12 +657,19 @@ fn bg_commands_from_fields(fields: &BTreeMap<String, String>) -> Option<Vec<BgCo
     Some(rows)
 }
 
-fn encode_look_ok_payload(look: Option<&SessionLookState>) -> String {
+/// Look.ok TOON body. Last three real turns after reminder strip.
+#[must_use]
+pub fn encode_look_ok_payload(look: Option<&SessionLookState>) -> String {
     let mut payload = String::from("v: 1\nkind: look.ok\n");
     let Some(state) = look else {
         payload.push_str("state: idle\nn: 0\n");
         return payload;
     };
+    let turns = last_three_look_turns(&state.turns);
+    let escape = summaries_need_wire_escape(&turns);
+    if escape {
+        payload.push_str("enc: esc1\n");
+    }
     if let Some(goal) = &state.goal {
         payload.push_str("goal: ");
         payload.push_str(&toon_line(goal));
@@ -579,12 +689,18 @@ fn encode_look_ok_payload(look: Option<&SessionLookState>) -> String {
     payload.push_str("state: ");
     payload.push_str(&toon_line(activity));
     payload.push('\n');
-    let skip = state.turns.len().saturating_sub(3);
-    let turns = state.turns.get(skip..).unwrap_or(&[]);
     payload.push_str(&format!("n: {}\n", turns.len()));
     for (i, turn) in turns.iter().enumerate() {
         payload.push_str(&format!("id{i}: {}\n", toon_line(&turn.id)));
-        payload.push_str(&format!("summary{i}: {}\n", toon_line(&turn.summary)));
+        let summary = if escape {
+            super::frames::wire_text_encode(&turn.summary)
+        } else {
+            toon_line(&turn.summary)
+        };
+        payload.push_str(&format!("summary{i}: {summary}\n"));
+        if let Some(started_at) = turn.started_at.as_ref().filter(|value| !value.is_empty()) {
+            payload.push_str(&format!("started_at{i}: {}\n", toon_line(started_at)));
+        }
     }
     payload.push_str(&format!("tn: {}\n", state.todos.len()));
     for (i, todo) in state.todos.iter().enumerate() {
@@ -611,17 +727,30 @@ fn encode_subagents_ok_payload(look: Option<&SessionLookState>) -> String {
     payload
 }
 
-fn look_state_from_ok_frame(bytes: &[u8]) -> Option<SessionLookState> {
+/// Decode a length-prefixed look.ok frame. `enc: esc1` unescapes summary{i} only.
+#[must_use]
+pub fn look_state_from_ok_frame(bytes: &[u8]) -> Option<SessionLookState> {
     let fields = toon_fields_from_frame(bytes)?;
     if fields.get("kind").map(String::as_str) != Some("look.ok") {
         return None;
     }
+    let enc = fields.get("enc").map(String::as_str) == Some("esc1");
     let n = field_usize(&fields, "n");
     let mut turns = Vec::new();
     for i in 0..n {
         let id = fields.get(&format!("id{i}"))?.clone();
-        let summary = fields.get(&format!("summary{i}"))?.clone();
-        turns.push(TurnSummary { id, summary });
+        let raw = fields.get(&format!("summary{i}"))?;
+        let summary = if enc {
+            super::frames::wire_text_decode(raw)
+        } else {
+            raw.clone()
+        };
+        let started_at = empty_to_none(fields.get(&format!("started_at{i}")));
+        turns.push(TurnSummary {
+            id,
+            summary,
+            started_at,
+        });
     }
     let tn = field_usize(&fields, "tn");
     let mut todos = Vec::new();
@@ -699,12 +828,85 @@ fn encode_transcript_ok_payload(turns: Option<&[TranscriptTurn]>) -> String {
     let Some(turns) = turns else {
         return payload;
     };
+    let escape = texts_need_wire_escape(turns);
+    if escape {
+        payload.push_str("enc: esc1\n");
+    }
     payload.push_str(&format!("n: {}\n", turns.len()));
     for (i, turn) in turns.iter().enumerate() {
         payload.push_str(&format!("id{i}: {}\n", toon_line(&turn.id)));
-        payload.push_str(&format!("text{i}: {}\n", toon_line(&turn.text)));
+        let text = if escape {
+            super::frames::wire_text_encode(&turn.text)
+        } else {
+            turn.text.clone()
+        };
+        payload.push_str(&format!("text{i}: {text}\n"));
+        if let Some(started_at) = turn.started_at.as_ref().filter(|value| !value.is_empty()) {
+            payload.push_str(&format!("started_at{i}: {}\n", toon_line(started_at)));
+        }
     }
     payload
+}
+
+fn transcript_turns_from_ok_fields(
+    fields: &BTreeMap<String, String>,
+) -> Option<Vec<TranscriptTurn>> {
+    let n = fields.get("n")?.parse::<usize>().ok()?;
+    let enc = fields.get("enc").map(String::as_str) == Some("esc1");
+    let mut turns = Vec::new();
+    for i in 0..n {
+        let id = fields.get(&format!("id{i}"))?.clone();
+        let raw = fields.get(&format!("text{i}"))?;
+        let text = if enc {
+            super::frames::wire_text_decode(raw)
+        } else {
+            raw.clone()
+        };
+        let started_at = empty_to_none(fields.get(&format!("started_at{i}")));
+        turns.push(TranscriptTurn {
+            id,
+            text,
+            started_at,
+        });
+    }
+    Some(turns)
+}
+
+fn transcript_error_from_code(
+    session_id: &str,
+    since: Option<&str>,
+    code: &str,
+) -> TranscriptError {
+    match code {
+        "no_session" => TranscriptError::NoSession {
+            session_id: session_id.to_owned(),
+        },
+        "no_transcript" => TranscriptError::NoTranscript {
+            session_id: session_id.to_owned(),
+        },
+        "unknown_turn" => TranscriptError::UnknownTurn {
+            session_id: session_id.to_owned(),
+            since_turn_id: since.unwrap_or("").to_owned(),
+        },
+        "transcript_too_large" => TranscriptError::TooLarge {
+            session_id: session_id.to_owned(),
+        },
+        _ => TranscriptError::NoTranscript {
+            session_id: session_id.to_owned(),
+        },
+    }
+}
+
+fn transcript_socket_missing(xdg_runtime_dir: &Path, session_id: &str) -> TranscriptError {
+    if socket_path(xdg_runtime_dir, session_id).exists() {
+        TranscriptError::NoTranscript {
+            session_id: session_id.to_owned(),
+        }
+    } else {
+        TranscriptError::NoSession {
+            session_id: session_id.to_owned(),
+        }
+    }
 }
 
 fn encode_owns_ok_payload(write_paths: &HashMap<String, SessionLayer>) -> String {
@@ -838,35 +1040,78 @@ pub(crate) fn subagents_over_socket(
     })
 }
 
-/// Listener-held turns after `unregister_live`. `None` means the session stored no transcript.
-pub(crate) fn transcript_over_socket(
+/// Listener-held turns after `unregister_live`. Already cut to `since` (empty/None = every turn).
+pub fn transcript_over_socket(
     xdg_runtime_dir: &Path,
     session_id: &str,
-) -> io::Result<Option<Vec<TranscriptTurn>>> {
-    let fields = send_kind_and_read_ok(xdg_runtime_dir, session_id, "transcript", "transcript.ok")?;
-    let Some(n) = fields
-        .get("n")
-        .and_then(|value| value.parse::<usize>().ok())
-    else {
-        return Ok(None);
-    };
-    let mut turns = Vec::new();
-    for i in 0..n {
-        let id = fields.get(&format!("id{i}")).cloned().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "session bus transcript reply is missing a turn id",
-            )
-        })?;
-        let text = fields.get(&format!("text{i}")).cloned().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "session bus transcript reply is missing turn text",
-            )
-        })?;
-        turns.push(TranscriptTurn { id, text });
+    since: Option<&str>,
+) -> Result<Vec<TranscriptTurn>, TranscriptError> {
+    let since = since.filter(|value| !value.is_empty());
+    #[cfg(not(unix))]
+    {
+        let _ = (xdg_runtime_dir, since);
+        return Err(TranscriptError::NoSession {
+            session_id: session_id.to_owned(),
+        });
     }
-    Ok(Some(turns))
+    #[cfg(unix)]
+    {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        let path = socket_path(xdg_runtime_dir, session_id);
+        let mut stream = match UnixStream::connect(&path) {
+            Ok(stream) => stream,
+            Err(_) => return Err(transcript_socket_missing(xdg_runtime_dir, session_id)),
+        };
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        if stream
+            .write_all(&super::frames::encode_transcript_frame(since))
+            .is_err()
+        {
+            return Err(transcript_socket_missing(xdg_runtime_dir, session_id));
+        }
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        loop {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let Some(chunk) = tmp.get(..n) else {
+                        break;
+                    };
+                    buf.extend_from_slice(chunk);
+                    if frame_kind_is(&buf, "transcript.ok")
+                        || super::frames::act_error_code_from_frame(&buf).is_some()
+                    {
+                        break;
+                    }
+                    if buf.len() > super::frames::MAX_MESSAGE_BYTES.saturating_add(4) {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if let Some(code) = super::frames::act_error_code_from_frame(&buf) {
+            return Err(transcript_error_from_code(session_id, since, &code));
+        }
+        if buf.len() > super::frames::MAX_MESSAGE_BYTES.saturating_add(4) {
+            return Err(TranscriptError::TooLarge {
+                session_id: session_id.to_owned(),
+            });
+        }
+        let Some(fields) = toon_fields_from_frame(&buf) else {
+            return Err(transcript_socket_missing(xdg_runtime_dir, session_id));
+        };
+        if fields.get("kind").map(String::as_str) != Some("transcript.ok") {
+            return Err(transcript_socket_missing(xdg_runtime_dir, session_id));
+        }
+        transcript_turns_from_ok_fields(&fields).ok_or_else(|| TranscriptError::NoTranscript {
+            session_id: session_id.to_owned(),
+        })
+    }
 }
 
 /// Listener-held write-paths after `unregister_live`.
@@ -1163,11 +1408,42 @@ fn write_subagents_ok(
 }
 
 #[cfg(unix)]
-fn write_transcript_ok(
+fn write_bus_error(stream: &mut std::os::unix::net::UnixStream, code: &str) {
+    use std::io::Write;
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let _ = stream.write_all(&super::frames::encode_act_error_frame(code));
+    let _ = stream.flush();
+}
+
+#[cfg(unix)]
+fn write_transcript_reply(
     stream: &mut std::os::unix::net::UnixStream,
-    turns: Option<&[TranscriptTurn]>,
+    session_id: &str,
+    request: &[u8],
 ) {
-    write_length_prefixed(stream, &encode_transcript_ok_payload(turns));
+    let since = super::frames::transcript_since_from_frame(request);
+    let Some(meta) = snapshot_live_meta(session_id) else {
+        write_bus_error(stream, "no_session");
+        return;
+    };
+    // Live session with omitted turns is an empty list, not no_transcript.
+    let stored = meta.transcript_turns.as_deref().unwrap_or(&[]);
+    let sanitized = sanitize_transcript_turns(stored);
+    match turns_after_since(&sanitized, since.as_deref().unwrap_or("")) {
+        Err(()) => write_bus_error(stream, "unknown_turn"),
+        Ok(cut) => {
+            let payload = encode_transcript_ok_payload(Some(&cut));
+            let reply = length_prefixed_payload(&payload);
+            if reply.len() > super::frames::MAX_MESSAGE_BYTES.saturating_add(4) {
+                write_bus_error(stream, "transcript_too_large");
+            } else {
+                use std::io::Write;
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                let _ = stream.write_all(&reply);
+                let _ = stream.flush();
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1309,9 +1585,7 @@ fn dispatch_complete_frame(
         return Some(AcceptedBus::Read);
     }
     if frame_kind_is(buf, "transcript") {
-        let meta = snapshot_live_meta(session_id);
-        let turns = meta.as_ref().and_then(|m| m.transcript_turns.as_deref());
-        write_transcript_ok(&mut stream, turns);
+        write_transcript_reply(&mut stream, session_id, buf);
         return Some(AcceptedBus::Read);
     }
     if frame_kind_is(buf, "owns") {
@@ -1906,14 +2180,17 @@ mod type_over_socket_tests {
                 TurnSummary {
                     id: "t1".into(),
                     summary: "keep-1".into(),
+                    ..TurnSummary::default()
                 },
                 TurnSummary {
                     id: "t2".into(),
                     summary: "keep-2".into(),
+                    ..TurnSummary::default()
                 },
                 TurnSummary {
                     id: "t3".into(),
                     summary: "keep-3 <withheld:SECRET>".into(),
+                    ..TurnSummary::default()
                 },
             ],
             goal: Some("wave1-goal".into()),

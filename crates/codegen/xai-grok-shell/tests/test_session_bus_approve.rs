@@ -71,6 +71,7 @@ fn bind_armed_l1(xdg: &Path, session_id: &str) -> SessionListener {
         turns: vec![TurnSummary {
             id: "turn-b6".into(),
             summary: "pending permission".into(),
+            started_at: None,
         }],
         goal: Some("gate approve and deny".into()),
         plan: Some("B6 red tests".into()),

@@ -162,14 +162,23 @@ fn note_bus_activity(app: &mut AppView) {
 
 fn drain_type(app: &mut AppView, text: &str) {
     crate::app::dispatch::dispatch(Action::FocusPrompt, app);
-    inject_bus(app, Event::Paste(text.to_string()));
     let Some(agent) = mut_agent(app) else {
         return;
     };
-    if !agent.prompt.text().contains(text) {
-        let mut body = agent.prompt.text().to_string();
+    // Event::Paste chips multi-line text as `[Pasted: N lines]` and
+    // normalizes CRLF, so `prompt.text()` no longer contains the raw act
+    // and the old append duplicated it. Put the typed bytes in once.
+    // tab_width 0 so set_text does not expand `\t` in the payload.
+    let current = agent.prompt.text();
+    if !current.contains(text) {
+        let mut body = current.to_string();
         body.push_str(text);
+        let tab_width = agent.prompt.textarea.tab_width();
+        agent.prompt.textarea.set_tab_width(0);
         agent.prompt.set_text(&body);
+        agent.prompt.textarea.set_tab_width(tab_width);
+        let end = agent.prompt.text().len();
+        agent.prompt.set_cursor(end);
     }
     let composer = agent.prompt.text().to_string();
     agent.bus_arm.note_bus_type(&composer);
@@ -349,8 +358,7 @@ fn finish_bus_enter_live_submit(
     type_then_enter: bool,
     eyes_key_enter: bool,
 ) {
-    let captured = captured.trim();
-    if captured.is_empty() {
+    if captured.trim().is_empty() {
         return;
     }
     if !bus_enter_live_submit_holds(app, captured) && parked_live_submit_effect(app, captured) {
@@ -362,6 +370,7 @@ fn finish_bus_enter_live_submit(
         if !bus_enter_live_submit_holds(app, captured) {
             paint_bus_enter_live_submit_from_captured(app, captured);
         }
+        keep_bus_type_payload_in_live_submit(app, captured);
         return;
     }
     if already_holds {
@@ -463,6 +472,18 @@ fn paint_bus_enter_live_submit_from_captured(app: &mut AppView, captured: &str) 
         return;
     };
     paint_bus_enter_live_submit(agent, &prompt_id, captured);
+}
+
+/// Eyes/key Enter may trim. Restore the bus type payload, including trailing space.
+fn keep_bus_type_payload_in_live_submit(app: &mut AppView, captured: &str) {
+    let Some(agent) = mut_agent(app) else {
+        return;
+    };
+    if let Some(in_flight) = agent.session.in_flight_prompt.as_mut()
+        && in_flight.text != captured
+    {
+        in_flight.text = captured.to_string();
+    }
 }
 
 fn paint_bus_enter_live_submit(agent: &mut AgentView, prompt_id: &str, text: &str) {

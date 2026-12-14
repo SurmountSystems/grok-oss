@@ -17,7 +17,8 @@ use xai_grok_shell::session_bus::act::{self, ActRequest};
 use xai_grok_shell::session_bus::config::load_bus_config;
 use xai_grok_shell::session_bus::listen::{
     AcceptedBus, BindRequest, PendingSocketAct, PendingSocketExpect, SessionLayer, SessionListener,
-    SessionLookState, TranscriptTurn, TurnSummary, bind_session_socket, set_session_act_armed,
+    SessionLookState, TranscriptTurn, TurnSummary, bind_session_socket, bus_prompt_text,
+    set_session_act_armed,
 };
 use xai_grok_shell::session_bus::{
     BgCommandRow, DescendantRow, SubagentsSnapshot, descendant_layer,
@@ -518,26 +519,46 @@ fn l1_look_state_token(agent: &AgentView, live: &SubagentsSnapshot) -> String {
     "idle".into()
 }
 
+/// ISO 8601 UTC from a real scrollback `created_at`. None when the entry has no time.
+fn started_at_iso8601_utc(entry: &crate::scrollback::entry::ScrollbackEntry) -> Option<String> {
+    entry
+        .created_at
+        .as_ref()
+        .map(|zoned| zoned.timestamp().strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
+}
+
+/// UserPrompt text after reminder strip, plus a real scrollback time if present.
+fn user_prompt_bus_text(
+    entry: &crate::scrollback::entry::ScrollbackEntry,
+) -> Option<(String, Option<String>)> {
+    use crate::scrollback::block::RenderBlock;
+    if !matches!(entry.block, RenderBlock::UserPrompt(_)) {
+        return None;
+    }
+    let raw = entry
+        .block
+        .copy_text(true)
+        .or_else(|| entry.block.searchable_text())?;
+    let text = bus_prompt_text(&raw)?;
+    Some((text, started_at_iso8601_utc(entry)))
+}
+
 /// Same last-three-turns, goal, plan, and pending sources as
 /// `look_haystack_from_agent`. Display name, generated title, and last-turn
 /// summary stay on the expect haystack and on `set_title`. Nested rows and
 /// running background shells come from in-memory `subagent_sessions`,
 /// `subagent_views`, and `bg_tasks`.
 fn look_state_from_agent(agent: &AgentView) -> SessionLookState {
-    use crate::scrollback::block::RenderBlock;
     let mut allowed_turns = Vec::new();
     for (id, entry) in agent.scrollback.iter_entries() {
-        if matches!(entry.block, RenderBlock::UserPrompt(_)) {
-            let summary = entry
-                .block
-                .copy_text(true)
-                .or_else(|| entry.block.searchable_text())
-                .unwrap_or_default();
-            allowed_turns.push(TurnSummary {
-                id: id.value().to_string(),
-                summary,
-            });
-        }
+        let Some((summary, started_at)) = user_prompt_bus_text(entry) else {
+            continue;
+        };
+        allowed_turns.push(TurnSummary {
+            id: id.value().to_string(),
+            summary,
+            started_at,
+        });
     }
     let start = allowed_turns.len().saturating_sub(3);
     if start > 0 {
@@ -568,21 +589,15 @@ fn look_activity_state(agent: &AgentView) -> String {
 
 /// All allowed UserPrompt turns, not look's last three. `<withheld:CLASS>` stays intact.
 fn transcript_turns_from_agent(agent: &AgentView) -> Vec<TranscriptTurn> {
-    use crate::scrollback::block::RenderBlock;
     agent
         .scrollback
         .iter_entries()
         .filter_map(|(id, entry)| {
-            if !matches!(&entry.block, RenderBlock::UserPrompt(_)) {
-                return None;
-            }
-            let text = entry
-                .block
-                .copy_text(true)
-                .or_else(|| entry.block.searchable_text())?;
+            let (text, started_at) = user_prompt_bus_text(entry)?;
             Some(TranscriptTurn {
                 id: id.value().to_string(),
                 text,
+                started_at,
             })
         })
         .collect()
@@ -1072,6 +1087,97 @@ mod wave1_look_disconnect_tests {
             texts.iter().any(|text| text.contains("<withheld:SECRET>")),
             "<withheld:CLASS> must stay intact in transcript turns"
         );
+    }
+
+    fn stamp_created_at(
+        agent: &mut crate::app::agent_view::AgentView,
+        id: crate::scrollback::entry::EntryId,
+        created_at: Option<jiff::ZonedDateTime>,
+    ) {
+        if let Some(entry) = agent.scrollback.get_by_id_mut(id) {
+            entry.created_at = created_at;
+        }
+    }
+
+    #[test]
+    fn look_and_transcript_started_at_is_iso8601_utc_or_none() {
+        const STAMP: &str = "2026-12-13T00:00:00Z";
+        let created = jiff::civil::date(2026, 12, 13)
+            .at(0, 0, 0, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .expect("2026-12-13T00:00:00Z");
+        let mut agent = make_agent();
+        let stamped = agent
+            .scrollback
+            .push_block(RenderBlock::user_prompt("stamped-turn"));
+        let missing = agent
+            .scrollback
+            .push_block(RenderBlock::user_prompt("missing-time-turn"));
+        stamp_created_at(&mut agent, stamped, Some(created));
+        stamp_created_at(&mut agent, missing, None);
+
+        let state = look_state_from_agent(&agent);
+        let look: Vec<(&str, Option<&str>)> = state
+            .turns
+            .iter()
+            .map(|turn| (turn.summary.as_str(), turn.started_at.as_deref()))
+            .collect();
+        assert_eq!(
+            look,
+            vec![("stamped-turn", Some(STAMP)), ("missing-time-turn", None),]
+        );
+
+        let transcript = transcript_turns_from_agent(&agent);
+        let turns: Vec<(&str, Option<&str>)> = transcript
+            .iter()
+            .map(|turn| (turn.text.as_str(), turn.started_at.as_deref()))
+            .collect();
+        assert_eq!(
+            turns,
+            vec![("stamped-turn", Some(STAMP)), ("missing-time-turn", None),]
+        );
+    }
+
+    #[test]
+    fn reminder_only_user_prompt_is_skipped_and_mixed_keeps_operator_bytes() {
+        let mut agent = make_agent();
+        agent.scrollback.push_block(RenderBlock::user_prompt(
+            "<system-reminder>rules</system-reminder>",
+        ));
+        agent.scrollback.push_block(RenderBlock::user_prompt(
+            "keep this <system-reminder>rules</system-reminder> <withheld:SECRET>",
+        ));
+
+        let state = look_state_from_agent(&agent);
+        let look: Vec<&str> = state
+            .turns
+            .iter()
+            .map(|turn| turn.summary.as_str())
+            .collect();
+        assert_eq!(look.len(), 1);
+        let look_text = look.first().copied().unwrap_or("");
+        assert!(
+            !look_text.contains("<system-reminder>"),
+            "reminder blocks must be stripped"
+        );
+        assert!(
+            look_text.contains("keep this"),
+            "remaining operator bytes stay"
+        );
+        assert!(
+            look_text.contains("<withheld:SECRET>"),
+            "<withheld:CLASS> must stay intact"
+        );
+
+        let texts: Vec<String> = transcript_turns_from_agent(&agent)
+            .into_iter()
+            .map(|turn| turn.text)
+            .collect();
+        assert_eq!(texts.len(), 1);
+        let text = texts.first().map(String::as_str).unwrap_or("");
+        assert!(text.contains("keep this"));
+        assert!(text.contains("<withheld:SECRET>"));
+        assert!(!text.contains("<system-reminder>"));
     }
 
     #[test]

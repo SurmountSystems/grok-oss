@@ -1,6 +1,6 @@
 //! `grok-oss bus sessions` / `look` / `transcript` / `owns` / `subscribe` / `events_since` / `bus_wait` / same live L1 ids as `grok-oss running`.
 
-use super::listen::{self, grok_oss_dir, live_meta};
+use super::listen::{self, grok_oss_dir, last_three_look_turns, live_meta};
 use super::look_contract::SubagentsSnapshot;
 use std::collections::HashSet;
 use std::io;
@@ -77,10 +77,7 @@ pub fn look(request: LookRequest<'_>) -> Result<SessionLookState, LookError> {
     }
     match listen::send_look(request.xdg_runtime_dir, request.session_id) {
         Ok(mut state) => {
-            let skip = state.turns.len().saturating_sub(3);
-            if skip > 0 {
-                state.turns.drain(..skip);
-            }
+            state.turns = last_three_look_turns(&state.turns);
             Ok(state)
         }
         Err(err)
@@ -104,10 +101,7 @@ fn look_from_live_meta(session_id: &str) -> Result<SessionLookState, LookError> 
             session_id: session_id.to_owned(),
         });
     };
-    let skip = state.turns.len().saturating_sub(3);
-    if skip > 0 {
-        state.turns.drain(..skip);
-    }
+    state.turns = last_three_look_turns(&state.turns);
     Ok(state)
 }
 
@@ -368,7 +362,8 @@ mod wave1_live_socket_tests {
     use super::*;
     use crate::session_bus::listen::{
         BindRequest, SessionLayer, SessionLookState, TranscriptTurn, TurnSummary,
-        bind_session_socket, set_session_act_armed, set_session_connected_client, unregister_live,
+        bind_session_socket, set_session_act_armed, set_session_connected_client,
+        transcript_over_socket, unregister_live,
     };
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -455,18 +450,22 @@ mod wave1_live_socket_tests {
                 TurnSummary {
                     id: "t0".into(),
                     summary: "oldest-must-drop".into(),
+                    started_at: None,
                 },
                 TurnSummary {
                     id: "t1".into(),
                     summary: "keep-1".into(),
+                    started_at: None,
                 },
                 TurnSummary {
                     id: "t2".into(),
                     summary: "keep-2".into(),
+                    started_at: None,
                 },
                 TurnSummary {
                     id: "t3".into(),
                     summary: "keep-3 <withheld:SECRET>".into(),
+                    started_at: None,
                 },
             ],
             goal: Some("wave1-goal".into()),
@@ -500,32 +499,27 @@ mod wave1_live_socket_tests {
     #[test]
     fn transcript_over_socket_survives_empty_process_local_map() {
         let xdg = unique_xdg();
-        let grok_home = xdg.join("home");
-        std::fs::create_dir_all(&grok_home).expect("home");
         let session_id = format!("wave1-transcript-{}", std::process::id());
         let mut listener = bind_live(&xdg, &session_id);
         listener.set_transcript_turns(vec![
             TranscriptTurn {
                 id: "t1".into(),
                 text: "one".into(),
+                started_at: None,
             },
             TranscriptTurn {
                 id: "t2".into(),
                 text: "keep-1 <withheld:SECRET>".into(),
+                started_at: None,
             },
         ]);
         unregister_live(&session_id);
 
-        let slice = transcript(TranscriptRequest {
-            xdg_runtime_dir: &xdg,
-            grok_home: &grok_home,
-            session_id: &session_id,
-            since_turn_id: "t1",
-        })
-        .expect("transcript over the live socket");
-        assert_eq!(slice.turns.len(), 1);
-        assert_eq!(slice.turns[0].id, "t2");
-        assert_eq!(slice.turns[0].text, "keep-1 <withheld:SECRET>");
+        let turns = transcript_over_socket(&xdg, &session_id, Some("t1"))
+            .expect("transcript over the live socket");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].id, "t2");
+        assert_eq!(turns[0].text, "keep-1 <withheld:SECRET>");
         drop(listener);
         let _ = std::fs::remove_dir_all(&xdg);
     }

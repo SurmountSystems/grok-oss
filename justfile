@@ -528,8 +528,18 @@ check-local:
     fi
     echo "==> cargo nextest run --workspace --locked --build-jobs ${link_jobs}"
     cargo nextest run --workspace --locked --build-jobs "${link_jobs}"
-    echo "==> cargo test --doc --workspace --locked"
-    cargo test --doc --workspace --locked --jobs "${link_jobs}"
+    echo "==> cargo test --doc from committed crate list"
+    unset MAKEFLAGS MFLAGS CARGO_MAKEFLAGS
+    doctest_p_args=()
+    while IFS= read -r pkg; do
+      [[ -z "${pkg}" || "${pkg}" == \#* ]] && continue
+      doctest_p_args+=(-p "${pkg}")
+    done < <(just grok_helper doctest-crates)
+    if [[ "${#doctest_p_args[@]}" -eq 0 ]]; then
+      echo "just check-local: committed doctest crate list is empty" >&2
+      exit 2
+    fi
+    cargo test --doc --locked --jobs "${link_jobs}" "${doctest_p_args[@]}"
     echo "just check-local passed"
 
 check-remote:
@@ -742,7 +752,16 @@ check-remote:
 	nextest_wall="$(($(date +%s) - nextest_t0))"
 	unset MAKEFLAGS MFLAGS CARGO_MAKEFLAGS
 	doctest_t0="$(date +%s)"
-	workspace_run_make_jobserver cargo test --workspace --doc --locked --profile "$CARGO_PROFILE" --jobs "$CARGO_BUILD_JOBS"
+	doctest_p_args=()
+	while IFS= read -r pkg; do
+	  [[ -z "${pkg}" || "${pkg}" == \#* ]] && continue
+	  doctest_p_args+=(-p "${pkg}")
+	done < <(grok-nix-helper doctest-crates)
+	if [[ "${#doctest_p_args[@]}" -eq 0 ]]; then
+	  echo "just check-remote: grok-nix-helper doctest-crates printed no crates" >&2
+	  exit 2
+	fi
+	workspace_run_make_jobserver cargo test --doc --locked --profile "$CARGO_PROFILE" --jobs "$CARGO_BUILD_JOBS" "${doctest_p_args[@]}"
 	doctest_wall="$(($(date +%s) - doctest_t0))"
 	summary="$(rg -a -F -n 'Summary [' "${nextest_log}" | tail -n 1 || true)"
 	if [[ -z "${summary}" ]]; then
@@ -755,7 +774,7 @@ check-remote:
 	  echo "clippy: cargo check --workspace --all-targets (clippy-driver -D warnings) clippy_wall=${clippy_wall}"
 	  echo "${summary}"
 	  echo "nextest_wall=${nextest_wall}"
-	  echo "doctests: cargo test --workspace --doc doctest_wall=${doctest_wall}"
+	  echo "doctests: cargo test --doc -p (committed list) doctest_wall=${doctest_wall}"
 	} > /home/nixbuilder/grok-oss-target/quality-summary.txt
 	GROK_CHECK_REMOTE_QUALITY
 	cd /home/nixbuilder/grok-oss-src
@@ -1088,8 +1107,21 @@ test-unit:
     just cargo-ci cargo nextest run --workspace --locked
 
 test-doc:
-    @echo "==> cargo test --workspace --doc"
-    just cargo-ci cargo test --workspace --doc --locked
+    #!/usr/bin/env bash
+    set -euo pipefail
+    echo "==> cargo test --doc from committed crate list"
+    unset MAKEFLAGS MFLAGS CARGO_MAKEFLAGS
+    doctest_p_args=()
+    while IFS= read -r pkg; do
+      [[ -z "${pkg}" || "${pkg}" == \#* ]] && continue
+      doctest_p_args+=(-p "${pkg}")
+    done < <(just grok_helper doctest-crates)
+    if [[ "${#doctest_p_args[@]}" -eq 0 ]]; then
+      echo "just test-doc: committed doctest crate list is empty" >&2
+      exit 2
+    fi
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
+    just cargo-ci cargo test --doc --locked --jobs "$CARGO_BUILD_JOBS" "${doctest_p_args[@]}"
 
 test-mem-guard:
     @echo "==> cargo nextest run -p cargo-mem-guard"
@@ -1199,7 +1231,7 @@ test-check-remote-uses-builder-cores:
     set -euo pipefail
     root="{{ justfile_directory() }}"
     justfile="${root}/justfile"
-    flake="${root}/flake.nix"
+    flake="${root}/flake/grok-oss.nix"
     retry_body="$(awk '
       $0 ~ /^nix_retry / { p=1 }
       p && $0 ~ /^[a-zA-Z0-9_.-]+[ \t]*:/ { exit }
@@ -1327,7 +1359,7 @@ test-check-remote-uses-builder-cores:
     fi
     clippy_cmd="$(grep 'clippy-driver' <<<"${phase}" | head -1 || true)"
     nextest_cmd="$(grep 'cargo nextest' <<<"${phase}" | head -1 || true)"
-    doctest_cmd="$(grep 'cargo test --workspace --doc' <<<"${phase}" | head -1 || true)"
+    doctest_cmd="$(grep 'workspace_run_make_jobserver cargo test --doc' <<<"${phase}" | head -1 || true)"
     if grep -qE -- '-j[[:space:]]*1|--jobs[[:space:]]+1' <<<"${clippy_cmd}"; then
       echo "test-check-remote-uses-builder-cores: clippy must not be given --jobs 1." >&2
       echo "${clippy_cmd}" >&2
@@ -1336,7 +1368,7 @@ test-check-remote-uses-builder-cores:
     unset_line="$(grep -n 'unset MAKEFLAGS' <<<"${phase}" | head -1 | cut -d: -f1 || true)"
     clippy_line="$(grep -n 'clippy-driver' <<<"${phase}" | head -1 | cut -d: -f1 || true)"
     nextest_line="$(grep -n 'cargo nextest' <<<"${phase}" | head -1 | cut -d: -f1 || true)"
-    doctest_line="$(grep -n 'cargo test --workspace --doc' <<<"${phase}" | head -1 | cut -d: -f1 || true)"
+    doctest_line="$(grep -n 'workspace_run_make_jobserver cargo test --doc' <<<"${phase}" | head -1 | cut -d: -f1 || true)"
     if [[ -z "${unset_line}" ]] || ! grep -q 'CARGO_MAKEFLAGS' <<<"${phase}"; then
       echo "test-check-remote-uses-builder-cores: instantiated buildPhase must unset MAKEFLAGS and CARGO_MAKEFLAGS so a 1-token jobserver cannot ignore --jobs." >&2
       echo "${phase}" >&2

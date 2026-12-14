@@ -24,6 +24,7 @@ use std::path::Path;
 
 use tempfile::TempDir;
 use xai_grok_shell::session_bus::act::{ActError, ActRequest, interject, queue};
+use xai_grok_shell::session_bus::frames::{act_from_frame, encode_act_frame};
 use xai_grok_shell::session_bus::listen::{
     BindRequest, SessionLayer, SessionListener, bind_session_socket, grok_oss_dir,
 };
@@ -243,4 +244,15 @@ fn interject_must_not_address_an_l3() {
         "{CONTRACT_L3} must be ActError::AddressesL3, got {err:?}"
     );
     let _ = &fx.listener;
+}
+
+#[test]
+fn encode_act_frame_round_trips_escaped_multiline_acts() {
+    let text = "line1\n\nline2\r\ncol\tcol\\n trailing ";
+    for method in ["type", "interject", "queue"] {
+        let bytes = encode_act_frame(method, "elephant", "origin-ml-act", text);
+        let parsed = act_from_frame(&bytes).expect("escaped multiline act frame");
+        assert_eq!(parsed.method, method);
+        assert_eq!(parsed.text, text);
+    }
 }

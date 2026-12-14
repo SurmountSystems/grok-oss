@@ -1,7 +1,8 @@
 //! Stdio MCP serve over the live L1 session bus.
 //!
 //! Transport is stdin/stdout only. This module does not bind TCP or Unix.
-//! Tool results are TOON through `xai_grok_tools::toon_encode`.
+//! Default replies stay today's `toon_v1` map. Format or verbosity goes through
+//! `render_reply`. MCP does not add `ok`. Errors stay `McpServeError`.
 
 use super::act::ActRequest;
 use super::approve::{approve, deny};
@@ -9,9 +10,10 @@ use super::listen::SessionLayer;
 use super::look_contract::{BgCommandRow, DescendantRow, SubagentsSnapshot, normalize_look_state};
 use super::methods::{
     BusEvent, BusListContext, BusWaitRequest, EventsSinceRequest, LookRequest, OwnsRequest,
-    SubscribeRequest, TranscriptRequest, bus_sessions, bus_wait, events_since, look, owns, score,
-    subagents, subscribe, transcript,
+    SubscribeRequest, TranscriptError, TranscriptRequest, TranscriptTurn, TurnSummary,
+    bus_sessions, bus_wait, events_since, look, owns, score, subagents, subscribe, transcript,
 };
+use super::output::{OutputFormat, RenderOptions, Verbosity, render_reply};
 use super::resolve::{ResolveSession, resolve_name};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -56,7 +58,7 @@ pub enum McpServeNetworkListener {
 }
 
 /// Failures named by the session-bus mcp-serve tests.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum McpServeError {
     #[error("unknown MCP tool {name}")]
     UnknownTool { name: String },
@@ -83,11 +85,11 @@ impl McpServe {
         TOOL_NAMES.iter().map(|name| (*name).to_owned()).collect()
     }
 
-    /// Call one named tool. `arguments` is the MCP JSON object. Result is TOON.
+    /// Call one named tool. `arguments` is the MCP JSON object.
     pub fn call_tool(&self, name: &str, arguments: &str) -> Result<String, McpServeError> {
         match name {
             "look" => self.tool_look(arguments),
-            "sessions" => self.tool_sessions(),
+            "sessions" => self.tool_sessions(arguments),
             "transcript" => self.tool_transcript(arguments),
             "owns" => self.tool_owns(arguments),
             "events_since" => self.tool_events_since(arguments),
@@ -117,6 +119,7 @@ impl McpServe {
 
     fn tool_look(&self, arguments: &str) -> Result<String, McpServeError> {
         let args = parse_object(arguments)?;
+        let output = parse_output_args(&args)?;
         let session_id = required_str(&args, "session_id")?;
         let depth = optional_u64(&args, "depth", 0)?;
         let depth = u32::try_from(depth).unwrap_or(u32::MAX);
@@ -133,14 +136,48 @@ impl McpServe {
             "session_id".to_owned(),
             Value::String(session_id.to_owned()),
         );
-        if let Some(goal) = state.goal {
-            fields.insert("goal".to_owned(), Value::String(goal));
-        }
-        if let Some(plan) = state.plan {
-            fields.insert("plan".to_owned(), Value::String(plan));
-        }
-        if let Some(pending) = state.pending_approval {
-            fields.insert("pending_approval".to_owned(), Value::String(pending));
+        if output.given() {
+            fields.insert("n".to_owned(), Value::from(state.turns.len() as u64));
+            fields.insert(
+                "goal".to_owned(),
+                Value::String(state.goal.clone().unwrap_or_default()),
+            );
+            fields.insert(
+                "plan".to_owned(),
+                Value::String(state.plan.clone().unwrap_or_default()),
+            );
+            fields.insert(
+                "pending_approval".to_owned(),
+                Value::String(state.pending_approval.clone().unwrap_or_default()),
+            );
+            fields.insert(
+                "state".to_owned(),
+                Value::String(normalize_look_state(&state.state).to_owned()),
+            );
+            let turns = state
+                .turns
+                .iter()
+                .map(|turn| look_turn_object(turn, false))
+                .collect();
+            fields.insert("turns".to_owned(), Value::Array(turns));
+        } else {
+            if let Some(goal) = state.goal.clone() {
+                fields.insert("goal".to_owned(), Value::String(goal));
+            }
+            if let Some(plan) = state.plan.clone() {
+                fields.insert("plan".to_owned(), Value::String(plan));
+            }
+            if let Some(pending) = state.pending_approval.clone() {
+                fields.insert("pending_approval".to_owned(), Value::String(pending));
+            }
+            if !state.turns.is_empty() {
+                let turns = state
+                    .turns
+                    .iter()
+                    .map(|turn| look_turn_object(turn, true))
+                    .collect();
+                fields.insert("turns".to_owned(), Value::Array(turns));
+            }
         }
         if !state.todos.is_empty() {
             fields.insert(
@@ -154,24 +191,13 @@ impl McpServe {
                 Value::Array(state.dirty_files.into_iter().map(Value::String).collect()),
             );
         }
-        if !state.turns.is_empty() {
-            let turns = state
-                .turns
-                .into_iter()
-                .map(|turn| {
-                    let mut row = Map::new();
-                    row.insert("id".to_owned(), Value::String(turn.id));
-                    row.insert("summary".to_owned(), Value::String(turn.summary));
-                    Value::Object(row)
-                })
-                .collect();
-            fields.insert("turns".to_owned(), Value::Array(turns));
-        }
         insert_row_tables(&mut fields, descendants, bg_commands);
-        toon_v1(fields)
+        reply("look", fields, &output, depth)
     }
 
-    fn tool_sessions(&self) -> Result<String, McpServeError> {
+    fn tool_sessions(&self, arguments: &str) -> Result<String, McpServeError> {
+        let args = parse_object(arguments)?;
+        let output = parse_output_args(&args)?;
         let rows = bus_sessions(&BusListContext {
             xdg_runtime_dir: &self.xdg_runtime_dir,
             grok_home: &self.grok_home,
@@ -203,29 +229,27 @@ impl McpServe {
             .collect();
         let mut fields = Map::new();
         fields.insert("sessions".to_owned(), Value::Array(sessions));
-        toon_v1(fields)
+        reply("sessions", fields, &output, 0)
     }
 
     fn tool_transcript(&self, arguments: &str) -> Result<String, McpServeError> {
         let args = parse_object(arguments)?;
+        let output = parse_output_args(&args)?;
         let session_id = required_str(&args, "session_id")?;
-        let since_turn_id = required_str(&args, "since_turn_id")?;
+        let since_turn_id = optional_str(&args, "since_turn_id")?.unwrap_or("");
         let slice = transcript(TranscriptRequest {
             xdg_runtime_dir: &self.xdg_runtime_dir,
             grok_home: &self.grok_home,
             session_id,
             since_turn_id,
         })
-        .map_err(|err| tool_failed("transcript", err))?;
+        .map_err(transcript_failed)?;
+        let flatten = !output.given();
+        let n = slice.turns.len() as u64;
         let turns = slice
             .turns
-            .into_iter()
-            .map(|turn| {
-                let mut row = Map::new();
-                row.insert("id".to_owned(), Value::String(turn.id));
-                row.insert("text".to_owned(), Value::String(turn.text));
-                Value::Object(row)
-            })
+            .iter()
+            .map(|turn| transcript_turn_object(turn, flatten))
             .collect();
         let mut fields = Map::new();
         fields.insert(
@@ -236,12 +260,16 @@ impl McpServe {
             "since_turn_id".to_owned(),
             Value::String(since_turn_id.to_owned()),
         );
+        if output.given() {
+            fields.insert("n".to_owned(), Value::from(n));
+        }
         fields.insert("turns".to_owned(), Value::Array(turns));
-        toon_v1(fields)
+        reply("transcript", fields, &output, 0)
     }
 
     fn tool_owns(&self, arguments: &str) -> Result<String, McpServeError> {
         let args = parse_object(arguments)?;
+        let output = parse_output_args(&args)?;
         let session_id = required_str(&args, "session_id")?;
         let path = required_str(&args, "path")?;
         let layer = owns(OwnsRequest {
@@ -261,11 +289,12 @@ impl McpServe {
             "layer".to_owned(),
             Value::String(layer_name(layer).to_owned()),
         );
-        toon_v1(fields)
+        reply("owns", fields, &output, 0)
     }
 
     fn tool_events_since(&self, arguments: &str) -> Result<String, McpServeError> {
         let args = parse_object(arguments)?;
+        let output = parse_output_args(&args)?;
         let session_id = required_str(&args, "session_id")?;
         let since_seq = optional_u64(&args, "since_seq", 0)?;
         let events = events_since(EventsSinceRequest {
@@ -283,15 +312,16 @@ impl McpServe {
         );
         fields.insert("since_seq".to_owned(), Value::from(since_seq));
         fields.insert("events".to_owned(), Value::Array(event_values));
-        toon_v1(fields)
+        reply("events_since", fields, &output, 0)
     }
 
     fn tool_bus_wait(&self, arguments: &str) -> Result<String, McpServeError> {
         let args = parse_object(arguments)?;
+        let output = parse_output_args(&args)?;
         let session_id = required_str(&args, "session_id")?;
         let timeout_ms = optional_u64(&args, "timeout_ms", DEFAULT_BUS_WAIT_MS)?;
         if let Some(state) = optional_str(&args, "state")? {
-            return self.tool_bus_wait_state(session_id, state, timeout_ms);
+            return self.tool_bus_wait_state(session_id, state, timeout_ms, &output);
         }
         let filter_kind = optional_str(&args, "filter_kind")?;
         let event = bus_wait(BusWaitRequest {
@@ -317,7 +347,7 @@ impl McpServe {
                 fields.insert("event".to_owned(), other);
             }
         }
-        toon_v1(fields)
+        reply("bus_wait", fields, &output, 0)
     }
 
     fn tool_bus_wait_state(
@@ -325,6 +355,7 @@ impl McpServe {
         session_id: &str,
         requested: &str,
         timeout_ms: u64,
+        output: &OutputArgs,
     ) -> Result<String, McpServeError> {
         let want = normalize_look_state(requested);
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -342,7 +373,7 @@ impl McpServe {
                     Value::String(session_id.to_owned()),
                 );
                 fields.insert("state".to_owned(), Value::String(want.to_owned()));
-                return toon_v1(fields);
+                return reply("bus_wait", fields, output, 0);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -357,6 +388,7 @@ impl McpServe {
 
     fn tool_resolve(&self, arguments: &str) -> Result<String, McpServeError> {
         let args = parse_object(arguments)?;
+        let output = parse_output_args(&args)?;
         let query = required_str(&args, "query")?;
         let rows = bus_sessions(&BusListContext {
             xdg_runtime_dir: &self.xdg_runtime_dir,
@@ -382,7 +414,7 @@ impl McpServe {
                     Value::String(hit.matched_field.to_string()),
                 );
                 fields.insert("matched_value".into(), Value::String(hit.matched_value));
-                toon_v1(fields)
+                reply("resolve", fields, &output, 0)
             }
             Err(err) => Err(tool_failed("resolve", err)),
         }
@@ -390,43 +422,53 @@ impl McpServe {
 
     fn tool_subagents(&self, arguments: &str) -> Result<String, McpServeError> {
         let args = parse_object(arguments)?;
+        let output = parse_output_args(&args)?;
         let session_id = required_str(&args, "session_id")?;
+        let depth = optional_u64(&args, "depth", 2)?;
+        let depth = u32::try_from(depth).unwrap_or(u32::MAX);
         let snapshot: SubagentsSnapshot = subagents(LookRequest {
             xdg_runtime_dir: &self.xdg_runtime_dir,
             grok_home: &self.grok_home,
             session_id,
         })
         .map_err(|err| tool_failed("subagents", err))?;
+        let (descendants, bg_commands) = filter_look_rows_by_depth(
+            session_id,
+            depth,
+            &snapshot.descendants,
+            &snapshot.bg_commands,
+        );
         let mut fields = Map::new();
         fields.insert(
             "session_id".to_owned(),
             Value::String(session_id.to_owned()),
         );
-        fields.insert(
-            "subagents".to_owned(),
-            Value::Array(
-                snapshot
-                    .descendants
-                    .into_iter()
-                    .map(descendant_object)
-                    .collect(),
-            ),
-        );
-        fields.insert(
-            "bg_commands".to_owned(),
-            Value::Array(
-                snapshot
-                    .bg_commands
-                    .into_iter()
-                    .map(bg_command_object)
-                    .collect(),
-            ),
-        );
-        toon_v1(fields)
+        if output.given() {
+            fields.insert("n".to_owned(), Value::from(descendants.len() as u64));
+            fields.insert(
+                "descendants".to_owned(),
+                Value::Array(descendants.iter().cloned().map(descendant_object).collect()),
+            );
+            fields.insert(
+                "bg_commands".to_owned(),
+                Value::Array(bg_commands.iter().cloned().map(bg_command_object).collect()),
+            );
+        } else {
+            fields.insert(
+                "subagents".to_owned(),
+                Value::Array(descendants.into_iter().map(descendant_object).collect()),
+            );
+            fields.insert(
+                "bg_commands".to_owned(),
+                Value::Array(bg_commands.into_iter().map(bg_command_object).collect()),
+            );
+        }
+        reply("subagents", fields, &output, depth)
     }
 
     fn tool_score(&self, arguments: &str) -> Result<String, McpServeError> {
         let args = parse_object(arguments)?;
+        let output = parse_output_args(&args)?;
         let session_id = required_str(&args, "session_id")?;
         let value = score(LookRequest {
             xdg_runtime_dir: &self.xdg_runtime_dir,
@@ -440,11 +482,12 @@ impl McpServe {
             Value::String(session_id.to_owned()),
         );
         fields.insert("score".to_owned(), Value::from(value));
-        toon_v1(fields)
+        reply("score", fields, &output, 0)
     }
 
     fn tool_subscribe(&self, arguments: &str) -> Result<String, McpServeError> {
         let args = parse_object(arguments)?;
+        let output = parse_output_args(&args)?;
         let session_id = required_str(&args, "session_id")?;
         let since_seq = match args.get("since_seq") {
             None | Some(Value::Null) => None,
@@ -467,8 +510,10 @@ impl McpServe {
             "session_id".to_owned(),
             Value::String(session_id.to_owned()),
         );
-        fields.insert("ok".to_owned(), Value::Bool(true));
-        toon_v1(fields)
+        if !output.given() {
+            fields.insert("ok".to_owned(), Value::Bool(true));
+        }
+        reply("subscribe", fields, &output, 0)
     }
 
     fn tool_permission(
@@ -477,6 +522,7 @@ impl McpServe {
         arguments: &str,
     ) -> Result<String, McpServeError> {
         let args = parse_object(arguments)?;
+        let output = parse_output_args(&args)?;
         let session_id = required_str(&args, "session_id")?;
         let client = required_str(&args, "client")?;
         let origin_id = required_str(&args, "origin_id")?;
@@ -516,7 +562,7 @@ impl McpServe {
         fields.insert("client".to_owned(), Value::String(accepted.client));
         fields.insert("origin_id".to_owned(), Value::String(accepted.origin_id));
         fields.insert("text".to_owned(), Value::String(accepted.text));
-        toon_v1(fields)
+        reply(method, fields, &output, 0)
     }
 }
 
@@ -527,6 +573,111 @@ pub fn start_stdio(request: McpServeRequest<'_>) -> Result<McpServe, McpServeErr
         xdg_runtime_dir: request.xdg_runtime_dir.to_path_buf(),
         grok_home: request.grok_home.to_path_buf(),
     })
+}
+
+struct OutputArgs {
+    format: Option<OutputFormat>,
+    verbosity: Option<Verbosity>,
+}
+
+impl OutputArgs {
+    fn given(&self) -> bool {
+        self.format.is_some() || self.verbosity.is_some()
+    }
+
+    fn render_opts(&self, depth: u32) -> RenderOptions {
+        RenderOptions {
+            format: self.format.unwrap_or(OutputFormat::Toon),
+            verbosity: self.verbosity.unwrap_or(Verbosity::Normal),
+            depth,
+        }
+    }
+}
+
+fn parse_output_args(args: &Map<String, Value>) -> Result<OutputArgs, McpServeError> {
+    Ok(OutputArgs {
+        format: parse_format(args)?,
+        verbosity: parse_verbosity(args)?,
+    })
+}
+
+fn parse_format(args: &Map<String, Value>) -> Result<Option<OutputFormat>, McpServeError> {
+    match optional_str(args, "format")? {
+        None => Ok(None),
+        Some("toon") => Ok(Some(OutputFormat::Toon)),
+        Some("json") => Ok(Some(OutputFormat::Json)),
+        Some(other) => Err(McpServeError::InvalidArguments {
+            detail: format!("format must be toon or json, got {other}"),
+        }),
+    }
+}
+
+fn parse_verbosity(args: &Map<String, Value>) -> Result<Option<Verbosity>, McpServeError> {
+    match optional_str(args, "verbosity")? {
+        None => Ok(None),
+        Some("quiet") => Ok(Some(Verbosity::Quiet)),
+        Some("normal") => Ok(Some(Verbosity::Normal)),
+        Some("full") => Ok(Some(Verbosity::Full)),
+        Some(other) => Err(McpServeError::InvalidArguments {
+            detail: format!("verbosity must be quiet, normal, or full, got {other}"),
+        }),
+    }
+}
+
+fn reply(
+    method: &str,
+    fields: Map<String, Value>,
+    output: &OutputArgs,
+    depth: u32,
+) -> Result<String, McpServeError> {
+    if output.given() {
+        Ok(render_reply(
+            method,
+            Value::Object(fields),
+            &output.render_opts(depth),
+        ))
+    } else {
+        toon_v1(fields)
+    }
+}
+
+/// Default MCP look/transcript path: LF and CR become a space, then trim.
+fn flatten_line(raw: &str) -> String {
+    raw.replace(['\n', '\r'], " ").trim().to_string()
+}
+
+fn look_turn_object(turn: &TurnSummary, flatten: bool) -> Value {
+    let mut row = Map::new();
+    row.insert("id".to_owned(), Value::String(turn.id.clone()));
+    let summary = if flatten {
+        flatten_line(&turn.summary)
+    } else {
+        turn.summary.clone()
+    };
+    row.insert("summary".to_owned(), Value::String(summary));
+    if !flatten {
+        if let Some(started_at) = &turn.started_at {
+            row.insert("started_at".to_owned(), Value::String(started_at.clone()));
+        }
+    }
+    Value::Object(row)
+}
+
+fn transcript_turn_object(turn: &TranscriptTurn, flatten: bool) -> Value {
+    let mut row = Map::new();
+    row.insert("id".to_owned(), Value::String(turn.id.clone()));
+    let text = if flatten {
+        flatten_line(&turn.text)
+    } else {
+        turn.text.clone()
+    };
+    row.insert("text".to_owned(), Value::String(text));
+    if !flatten {
+        if let Some(started_at) = &turn.started_at {
+            row.insert("started_at".to_owned(), Value::String(started_at.clone()));
+        }
+    }
+    Value::Object(row)
 }
 
 /// Depth 0 omits both tables even when the snapshot has rows. Depth 1 is L2
@@ -691,6 +842,13 @@ fn tool_failed(name: &'static str, err: impl std::fmt::Display) -> McpServeError
     McpServeError::ToolFailed {
         name: name.to_owned(),
         detail: err.to_string(),
+    }
+}
+
+fn transcript_failed(err: TranscriptError) -> McpServeError {
+    McpServeError::ToolFailed {
+        name: "transcript".to_owned(),
+        detail: format!("{}: {err}", err.code()),
     }
 }
 

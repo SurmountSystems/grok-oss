@@ -26,6 +26,8 @@ use xai_grok_shell::session_bus::listen::{
 const CLIENT: &str = "elephant";
 const SESSION: &str = "sess-e2e-1";
 const TYPED: &str = "hello-from-bus";
+/// Blank line, CRLF, tab, trailing space, and a literal two-char backslash-n.
+const NEWLINE_TYPED: &str = "line1\n\nline2\r\ncol\tcol\\n trailing ";
 /// Composer text for the `/plan` slash live-submit contract. Not `/plan --soft`.
 const PLAN_SLASH: &str = "/plan update the auth gate please";
 const PLAN_DESC: &str = "update the auth gate please";
@@ -415,6 +417,160 @@ fn bus_type_then_enter_submits_exactly_once_with_no_queued_duplicate() {
         "poll must drain Enter into the real TUI"
     );
     assert_bus_enter_submitted_once(&app, TYPED, TYPED);
+}
+
+fn live_submit_text(app: &AppView) -> Option<String> {
+    app.agents.values().find_map(|agent| {
+        agent
+            .session
+            .in_flight_prompt
+            .as_ref()
+            .map(|prompt| prompt.text.clone())
+    })
+}
+
+fn last_user_prompt_text(app: &AppView) -> Option<String> {
+    let agent = app.active_agent()?;
+    match agent.scrollback.last().map(|entry| &entry.block) {
+        Some(RenderBlock::UserPrompt(block)) => Some(block.text.clone()),
+        _ => None,
+    }
+}
+
+fn assert_no_paste_chip(text: &str) {
+    assert!(
+        !text.contains("[Pasted:"),
+        "submitted or composer text must not be the paste-chip placeholder, got {text:?}"
+    );
+}
+
+/// Stream F: bus type --stdin keeps newlines in the composer; Enter submits those bytes once.
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_type_stdin_keeps_newlines_in_the_composer() {
+    let home = TempDir::new("type-nl-home");
+    let runtime = TempDir::new("type-nl-run");
+    let state = TempDir::new("type-nl-state");
+    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime.0);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state.0);
+    write_bus_config(&home.0, true);
+    let session_id = unique_session_id("tnl");
+    let _listener = bind_l1(&runtime.0, &home.0, &session_id);
+
+    let mut app = test_app_with_agent();
+    arm_app(&mut app, &session_id);
+
+    let type_origin = origin_id(&session_id, "type");
+    act::type_text(act_request(
+        &runtime.0,
+        &home.0,
+        &state.0,
+        &session_id,
+        &type_origin,
+        NEWLINE_TYPED,
+    ))
+    .expect("bus type must be accepted when armed");
+    assert!(
+        crate::app::bus_adapter::poll(&mut app),
+        "poll must drain the type act into the real composer"
+    );
+    let composer = app.composer_text();
+    assert_eq!(
+        composer, NEWLINE_TYPED,
+        "composer must hold the typed bytes including a blank line, CRLF, a tab, a trailing space, and a literal backslash-n"
+    );
+    assert_no_paste_chip(&composer);
+
+    let key_origin = origin_id(&session_id, "key");
+    act::key(act_request(
+        &runtime.0,
+        &home.0,
+        &state.0,
+        &session_id,
+        &key_origin,
+        "Enter",
+    ))
+    .expect("bus key Enter must be accepted when armed");
+    assert!(
+        crate::app::bus_adapter::poll(&mut app),
+        "poll must drain Enter into the real TUI"
+    );
+    let submitted = live_submit_text(&app).expect("live submit must hold the typed bytes");
+    assert_eq!(
+        submitted, NEWLINE_TYPED,
+        "Enter through the bus must submit the typed bytes once, including trailing space"
+    );
+    assert_no_paste_chip(&submitted);
+    assert_eq!(
+        pending_copies(&app, NEWLINE_TYPED),
+        0,
+        "pending_prompts must not hold a duplicate of the submitted text; queued={:?}",
+        app.queued_prompts()
+    );
+    assert_bus_enter_submitted_once(&app, NEWLINE_TYPED, NEWLINE_TYPED);
+}
+
+/// Stream F: interject and queue keep newlines the same way as type --stdin.
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_interject_and_queue_keep_newlines() {
+    let home = TempDir::new("iq-nl-home");
+    let runtime = TempDir::new("iq-nl-run");
+    let state = TempDir::new("iq-nl-state");
+    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime.0);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state.0);
+    write_bus_config(&home.0, true);
+    let session_id = unique_session_id("iqnl");
+    let _listener = bind_l1(&runtime.0, &home.0, &session_id);
+
+    let mut app = test_app_with_agent();
+    arm_app(&mut app, &session_id);
+
+    let interject_origin = origin_id(&session_id, "interject");
+    act::interject(act_request(
+        &runtime.0,
+        &home.0,
+        &state.0,
+        &session_id,
+        &interject_origin,
+        NEWLINE_TYPED,
+    ))
+    .expect("bus interject must be accepted when armed");
+    assert!(
+        crate::app::bus_adapter::poll(&mut app),
+        "poll must drain interject into the real TUI"
+    );
+    let interjected = last_user_prompt_text(&app).expect("interject paints a user prompt");
+    assert_eq!(
+        interjected, NEWLINE_TYPED,
+        "interject must keep a blank line, CRLF, a tab, a trailing space, and a literal backslash-n"
+    );
+    assert_no_paste_chip(&interjected);
+
+    let queue_origin = origin_id(&session_id, "queue");
+    act::queue(act_request(
+        &runtime.0,
+        &home.0,
+        &state.0,
+        &session_id,
+        &queue_origin,
+        NEWLINE_TYPED,
+    ))
+    .expect("bus queue must be accepted when armed");
+    assert!(
+        crate::app::bus_adapter::poll(&mut app),
+        "poll must drain queue into pending_prompts"
+    );
+    let queued = app.queued_prompts();
+    assert!(
+        queued.iter().any(|text| text == NEWLINE_TYPED),
+        "queue must keep the typed bytes including newlines; queued={queued:?}"
+    );
+    for text in &queued {
+        assert_no_paste_chip(text);
+    }
 }
 
 /// `/plan ...` plus bus Enter must take the live submit path, not sit queued with prompt ack and no handle_prompt.

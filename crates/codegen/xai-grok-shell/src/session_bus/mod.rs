@@ -14,6 +14,7 @@ pub mod listen;
 pub mod look_contract;
 pub mod mcp_serve;
 pub mod methods;
+mod output;
 pub mod owns;
 pub mod resolve;
 pub mod transcript;
@@ -21,3 +22,4 @@ pub mod transcript;
 pub use look_contract::{
     BgCommandRow, DescendantRow, SubagentsSnapshot, descendant_layer, normalize_look_state,
 };
+pub use output::{OutputFormat, RenderOptions, Verbosity, render_error, render_reply};

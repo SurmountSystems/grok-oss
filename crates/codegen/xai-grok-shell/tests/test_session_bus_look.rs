@@ -15,7 +15,8 @@ use tempfile::TempDir;
 use xai_grok_shell::session_bus::frames::MAX_MESSAGE_BYTES;
 use xai_grok_shell::session_bus::listen::{
     BgCommandRow, BindRequest, DescendantRow, SessionLayer, SessionListener, SubagentsSnapshot,
-    bind_session_socket, grok_oss_dir, normalize_look_state, send_look, socket_path,
+    bind_session_socket, encode_look_ok_payload, grok_oss_dir, look_state_from_ok_frame,
+    normalize_look_state, send_look, socket_path,
 };
 use xai_grok_shell::session_bus::methods::{LookRequest, SessionLookState, TurnSummary, look};
 
@@ -57,18 +58,22 @@ fn four_turns_look_state() -> SessionLookState {
             TurnSummary {
                 id: "turn-a".into(),
                 summary: "first".into(),
+                ..TurnSummary::default()
             },
             TurnSummary {
                 id: "turn-b".into(),
                 summary: "second".into(),
+                ..TurnSummary::default()
             },
             TurnSummary {
                 id: "turn-c".into(),
                 summary: "third".into(),
+                ..TurnSummary::default()
             },
             TurnSummary {
                 id: "turn-d".into(),
                 summary: "fourth".into(),
+                ..TurnSummary::default()
             },
         ],
         goal: Some("ship the session bus".into()),
@@ -454,4 +459,194 @@ fn subagents_over_socket_reads_id_layer_parent_state_tool_elapsed() {
         Some(snap.bg_commands.len())
     );
     drop(listener);
+}
+
+fn length_prefixed_payload(payload: &str) -> Vec<u8> {
+    let bytes = payload.as_bytes();
+    let mut frame = Vec::with_capacity(4 + bytes.len());
+    frame.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    frame.extend_from_slice(bytes);
+    frame
+}
+
+#[test]
+fn look_skips_a_prompt_that_is_only_a_system_reminder() {
+    let xdg = TempDir::new().expect("xdg runtime dir");
+    let grok_home = TempDir::new().expect("grok home");
+    let dir = grok_oss_dir(xdg.path());
+    fs::create_dir_all(&dir).expect("mkdir grok-oss");
+    chmod_0700(&dir);
+    let mut listener =
+        bind_session_socket(l1_bind(xdg.path(), "sess-look-skip-rem")).expect("bind");
+    listener.set_look_state(SessionLookState {
+        turns: vec![
+            TurnSummary {
+                id: "t0".into(),
+                summary: "oldest real".into(),
+                ..TurnSummary::default()
+            },
+            TurnSummary {
+                id: "trem".into(),
+                summary: "<system-reminder>\nonly a reminder\n</system-reminder>".into(),
+                ..TurnSummary::default()
+            },
+            TurnSummary {
+                id: "t1".into(),
+                summary: "keep-1".into(),
+                ..TurnSummary::default()
+            },
+            TurnSummary {
+                id: "t2".into(),
+                summary: "keep-2".into(),
+                ..TurnSummary::default()
+            },
+            TurnSummary {
+                id: "t3".into(),
+                summary: "keep-3".into(),
+                ..TurnSummary::default()
+            },
+        ],
+        ..SessionLookState::default()
+    });
+    let snap = look(LookRequest {
+        xdg_runtime_dir: xdg.path(),
+        grok_home: grok_home.path(),
+        session_id: "sess-look-skip-rem",
+    })
+    .expect("look");
+    let ids: Vec<&str> = snap.turns.iter().map(|turn| turn.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["t1", "t2", "t3"],
+        "look must skip a prompt that is only a system-reminder and still return the last three real turns"
+    );
+    assert!(
+        snap.turns
+            .iter()
+            .all(|turn| !turn.summary.contains("<system-reminder>")),
+        "look summaries must not contain system-reminder text"
+    );
+    drop(listener);
+}
+
+#[test]
+fn look_keeps_real_text_from_a_mixed_prompt() {
+    let xdg = TempDir::new().expect("xdg runtime dir");
+    let grok_home = TempDir::new().expect("grok home");
+    let dir = grok_oss_dir(xdg.path());
+    fs::create_dir_all(&dir).expect("mkdir grok-oss");
+    chmod_0700(&dir);
+    let mixed =
+        "operator bytes\n<system-reminder>\nnudge\n</system-reminder>\nkeep <withheld:SECRET>";
+    let mut listener = bind_session_socket(l1_bind(xdg.path(), "sess-look-mixed")).expect("bind");
+    listener.set_look_state(SessionLookState {
+        turns: vec![TurnSummary {
+            id: "tmix".into(),
+            summary: mixed.into(),
+            ..TurnSummary::default()
+        }],
+        ..SessionLookState::default()
+    });
+    let snap = look(LookRequest {
+        xdg_runtime_dir: xdg.path(),
+        grok_home: grok_home.path(),
+        session_id: "sess-look-mixed",
+    })
+    .expect("look");
+    assert_eq!(snap.turns.len(), 1);
+    assert_eq!(
+        snap.turns[0].summary, "operator bytes\n\nkeep <withheld:SECRET>",
+        "mixed prompt must keep remaining operator text byte-for-byte"
+    );
+    assert!(
+        !snap.turns[0].summary.contains("<system-reminder>"),
+        "stripped look summary must not keep the reminder tags"
+    );
+    assert!(
+        snap.turns[0].summary.contains("<withheld:SECRET>"),
+        "<withheld:CLASS> must stay intact"
+    );
+    drop(listener);
+}
+
+#[test]
+fn look_frame_round_trips_with_and_without_started_at() {
+    let with_time = SessionLookState {
+        turns: vec![TurnSummary {
+            id: "t-time".into(),
+            summary: "has-time".into(),
+            started_at: Some("2026-01-02T03:04:05Z".into()),
+        }],
+        ..SessionLookState::default()
+    };
+    let payload = encode_look_ok_payload(Some(&with_time));
+    assert!(
+        payload.contains("started_at0: 2026-01-02T03:04:05Z"),
+        "present started_at must ride the look.ok frame"
+    );
+    let decoded = look_state_from_ok_frame(&length_prefixed_payload(&payload)).expect("decode");
+    assert_eq!(
+        decoded.turns[0].started_at.as_deref(),
+        Some("2026-01-02T03:04:05Z")
+    );
+
+    let without_time = SessionLookState {
+        turns: vec![TurnSummary {
+            id: "t-none".into(),
+            summary: "no-time".into(),
+            started_at: None,
+        }],
+        ..SessionLookState::default()
+    };
+    let payload = encode_look_ok_payload(Some(&without_time));
+    assert!(
+        !payload.contains("started_at0:"),
+        "unknown started_at must be omitted from the frame"
+    );
+    let decoded = look_state_from_ok_frame(&length_prefixed_payload(&payload)).expect("decode");
+    assert_eq!(decoded.turns[0].started_at, None);
+}
+
+#[test]
+fn look_frame_round_trips_multiline_summary_with_enc_header() {
+    let state = SessionLookState {
+        turns: vec![TurnSummary {
+            id: "t-ml".into(),
+            summary: "line1\nline2".into(),
+            ..TurnSummary::default()
+        }],
+        ..SessionLookState::default()
+    };
+    let payload = encode_look_ok_payload(Some(&state));
+    assert!(
+        payload.contains("enc: esc1"),
+        "a newline in summary{{i}} must set enc: esc1"
+    );
+    assert!(
+        payload.contains("line1\\nline2"),
+        "look.ok must wire-escape newlines in summary{{i}}"
+    );
+    let decoded = look_state_from_ok_frame(&length_prefixed_payload(&payload)).expect("decode");
+    assert_eq!(decoded.turns[0].summary, "line1\nline2");
+}
+
+#[test]
+fn old_look_frame_without_enc_header_decodes_as_before() {
+    let payload = "v: 1\nkind: look.ok\nstate: idle\nn: 1\nid0: old\nsummary0: one line\n";
+    assert!(
+        !payload.contains("enc:"),
+        "old look.ok fixture has no enc header"
+    );
+    let decoded = look_state_from_ok_frame(&length_prefixed_payload(payload)).expect("decode");
+    assert_eq!(decoded.turns[0].id, "old");
+    assert_eq!(decoded.turns[0].summary, "one line");
+    assert_eq!(decoded.turns[0].started_at, None);
+
+    let literal_slash_n = "v: 1\nkind: look.ok\nstate: idle\nn: 1\nid0: t1\nsummary0: a\\nb\n";
+    let decoded =
+        look_state_from_ok_frame(&length_prefixed_payload(literal_slash_n)).expect("decode");
+    assert_eq!(
+        decoded.turns[0].summary, "a\\nb",
+        "a typed literal backslash-n in a frame without enc: esc1 is never unescaped"
+    );
 }

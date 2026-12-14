@@ -622,7 +622,7 @@ fn check_remote_quotes_quality_attr_and_nix_retry_uses_argv() {
         .find("cargo nextest run --workspace --locked")
         .expect("check-remote nextest");
     let doc_at = remote
-        .find("cargo test --workspace --doc --locked")
+        .find("workspace_run_make_jobserver cargo test --doc --locked")
         .expect("check-remote doctests");
     assert!(
         fmt_at < clippy_at && clippy_at < nextest_at && nextest_at < doc_at,
@@ -998,8 +998,12 @@ fn just_check_local_is_cargo_only_and_does_not_nix() {
         "just check-local must run cargo nextest run --workspace --locked:\n{local}"
     );
     assert!(
-        local.contains("cargo test --doc --workspace --locked"),
-        "just check-local must run cargo test --doc --workspace --locked:\n{local}"
+        local.contains("cargo test --doc --locked --jobs")
+            && local.contains("grok_helper doctest-crates")
+            && local.contains("unset MAKEFLAGS")
+            && !local.contains("cargo test --workspace --doc")
+            && !local.contains("cargo test --doc --workspace"),
+        "just check-local must run cargo test --doc --locked -p from grok_helper doctest-crates after unset MAKEFLAGS:\n{local}"
     );
     let fmt_at = local
         .find("cargo fmt --all -- --check")
@@ -1011,7 +1015,7 @@ fn just_check_local_is_cargo_only_and_does_not_nix() {
         .find("cargo nextest run --workspace --locked")
         .expect("nextest command");
     let doc_at = local
-        .find("cargo test --doc --workspace --locked")
+        .find("cargo test --doc --locked --jobs")
         .expect("doctest command");
     assert!(
         fmt_at < clippy_at && clippy_at < nextest_at && nextest_at < doc_at,
@@ -1120,8 +1124,10 @@ fn workspace_quality_source_matches_just_test() {
         "workspace-cargo-quality must not be compile-only"
     );
     assert!(
-        quality.contains("test --workspace --doc"),
-        "quality must run cargo test --workspace --doc"
+        quality.contains("workspace_run_make_jobserver cargo test --doc")
+            && quality.contains("grok-nix-helper doctest-crates")
+            && !quality.contains("cargo test --workspace --doc"),
+        "quality must run cargo test --doc -p from grok-nix-helper doctest-crates (not --workspace --doc)"
     );
     assert!(
         !quality.contains("crates/codegen/cargo-mem-guard/Cargo.toml")
@@ -1270,7 +1276,7 @@ fn workspace_quality_fmt_then_clippy_then_nextest_and_helper_tests() {
     );
     let doctest = must_contain_at(
         phase,
-        "cargo test --workspace --doc",
+        "workspace_run_make_jobserver cargo test --doc",
         "doctests after nextest",
     );
     assert!(
@@ -2372,5 +2378,20 @@ fn check_remote_and_workspace_quality_doctests_use_cargo_build_jobs_not_link_job
             !line.contains("CARGO_LINK_JOBS"),
             "{where_} doctests must not pass CARGO_LINK_JOBS: {line}"
         );
+    }
+}
+
+#[test]
+fn committed_doctest_crate_list_equals_crates_with_doctests() {
+    let Some(root) = repo_root() else {
+        return;
+    };
+    let scanned = match crate::doctest_crates::crates_with_doctests(&root) {
+        Ok(v) => v,
+        Err(e) => panic!("crates_with_doctests: {e}"),
+    };
+    let list = root.join(crate::doctest_crates::COMMITTED_LIST_REL);
+    if let Err(e) = crate::doctest_crates::compare_scan_to_list_file(&scanned, &list) {
+        panic!("{e}");
     }
 }

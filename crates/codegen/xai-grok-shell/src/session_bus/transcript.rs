@@ -1,6 +1,8 @@
 //! `grok-oss bus transcript --since TURN_ID`: later turns only, not the full session text.
 
-use super::listen::{live_meta, socket_path, transcript_over_socket};
+use super::listen::{
+    live_meta, sanitize_transcript_turns, transcript_over_socket, turns_after_since,
+};
 use std::path::Path;
 
 pub use super::listen::TranscriptTurn;
@@ -32,50 +34,81 @@ pub enum TranscriptError {
         session_id: String,
         since_turn_id: String,
     },
+    #[error("transcript reply for {session_id} is over 65536 bytes")]
+    TooLarge { session_id: String },
 }
 
-fn stored_transcript_turns(
-    request: TranscriptRequest<'_>,
-) -> Result<Vec<TranscriptTurn>, TranscriptError> {
-    if let Some(meta) = live_meta(request.session_id) {
-        return meta
-            .transcript_turns
-            .ok_or_else(|| TranscriptError::NoTranscript {
-                session_id: request.session_id.to_owned(),
-            });
-    }
-    match transcript_over_socket(request.xdg_runtime_dir, request.session_id) {
-        Ok(Some(turns)) => Ok(turns),
-        Ok(None) => Err(TranscriptError::NoTranscript {
-            session_id: request.session_id.to_owned(),
-        }),
-        Err(_) => {
-            if socket_path(request.xdg_runtime_dir, request.session_id).exists() {
-                Err(TranscriptError::NoTranscript {
-                    session_id: request.session_id.to_owned(),
-                })
-            } else {
-                Err(TranscriptError::NoSession {
-                    session_id: request.session_id.to_owned(),
-                })
-            }
+impl TranscriptError {
+    /// Wire `error:` code for the four transcript failures.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NoSession { .. } => "no_session",
+            Self::NoTranscript { .. } => "no_transcript",
+            Self::UnknownTurn { .. } => "unknown_turn",
+            Self::TooLarge { .. } => "transcript_too_large",
         }
     }
 }
 
-/// Turns strictly after `since_turn_id`. Not the full session text and not look's last three.
+/// Turns strictly after `since_turn_id`. Empty since is every turn.
+///
+/// live_meta cuts here. The socket path is already cut by the listener.
 pub fn transcript(request: TranscriptRequest<'_>) -> Result<TranscriptSlice, TranscriptError> {
     let _ = request.grok_home;
-    let stored = stored_transcript_turns(request)?;
-    let Some(cursor) = stored
-        .iter()
-        .position(|turn| turn.id == request.since_turn_id)
-    else {
-        return Err(TranscriptError::UnknownTurn {
-            session_id: request.session_id.to_owned(),
-            since_turn_id: request.since_turn_id.to_owned(),
-        });
+    let unknown = || TranscriptError::UnknownTurn {
+        session_id: request.session_id.to_owned(),
+        since_turn_id: request.since_turn_id.to_owned(),
     };
-    let turns = stored.into_iter().skip(cursor.saturating_add(1)).collect();
+    if let Some(meta) = live_meta(request.session_id) {
+        let stored = meta
+            .transcript_turns
+            .ok_or_else(|| TranscriptError::NoTranscript {
+                session_id: request.session_id.to_owned(),
+            })?;
+        let sanitized = sanitize_transcript_turns(&stored);
+        let turns = transcript_from_stored(sanitized, request.since_turn_id, false)
+            .map_err(|()| unknown())?;
+        return Ok(TranscriptSlice { turns });
+    }
+    let stored = stored_transcript_turns(
+        request.xdg_runtime_dir,
+        request.session_id,
+        request.since_turn_id,
+    )?;
+    let turns =
+        transcript_from_stored(stored, request.since_turn_id, true).map_err(|()| unknown())?;
     Ok(TranscriptSlice { turns })
+}
+
+/// Socket-fetched turns. The listener already applied `since_turn_id`.
+pub(crate) fn stored_transcript_turns(
+    xdg_runtime_dir: &Path,
+    session_id: &str,
+    since_turn_id: &str,
+) -> Result<Vec<TranscriptTurn>, TranscriptError> {
+    let since = if since_turn_id.is_empty() {
+        None
+    } else {
+        Some(since_turn_id)
+    };
+    transcript_over_socket(xdg_runtime_dir, session_id, since)
+}
+
+/// Cut stored turns unless the list is already sliced (`already_cut`).
+///
+/// Empty `since_turn_id` returns every turn. A known id returns turns strictly
+/// after it. An unknown non-empty id is `Err(())` (mapped to `UnknownTurn`).
+pub(crate) fn transcript_from_stored(
+    turns: Vec<TranscriptTurn>,
+    since_turn_id: &str,
+    already_cut: bool,
+) -> Result<Vec<TranscriptTurn>, ()> {
+    if already_cut {
+        return Ok(turns);
+    }
+    if since_turn_id.is_empty() {
+        return Ok(turns);
+    }
+    turns_after_since(&turns, since_turn_id)
 }

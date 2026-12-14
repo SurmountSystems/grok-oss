@@ -8,6 +8,10 @@
 //! and MCP look depth / subagents objects / wait state (no new MCP tool names).
 //! Worked `look --depth 2` and `subagents` TOON examples must include a concrete
 //! L3 descendant row plus a `bg_commands` table, not only an L2-shaped template.
+//! Stream E: every registered command mentions `--format` and `--verbosity`,
+//! and `look` / `subagents` also mention `--depth`. Quiet/full fields, JSON
+//! shape, newline keep, live transcript turns, and error codes `text_too_large`,
+//! `transcript_too_large`, and `unknown_turn` must stay documented.
 
 use xai_grok_pager::docs::USER_GUIDE;
 
@@ -62,7 +66,43 @@ const ERROR_CODES: &[&str] = &[
     "peer_rejected",
     "bad_frame",
     "withheld",
+    "text_too_large",
+    "transcript_too_large",
+    "unknown_turn",
+    "no_session",
+    "no_transcript",
 ];
+
+/// CLI `grok-oss bus` verbs plus MCP `bus_wait`. Each must name `--format` and
+/// `--verbosity` on one line. `look` and `subagents` also name `--depth`.
+const FORMAT_VERBOSITY_COMMANDS: &[&str] = &[
+    "connect",
+    "disconnect",
+    "sessions",
+    "resolve",
+    "look",
+    "expect",
+    "score",
+    "subagents",
+    "transcript",
+    "owns",
+    "subscribe",
+    "events_since",
+    "bus_wait",
+    "type",
+    "key",
+    "touch",
+    "scroll",
+    "interject",
+    "queue",
+    "wait",
+    "plan",
+    "approve",
+    "deny",
+];
+
+/// Only these two registered commands take `--depth`.
+const DEPTH_COMMANDS: &[&str] = &["look", "subagents"];
 
 /// Look `state` tokens, including Stream F `children_running`.
 const LOOK_STATE_TOKENS: &[&str] = &[
@@ -269,6 +309,23 @@ fn fence_is_look_depth2_l3_example(prefix: &str, body: &str) -> bool {
 fn fence_is_subagents_l3_example(prefix: &str, body: &str) -> bool {
     let near = format!("{prefix}\n{body}");
     haystack_has_subagents_example_command(&near) && fence_has_l3_descendants_and_bg_commands(body)
+}
+
+/// One line names the command token plus `--format` and `--verbosity`.
+/// `look` and `subagents` must also name `--depth` on that line.
+fn command_mentions_output_options(haystack: &str, verb: &str, depth: bool) {
+    let token = format!("`{verb}`");
+    let found = haystack.lines().any(|line| {
+        line.contains(&token)
+            && line.contains("--format")
+            && line.contains("--verbosity")
+            && (!depth || line.contains("--depth"))
+    });
+    assert!(
+        found,
+        "registered command `{verb}` must mention `--format` and `--verbosity`{} on one line",
+        if depth { " and `--depth`" } else { "" }
+    );
 }
 
 #[test]
@@ -646,6 +703,104 @@ fn registered_toon_command_reference_is_documented() {
             BG_COMMANDS_TOON_KEYS,
         ],
         "subagents worked TOON",
+    );
+
+    // Stream E: every registered command names --format / --verbosity, and
+    // look / subagents also name --depth. Quiet/full, JSON, reminder strip,
+    // newline keep, and live transcript turns stay documented.
+    for verb in REST_VERBS {
+        assert!(
+            FORMAT_VERBOSITY_COMMANDS.contains(verb),
+            "REST_VERBS `{verb}` must stay in FORMAT_VERBOSITY_COMMANDS"
+        );
+    }
+    for verb in FORMAT_VERBOSITY_COMMANDS {
+        command_mentions_output_options(&content, verb, DEPTH_COMMANDS.contains(verb));
+    }
+    assert!(
+        connect_body.contains("--format") && connect_body.contains("--verbosity"),
+        "Connect section must document `--format` and `--verbosity`"
+    );
+    assert!(
+        disconnect_body.contains("--format") && disconnect_body.contains("--verbosity"),
+        "Disconnect section must document `--format` and `--verbosity`"
+    );
+    assert!(
+        rest_body.contains("Look default is 0") && rest_body.contains("Subagents default is 2"),
+        "look `--depth` default is 0 and subagents `--depth` default is 2"
+    );
+    assert!(
+        rest_body.contains("Every other bus command takes format and verbosity only"),
+        "every bus command other than look and subagents takes format and verbosity only"
+    );
+
+    require_in_order(
+        &rest_body,
+        &[
+            "Quiet is a projection of what normal prints",
+            "`sessions`: `id`",
+            "`look`: `state`, turn ids, descendant ids with `layer` and `state`",
+            "`subagents`: `id`, `layer`, `state`",
+            "`transcript`: turn ids",
+            "`plan`: plan path only",
+            "`wait`: `ok` or `error` only",
+            "`owns`: `layer` and `write_set`",
+            "`resolve`: the resolved session id",
+            "`subscribe`: `seq`",
+            "`events_since`: `seq` and the event seq numbers",
+            "`type`, `key`, `touch`, `interject`, `queue`, `connect`, `disconnect`, `scroll`, `approve`, `deny`: `ok` or `error` only",
+            "`score` and `expect`: the verdict only",
+        ],
+        "quiet projection",
+    );
+    require_in_order(
+        &rest_body,
+        &[
+            "full-length turn text",
+            "started_at",
+            "todos",
+            "dirty_files",
+            "Full `resolve`",
+            "`subscribe`",
+            "`owns`",
+            "`wait`",
+            "`events_since`",
+            "exactly what normal prints",
+        ],
+        "full fields",
+    );
+    require_in_order(
+        &rest_body,
+        &[
+            "one object",
+            "same fields and rows",
+            "valid JSON",
+            "same error code",
+        ],
+        "JSON shape",
+    );
+    require_in_order(
+        &rest_body,
+        &[
+            "Look turns no longer show",
+            "<system-reminder>",
+            "not a turn",
+        ],
+        "look reminder strip",
+    );
+    require_in_order(
+        &rest_body,
+        &["type --stdin", "interject", "queue", "keep newlines"],
+        "type/interject/queue keep newlines",
+    );
+    require_in_order(
+        &rest_body,
+        &[
+            "Empty `--since` returns every turn",
+            "unknown_turn",
+            "instead of `n: 0`",
+        ],
+        "transcript live turns",
     );
 }
 

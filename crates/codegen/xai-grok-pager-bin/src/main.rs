@@ -2084,7 +2084,7 @@ fn dispatch_bus_if_requested(args: &PagerArgs) -> bool {
     let Some(Command::Bus(bus)) = &args.command else {
         return false;
     };
-    if let Err(error) = xai_grok_pager::app::bus_cmd::run(&bus.command) {
+    if let Err(error) = xai_grok_pager::app::bus_cmd::run(bus) {
         if !xai_grok_pager::app::bus_cmd::toon_already_on_stdout(&error) {
             eprintln!("bus: {error}");
         }
