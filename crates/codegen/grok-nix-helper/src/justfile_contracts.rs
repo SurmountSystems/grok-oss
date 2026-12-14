@@ -1620,9 +1620,35 @@ fn named_remote_cargo_source_contracts() {
         "test-remote must not call grok_helper, grok_nix_helper_bin, or remote-named-cargo:\n{test_body}"
     );
     assert!(
-        test_code.contains("cargo nextest run --workspace --locked")
-            && test_code.contains("\"${remote_args[@]}\""),
-        "test-remote must pass the filter to the check-remote nextest command:\n{test_body}"
+        test_code.contains("\"${remote_args[@]}\""),
+        "test-remote must pass the filter to nextest:\n{test_body}"
+    );
+    assert!(
+        test_code.contains("-p|--package|--package=*"),
+        "test-remote must detect -p, --package, or --package=:\n{test_body}"
+    );
+    assert!(
+        test_code.contains("workspace_args=()")
+            && test_code.contains("workspace_args=(--workspace)"),
+        "test-remote must drop --workspace for a package filter and keep it otherwise:\n{test_body}"
+    );
+    assert!(
+        test_code.contains("cargo nextest run \"${workspace_args[@]}\" --locked --build-jobs"),
+        "test-remote nextest must take --workspace only from workspace_args:\n{test_body}"
+    );
+    let nextest_lines: Vec<&str> = test_code
+        .lines()
+        .filter(|line| line.contains("cargo nextest run"))
+        .collect();
+    assert_eq!(
+        nextest_lines.len(),
+        1,
+        "test-remote runs one nextest job, not several copies: {nextest_lines:?}"
+    );
+    assert!(
+        !nextest_lines[0].contains("--workspace"),
+        "test-remote must not glue --workspace onto the nextest line: {}",
+        nextest_lines[0]
     );
     assert!(
         !test_code.contains("cargo fmt") && !test_code.contains("cargo test --workspace --doc"),

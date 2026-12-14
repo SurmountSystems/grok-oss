@@ -990,7 +990,20 @@ test-remote *args: require_system
 	  exit 2
 	fi
 	nextest_log="${CARGO_TARGET_DIR}/test-remote-nextest.log"
-	CARGO_BUILD_JOBS="$CARGO_LINK_JOBS" nice -n 19 cargo nextest run --workspace --locked --build-jobs "$CARGO_LINK_JOBS" -j "$CARGO_BUILD_JOBS" "${remote_args[@]}" 2>&1 | tee "${nextest_log}"
+	package_named=0
+	for arg in "${remote_args[@]}"; do
+	  case "${arg}" in
+	    -p|--package|--package=*)
+	      package_named=1
+	      break
+	      ;;
+	  esac
+	done
+	workspace_args=()
+	if [[ "${package_named}" -eq 0 ]]; then
+	  workspace_args=(--workspace)
+	fi
+	CARGO_BUILD_JOBS="$CARGO_LINK_JOBS" nice -n 19 cargo nextest run "${workspace_args[@]}" --locked --build-jobs "$CARGO_LINK_JOBS" -j "$CARGO_BUILD_JOBS" "${remote_args[@]}" 2>&1 | tee "${nextest_log}"
 	summary="$(rg -a -F -n 'Summary [' "${nextest_log}" | tail -n 1 || true)"
 	if [[ -z "${summary}" ]]; then
 	  echo "just test-remote: nextest Summary line missing" >&2
@@ -1091,7 +1104,7 @@ dev-ci:
 test: test-fmt test-clippy test-unit test-doc
     @echo "just test passed"
 
-test-extra: test-clippy-targets test-clippy-all-targets test-ensure-working-nix-path test-nix-retry-smoke test-nix-retry-does-not-require-helper-binary test-nix-retry-hard-remote-miss-fail-fast test-nix-retry-missing-system-features-fail-fast test-nix-retry-rustfmt-diff-fail-fast test-nix-retry-clippy-compile-fail-fast test-nix-retry-linker-sigkill-retries test-nix-retry-locked-lockfile-fail-fast test-nix-retry-fixed-output-hash-mismatch-fail-fast test-nix-retry-nextest-fail-fast test-nix-retry-force-remote-argv-is-nix test-nix-retry-force-remote-ssh-ng-max-connections test-check-remote-builders-file-smoke test-check-remote-cargo-is-remote-nix-derivation test-check-remote-vendor-unpacks-not-blocked-by-max-jobs-zero test-check-remote-uses-builder-cores test-check-remote-outer-recipe-is-nice-19 test-check-remote-clippy-uses-many-workers test-check-remote-deps-omit-git-sha test-check-remote-omits-local-big-parallel test-check-remote-workspace-rustc-not-local-eligible test-check-remote-preflight-same-path-as-nix-ssh test-check-remote-preflight-remote-daemon-features test-test-remote-workspace-rustc-not-local-eligible test-test-remote-requires-filter test-test-remote-filter-skips-helper
+test-extra: test-clippy-targets test-clippy-all-targets test-ensure-working-nix-path test-nix-retry-smoke test-nix-retry-does-not-require-helper-binary test-nix-retry-hard-remote-miss-fail-fast test-nix-retry-missing-system-features-fail-fast test-nix-retry-rustfmt-diff-fail-fast test-nix-retry-clippy-compile-fail-fast test-nix-retry-linker-sigkill-retries test-nix-retry-locked-lockfile-fail-fast test-nix-retry-fixed-output-hash-mismatch-fail-fast test-nix-retry-nextest-fail-fast test-nix-retry-force-remote-argv-is-nix test-nix-retry-force-remote-ssh-ng-max-connections test-check-remote-builders-file-smoke test-check-remote-cargo-is-remote-nix-derivation test-check-remote-vendor-unpacks-not-blocked-by-max-jobs-zero test-check-remote-uses-builder-cores test-check-remote-outer-recipe-is-nice-19 test-check-remote-clippy-uses-many-workers test-check-remote-deps-omit-git-sha test-check-remote-omits-local-big-parallel test-check-remote-workspace-rustc-not-local-eligible test-check-remote-preflight-same-path-as-nix-ssh test-check-remote-preflight-remote-daemon-features test-test-remote-workspace-rustc-not-local-eligible test-test-remote-requires-filter test-test-remote-filter-skips-helper test-test-remote-package-filter-narrows-run
     @echo "just test-extra passed"
 
 test-fmt:
@@ -2048,8 +2061,30 @@ test-test-remote-filter-skips-helper:
       exit 1
     fi
     code="$(printf '%s\n' "${body}" | sed -E '/^[[:space:]]*#/d')"
-    if ! grep -q -F 'cargo nextest run --workspace --locked --build-jobs "$CARGO_LINK_JOBS" -j "$CARGO_BUILD_JOBS" "${remote_args[@]}"' <<<"${code}"; then
-      echo "test-test-remote-filter-skips-helper: filtered test-remote must pass the filter to the check-remote nextest command" >&2
+    if ! grep -q -E -- '-p\|--package\|--package=\*' <<<"${code}"; then
+      echo "test-test-remote-filter-skips-helper: builder script must detect -p, --package, or --package=" >&2
+      exit 1
+    fi
+    if ! grep -q -F 'workspace_args=()' <<<"${code}"; then
+      echo "test-test-remote-filter-skips-helper: a -p filter must reach nextest without --workspace" >&2
+      exit 1
+    fi
+    if ! grep -q -F 'workspace_args=(--workspace)' <<<"${code}"; then
+      echo "test-test-remote-filter-skips-helper: a filter that names no package must still pass --workspace" >&2
+      exit 1
+    fi
+    if ! grep -q -F 'cargo nextest run "${workspace_args[@]}" --locked --build-jobs "$CARGO_LINK_JOBS" -j "$CARGO_BUILD_JOBS" "${remote_args[@]}"' <<<"${code}"; then
+      echo "test-test-remote-filter-skips-helper: nextest must take --workspace only from workspace_args" >&2
+      exit 1
+    fi
+    nextest_count="$(grep -c 'cargo nextest run' <<<"${code}" || true)"
+    if [[ "${nextest_count}" -ne 1 ]]; then
+      echo "test-test-remote-filter-skips-helper: test-remote must run one nextest job, not several copies" >&2
+      exit 1
+    fi
+    nextest_invoke="$(grep 'cargo nextest run' <<<"${code}" | head -1 || true)"
+    if [[ "${nextest_invoke}" == *--workspace* ]]; then
+      echo "test-test-remote-filter-skips-helper: a -p filter must reach nextest without --workspace glued on the nextest line" >&2
       exit 1
     fi
     if ! grep -q -F "nix develop 'path:/home/nixbuilder/grok-oss-src'" <<<"${code}"; then
@@ -2072,7 +2107,7 @@ test-test-remote-filter-skips-helper:
     norun_line="$(grep -n -- '--no-run' <<<"${code}" | head -1 | cut -d: -f1 || true)"
     ssh_line="$(grep -n 'ssh -o BatchMode' <<<"${code}" | head -1 | cut -d: -f1 || true)"
     empty_argv_line="$(grep -n 'filter argv is empty' <<<"${code}" | head -1 | cut -d: -f1 || true)"
-    nextest_line="$(grep -n 'cargo nextest run --workspace --locked' <<<"${code}" | head -1 | cut -d: -f1 || true)"
+    nextest_line="$(grep -n 'cargo nextest run' <<<"${code}" | head -1 | cut -d: -f1 || true)"
     if [[ -z "${missing_line}" || -z "${norun_line}" || -z "${ssh_line}" || -z "${empty_argv_line}" || -z "${nextest_line}" ]]; then
       echo "test-test-remote-filter-skips-helper: missing a local reject, the filter guard, or the nextest line" >&2
       exit 1
@@ -2085,7 +2120,53 @@ test-test-remote-filter-skips-helper:
       echo "test-test-remote-filter-skips-helper: an empty filter must exit before nextest" >&2
       exit 1
     fi
-    echo "test-test-remote-filter-skips-helper: ok (named filter uses builder nextest and does not locate the helper binary)"
+    echo "test-test-remote-filter-skips-helper: ok (named filter uses builder nextest, -p drops --workspace, and does not locate the helper binary)"
+
+test-test-remote-package-filter-narrows-run:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Structural check only. Do not run test-remote with a filter (that would ssh).
+    root="{{ justfile_directory() }}"
+    justfile="${root}/justfile"
+    body="$(awk '
+      /^test-remote[[:space:]]/ { taking=1; print; next }
+      taking {
+        if ($0 ~ /^[[:space:]]/ || length($0) == 0) { print; next }
+        exit
+      }
+    ' "${justfile}")"
+    if [[ -z "${body}" ]]; then
+      echo "test-test-remote-package-filter-narrows-run: could not read the test-remote recipe" >&2
+      exit 1
+    fi
+    code="$(printf '%s\n' "${body}" | sed -E '/^[[:space:]]*#/d')"
+    if ! grep -q -E -- '-p\|--package\|--package=\*' <<<"${code}"; then
+      echo "test-test-remote-package-filter-narrows-run: builder script must detect -p, --package, or --package=" >&2
+      exit 1
+    fi
+    if ! grep -q -F 'workspace_args=()' <<<"${code}"; then
+      echo "test-test-remote-package-filter-narrows-run: a -p filter must reach nextest without --workspace" >&2
+      exit 1
+    fi
+    if ! grep -q -F 'workspace_args=(--workspace)' <<<"${code}"; then
+      echo "test-test-remote-package-filter-narrows-run: a filter that names no package must still pass --workspace" >&2
+      exit 1
+    fi
+    if ! grep -q -F 'cargo nextest run "${workspace_args[@]}" --locked --build-jobs "$CARGO_LINK_JOBS" -j "$CARGO_BUILD_JOBS" "${remote_args[@]}"' <<<"${code}"; then
+      echo "test-test-remote-package-filter-narrows-run: nextest must take --workspace only from workspace_args" >&2
+      exit 1
+    fi
+    nextest_count="$(grep -c 'cargo nextest run' <<<"${code}" || true)"
+    if [[ "${nextest_count}" -ne 1 ]]; then
+      echo "test-test-remote-package-filter-narrows-run: test-remote must run one nextest job, not several copies" >&2
+      exit 1
+    fi
+    nextest_invoke="$(grep 'cargo nextest run' <<<"${code}" | head -1 || true)"
+    if [[ "${nextest_invoke}" == *--workspace* ]]; then
+      echo "test-test-remote-package-filter-narrows-run: a -p filter must reach nextest without --workspace glued on the nextest line" >&2
+      exit 1
+    fi
+    echo "test-test-remote-package-filter-narrows-run: ok (-p drops --workspace; no package keeps --workspace; one nextest job)"
 
 test-ensure-working-nix-path:
     #!/usr/bin/env bash
