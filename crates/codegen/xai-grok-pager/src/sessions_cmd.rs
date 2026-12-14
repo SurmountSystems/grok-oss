@@ -37,9 +37,11 @@ pub async fn run(args: SessionsArgs, agent_config: &AgentConfig) -> Result<()> {
     // Best-effort only: never force an interactive public login here. Enterprise deployments may configure only a
     // deployment_key and a custom xai_api_base_url. Otherwise we still proceed so the SessionRegistryClient can use
     // the deployment_key when talking to the custom proxy.
+    let refused = crate::app::cli::refused_sign_in_emails_from_bus(&grok_home());
     let auth = try_ensure_fresh_auth(
         &agent_config.grok_com_config,
         agent_config.endpoints.proxy_url(),
+        &refused,
     )
     .await;
 

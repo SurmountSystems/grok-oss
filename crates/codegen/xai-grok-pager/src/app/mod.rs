@@ -746,12 +746,15 @@ pub async fn run(
                 )
             }
         };
+    let refused =
+        crate::app::cli::refused_sign_in_emails_from_bus(&crate::app::cli::grok_home_for_login());
     if let xai_grok_login::PreTuiLoginOutcome::SignedIn(auth) =
         xai_grok_login::maybe_run_pre_tui_external_login(
             &grok_com_config,
             proxy_base_url.clone(),
             args.force_login,
             io::stdin().is_terminal(),
+            &refused,
         )
         .await?
     {
@@ -761,7 +764,7 @@ pub async fn run(
     xai_tty_utils::redirect_native_stderr();
     let refreshed_auth = tokio::time::timeout(
         xai_grok_shell::http::STARTUP_AUTH_REFRESH_TIMEOUT,
-        xai_grok_login::try_ensure_fresh_auth(&grok_com_config, proxy_base_url),
+        xai_grok_login::try_ensure_fresh_auth(&grok_com_config, proxy_base_url, &refused),
     )
     .await
     .unwrap_or(None);

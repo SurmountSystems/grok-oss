@@ -182,6 +182,7 @@ pub(crate) async fn complete_device_code_login(
     device_code: DeviceCode,
     auth_manager: &Arc<AuthManager>,
     surface: ClientSurface,
+    refused: &[String],
 ) -> anyhow::Result<(GrokAuth, bool)> {
     let client = xai_grok_http::shared_client();
     let token_url = format!("{}/oauth2/token", issuer.trim_end_matches('/'));
@@ -218,7 +219,7 @@ pub(crate) async fn complete_device_code_login(
 
         if resp.status().is_success() {
             let tokens: TokenOk = resp.json().await?;
-            let auth = build_auth(&tokens, issuer, client_id, auth_manager).await?;
+            let auth = build_auth(&tokens, issuer, client_id, auth_manager, refused).await?;
             return Ok((auth, true));
         }
 
@@ -262,6 +263,7 @@ pub async fn run_device_code_login_channels(
     scopes: &[String],
     auth_manager: &Arc<AuthManager>,
     channels: &mut Option<AuthChannels>,
+    refused: &[String],
 ) -> anyhow::Result<(GrokAuth, bool)> {
     // A front-end (TUI/IDE) listening on `url_tx` renders the URL to a human, so it's `Ui`
     // Without one we're on the CLI: a TTY means a human can act (`Cli`), no TTY means headless automation (`Headless`) that will never complete
@@ -276,7 +278,15 @@ pub async fn run_device_code_login_channels(
 
     let Some(channels) = channels.take() else {
         // CLI: print the URL and code to stderr
-        return prompt_and_poll(issuer, client_id, device_code, auth_manager, surface).await;
+        return prompt_and_poll(
+            issuer,
+            client_id,
+            device_code,
+            auth_manager,
+            surface,
+            refused,
+        )
+        .await;
     };
 
     // TUI: push the URL through the channel BEFORE opening the browser
@@ -303,7 +313,15 @@ pub async fn run_device_code_login_channels(
         });
     }
     open_browser_detached(&display_uri).await;
-    complete_device_code_login(issuer, client_id, device_code, auth_manager, surface).await
+    complete_device_code_login(
+        issuer,
+        client_id,
+        device_code,
+        auth_manager,
+        surface,
+        refused,
+    )
+    .await
 }
 
 /// Display the device code to stderr and poll until approved.
@@ -313,6 +331,7 @@ async fn prompt_and_poll(
     device_code: DeviceCode,
     auth_manager: &Arc<AuthManager>,
     surface: ClientSurface,
+    refused: &[String],
 ) -> anyhow::Result<(GrokAuth, bool)> {
     let display_uri = device_code
         .verification_uri_complete
@@ -347,7 +366,15 @@ async fn prompt_and_poll(
     eprintln!("Waiting for authorization...");
 
     // The caller prints the `✓ Signed in` confirmation (it also owns the external-provider and devbox early-return paths that never reach here)
-    complete_device_code_login(issuer, client_id, device_code, auth_manager, surface).await
+    complete_device_code_login(
+        issuer,
+        client_id,
+        device_code,
+        auth_manager,
+        surface,
+        refused,
+    )
+    .await
 }
 
 /// Open `url` in the browser off-thread: `webbrowser::open` is synchronous and would stall the single-threaded TUI loop.
@@ -377,6 +404,7 @@ async fn build_auth(
     issuer: &str,
     client_id: &str,
     auth_manager: &Arc<AuthManager>,
+    refused: &[String],
 ) -> anyhow::Result<GrokAuth> {
     let (user_id, email) = if let Some(ref id_token) = tokens.id_token {
         decode_jwt_claims(id_token)
@@ -448,6 +476,8 @@ async fn build_auth(
 
     auth_manager.enrich_auth_inline(&mut auth).await;
 
+    crate::flow::refuse_completed_login(&auth, refused)?;
+
     auth_manager
         .update(auth)
         .await
@@ -515,6 +545,86 @@ pub mod tests {
         )
     }
 
+    fn unsigned_id_token(email: &str) -> String {
+        use base64::Engine;
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"alg":"none","typ":"JWT"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(format!(r#"{{"sub":"user-listed","email":"{email}"}}"#).as_bytes());
+        format!("{header}.{payload}.sig")
+    }
+
+    #[tokio::test]
+    async fn device_flow_refuses_listed_email_before_persist() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let grok_home = temp_dir.path().join(".grok");
+        std::fs::create_dir_all(&grok_home).unwrap();
+        std::fs::write(
+            grok_home.join("config.toml"),
+            "[bus]\nrefused_sign_in_emails = [\"user@example.com\"]\n",
+        )
+        .unwrap();
+        let auth_manager = auth_manager_with_grok_home(&grok_home, "http://127.0.0.1:9");
+        let tokens = super::TokenOk {
+            access_token: "listed-access-token".to_string(),
+            refresh_token: Some("listed-refresh-token".to_string()),
+            expires_in: Some(900),
+            scope: Some("openid email offline_access grok-cli:access".to_string()),
+            id_token: Some(unsigned_id_token("user@example.com")),
+        };
+        let refused = vec!["user@example.com".to_string()];
+        let err = build_auth(
+            &tokens,
+            "http://localhost:22255",
+            "client-id",
+            &auth_manager,
+            &refused,
+        )
+        .await
+        .expect_err("listed email must refuse before persist");
+        let msg = err.to_string();
+        assert!(
+            msg.to_ascii_lowercase().contains("refused"),
+            "error must name refuse: {msg}"
+        );
+        assert!(
+            auth_manager.current().is_none(),
+            "refused login must not become current()"
+        );
+        let auth_path = grok_home.join("auth.json");
+        if auth_path.exists() {
+            let body = std::fs::read_to_string(&auth_path).unwrap();
+            assert!(
+                !body.contains("user@example.com") && !body.contains("listed-access-token"),
+                "auth.json must not hold the refused login: {body}"
+            );
+        }
+        let slots = crate::pool::SuperGrokPool::open(&grok_home)
+            .load_slots()
+            .expect("pool slots");
+        assert!(slots.is_empty(), "pool must not grow a refused login");
+        let creds_path = grok_home.join("provider_credentials.json");
+        if creds_path.exists() {
+            let raw = std::fs::read_to_string(&creds_path).unwrap();
+            assert!(
+                !raw.contains("listed-access-token") && !raw.contains("listed-refresh-token"),
+                "credentials file must not hold refused secrets: {raw}"
+            );
+        }
+        let creds = crate::credentials_store::CredentialsStore::at_path(creds_path);
+        let scope = GrokComConfig::default().auth_scope();
+        for url in [
+            format!("supergrok-session:{scope}"),
+            format!("supergrok-session:{scope}#refresh_token"),
+        ] {
+            match creds.read(&url) {
+                Ok(None) => {}
+                Ok(Some(_)) => panic!("Secret Service must not hold a refused device-login secret"),
+                Err(e) => panic!("CredentialsStore read failed: {e}"),
+            }
+        }
+    }
+
     #[test]
     fn build_auth_persists_credentials_without_proxy_fetch() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -538,6 +648,7 @@ pub mod tests {
                 "http://localhost:22255",
                 "client-id",
                 &auth_manager,
+                &[],
             ))
             .unwrap();
 
@@ -594,6 +705,7 @@ pub mod tests {
             "http://localhost:22255",
             "client-id",
             &auth_manager,
+            &[],
         )
         .await
         .expect("business device login");
@@ -624,6 +736,7 @@ pub mod tests {
             "http://localhost:22255",
             "client-id",
             &auth_manager,
+            &[],
         )
         .await
         .expect("personal device login");
@@ -685,6 +798,7 @@ pub mod tests {
                 "http://localhost:22255",
                 "client-id",
                 &auth_manager,
+                &[],
             ))
             .unwrap();
 
@@ -735,6 +849,7 @@ pub mod tests {
                 "http://localhost:22255",
                 "client-id",
                 &auth_manager,
+                &[],
             ))
             .unwrap_err();
 
@@ -778,6 +893,7 @@ pub mod tests {
                 "http://localhost:22255",
                 "client-id",
                 &auth_manager,
+                &[],
             ))
             .expect("legacy oauth2.principal_id must not enforce a pin");
         assert_eq!(
@@ -867,6 +983,7 @@ pub mod tests {
             device_code,
             &auth_manager,
             super::ClientSurface::Cli,
+            &[],
         )
         .await;
         server.abort();

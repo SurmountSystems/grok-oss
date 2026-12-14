@@ -46,6 +46,11 @@ pub fn refuse_completed_login(auth: &GrokAuth, refused: &[String]) -> anyhow::Re
     Ok(())
 }
 
+/// Cached startup credential for grok-oss. Listed emails are skipped; disk is not rewritten.
+fn take_cached_startup_auth(auth: &GrokAuth, refused: &[String]) -> bool {
+    auth.auth_mode != super::AuthMode::WebLogin && refuse_completed_login(auth, refused).is_ok()
+}
+
 /// Persist a completed login into an in-memory auth store.
 /// A listed email is refused and the map is left unchanged.
 pub fn persist_auth_into_store(
@@ -658,6 +663,7 @@ pub(super) async fn run_auth_flow_steps(
                 &oauth2_cfg.scopes,
                 auth_manager,
                 &mut channels,
+                refused,
             )
             .await
             {
@@ -695,8 +701,13 @@ pub(super) async fn run_auth_flow_steps(
 pub async fn try_ensure_fresh_auth(
     grok_com_config: &GrokComConfig,
     proxy_base_url: String,
+    refused: &[String],
 ) -> Option<GrokAuth> {
-    try_ensure_fresh_auth_with(&build_startup_auth_manager(grok_com_config, proxy_base_url)).await
+    try_ensure_fresh_auth_with(
+        &build_startup_auth_manager(grok_com_config, proxy_base_url),
+        refused,
+    )
+    .await
 }
 /// Builds and configures the startup `AuthManager`; the policy helpers below take it injected so tests can substitute their own.
 fn build_startup_auth_manager(
@@ -712,9 +723,23 @@ fn build_startup_auth_manager(
     auth_manager
 }
 /// Uses cached valid credentials, else a silent refresh; never interactive login.
-async fn try_ensure_fresh_auth_with(auth_manager: &Arc<AuthManager>) -> Option<GrokAuth> {
+async fn try_ensure_fresh_auth_with(
+    auth_manager: &Arc<AuthManager>,
+    refused: &[String],
+) -> Option<GrokAuth> {
+    if let Some(current) = auth_manager.current_or_expired()
+        && refuse_completed_login(&current, refused).is_err()
+    {
+        return None;
+    }
     match auth_manager.auth().await {
-        Ok(auth) => Some(auth),
+        Ok(auth) => {
+            if refuse_completed_login(&auth, refused).is_err() {
+                None
+            } else {
+                Some(auth)
+            }
+        }
         Err(e) => {
             tracing::debug!(error = %e, "try_ensure_fresh_auth: no valid credentials available");
             None
@@ -725,19 +750,23 @@ async fn try_ensure_fresh_auth_with(auth_manager: &Arc<AuthManager>) -> Option<G
 pub async fn try_noninteractive_auth_no_mint(
     grok_com_config: &GrokComConfig,
     proxy_base_url: String,
+    refused: &[String],
 ) -> Option<GrokAuth> {
-    try_noninteractive_auth_no_mint_with(&build_startup_auth_manager(
-        grok_com_config,
-        proxy_base_url,
-    ))
+    try_noninteractive_auth_no_mint_with(
+        &build_startup_auth_manager(grok_com_config, proxy_base_url),
+        refused,
+    )
     .await
 }
 /// Policy behind [`try_noninteractive_auth_no_mint`], with the `AuthManager`
 /// injected for tests.
-async fn try_noninteractive_auth_no_mint_with(auth_manager: &Arc<AuthManager>) -> Option<GrokAuth> {
+async fn try_noninteractive_auth_no_mint_with(
+    auth_manager: &Arc<AuthManager>,
+    refused: &[String],
+) -> Option<GrokAuth> {
     match tokio::time::timeout(
         xai_grok_http::STARTUP_AUTH_REFRESH_TIMEOUT,
-        try_ensure_fresh_auth_with(auth_manager),
+        try_ensure_fresh_auth_with(auth_manager, refused),
     )
     .await
     {
@@ -842,12 +871,16 @@ pub async fn ensure_authenticated_with_override(
         proxy_base_url,
     ));
     if !reauth && let Some(auth) = auth_manager.current() {
-        if auth.auth_mode != super::AuthMode::WebLogin {
+        if take_cached_startup_auth(&auth, refused) {
             return Ok(auth);
         }
-        tracing::info!("auth: skipping cached WebLogin credential, will migrate to OIDC");
-        auth_manager.clear_in_memory();
-        let _ = auth_manager.remove_scope(LEGACY_AUTH_SCOPE);
+        if refuse_completed_login(&auth, refused).is_err() {
+            tracing::info!("auth: skipping listed cached credential for grok-oss use");
+        } else {
+            tracing::info!("auth: skipping cached WebLogin credential, will migrate to OIDC");
+            auth_manager.clear_in_memory();
+            let _ = auth_manager.remove_scope(LEGACY_AUTH_SCOPE);
+        }
     }
     if let Some(msg) = message_prefix {
         eprintln!("{msg}");
@@ -880,7 +913,7 @@ pub async fn ensure_authenticated_or_noninteractive(
     refused: &[String],
 ) -> anyhow::Result<Option<GrokAuth>> {
     if has_noninteractive_auth {
-        Ok(try_ensure_fresh_auth(grok_com_config, proxy_base_url).await)
+        Ok(try_ensure_fresh_auth(grok_com_config, proxy_base_url, refused).await)
     } else {
         ensure_authenticated(
             grok_com_config,
@@ -1168,6 +1201,118 @@ mod tests {
             ..GrokAuth::test_default()
         }
     }
+    fn listed_oidc(email: &str, key: &str, hours: i64) -> GrokAuth {
+        GrokAuth {
+            key: key.into(),
+            auth_mode: AuthMode::Oidc,
+            user_id: "user-listed".into(),
+            email: Some(email.into()),
+            refresh_token: Some(format!("{key}-refresh")),
+            expires_at: Some(Timestamp::now() + SignedDuration::from_hours(hours)),
+            ..GrokAuth::test_default()
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_auth_skips_listed_email() {
+        let dir = tempfile::tempdir().unwrap();
+        let grok_home = dir.path();
+        std::fs::write(
+            grok_home.join("config.toml"),
+            "[bus]\nrefused_sign_in_emails = [\"user@example.com\"]\n",
+        )
+        .unwrap();
+        let cfg = GrokComConfig {
+            auth_provider_command: None,
+            ..GrokComConfig::default()
+        };
+        let mgr =
+            Arc::new(AuthManager::new(grok_home, cfg).with_proxy_base_url("http://127.0.0.1:9"));
+        persist_completed_login(
+            &mgr,
+            listed_oidc("user@example.com", "cached-listed-token", 1),
+            &[],
+        )
+        .await
+        .expect("unlisted persist seeds the cached credential");
+        let auth_path = grok_home.join("auth.json");
+        let before_json = std::fs::read(&auth_path).unwrap();
+        let creds_path = grok_home.join("provider_credentials.json");
+        let before_creds = std::fs::read(&creds_path).unwrap_or_default();
+        let refused = vec!["user@example.com".to_string()];
+        let cached = mgr
+            .current()
+            .expect("seeded credential must be current before skip");
+        assert!(
+            !take_cached_startup_auth(&cached, &refused),
+            "listed cached email must be skipped for grok-oss use"
+        );
+        assert_eq!(
+            std::fs::read(&auth_path).unwrap(),
+            before_json,
+            "skip must leave auth.json untouched"
+        );
+        assert_eq!(
+            std::fs::read(&creds_path).unwrap_or_default(),
+            before_creds,
+            "skip must leave Secret Service / credentials file untouched"
+        );
+        assert_eq!(
+            mgr.current().and_then(|a| a.email),
+            Some("user@example.com".into()),
+            "skip must leave the stored account in place"
+        );
+    }
+
+    #[tokio::test]
+    async fn fresh_auth_skips_listed_email() {
+        let dir = tempfile::tempdir().unwrap();
+        let grok_home = dir.path();
+        std::fs::write(
+            grok_home.join("config.toml"),
+            "[bus]\nrefused_sign_in_emails = [\"user@example.com\"]\n",
+        )
+        .unwrap();
+        let cfg = GrokComConfig {
+            auth_provider_command: None,
+            ..GrokComConfig::default()
+        };
+        let mgr =
+            Arc::new(AuthManager::new(grok_home, cfg).with_proxy_base_url("http://127.0.0.1:9"));
+        persist_completed_login(
+            &mgr,
+            listed_oidc("user@example.com", "fresh-listed-token", 1),
+            &[],
+        )
+        .await
+        .expect("unlisted persist seeds the credential");
+        let auth_path = grok_home.join("auth.json");
+        let before_json = std::fs::read(&auth_path).unwrap();
+        let creds_path = grok_home.join("provider_credentials.json");
+        let before_creds = std::fs::read(&creds_path).unwrap_or_default();
+        let refused = vec!["user@example.com".to_string()];
+        let used = try_ensure_fresh_auth_with(&mgr, &refused).await;
+        assert!(
+            used.is_none(),
+            "a listed address must not return into grok-oss use after fresh auth"
+        );
+        assert_eq!(
+            std::fs::read(&auth_path).unwrap(),
+            before_json,
+            "fresh skip must leave auth.json untouched"
+        );
+        assert_eq!(
+            std::fs::read(&creds_path).unwrap_or_default(),
+            before_creds,
+            "fresh skip must leave Secret Service / credentials file untouched"
+        );
+        assert_eq!(
+            mgr.current().and_then(|a| a.email),
+            Some("user@example.com".into()),
+            "fresh skip must leave the stored account in place"
+        );
+    }
+
     #[test]
     fn expired_refreshable_session_gate() {
         let dir = tempfile::tempdir().unwrap();
@@ -2015,7 +2160,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let am = expired_oidc_manager(dir.path(), &idp_base);
         let started = std::time::Instant::now();
-        let result = try_noninteractive_auth_no_mint_with(&am).await;
+        let result = try_noninteractive_auth_no_mint_with(&am, &[]).await;
         let elapsed = started.elapsed();
         assert!(
             elapsed >= xai_grok_http::STARTUP_AUTH_REFRESH_TIMEOUT,
@@ -2046,7 +2191,7 @@ mod tests {
         let _held_lock = crate::manager::lock::test_support::hold_backdated_stale_lock(&lock_path);
         let holder_info = std::fs::read_to_string(&lock_path).unwrap();
         let started = std::time::Instant::now();
-        let _ = try_noninteractive_auth_no_mint_with(&am).await;
+        let _ = try_noninteractive_auth_no_mint_with(&am, &[]).await;
         let elapsed = started.elapsed();
         assert!(
             elapsed >= xai_grok_http::STARTUP_AUTH_REFRESH_TIMEOUT,

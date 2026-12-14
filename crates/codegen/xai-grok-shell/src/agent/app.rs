@@ -372,9 +372,13 @@ pub async fn run_headless(
         ));
         if crate::agent::auth_method::has_xai_api_key_env()
             && ctx.auth_provider_command.is_none()
-            && xai_grok_login::try_ensure_fresh_auth(ctx, auth_manager.proxy_base_url().to_string())
-                .await
-                .is_none()
+            && xai_grok_login::try_ensure_fresh_auth(
+                ctx,
+                auth_manager.proxy_base_url().to_string(),
+                &refused,
+            )
+            .await
+            .is_none()
         {
             anyhow::bail!("{HEADLESS_NO_SESSION}");
         }
@@ -874,9 +878,14 @@ pub async fn run_leader(
     let ctx_login = crate::agent::config::to_login_grok_com(&agent_config.grok_com_config);
     let ctx = &ctx_login;
     suppress_otel();
-    let auth: Option<GrokAuth> =
-        xai_grok_login::try_noninteractive_auth_no_mint(ctx, agent_config.endpoints.proxy_url())
-            .await;
+    let refused =
+        crate::session_bus::config::load_bus_config(&grok_home::grok_home()).refused_sign_in_emails;
+    let auth: Option<GrokAuth> = xai_grok_login::try_noninteractive_auth_no_mint(
+        ctx,
+        agent_config.endpoints.proxy_url(),
+        &refused,
+    )
+    .await;
     let has_session = auth.is_some()
         || agent_config
             .create_auth_manager()

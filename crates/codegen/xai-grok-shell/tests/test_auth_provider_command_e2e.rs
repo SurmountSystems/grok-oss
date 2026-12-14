@@ -52,6 +52,7 @@ async fn mint_with_provider(home: &Path, command: &str) -> String {
     let auth = try_ensure_fresh_auth(
         &config,
         xai_grok_shell::agent::config::CLI_CHAT_PROXY_BASE_URL_DEFAULT.to_string(),
+        &[],
     )
     .await
     .unwrap_or_else(|| {

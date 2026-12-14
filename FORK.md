@@ -3118,6 +3118,8 @@ A repo `.agents/reports/` path stays refused in plan mode. Named test: `repo_age
 
 **SuperGrok login pool, refused emails, Secret Service, and rate-limit hop (this wave).** These sentences say what those checks must do. Do not reshape the asserts to match the code. SuperGrok is paid. Fixtures use example.com only.
 
+Session bus ingest queues under `$GROK_HOME/bus-ingest/` (directory). `outbox.jsonl` lives there.
+
 Pager caller passes the bus refused list into login without `xai-grok-login` depending on `xai-grok-shell`. `login --pool` parses. Named test: `refused_list_reaches_login_through_caller_without_login_depending_on_shell`.
 
 After a rate-limit hop, HTTP 400 on the new key is not a rate limit: return to the session credential. The session credential stays in rotation and is not dropped from stores. Named test: `rate_limit_hop_then_console_400_returns_to_session`.
@@ -3128,11 +3130,17 @@ Pool cap is four accounts. A fifth is a clear pool-full error. Named test: `pool
 
 Pool add and ordinary login refuse a listed email. Persist leaves the map empty. Empty refused list stores the same email. Named test: `pool_and_login_refuse_listed_email`.
 
+Device-code sign-in calls `refuse_completed_login` before any `auth.json`, Secret Service, or pool persist. A listed example.com address is refused. Named test: `device_flow_refuses_listed_email_before_persist`.
+
 Empty refused slice refuses nothing. Listed addresses match after trim and case fold. Named test: `refused_email_list_comes_from_config_and_empty_list_refuses_nothing`.
 
 Skip of a listed email does not delete, rewrite, or move the `auth.json` entry. Named test: `refused_email_skip_leaves_auth_json_entry_untouched`.
 
 Pool load skips a listed email for grok-oss use and does not delete the stored pool row or Secret Service items. Named test: `pool_load_skips_listed_email`.
+
+Cached `ensure_authenticated_with_override` skips a listed email for grok-oss use and leaves `auth.json` and Secret Service items untouched. Named test: `cached_auth_skips_listed_email`.
+
+`try_ensure_fresh_auth` and refresh must not bring a listed email back into grok-oss use. Named test: `fresh_auth_skips_listed_email`.
 
 On rate limit, pool pick moves to the next usable account. Named test: `pool_rotates_on_rate_limit`.
 
