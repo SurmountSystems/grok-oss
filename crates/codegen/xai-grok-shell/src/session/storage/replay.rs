@@ -173,8 +173,8 @@ pub fn load_updates_for_replay(
 
 /// Like [`load_updates_for_replay`], but resolves the session under a specific grok home.
 /// Typed, materialize-all replay reader: collects every update into owned `Vec`s.
-/// Only tests call it: the `testkit_synth_roundtrip` and `session_load_perf` parity references and the in-crate relocation tests.
-#[cfg(any(test, feature = "test-support"))]
+/// Tests call it (`testkit_synth_roundtrip`, `session_load_perf` parity, in-crate relocation);
+/// kept public so integration tests compile without cfg(test) of this lib.
 pub fn load_updates_for_replay_at(
     session_id: &str,
     grok_home: &std::path::Path,

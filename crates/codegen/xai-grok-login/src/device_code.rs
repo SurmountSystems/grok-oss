@@ -476,10 +476,7 @@ async fn build_auth(
 
     auth_manager.enrich_auth_inline(&mut auth).await;
 
-    crate::flow::refuse_completed_login(&auth, refused)?;
-
-    auth_manager
-        .update(auth)
+    crate::flow::persist_completed_login(auth_manager, auth, refused)
         .await
         .map_err(|e| anyhow::anyhow!("Failed to save credentials: {e}"))
 }

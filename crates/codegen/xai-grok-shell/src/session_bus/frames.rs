@@ -234,7 +234,22 @@ pub fn is_look_ok_frame(bytes: &[u8]) -> bool {
 fn is_act_method(kind: &str) -> bool {
     matches!(
         kind,
-        "type" | "key" | "touch" | "scroll" | "interject" | "queue"
+        "type"
+            | "key"
+            | "touch"
+            | "scroll"
+            | "interject"
+            | "queue"
+            | "press"
+            | "pause"
+            | "soft-stop"
+            | "soft_stop"
+            | "queue-send-now"
+            | "queue-cancel"
+            | "queue-edit"
+            | "queue-move"
+            | "queue-clear"
+            | "cancel"
     )
 }
 

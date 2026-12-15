@@ -46,10 +46,12 @@ pub const LIMITS_WORD_REFRESH: &str = "refresh";
 pub const LIMITS_WORD_USE_CREDITS: &str = "use-credits";
 /// Spend included SuperGrok period limits on the next request.
 pub const LIMITS_WORD_USE_LIMITS: &str = "use-limits";
+/// TUI `/limits pool` opens the SuperGrok pool section. CLI writes the pool printout.
+pub const LIMITS_WORD_POOL: &str = "pool";
 
 /// Usage listing for unknown extra args (slash and CLI share these words).
 pub fn limits_named_words_usage() -> &'static str {
-    "/limits, /limits --help, /limits --json, /limits stay-supergrok, /limits use-limits, /limits use-console, /limits use-personal, /limits use-business, /limits --use-credits, /limits meter included|dollar-credits|console|combined, or /limits refresh"
+    "/limits, /limits --help, /limits --json, /limits stay-supergrok, /limits use-limits, /limits use-console, /limits use-personal, /limits use-business, /limits --use-credits, /limits meter included|dollar-credits|console|combined, /limits refresh, or /limits pool [--format toon|json] [--refresh]"
 }
 
 /// Operator-facing `/limits --help` / `help` body. Hyphenated aliases match
@@ -68,6 +70,9 @@ pub fn limits_help_text() -> String {
   use-credits | --use-credits   (SuperGrok dollar credits, not console API credits)
   meter included|dollar-credits|console|combined   (included spends included limits the same way use-limits does)
   refresh | --refresh
+  pool [--format toon|json] [--json] [--refresh]
+    TUI /limits pool opens the SuperGrok pool section. CLI SuperGrok pool printout. Default TOON. --json is --format json. Without --refresh, no network. TUI does not call xAI.
+    Surfaces say pooled mode, N accounts or single-login mode. Client printout, not xAI billing truth.
 Meters stay distinct: included SuperGrok period limits, SuperGrok dollar credits, console team prepaid / console API credits.
 SuperGrok is a paid product. Never call SuperGrok free. grok-oss limits is a client printout, not xAI billing truth.
 Fail-open: a client 100% / remaining 0 / SuperGrok dollar credits $0 printout must not mark SuperGrok used up.
@@ -123,6 +128,10 @@ pub enum LimitsCommand {
     /// room). Included SuperGrok period limits staying flat is measurement
     /// only and does **not** fail the process.
     Multipoll(MultipollArgs),
+    /// SuperGrok pool usage printout (client printout, not xAI billing truth).
+    ///
+    /// Default TOON. `--json` is `--format json`. Without `--refresh`, no network.
+    Pool(LimitsPoolArgs),
 }
 
 /// `grok-oss limits meter` / `/limits meter` source words.
@@ -178,6 +187,8 @@ pub enum LimitsNamedAction {
     UseLimits,
     Meter(LimitsMeterWord),
     Refresh,
+    /// TUI `/limits pool`: open the SuperGrok pool section. Snapshot-only.
+    Pool,
 }
 
 /// Parse TUI `/limits` leftover args using the same words as `grok-oss limits`.
@@ -202,6 +213,12 @@ pub fn parse_limits_named_args(args: &str) -> Result<LimitsNamedAction, String> 
             Ok(LimitsNamedAction::Meter(LimitsMeterWord::DollarCredits))
         }
         [w] if limits_word_alias(w) == LIMITS_WORD_REFRESH => Ok(LimitsNamedAction::Refresh),
+        [w] if limits_word_alias(w) == LIMITS_WORD_POOL => Ok(LimitsNamedAction::Pool),
+        [w, rest @ ..]
+            if limits_word_alias(w) == LIMITS_WORD_POOL && pool_slash_leftovers_ok(rest) =>
+        {
+            Ok(LimitsNamedAction::Pool)
+        }
         [w] if limits_word_alias(w) == LIMITS_WORD_METER => Err(format!(
             "Unknown argument: {args}. Use {}",
             limits_named_words_usage()
@@ -227,6 +244,23 @@ pub fn parse_limits_named_args(args: &str) -> Result<LimitsNamedAction, String> 
     }
 }
 
+/// TUI `/limits pool` leftover flags. Snapshot-only: `--refresh` does not poll xAI.
+fn pool_slash_leftovers_ok(rest: &[&str]) -> bool {
+    let mut i = 0;
+    while i < rest.len() {
+        let w = limits_word_alias(rest[i]);
+        match w {
+            "json" | "refresh" => i += 1,
+            "format" => match rest.get(i + 1).map(|s| limits_word_alias(s)) {
+                Some("toon" | "json") => i += 2,
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Append the stored account email when that login recorded one.
 /// A missing email leaves `base` unchanged. This does not add a second switch.
 fn with_stored_oauth_account(
@@ -245,14 +279,15 @@ fn with_stored_oauth_account(
 /// Persist a named pin action. Refresh/show/json do not persist.
 pub fn apply_limits_named_action(action: LimitsNamedAction) -> Result<String, String> {
     use xai_grok_shell::auth::limits_pins::{
-        IdentityPinApply, StaySupergrokApply, apply_meter_source, apply_stay_supergrok,
-        apply_use_business, apply_use_console, apply_use_personal,
+        IdentityPinApply, POOLED_MODE_HAS_NO_MAIN_ACCOUNT, StaySupergrokApply, apply_meter_source,
+        apply_stay_supergrok, apply_use_business, apply_use_console, apply_use_personal,
     };
     match action {
         LimitsNamedAction::Show
         | LimitsNamedAction::Help
         | LimitsNamedAction::Json
-        | LimitsNamedAction::Refresh => Ok(String::new()),
+        | LimitsNamedAction::Refresh
+        | LimitsNamedAction::Pool => Ok(String::new()),
         LimitsNamedAction::StaySupergrok => match apply_stay_supergrok() {
             Ok(StaySupergrokApply::Applied) => Ok(
                 "Stay SuperGrok: next request uses SuperGrok session on the cli-chat-proxy host (session JWT). Exhaust memo cleared. Stock [auth] preferred_method = api_key still pins console."
@@ -279,6 +314,9 @@ pub fn apply_limits_named_action(action: LimitsNamedAction) -> Result<String, St
                 "Console is pinned by [auth] preferred_method = api_key. use-personal does not override that stock key."
                     .into(),
             ),
+            Ok(IdentityPinApply::PooledHasNoMainAccount) => {
+                Ok(POOLED_MODE_HAS_NO_MAIN_ACCOUNT.into())
+            }
             Err(e) => Err(format!("Could not write use-personal pin: {e}")),
         },
         LimitsNamedAction::UseBusiness => match apply_use_business() {
@@ -290,6 +328,9 @@ pub fn apply_limits_named_action(action: LimitsNamedAction) -> Result<String, St
                 "Console is pinned by [auth] preferred_method = api_key. use-business does not override that stock key."
                     .into(),
             ),
+            Ok(IdentityPinApply::PooledHasNoMainAccount) => {
+                Ok(POOLED_MODE_HAS_NO_MAIN_ACCOUNT.into())
+            }
             Err(e) => Err(format!("Could not write use-business pin: {e}")),
         },
         LimitsNamedAction::UseLimits => apply_meter_source(
@@ -322,6 +363,33 @@ pub struct MultipollArgs {
     /// else under the process temp dir.
     #[arg(long)]
     pub out_dir: Option<PathBuf>,
+}
+
+/// `--format toon|json` for `grok-oss limits pool`. Default TOON.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
+#[value(rename_all = "kebab-case")]
+pub enum LimitsPoolFormat {
+    #[default]
+    Toon,
+    Json,
+}
+
+/// `grok-oss limits pool [--format toon|json] [--refresh]`.
+///
+/// Default TOON. `--json` is `--format json`. Without `--refresh`, no network.
+/// grok-oss limits output is a client printout, not xAI billing truth. A 100%
+/// reading does not mark SuperGrok used up or hop to console.
+#[derive(Clone, Debug, Default, Eq, PartialEq, clap::Args)]
+pub struct LimitsPoolArgs {
+    /// Output format. Default TOON.
+    #[arg(long, value_enum, default_value_t = LimitsPoolFormat::Toon)]
+    pub format: LimitsPoolFormat,
+    /// Alias for `--format json`.
+    #[arg(long)]
+    pub json: bool,
+    /// Poll now. Without this flag, no network.
+    #[arg(long)]
+    pub refresh: bool,
 }
 
 /// Management prepaid/postpaid/usage-series process-cache policy for a product
@@ -1678,7 +1746,71 @@ pub async fn run(args: LimitsArgs) -> Result<()> {
             Ok(())
         }
         Some(LimitsCommand::Multipoll(mp)) => run_multipoll(mp).await,
+        Some(LimitsCommand::Pool(pool)) => run_limits_pool(pool).await,
     }
+}
+
+/// `--json` on `limits pool` is `--format json`. Default TOON.
+pub fn resolved_pool_format(format: LimitsPoolFormat, json: bool) -> LimitsPoolFormat {
+    if json { LimitsPoolFormat::Json } else { format }
+}
+
+fn pool_surface_line(report: &xai_grok_shell::auth::PoolUsageReport) -> String {
+    if let Some(line) = xai_grok_shell::auth::pool_usage_look_line(report) {
+        return line;
+    }
+    let mode_words = if report.mode == "pooled" {
+        "pooled mode"
+    } else {
+        "single-login mode"
+    };
+    format!("{mode_words}, {} accounts", report.accounts.len())
+}
+
+async fn run_limits_pool(args: LimitsPoolArgs) -> Result<()> {
+    let grok_home = xai_grok_shell::util::grok_home::grok_home();
+    run_limits_pool_at(&grok_home, &args, &mut std::io::stdout().lock()).await
+}
+
+/// Pool printout for a grok home. `refresh` false must not poll xAI (B6).
+pub async fn run_limits_pool_at(
+    grok_home: &Path,
+    args: &LimitsPoolArgs,
+    writer: &mut impl Write,
+) -> Result<()> {
+    let report = xai_grok_shell::auth::limits_leader_report(grok_home, args.refresh).await;
+    let format = resolved_pool_format(args.format, args.json);
+    // Surfaces say "pooled mode, N accounts" or "single-login mode". Keep the
+    // JSON/TOON body a single object so encodings share snake_case fields.
+    writeln!(std::io::stderr(), "{}", pool_surface_line(&report))?;
+    write_pool_usage_report(&report, format, writer)
+}
+
+/// JSON and TOON use the same snake_case field names from PoolUsageReport.
+pub fn write_pool_usage_report(
+    report: &xai_grok_shell::auth::PoolUsageReport,
+    format: LimitsPoolFormat,
+    writer: &mut impl Write,
+) -> Result<()> {
+    let value = serde_json::to_value(report)?;
+    match format {
+        LimitsPoolFormat::Json => {
+            let mut s = serde_json::to_string_pretty(&value)?;
+            if !s.ends_with('\n') {
+                s.push('\n');
+            }
+            writer.write_all(s.as_bytes())?;
+        }
+        LimitsPoolFormat::Toon => {
+            let mut s = xai_grok_tools::toon_encode(&value)
+                .map_err(|e| anyhow::anyhow!("pool TOON encode failed: {e}"))?;
+            if !s.ends_with('\n') {
+                s.push('\n');
+            }
+            writer.write_all(s.as_bytes())?;
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -4688,5 +4820,333 @@ mod tests {
         assert_eq!(f.team_postpaid_oauth_class_usd, Some(123.45));
         assert_eq!(f.principals[0].included_used_pct, Some(6.0));
         assert_eq!(f.principals[0].dollar_credits_usd, Some(100.29));
+    }
+
+    fn write_pool_fixture(home: &std::path::Path) {
+        let rows: Vec<serde_json::Value> = [
+            ("user1@example.com", "user-1", 1u8),
+            ("user2@example.com", "user-2", 2),
+            ("user3@example.com", "user-3", 3),
+            ("user4@example.com", "user-4", 4),
+        ]
+        .into_iter()
+        .map(|(email, user_id, order)| {
+            serde_json::json!({
+                "email": email,
+                "user_id": user_id,
+                "order": order,
+            })
+        })
+        .collect();
+        std::fs::write(
+            home.join("supergrok_pool.json"),
+            serde_json::json!({ "slots": rows }).to_string(),
+        )
+        .expect("pool fixture");
+    }
+
+    fn json_field_names(value: &serde_json::Value) -> std::collections::BTreeSet<String> {
+        let mut names = std::collections::BTreeSet::new();
+        walk_json_field_names(value, &mut names);
+        names
+    }
+
+    fn walk_json_field_names(
+        value: &serde_json::Value,
+        names: &mut std::collections::BTreeSet<String>,
+    ) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (k, v) in map {
+                    names.insert(k.clone());
+                    walk_json_field_names(v, names);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for v in items {
+                    walk_json_field_names(v, names);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn parse_limits_argv(argv: &[&str]) -> crate::app::cli::PagerArgs {
+        use clap::Parser;
+        crate::app::cli::PagerArgs::try_parse_from(argv).expect("limits argv parses")
+    }
+
+    fn pool_args_from_cli(parsed: crate::app::cli::PagerArgs) -> LimitsPoolArgs {
+        match parsed.command {
+            Some(crate::app::cli::Command::Limits(LimitsArgs {
+                command: Some(LimitsCommand::Pool(pool)),
+                ..
+            })) => pool,
+            other => panic!("expected limits pool, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_limits_pool_named_args() {
+        assert_eq!(
+            parse_limits_named_args("pool").expect("pool"),
+            LimitsNamedAction::Pool
+        );
+        assert_eq!(
+            parse_limits_named_args("--pool").expect("--pool"),
+            LimitsNamedAction::Pool
+        );
+        assert_eq!(
+            parse_limits_named_args("pool --json").expect("pool --json"),
+            LimitsNamedAction::Pool
+        );
+        assert_eq!(
+            parse_limits_named_args("pool --format toon").expect("pool --format toon"),
+            LimitsNamedAction::Pool
+        );
+        assert_eq!(
+            parse_limits_named_args("pool --refresh").expect("pool --refresh"),
+            LimitsNamedAction::Pool
+        );
+        let err = parse_limits_named_args("pool nope").expect_err("unknown leftover");
+        assert!(
+            err.contains("Unknown argument") && err.contains("pool"),
+            "unknown leftover after pool must stay a usage error: {err}"
+        );
+    }
+
+    /// Named contract: `grok-oss limits pool` JSON and TOON share snake_case
+    /// field names from PoolUsageReport. `--json` is `--format json`.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn limits_pool_json_and_toon_use_the_same_field_names() {
+        use tempfile::TempDir;
+        use xai_grok_test_support::EnvGuard;
+
+        let toon_cli = pool_args_from_cli(parse_limits_argv(&["grok-oss", "limits", "pool"]));
+        assert_eq!(toon_cli.format, LimitsPoolFormat::Toon);
+        assert!(!toon_cli.json);
+        assert!(!toon_cli.refresh);
+        assert_eq!(
+            resolved_pool_format(toon_cli.format, toon_cli.json),
+            LimitsPoolFormat::Toon
+        );
+
+        let json_flag =
+            pool_args_from_cli(parse_limits_argv(&["grok-oss", "limits", "pool", "--json"]));
+        assert!(json_flag.json);
+        assert_eq!(
+            resolved_pool_format(json_flag.format, json_flag.json),
+            LimitsPoolFormat::Json
+        );
+
+        let format_json = pool_args_from_cli(parse_limits_argv(&[
+            "grok-oss", "limits", "pool", "--format", "json",
+        ]));
+        assert_eq!(format_json.format, LimitsPoolFormat::Json);
+        assert_eq!(
+            resolved_pool_format(format_json.format, format_json.json),
+            LimitsPoolFormat::Json
+        );
+
+        let home = TempDir::new().expect("temp grok home");
+        let _env = EnvGuard::set("GROK_HOME", home.path());
+        let _xai = EnvGuard::unset("XAI_API_KEY");
+        let _legacy = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
+        write_pool_fixture(home.path());
+
+        let report = xai_grok_shell::auth::limits_leader_report(home.path(), false).await;
+        let surface = pool_surface_line(&report);
+        assert!(
+            surface.contains("pooled mode") || surface.contains("single-login mode"),
+            "surfaces say pooled mode, N accounts or single-login mode: {surface}"
+        );
+
+        let mut json_buf = Vec::new();
+        write_pool_usage_report(&report, LimitsPoolFormat::Json, &mut json_buf)
+            .expect("write pool json");
+        let mut toon_buf = Vec::new();
+        write_pool_usage_report(&report, LimitsPoolFormat::Toon, &mut toon_buf)
+            .expect("write pool toon");
+
+        let json_text = String::from_utf8(json_buf).expect("utf8 json");
+        let toon_text = String::from_utf8(toon_buf).expect("utf8 toon");
+        let json_val: serde_json::Value =
+            serde_json::from_str(json_text.trim()).expect("pool json parses");
+        let toon_val: serde_json::Value =
+            xai_grok_tools::toon_decode(toon_text.trim()).expect("pool toon decodes");
+        let json_names = json_field_names(&json_val);
+        let toon_names = json_field_names(&toon_val);
+        assert_eq!(
+            json_names, toon_names,
+            "JSON and TOON must use the same field names\njson={json_text}\ntoon={toon_text}"
+        );
+        assert!(
+            json_names.contains("schema_version"),
+            "pool JSON uses snake_case schema_version: {json_text}"
+        );
+        assert!(
+            !json_names.contains("schemaVersion"),
+            "pool JSON must not use camelCase schemaVersion: {json_text}"
+        );
+        for name in &json_names {
+            assert!(
+                name.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+                "pool field {name} must be snake_case"
+            );
+        }
+        assert_eq!(json_val["schema_version"], "1");
+        assert_eq!(json_val["printout_not_billing_truth"], true);
+        assert!(
+            json_val["mode"] == "pooled" || json_val["mode"] == "single_login",
+            "mode: {json_val}"
+        );
+    }
+
+    /// Named contract: `grok-oss limits pool` without `--refresh` does not
+    /// poll xAI. Tests use a temp grok home, never the operator GROK_HOME.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn limits_pool_without_refresh_makes_no_network_call() {
+        use std::io::ErrorKind;
+        use tempfile::TempDir;
+        use xai_grok_test_support::EnvGuard;
+
+        let parsed = pool_args_from_cli(parse_limits_argv(&["grok-oss", "limits", "pool"]));
+        assert!(
+            !parsed.refresh,
+            "limits pool without --refresh must leave refresh false"
+        );
+
+        let home = TempDir::new().expect("temp grok home");
+        let _env = EnvGuard::set("GROK_HOME", home.path());
+        let _xai = EnvGuard::unset("XAI_API_KEY");
+        let _legacy = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
+        write_pool_fixture(home.path());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe listener");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking probe listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let proxy = format!("http://{addr}");
+        let _http = EnvGuard::set("HTTP_PROXY", &proxy);
+        let _https = EnvGuard::set("HTTPS_PROXY", &proxy);
+        let _all = EnvGuard::set("ALL_PROXY", &proxy);
+        let _http_lc = EnvGuard::set("http_proxy", &proxy);
+        let _https_lc = EnvGuard::set("https_proxy", &proxy);
+        let _no_proxy = EnvGuard::unset("NO_PROXY");
+        let _no_proxy_lc = EnvGuard::unset("no_proxy");
+
+        let mut buf = Vec::new();
+        run_limits_pool_at(home.path(), &parsed, &mut buf)
+            .await
+            .expect("limits pool without refresh");
+        match listener.accept() {
+            Ok(_) => {
+                panic!("without --refresh, grok-oss limits pool must not open a network connection")
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            Err(e) if e.kind() == ErrorKind::TimedOut => {}
+            Err(e) => panic!("probe listener: {e}"),
+        }
+        assert!(
+            !buf.is_empty(),
+            "pool without refresh still writes a printout"
+        );
+    }
+
+    /// Named contract: existing `grok-oss limits --json` stays schemaVersion
+    /// `"1"` camelCase. Pool printout is an addition, not a schema rewrite.
+    #[test]
+    fn limits_json_schema_version_1_is_unchanged() {
+        let input = PrincipalLimitsInput {
+            label: "SuperGrok (personal)".into(),
+            role_label: Some("personal".into()),
+            balance: Some(bal(42.5)),
+            autotopup: None,
+            included_billing_only: false,
+            poll_succeeded: None,
+            poll_error_class: None,
+        };
+        let (report, snap) = build_limits_cli_from_parts(
+            SamplingIdentityKind::SuperGrokSession,
+            Some("personal"),
+            &[input],
+            true,
+            None,
+            ConsoleTeamPrepaidGap::MissingTeamId,
+            vec![],
+        );
+        let mut buf = Vec::new();
+        write_limits_output(&report, &snap, true, &mut buf).expect("write json");
+        let s = String::from_utf8(buf).expect("utf8");
+        let v: serde_json::Value = serde_json::from_str(s.trim()).expect("parse json");
+        assert_eq!(SCHEMA_VERSION, "1");
+        assert_eq!(v["schemaVersion"], "1");
+        assert!(
+            s.contains("\"schemaVersion\""),
+            "existing grok-oss limits --json stays camelCase schemaVersion: {s}"
+        );
+        assert!(
+            v.get("schema_version").is_none(),
+            "existing grok-oss limits --json must not grow snake_case schema_version: {v}"
+        );
+        assert_eq!(v["liveSampling"], "supergrok_session");
+        assert!(
+            v.get("live_sampling").is_none(),
+            "existing grok-oss limits --json stays camelCase liveSampling: {v}"
+        );
+        assert_eq!(report.schema_version, "1");
+        assert!(report.printout_not_billing_truth);
+    }
+
+    /// Named contract: use-personal / use-business in pooled mode print
+    /// "pooled mode has no main account" and do not write pins.
+    #[test]
+    #[serial_test::serial]
+    fn use_personal_in_pooled_mode_prints_no_main_account_and_changes_nothing() {
+        use tempfile::TempDir;
+        use xai_grok_test_support::EnvGuard;
+
+        let home = TempDir::new().expect("temp grok home");
+        let _env = EnvGuard::set("GROK_HOME", home.path());
+        let _force = EnvGuard::set(xai_grok_shell::auth::credentials_store::FORCE_FILE_ENV, "1");
+
+        let pool = xai_grok_login::SuperGrokPool::open(home.path());
+        pool.add_account(
+            &xai_grok_login::GrokAuth {
+                key: "tok-a".into(),
+                user_id: "pool-user-a".into(),
+                email: Some("pool-a@example.com".into()),
+                refresh_token: Some("tok-a-refresh".into()),
+                ..Default::default()
+            },
+            &[],
+        )
+        .expect("add pool account");
+
+        let pins_path = home.path().join("limits_pins.json");
+        let personal =
+            apply_limits_named_action(LimitsNamedAction::UsePersonal).expect("use-personal");
+        assert_eq!(
+            personal,
+            xai_grok_shell::auth::limits_pins::POOLED_MODE_HAS_NO_MAIN_ACCOUNT
+        );
+        assert!(
+            !pins_path.exists(),
+            "use-personal in pooled mode must not write limits_pins.json"
+        );
+        let business =
+            apply_limits_named_action(LimitsNamedAction::UseBusiness).expect("use-business");
+        assert_eq!(
+            business,
+            xai_grok_shell::auth::limits_pins::POOLED_MODE_HAS_NO_MAIN_ACCOUNT
+        );
+        assert!(
+            !pins_path.exists(),
+            "use-business in pooled mode must not write limits_pins.json"
+        );
     }
 }

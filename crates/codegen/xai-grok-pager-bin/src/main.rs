@@ -50,6 +50,7 @@ use xai_grok_telemetry::process_info::{
     Entrypoint, Interactivity, ProcessIdentity, ReleaseChannel, set_identity, set_release_channel,
 };
 mod agent_command;
+mod pool_cmd;
 mod startup_binary_identity;
 
 fn process_identity(command: Option<&Command>, is_interactive: bool) -> Option<ProcessIdentity> {
@@ -57,7 +58,9 @@ fn process_identity(command: Option<&Command>, is_interactive: bool) -> Option<P
     let (entrypoint, interactivity) = match command {
         Some(Command::Agent(_)) => return None,
         Some(Command::Dashboard) => return None,
-        Some(Command::Login { .. }) => (Entrypoint::Cli, Interactivity::Interactive),
+        Some(Command::Login { .. } | Command::Pool(_)) => {
+            (Entrypoint::Cli, Interactivity::Interactive)
+        }
         Some(
             Command::Inspect { .. }
             | Command::Doctor(_)
@@ -115,6 +118,7 @@ fn command_needs_pre_sandbox_policy_heal(command: Option<&Command>) -> bool {
             | Command::Leader(_)
             | Command::Logout { .. }
             | Command::Login { .. }
+            | Command::Pool(_)
             | Command::Mcp(_)
             | Command::Plugin(_)
             | Command::Memory(_)
@@ -2543,6 +2547,7 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                         xai_grok_shell::agent::init::update_telemetry_config(&config, auth_manager)
                     },
                     &refused,
+                    pool,
                 )
                 .await?;
                 if pool {
@@ -2552,10 +2557,16 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                         &refused,
                     )
                     .map_err(|err| anyhow::anyhow!("{err}"))?;
+                    println!();
+                    xai_grok_shell::instrumentation::finalize_and_exit(0);
                 }
                 xai_grok_shell::agent::init::apply_post_login_config(authenticated).await?;
                 println!();
                 xai_grok_shell::instrumentation::finalize_and_exit(0);
+            }
+            Command::Pool(pool_args) => {
+                init_tracing_simple("cli");
+                return pool_cmd::run(pool_args);
             }
             Command::Logout { openrouter } => {
                 init_tracing_simple("cli");
@@ -2683,6 +2694,8 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
         } else {
             None
         };
+    let _ =
+        xai_grok_login::run_startup_migration_once(&xai_grok_shell::util::grok_home::grok_home());
     let result = xai_grok_pager::app::run(args, bg_update_rx).await;
     xai_grok_sandbox::flush();
     match result {

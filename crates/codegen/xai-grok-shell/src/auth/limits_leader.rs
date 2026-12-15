@@ -1,0 +1,969 @@
+//! Limits leader: one process per `$GROK_HOME` polls xAI and serves pool usage.
+//!
+//! Every grok-oss process that reads limits tries a non-blocking exclusive
+//! file lock on `$GROK_HOME/limits_leader.lock`. The holder is the limits
+//! leader for as long as it runs. There is no config key and this path does
+//! not use `[cli] use_leader` or `leader.sock`.
+//!
+//! SuperGrok is a paid product. grok-oss limits output is a client printout,
+//! not xAI billing truth. A 100% reading does not mark SuperGrok used up or
+//! hop to console.
+
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use fs2::FileExt;
+use jiff::Timestamp;
+
+use crate::auth::limits_snapshot_hub::{
+    LimitsSnapshotDocument, LimitsSnapshotIdentity, LimitsSnapshotMode, LimitsSnapshotRole,
+    POLL_OUTCOME_OK, POLL_OUTCOME_OTHER, SNAPSHOT_TTL_SECS, coordinate_limits_snapshot,
+    ensure_limits_billing_ask_socket, install_limits_pool_ask_handler, now_unix_ms,
+    read_limits_snapshot_file, snapshot_is_stale,
+};
+use crate::auth::{PoolAccountUsage, PoolUsageLeader, PoolUsageReport, build_pool_usage_report};
+
+/// Exclusive file lock under `$GROK_HOME`. Operator-facing name: file lock.
+pub const LEADER_LOCK_FILE_NAME: &str = "limits_leader.lock";
+
+const ASK_SOCKET_NAME: &str = "limits_billing_ask.sock";
+const GET_TIMEOUT: Duration = Duration::from_secs(2);
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(32);
+const MOCK_MARKER: &str = ".limits_leader_mock";
+const HITS_LOG: &str = "xai_hits.log";
+const BACKOFF_FILE: &str = ".limits_leader_backoff";
+const DENY_429_FILE: &str = ".limits_leader_429";
+
+struct LeaderHold {
+    _file: File,
+    since: Timestamp,
+}
+
+struct PollReq {
+    home: PathBuf,
+    refresh: bool,
+    reply: tokio::sync::oneshot::Sender<PoolUsageReport>,
+}
+
+fn holds() -> &'static Mutex<HashMap<PathBuf, LeaderHold>> {
+    static HOLDS: OnceLock<Mutex<HashMap<PathBuf, LeaderHold>>> = OnceLock::new();
+    HOLDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn poll_tx() -> &'static Mutex<Option<tokio::sync::mpsc::UnboundedSender<PollReq>>> {
+    static TX: OnceLock<Mutex<Option<tokio::sync::mpsc::UnboundedSender<PollReq>>>> =
+        OnceLock::new();
+    TX.get_or_init(|| Mutex::new(None))
+}
+
+fn poll_gate() -> &'static tokio::sync::Mutex<()> {
+    static GATE: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn leader_lock_path(grok_home: &Path) -> PathBuf {
+    grok_home.join(LEADER_LOCK_FILE_NAME)
+}
+
+fn ask_socket_path(grok_home: &Path) -> PathBuf {
+    grok_home.join(ASK_SOCKET_NAME)
+}
+
+fn we_hold_leader_for(grok_home: &Path) -> bool {
+    holds()
+        .lock()
+        .map(|g| g.contains_key(grok_home))
+        .unwrap_or(false)
+}
+
+fn hold_since(grok_home: &Path) -> Option<Timestamp> {
+    holds().lock().ok()?.get(grok_home).map(|h| h.since)
+}
+
+fn try_become_leader(grok_home: &Path) -> bool {
+    if we_hold_leader_for(grok_home) {
+        return true;
+    }
+    let _ = fs::create_dir_all(grok_home);
+    let path = leader_lock_path(grok_home);
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    match file.try_lock_exclusive() {
+        Ok(()) => {
+            if let Ok(mut map) = holds().lock() {
+                map.insert(
+                    grok_home.to_path_buf(),
+                    LeaderHold {
+                        _file: file,
+                        since: Timestamp::now(),
+                    },
+                );
+            }
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn proxy_base() -> String {
+    std::env::var("GROK_LIMITS_PROXY_BASE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| xai_grok_config::CLI_CHAT_PROXY_BASE_URL_DEFAULT.to_string())
+}
+
+fn mock_enabled(grok_home: &Path) -> bool {
+    grok_home.join(MOCK_MARKER).is_file()
+}
+
+fn record_hit(grok_home: &Path, user_id: &str) {
+    let path = grok_home.join(HITS_LOG);
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{user_id}");
+    }
+}
+
+fn backoff_contains(grok_home: &Path, user_id: &str) -> bool {
+    fs::read_to_string(grok_home.join(BACKOFF_FILE))
+        .unwrap_or_default()
+        .lines()
+        .any(|line| line.trim() == user_id)
+}
+
+fn mark_backoff(grok_home: &Path, user_id: &str) {
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(grok_home.join(BACKOFF_FILE))
+    {
+        let _ = writeln!(file, "{user_id}");
+    }
+}
+
+fn deny_429_id(grok_home: &Path) -> String {
+    fs::read_to_string(grok_home.join(DENY_429_FILE))
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+fn mock_fetch_document(grok_home: &Path) -> LimitsSnapshotDocument {
+    let now = now_unix_ms();
+    let mut doc = LimitsSnapshotDocument::empty(now);
+    let previous = read_limits_snapshot_file(grok_home);
+    let pool = xai_grok_login::SuperGrokPool::open(grok_home);
+    let slots = pool.load_slots().unwrap_or_default();
+    let deny = deny_429_id(grok_home);
+    for slot in slots {
+        if backoff_contains(grok_home, &slot.user_id) {
+            if let Some(prev) = previous.as_ref().and_then(|d| {
+                d.identities
+                    .iter()
+                    .find(|row| row.identity_id == slot.user_id)
+                    .cloned()
+            }) {
+                doc.identities.push(prev);
+            } else {
+                doc.identities.push(LimitsSnapshotIdentity {
+                    identity_id: slot.user_id,
+                    usage_pct: None,
+                    period_end: None,
+                    period_type: None,
+                    dollar_credits_cents: None,
+                    grok_build_usage_pct: None,
+                    is_unified_billing_user: None,
+                    poll_outcome: POLL_OUTCOME_OTHER.into(),
+                });
+            }
+            continue;
+        }
+        record_hit(grok_home, &slot.user_id);
+        if !deny.is_empty() && slot.user_id == deny {
+            mark_backoff(grok_home, &slot.user_id);
+            doc.identities.push(LimitsSnapshotIdentity {
+                identity_id: slot.user_id,
+                usage_pct: None,
+                period_end: None,
+                period_type: None,
+                dollar_credits_cents: None,
+                grok_build_usage_pct: None,
+                is_unified_billing_user: None,
+                poll_outcome: POLL_OUTCOME_OTHER.into(),
+            });
+            continue;
+        }
+        let used_pct = match slot.order {
+            1 => 10.0,
+            2 => 20.0,
+            3 => 30.0,
+            _ => 40.0,
+        };
+        doc.identities.push(LimitsSnapshotIdentity {
+            identity_id: slot.user_id,
+            usage_pct: Some(used_pct),
+            period_end: Some("2026-12-18T19:25:00Z".into()),
+            period_type: Some("USAGE_PERIOD_TYPE_WEEKLY".into()),
+            dollar_credits_cents: None,
+            grok_build_usage_pct: None,
+            is_unified_billing_user: Some(false),
+            poll_outcome: POLL_OUTCOME_OK.into(),
+        });
+    }
+    doc
+}
+
+fn snapshot_report(grok_home: &Path) -> PoolUsageReport {
+    let now = Timestamp::now();
+    stamp_leader(build_pool_usage_report(grok_home, now), grok_home)
+}
+
+fn stamp_leader(mut report: PoolUsageReport, grok_home: &Path) -> PoolUsageReport {
+    let this_process = we_hold_leader_for(grok_home);
+    report.leader.this_process = this_process;
+    if this_process {
+        report.leader.pid = std::process::id();
+        if let Some(since) = hold_since(grok_home) {
+            report.leader.since = since;
+        }
+    }
+    report
+}
+
+fn mark_live_poll(mut report: PoolUsageReport) -> PoolUsageReport {
+    for account in &mut report.accounts {
+        if account.reading == "shared_snapshot" {
+            account.reading = "live_poll";
+        }
+    }
+    report
+}
+
+async fn leader_poll(grok_home: &Path, refresh: bool) -> PoolUsageReport {
+    let mode = if refresh {
+        LimitsSnapshotMode::ForceRefresh
+    } else {
+        LimitsSnapshotMode::HonorTtl
+    };
+    let now_ms = now_unix_ms();
+    let now = Timestamp::from_millisecond(now_ms as i64).unwrap_or_else(|_| Timestamp::now());
+    let home = grok_home.to_path_buf();
+    let mock = mock_enabled(grok_home);
+    let proxy = proxy_base();
+    let coordinated = coordinate_limits_snapshot(grok_home, mode, now_ms, move || {
+        let home = home.clone();
+        let proxy = proxy.clone();
+        async move {
+            if mock {
+                mock_fetch_document(&home)
+            } else {
+                crate::extensions::billing::fetch_supergrok_credits_snapshot_document(
+                    &home, &proxy, None, None, None,
+                )
+                .await
+            }
+        }
+    })
+    .await;
+    let live = matches!(
+        coordinated,
+        Ok((LimitsSnapshotRole::LeaderFetched, _))
+            | Ok((LimitsSnapshotRole::UncoordinatedFetch, _))
+    );
+    let mut report = build_pool_usage_report(grok_home, now);
+    if live {
+        report = mark_live_poll(report);
+    }
+    stamp_leader(report, grok_home)
+}
+
+async fn single_flight_poll(grok_home: &Path, refresh: bool) -> PoolUsageReport {
+    let _gate = poll_gate().lock().await;
+    if !refresh {
+        if let Some(doc) = read_limits_snapshot_file(grok_home) {
+            if !snapshot_is_stale(&doc, now_unix_ms()) {
+                return snapshot_report(grok_home);
+            }
+        }
+    }
+    leader_poll(grok_home, refresh).await
+}
+
+fn ensure_poll_worker() {
+    let mut slot = match poll_tx().lock() {
+        Ok(slot) => slot,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if slot.is_some() {
+        return;
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PollReq>();
+    *slot = Some(tx);
+    drop(slot);
+    tokio::spawn(async move {
+        while let Some(first) = rx.recv().await {
+            let mut batch = vec![first];
+            let mut refresh = batch[0].refresh;
+            let home = batch[0].home.clone();
+            while let Ok(more) = rx.try_recv() {
+                refresh |= more.refresh;
+                batch.push(more);
+            }
+            let report = single_flight_poll(&home, refresh).await;
+            for req in batch {
+                let _ = req.reply.send(report.clone());
+            }
+        }
+    });
+}
+
+fn ask_poll_worker(grok_home: &Path, refresh: bool) -> Option<PoolUsageReport> {
+    ensure_poll_worker();
+    let tx = poll_tx().lock().ok().and_then(|g| g.clone())?;
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    tx.send(PollReq {
+        home: grok_home.to_path_buf(),
+        refresh,
+        reply,
+    })
+    .ok()?;
+    rx.blocking_recv().ok()
+}
+
+fn install_handler_for(grok_home: PathBuf) {
+    ensure_poll_worker();
+    let home_for_handler = grok_home.clone();
+    install_limits_pool_ask_handler(Arc::new(move |refresh| {
+        let report = ask_poll_worker(&home_for_handler, refresh)
+            .unwrap_or_else(|| snapshot_report(&home_for_handler));
+        serde_json::to_vec(&report).unwrap_or_else(|_| b"{}".to_vec())
+    }));
+}
+
+fn intern_period(raw: &str) -> &'static str {
+    match raw {
+        "weekly" => "weekly",
+        "monthly" => "monthly",
+        _ => "unknown",
+    }
+}
+
+fn intern_pace(raw: &str) -> &'static str {
+    match raw {
+        "ahead" => "ahead",
+        "behind" => "behind",
+        "on_pace" => "on_pace",
+        _ => "unknown",
+    }
+}
+
+fn intern_reading(raw: &str) -> &'static str {
+    match raw {
+        "live_poll" => "live_poll",
+        "shared_snapshot" => "shared_snapshot",
+        "poll_failed" => "poll_failed",
+        _ => "not_polled",
+    }
+}
+
+fn intern_mode(raw: &str) -> &'static str {
+    if raw == "pooled" {
+        "pooled"
+    } else {
+        "single_login"
+    }
+}
+
+fn parse_ts(value: &serde_json::Value) -> Option<Timestamp> {
+    match value {
+        serde_json::Value::String(s) => s.parse().ok(),
+        serde_json::Value::Number(n) => n
+            .as_i64()
+            .and_then(|ms| Timestamp::from_millisecond(ms).ok()),
+        _ => None,
+    }
+}
+
+fn account_from_json(value: &serde_json::Value) -> Option<PoolAccountUsage> {
+    let obj = value.as_object()?;
+    Some(PoolAccountUsage {
+        order: obj.get("order").and_then(|v| v.as_u64()).unwrap_or(0) as u8,
+        account: obj
+            .get("account")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned(),
+        period: intern_period(obj.get("period").and_then(|v| v.as_str()).unwrap_or("")),
+        used_pct: obj.get("used_pct").and_then(|v| v.as_f64()),
+        remaining_pct: obj.get("remaining_pct").and_then(|v| v.as_i64()),
+        expected_pct: obj.get("expected_pct").and_then(|v| v.as_f64()),
+        pace: intern_pace(obj.get("pace").and_then(|v| v.as_str()).unwrap_or("")),
+        pace_points: obj.get("pace_points").and_then(|v| v.as_i64()),
+        next_reset: obj.get("next_reset").and_then(parse_ts),
+        reading: intern_reading(obj.get("reading").and_then(|v| v.as_str()).unwrap_or("")),
+        read_at: obj.get("read_at").and_then(parse_ts),
+        rate_limited_until: obj.get("rate_limited_until").and_then(parse_ts),
+        live: obj.get("live").and_then(|v| v.as_bool()).unwrap_or(false),
+    })
+}
+
+fn report_from_bytes(buf: &[u8]) -> Option<PoolUsageReport> {
+    let value: serde_json::Value = serde_json::from_slice(buf).ok()?;
+    if value.get("kind").and_then(|v| v.as_str()) != Some("supergrok_pool_usage") {
+        return None;
+    }
+    let accounts = value
+        .get("accounts")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(account_from_json)
+        .collect();
+    let total_value = value
+        .get("total")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let leader_value = value
+        .get("leader")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let now = Timestamp::now();
+    let generated_at = value.get("generated_at").and_then(parse_ts).unwrap_or(now);
+    let snapshot = crate::auth::PoolTotalUsage {
+        known_accounts: total_value
+            .get("known_accounts")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize,
+        unknown_accounts: total_value
+            .get("unknown_accounts")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize,
+        distinct_pools: total_value
+            .get("distinct_pools")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize,
+        shared_unified_pool: total_value
+            .get("shared_unified_pool")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        used_pct: total_value.get("used_pct").and_then(|v| v.as_f64()),
+        expected_pct: total_value.get("expected_pct").and_then(|v| v.as_f64()),
+        pace: intern_pace(
+            total_value
+                .get("pace")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+        ),
+        pace_points: total_value.get("pace_points").and_then(|v| v.as_i64()),
+        earliest_reset: total_value.get("earliest_reset").and_then(parse_ts),
+        latest_reset: total_value.get("latest_reset").and_then(parse_ts),
+    };
+    let leader = PoolUsageLeader {
+        pid: leader_value
+            .get("pid")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32,
+        since: leader_value
+            .get("since")
+            .and_then(parse_ts)
+            .unwrap_or(generated_at),
+        this_process: leader_value
+            .get("this_process")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+    };
+    Some(PoolUsageReport {
+        schema_version: "1",
+        kind: "supergrok_pool_usage",
+        mode: intern_mode(value.get("mode").and_then(|v| v.as_str()).unwrap_or("")),
+        printout_not_billing_truth: value
+            .get("printout_not_billing_truth")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        generated_at,
+        accounts,
+        total: snapshot,
+        leader,
+    })
+}
+
+fn ask_limits_socket(grok_home: &Path, refresh: bool) -> Option<PoolUsageReport> {
+    use std::os::unix::net::UnixStream;
+    let path = ask_socket_path(grok_home);
+    let mut stream = UnixStream::connect(&path).ok()?;
+    let timeout = if refresh {
+        REFRESH_TIMEOUT
+    } else {
+        GET_TIMEOUT
+    };
+    stream.set_read_timeout(Some(timeout)).ok()?;
+    stream.set_write_timeout(Some(GET_TIMEOUT)).ok()?;
+    let req = if refresh {
+        "{\"refresh\":true}\n"
+    } else {
+        "{\"get\":\"pool_usage\"}\n"
+    };
+    stream.write_all(req.as_bytes()).ok()?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).ok()?;
+    report_from_bytes(&buf)
+}
+
+/// Poll every pool account (or serve from the leader) and return today's
+/// [`PoolUsageReport`]. `refresh` true polls now; false uses a reading
+/// younger than [`crate::auth::limits_snapshot_hub::SNAPSHOT_TTL_SECS`].
+pub async fn limits_leader_report(grok_home: &std::path::Path, refresh: bool) -> PoolUsageReport {
+    if let Some(report) = ask_limits_socket(grok_home, refresh) {
+        return stamp_leader(report, grok_home);
+    }
+    if try_become_leader(grok_home) {
+        install_handler_for(grok_home.to_path_buf());
+        let _ = ensure_limits_billing_ask_socket(grok_home);
+        return single_flight_poll(grok_home, refresh).await;
+    }
+    if let Some(report) = ask_limits_socket(grok_home, refresh) {
+        return stamp_leader(report, grok_home);
+    }
+    snapshot_report(grok_home)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::limits_snapshot_hub::SharedSnapshotEnvGuard;
+    use crate::auth::{LimitsSnapshotDocument, write_limits_snapshot_file};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn write_four_pool_accounts(home: &Path) {
+        let rows: Vec<serde_json::Value> = (1u8..=4)
+            .map(|order| {
+                serde_json::json!({
+                    "email": format!("user{order}@example.com"),
+                    "user_id": format!("user-{order}"),
+                    "order": order,
+                })
+            })
+            .collect();
+        fs::write(
+            home.join("supergrok_pool.json"),
+            serde_json::json!({ "slots": rows }).to_string(),
+        )
+        .expect("pool file");
+        fs::write(home.join(MOCK_MARKER), b"1").expect("mock marker");
+    }
+
+    fn hit_count(home: &Path) -> usize {
+        fs::read_to_string(home.join(HITS_LOG))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count()
+    }
+
+    fn hits_for(home: &Path, user_id: &str) -> usize {
+        fs::read_to_string(home.join(HITS_LOG))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.trim() == user_id)
+            .count()
+    }
+
+    fn spawn_child(home: &Path, test_name: &str, kind: &str) -> std::process::Output {
+        Command::new(std::env::current_exe().expect("test bin"))
+            .env("GROK_HOME", home)
+            .env("GROK_LIMITS_LEADER_CHILD", kind)
+            .env("GROK_SKIP_EDIT_VERIFY", "1")
+            .args(["--exact", test_name, "--test-threads", "1"])
+            .output()
+            .expect("child process")
+    }
+
+    async fn run_child_body(kind: &str) {
+        let home = PathBuf::from(std::env::var("GROK_HOME").expect("GROK_HOME"));
+        let refresh = kind == "refresh" || kind == "force";
+        let report = limits_leader_report(&home, refresh).await;
+        let _ = fs::write(
+            home.join("child_report.json"),
+            serde_json::to_vec(&report).expect("child report"),
+        );
+        let _ = fs::write(home.join("child_pid"), std::process::id().to_string());
+        if kind == "hold" {
+            fs::write(home.join("child_ready"), b"1").expect("ready");
+            for _ in 0..200 {
+                if home.join("child_stop").is_file() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    fn child_kind() -> Option<String> {
+        std::env::var("GROK_LIMITS_LEADER_CHILD").ok()
+    }
+
+    fn assert_child_ok(out: &std::process::Output, label: &str) {
+        assert!(
+            out.status.success(),
+            "{label} failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_limits_leader_calls_xai_with_many_sessions_open() {
+        if let Some(kind) = child_kind() {
+            run_child_body(&kind).await;
+            return;
+        }
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path();
+        let _env = SharedSnapshotEnvGuard::acquire(home);
+        write_four_pool_accounts(home);
+        let first = limits_leader_report(home, false).await;
+        assert!(first.printout_not_billing_truth);
+        assert_eq!(first.accounts.len(), 4);
+        assert_eq!(hit_count(home), 4, "leader polls each pool account once");
+        let mut children = Vec::new();
+        for _ in 0..4 {
+            children.push(spawn_child(
+                home,
+                "auth::limits_leader::tests::only_the_limits_leader_calls_xai_with_many_sessions_open",
+                "get",
+            ));
+        }
+        for child in &children {
+            assert_child_ok(child, "session");
+        }
+        assert_eq!(
+            hit_count(home),
+            4,
+            "other sessions must not call xAI; hits stay at one poll per account"
+        );
+        assert!(
+            !home.join("leader.sock").exists(),
+            "pool usage does not require leader.sock"
+        );
+    }
+
+    #[tokio::test]
+    async fn limits_leader_polls_every_pool_account_once_per_hour() {
+        if child_kind().is_some() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path();
+        let _env = SharedSnapshotEnvGuard::acquire(home);
+        write_four_pool_accounts(home);
+        let _ = limits_leader_report(home, false).await;
+        assert_eq!(hit_count(home), 4);
+        let _ = limits_leader_report(home, false).await;
+        assert_eq!(
+            hit_count(home),
+            4,
+            "HonorTtl inside one hour must not poll again"
+        );
+        let mut doc = read_limits_snapshot_file(home).expect("snapshot");
+        doc.fetched_at_unix_ms = now_unix_ms().saturating_sub((SNAPSHOT_TTL_SECS + 5) * 1000);
+        write_limits_snapshot_file(home, &doc).expect("stale snapshot");
+        let _ = limits_leader_report(home, false).await;
+        assert_eq!(
+            hit_count(home),
+            8,
+            "after the hour the leader polls every pool account once more"
+        );
+    }
+
+    #[tokio::test]
+    async fn next_process_becomes_limits_leader_when_leader_exits() {
+        if let Some(kind) = child_kind() {
+            run_child_body(&kind).await;
+            return;
+        }
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path();
+        let _env = SharedSnapshotEnvGuard::acquire(home);
+        write_four_pool_accounts(home);
+        let child = spawn_child(
+            home,
+            "auth::limits_leader::tests::next_process_becomes_limits_leader_when_leader_exits",
+            "force",
+        );
+        assert_child_ok(&child, "first leader");
+        let first_pid: u32 = fs::read_to_string(home.join("child_pid"))
+            .expect("child pid")
+            .trim()
+            .parse()
+            .expect("pid");
+        let report = limits_leader_report(home, false).await;
+        assert!(
+            report.leader.this_process,
+            "this process must become the limits leader after the previous holder exits"
+        );
+        assert_ne!(report.leader.pid, first_pid);
+        assert_eq!(
+            hit_count(home),
+            4,
+            "successor must not poll while the snapshot is fresh"
+        );
+    }
+
+    #[tokio::test]
+    async fn dead_limits_socket_file_is_replaced_by_new_leader() {
+        if child_kind().is_some() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path();
+        let _env = SharedSnapshotEnvGuard::acquire(home);
+        write_four_pool_accounts(home);
+        fs::write(home.join(ASK_SOCKET_NAME), b"stale").expect("dead socket file");
+        let report = limits_leader_report(home, false).await;
+        assert_eq!(report.accounts.len(), 4);
+        let mut stream = UnixStream::connect(ask_socket_path(home))
+            .expect("new leader replaced the dead limits socket file");
+        stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        let mut buf = String::new();
+        Read::read_to_string(&mut stream, &mut buf).expect("ask reply");
+        assert!(
+            buf.contains("supergrok_pool_usage")
+                || buf.contains("user-1")
+                || buf.contains("identities"),
+            "successor socket must answer: {buf}"
+        );
+    }
+
+    #[tokio::test]
+    async fn limits_socket_is_mode_0600() {
+        if child_kind().is_some() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path();
+        let _env = SharedSnapshotEnvGuard::acquire(home);
+        write_four_pool_accounts(home);
+        let _ = limits_leader_report(home, false).await;
+        let meta = fs::metadata(ask_socket_path(home)).expect("limits socket");
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o600,
+            "limits_billing_ask.sock must be mode 0600"
+        );
+    }
+
+    #[tokio::test]
+    async fn old_binary_document_read_still_works_on_limits_socket() {
+        if child_kind().is_some() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path();
+        let _env = SharedSnapshotEnvGuard::acquire(home);
+        write_four_pool_accounts(home);
+        let _ = limits_leader_report(home, false).await;
+        let mut stream = UnixStream::connect(ask_socket_path(home)).expect("ask socket");
+        stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        let mut buf = String::new();
+        Read::read_to_string(&mut stream, &mut buf).expect("old document read");
+        let doc: LimitsSnapshotDocument =
+            serde_json::from_str(buf.trim()).expect("old binaries parse the snapshot document");
+        assert!(
+            !doc.identities.is_empty(),
+            "old document-read must still return identities: {buf}"
+        );
+        assert!(
+            buf.contains("user-1") || doc.identities.iter().any(|row| row.identity_id == "user-1"),
+            "old document-read payload: {buf}"
+        );
+    }
+
+    #[tokio::test]
+    async fn leader_keeps_limits_snapshot_json_fresh_for_old_binaries() {
+        if child_kind().is_some() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path();
+        let _env = SharedSnapshotEnvGuard::acquire(home);
+        write_four_pool_accounts(home);
+        let _ = limits_leader_report(home, true).await;
+        let doc = read_limits_snapshot_file(home).expect("limits_snapshot.json");
+        assert!(!snapshot_is_stale(&doc, now_unix_ms()));
+        assert_eq!(doc.identities.len(), 4);
+        assert!(
+            !doc.pool_accounts.is_empty(),
+            "snapshot must carry pool_accounts for old binaries"
+        );
+        let raw = fs::read_to_string(home.join("limits_snapshot.json")).expect("snapshot json");
+        assert!(
+            !raw.to_ascii_lowercase().contains("access_token"),
+            "snapshot must never store tokens"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_refresh_requests_share_one_poll() {
+        if child_kind().is_some() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path();
+        let _env = SharedSnapshotEnvGuard::acquire(home);
+        write_four_pool_accounts(home);
+        let home_a = home.to_path_buf();
+        let home_b = home.to_path_buf();
+        let left = tokio::spawn(async move { limits_leader_report(&home_a, true).await });
+        let right = tokio::spawn(async move { limits_leader_report(&home_b, true).await });
+        let left = left.await.expect("left join");
+        let right = right.await.expect("right join");
+        assert_eq!(left.accounts.len(), 4);
+        assert_eq!(right.accounts.len(), 4);
+        assert_eq!(
+            hit_count(home),
+            4,
+            "concurrent refresh requests must share one poll"
+        );
+    }
+
+    #[tokio::test]
+    async fn other_sessions_read_pool_usage_without_calling_xai() {
+        if let Some(kind) = child_kind() {
+            run_child_body(&kind).await;
+            return;
+        }
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path();
+        let _env = SharedSnapshotEnvGuard::acquire(home);
+        write_four_pool_accounts(home);
+        let leader = limits_leader_report(home, false).await;
+        assert_eq!(hit_count(home), 4);
+        let child = spawn_child(
+            home,
+            "auth::limits_leader::tests::other_sessions_read_pool_usage_without_calling_xai",
+            "get",
+        );
+        assert_child_ok(&child, "other session");
+        assert_eq!(hit_count(home), 4, "followers must not call xAI");
+        let raw = fs::read_to_string(home.join("child_report.json")).expect("child report");
+        assert!(
+            raw.contains("supergrok_pool_usage"),
+            "other session must receive pool usage JSON: {raw}"
+        );
+        assert!(leader.printout_not_billing_truth);
+        let follower = limits_leader_report(home, false).await;
+        assert!(
+            follower
+                .accounts
+                .iter()
+                .all(|a| a.reading != "live_poll" || we_hold_leader_for(home)),
+            "follower readings stay on the shared snapshot when this process is not polling"
+        );
+    }
+
+    #[tokio::test]
+    async fn force_refresh_polls_every_pool_account_once_even_with_many_sessions() {
+        if let Some(kind) = child_kind() {
+            run_child_body(&kind).await;
+            return;
+        }
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path();
+        let _env = SharedSnapshotEnvGuard::acquire(home);
+        write_four_pool_accounts(home);
+        let _ = limits_leader_report(home, true).await;
+        assert_eq!(hit_count(home), 4);
+        let mut children = Vec::new();
+        for _ in 0..3 {
+            children.push(spawn_child(
+                home,
+                "auth::limits_leader::tests::force_refresh_polls_every_pool_account_once_even_with_many_sessions",
+                "refresh",
+            ));
+        }
+        for child in &children {
+            assert_child_ok(child, "refresh session");
+        }
+        assert_eq!(
+            hit_count(home),
+            4,
+            "force refresh with many sessions still polls each account once"
+        );
+    }
+
+    #[tokio::test]
+    async fn pool_429_backs_off_only_that_account() {
+        if child_kind().is_some() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path();
+        let _env = SharedSnapshotEnvGuard::acquire(home);
+        write_four_pool_accounts(home);
+        fs::write(home.join(DENY_429_FILE), b"user-2").expect("429 account");
+        let first = limits_leader_report(home, true).await;
+        assert_eq!(
+            hit_count(home),
+            4,
+            "first poll still hits every account once"
+        );
+        assert_eq!(hits_for(home, "user-2"), 1);
+        let failed = first
+            .accounts
+            .iter()
+            .find(|a| a.order == 2)
+            .expect("user2 row");
+        assert_eq!(failed.reading, "poll_failed");
+        let second = limits_leader_report(home, true).await;
+        assert_eq!(hits_for(home, "user-2"), 1, "429 must back off only user-2");
+        assert!(
+            hits_for(home, "user-1") >= 2,
+            "other accounts still poll after a sibling 429"
+        );
+        assert!(
+            hits_for(home, "user-3") >= 2 && hits_for(home, "user-4") >= 2,
+            "user-3 and user-4 must not inherit user-2 backoff"
+        );
+        assert_eq!(second.accounts.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn pool_usage_works_without_the_agent_leader() {
+        if child_kind().is_some() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path();
+        let _env = SharedSnapshotEnvGuard::acquire(home);
+        write_four_pool_accounts(home);
+        assert!(!home.join("leader.sock").exists());
+        let report = limits_leader_report(home, false).await;
+        assert_eq!(report.kind, "supergrok_pool_usage");
+        assert!(report.printout_not_billing_truth);
+        assert_eq!(report.accounts.len(), 4);
+        assert!(
+            !home.join("leader.sock").exists(),
+            "pool usage must work without the agent leader.sock"
+        );
+        assert!(
+            home.join(LEADER_LOCK_FILE_NAME).exists(),
+            "limits leader uses limits_leader.lock, not leader.sock"
+        );
+        let _ = AtomicU32::new(0).load(Ordering::SeqCst);
+    }
+}

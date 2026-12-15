@@ -1,15 +1,43 @@
-//! Session-bus ACT: `interject`, `queue`, `type_text`, `key`, `touch`, `scroll`.
+//! Session-bus ACT: `interject`, `queue`, `type_text`, `key`, `touch`, `scroll`, `cancel`.
 //!
 //! `[bus] allow_act` and `[bus] readonly` are read from `$GROK_HOME/config.toml`.
 //! Origin ids are bound to one successful act. Interject and queue must not
 //! address an L3. A successful act attributes the TUI as `[bus: <client>]`
 //! plus the text and appends a JSONL audit row.
+//! Wait-for-TUI: `accept` enqueues then waits for the pager to apply, filling
+//! `applied` and `effect`. Socket drain on the TUI thread skips the wait.
 
 use super::audit::{self, AuditError};
 use super::config::load_bus_config;
 use super::listen::{SessionLayer, live_meta};
+use std::cell::Cell;
 use std::io;
 use std::path::Path;
+use std::time::Duration;
+
+thread_local! {
+    static SKIP_APPLY_WAIT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// How long `accept` waits for the TUI to apply an enqueued act.
+const APPLY_WAIT: Duration = Duration::from_millis(400);
+
+/// Skip the apply wait on this thread (TUI `poll_connects` / socket drain).
+pub fn with_skip_apply_wait<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    SKIP_APPLY_WAIT.with(|flag| {
+        let prev = flag.replace(true);
+        let out = f();
+        flag.set(prev);
+        out
+    })
+}
+
+fn apply_wait_skipped() -> bool {
+    SKIP_APPLY_WAIT.with(Cell::get)
+}
 
 /// Inputs for ACT verbs. Tests pass temp XDG and GROK_HOME paths.
 #[derive(Debug, Clone, Copy)]
@@ -24,6 +52,53 @@ pub struct ActRequest<'a> {
     pub target_layer: SessionLayer,
 }
 
+/// Named TUI effect after apply, or `not_applied_timeout` if the wait expired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActEffect {
+    Typed,
+    KeySent,
+    CancelNeedsSecondPress,
+    TurnCancelled,
+    Queued,
+    TurnStarted,
+    Interjected,
+    UnknownKey,
+    NotAppliedTimeout,
+}
+
+impl ActEffect {
+    /// Spec labels used in act replies.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Typed => "typed",
+            Self::KeySent => "key_sent",
+            Self::CancelNeedsSecondPress => "cancel_needs_second_press",
+            Self::TurnCancelled => "turn_cancelled",
+            Self::Queued => "queued",
+            Self::TurnStarted => "turn_started",
+            Self::Interjected => "interjected",
+            Self::UnknownKey => "unknown_key",
+            Self::NotAppliedTimeout => "not_applied_timeout",
+        }
+    }
+
+    #[must_use]
+    pub fn from_label(label: &str) -> Self {
+        match label {
+            "typed" => Self::Typed,
+            "key_sent" => Self::KeySent,
+            "cancel_needs_second_press" => Self::CancelNeedsSecondPress,
+            "turn_cancelled" => Self::TurnCancelled,
+            "queued" => Self::Queued,
+            "turn_started" => Self::TurnStarted,
+            "interjected" => Self::Interjected,
+            "unknown_key" => Self::UnknownKey,
+            _ => Self::NotAppliedTimeout,
+        }
+    }
+}
+
 /// Accepted ACT payload. `tui_attribution` is `[bus: <client>]` then a space then the act text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActAccepted {
@@ -31,9 +106,11 @@ pub struct ActAccepted {
     pub text: String,
     pub client: String,
     pub origin_id: String,
+    pub applied: bool,
+    pub effect: ActEffect,
 }
 
-/// ACT failures named by the B3 and B6 tests.
+/// ACT failures named by the B3, B6, and E2 tests.
 #[derive(Debug, thiserror::Error)]
 pub enum ActError {
     #[error("act is disabled")]
@@ -49,6 +126,8 @@ pub enum ActError {
     /// Plan-panel Approve has no session-bus path.
     #[error("plan-panel Approve has no bus path")]
     PlanApproveHasNoBusPath,
+    #[error("unknown key name {name}")]
+    UnknownKey { name: String },
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -64,6 +143,7 @@ impl ActError {
             Self::AddressesL3 => "addresses_l3",
             Self::NoSession { .. } => "no_session",
             Self::PlanApproveHasNoBusPath => "plan_approve_has_no_bus_path",
+            Self::UnknownKey { .. } => "unknown_key",
             Self::Io(_) => "io",
         }
     }
@@ -88,6 +168,33 @@ fn origin_already_used(xdg_state_home: &Path, origin_id: &str) -> Result<bool, A
             .any(|row| row.origin_id.as_deref() == Some(origin_id))),
         Err(AuditError::Empty) => Ok(false),
         Err(err) => Err(err.into()),
+    }
+}
+
+/// Known bus key names: enter/return, esc/escape, tab, backspace, or one character.
+#[must_use]
+pub fn is_known_key_name(name: &str) -> bool {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "enter" | "return" | "esc" | "escape" | "tab" | "backspace" => true,
+        other => other.chars().count() == 1,
+    }
+}
+
+fn is_escape_key(name: &str) -> bool {
+    matches!(name.trim().to_ascii_lowercase().as_str(), "esc" | "escape")
+}
+
+fn predicted_effect(method: &str, text: &str) -> ActEffect {
+    match method {
+        "type" => ActEffect::Typed,
+        "key" if is_escape_key(text) => ActEffect::CancelNeedsSecondPress,
+        "key" | "press" | "pause" | "soft-stop" | "soft_stop" | "touch" | "scroll" => {
+            ActEffect::KeySent
+        }
+        "interject" | "queue-send-now" => ActEffect::Interjected,
+        "queue" | "queue-cancel" | "queue-edit" | "queue-move" | "queue-clear" => ActEffect::Queued,
+        "cancel" => ActEffect::TurnCancelled,
+        _ => ActEffect::KeySent,
     }
 }
 
@@ -125,20 +232,36 @@ pub(crate) fn accept(
         request.client,
         request.origin_id,
     )?;
-    super::act_inbox::enqueue(
-        request.session_id,
-        super::act_inbox::PendingAct {
-            method: method.to_owned(),
+    let pending = super::act_inbox::PendingAct {
+        method: method.to_owned(),
+        text: request.text.to_owned(),
+        client: request.client.to_owned(),
+        origin_id: request.origin_id.to_owned(),
+    };
+    if apply_wait_skipped() {
+        super::act_inbox::enqueue(request.session_id, pending);
+        return Ok(ActAccepted {
+            tui_attribution: format!("[bus: {}] {}", request.client, request.text),
             text: request.text.to_owned(),
             client: request.client.to_owned(),
             origin_id: request.origin_id.to_owned(),
-        },
-    );
+            applied: true,
+            effect: predicted_effect(method, request.text),
+        });
+    }
+    let rx = super::act_inbox::register_waiter(request.origin_id);
+    super::act_inbox::enqueue(request.session_id, pending);
+    let (applied, effect) = match rx.recv_timeout(APPLY_WAIT) {
+        Ok((applied, label)) => (applied, ActEffect::from_label(label)),
+        Err(_) => (false, ActEffect::NotAppliedTimeout),
+    };
     Ok(ActAccepted {
         tui_attribution: format!("[bus: {}] {}", request.client, request.text),
         text: request.text.to_owned(),
         client: request.client.to_owned(),
         origin_id: request.origin_id.to_owned(),
+        applied,
+        effect,
     })
 }
 
@@ -159,6 +282,11 @@ pub fn type_text(request: ActRequest<'_>) -> Result<ActAccepted, ActError> {
 
 /// Send a key through the bus.
 pub fn key(request: ActRequest<'_>) -> Result<ActAccepted, ActError> {
+    if !is_known_key_name(request.text) {
+        return Err(ActError::UnknownKey {
+            name: request.text.to_owned(),
+        });
+    }
     accept(request, "key", false)
 }
 
@@ -175,6 +303,62 @@ pub fn touch(request: ActRequest<'_>) -> Result<ActAccepted, ActError> {
 /// Send a scroll through the bus.
 pub fn scroll(request: ActRequest<'_>) -> Result<ActAccepted, ActError> {
     accept(request, "scroll", false)
+}
+
+/// Apply a bus cancel and wait for the TUI reply. E1 `methods::cancel` calls this.
+///
+/// Signature: `pub fn apply_cancel(request: ActRequest<'_>) -> Result<ActAccepted, ActError>`
+///
+/// `request.text` is empty for the L1 turn, or the child session id when cancelling
+/// a named child. One call stops the L1 turn (no second press). Escape still uses
+/// the two-press path (`cancel_needs_second_press` then `turn_cancelled`).
+pub fn apply_cancel(request: ActRequest<'_>) -> Result<ActAccepted, ActError> {
+    accept(request, "cancel", false)
+}
+
+/// Same as [`apply_cancel`]. E1 cancel routing may call either name.
+pub fn cancel(request: ActRequest<'_>) -> Result<ActAccepted, ActError> {
+    apply_cancel(request)
+}
+
+/// Press an on-screen control. `request.text` is the control id.
+pub fn press(request: ActRequest<'_>) -> Result<ActAccepted, ActError> {
+    accept(request, "press", false)
+}
+
+/// Set global pause. `request.text` is `on` or `off`.
+pub fn pause(request: ActRequest<'_>) -> Result<ActAccepted, ActError> {
+    accept(request, "pause", false)
+}
+
+/// Set soft-stop. `request.text` is `on` or `off`.
+pub fn soft_stop(request: ActRequest<'_>) -> Result<ActAccepted, ActError> {
+    accept(request, "soft-stop", false)
+}
+
+/// Remove a displayed queue row. `request.text` is the 1-based index or row id.
+pub fn queue_cancel(request: ActRequest<'_>) -> Result<ActAccepted, ActError> {
+    accept(request, "queue-cancel", false)
+}
+
+/// Replace a displayed queue row's text.
+pub fn queue_edit(request: ActRequest<'_>) -> Result<ActAccepted, ActError> {
+    accept(request, "queue-edit", false)
+}
+
+/// Interject a displayed queue row now.
+pub fn queue_send_now(request: ActRequest<'_>) -> Result<ActAccepted, ActError> {
+    accept(request, "queue-send-now", false)
+}
+
+/// Reorder a displayed queue row. `request.text` is `FROM TO`.
+pub fn queue_move(request: ActRequest<'_>) -> Result<ActAccepted, ActError> {
+    accept(request, "queue-move", false)
+}
+
+/// Empty the queue.
+pub fn queue_clear(request: ActRequest<'_>) -> Result<ActAccepted, ActError> {
+    accept(request, "queue-clear", false)
 }
 
 pub use super::approve::{approve, deny};

@@ -1133,6 +1133,7 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::ShowLimits => super::status::dispatch_show_limits(app),
         Action::ShowSpend => super::status::dispatch_show_spend(app),
         Action::ShowLimitsJson => super::status::dispatch_show_limits_json(app),
+        Action::ShowLimitsPool => super::status::dispatch_show_limits_pool(app),
         Action::ClearCompletedTodos => super::status::dispatch_clear_completed_todos(app),
         Action::ClearLeftoverSubagentRows => {
             super::status::dispatch_clear_leftover_subagent_rows(app)

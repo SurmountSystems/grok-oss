@@ -276,6 +276,7 @@ fn children_running_fixture(session_id: &str) -> SessionLookState {
                 state: "tool_running".into(),
                 tool: "bash".into(),
                 elapsed_secs: 570,
+                ..DescendantRow::default()
             },
             DescendantRow {
                 id: "l3-a".into(),
@@ -284,6 +285,7 @@ fn children_running_fixture(session_id: &str) -> SessionLookState {
                 state: "thinking".into(),
                 tool: String::new(),
                 elapsed_secs: 12,
+                ..DescendantRow::default()
             },
         ],
         bg_commands: vec![

@@ -19,6 +19,7 @@ pub mod bundle;
 pub(crate) mod bus_adapter;
 pub(crate) mod bus_arm;
 pub mod bus_cmd;
+pub(crate) mod bus_controls;
 #[cfg(unix)]
 pub(crate) mod bus_listen;
 pub(crate) mod bus_origin;
@@ -31,6 +32,7 @@ pub(crate) mod deferred_subagent_finishes;
 pub mod eyes;
 pub(crate) mod global_work_pause;
 pub(crate) mod l0_enqueue;
+pub mod pool_cmd;
 pub(crate) mod soft_stop;
 pub use crate::link_opener;
 use xai_grok_telemetry::region;
@@ -95,6 +97,8 @@ pub(crate) mod agent_test_fixtures;
 mod bus_control_tests;
 #[cfg(test)]
 mod bus_origin_tests;
+#[cfg(test)]
+mod bus_visible_control_tests;
 mod turn_completion;
 pub(crate) mod workspace_layout;
 pub(crate) mod workspace_membership;

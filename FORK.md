@@ -3176,6 +3176,120 @@ Grok Build still reads the console API key from the `xai::api_key` `auth.json` s
 
 Accounts tab fixture is `user@example.com`. Named test: `accounts_tab_lists_every_stored_oauth_identity_and_the_console_api_key`.
 
+**Pooled SuperGrok, session bus, and full TUI control (this wave).**
+These names are contracts. Do not reshape asserts to match the code.
+SuperGrok is paid. This wave says **included SuperGrok period limits**.
+Never call SuperGrok free. grok-oss limits output is a client printout,
+not xAI billing truth. Older pins above stay. Dual-pin: user-guide
+[`25-limits.md`](crates/codegen/xai-grok-pager/docs/user-guide/25-limits.md),
+[`28-session-bus.md`](crates/codegen/xai-grok-pager/docs/user-guide/28-session-bus.md),
+[`02-authentication.md`](crates/codegen/xai-grok-pager/docs/user-guide/02-authentication.md).
+
+Gate 0:
+
+- `new_build_reads_current_auth_json_pool_file_and_snapshot`
+- `old_reader_still_parses_files_written_by_new_build`
+- `migration_runs_once_and_keeps_single_login_usable`
+- `migration_never_deletes_a_secret_service_item`
+
+Stream A:
+
+- `pooled_mode_is_on_when_pool_has_a_usable_account`
+- `pooled_mode_has_no_primary_account`
+- `single_login_mode_unchanged_without_pool`
+- `single_login_kept_on_disk_in_pooled_mode`
+- `switching_back_to_single_login_loses_nothing`
+- `login_pool_writes_only_pool_file_and_pool_secrets`
+- `login_pool_of_current_login_account_leaves_auth_json_unchanged`
+- `pool_add_current_login_copies_without_touching_auth_json`
+- `use_personal_in_pooled_mode_changes_nothing`
+
+Stream B:
+
+- `pool_pace_is_used_share_minus_elapsed_share`
+- `pool_total_averages_each_accounts_own_window_when_resets_differ`
+- `pool_account_without_reading_is_unknown_and_left_out_of_total`
+- `pool_hundred_percent_reading_does_not_mark_used_up_or_hop`
+- `pool_unified_billing_counts_once_in_total`
+- `only_the_limits_leader_calls_xai_with_many_sessions_open`
+- `limits_leader_polls_every_pool_account_once_per_hour`
+- `next_process_becomes_limits_leader_when_leader_exits`
+- `dead_limits_socket_file_is_replaced_by_new_leader`
+- `limits_socket_is_mode_0600`
+- `old_binary_document_read_still_works_on_limits_socket`
+- `leader_keeps_limits_snapshot_json_fresh_for_old_binaries`
+- `concurrent_refresh_requests_share_one_poll`
+- `other_sessions_read_pool_usage_without_calling_xai`
+- `force_refresh_polls_every_pool_account_once_even_with_many_sessions`
+- `pool_429_backs_off_only_that_account`
+- `agent_leader_serves_pool_usage_over_control_command`
+- `pool_usage_works_without_the_agent_leader`
+- `limits_pool_json_and_toon_use_the_same_field_names`
+- `limits_pool_without_refresh_makes_no_network_call`
+- `bus_limits_is_a_read_method_without_allow_act`
+- `look_shows_pool_limits_line_from_shared_snapshot`
+- `limits_json_schema_version_1_is_unchanged`
+
+Stream C:
+
+- `pooled_failover_walks_all_four_accounts_then_console_key`
+- `pooled_account_limited_by_a_429_is_skipped_on_the_next_request`
+- `pooled_account_is_used_again_after_its_reset`
+- `all_pool_accounts_limited_names_earliest_reset_and_uses_console`
+- `real_402_on_a_pool_account_hops_like_the_single_login`
+- `client_printout_100_percent_does_not_skip_a_pool_account`
+
+Stream D:
+
+- `leftover_file_entry_already_in_secret_service_is_dropped_at_startup`
+- `leftover_file_is_deleted_when_last_entry_is_swept`
+- `secret_service_down_keeps_leftover_file_and_does_not_read_it`
+- `no_production_write_creates_provider_credentials_json`
+- `no_grok_home_file_holds_a_credential_value`
+
+Stream E:
+
+- `bus_cancel_kills_named_child_through_l1_socket`
+- `bus_cancel_without_child_cancels_l1_turn`
+- `bus_cancel_needs_allow_act`
+- `subagents_rows_show_state_secs_and_secs_since_tool_call`
+- `bus_transcript_child_reads_a_nested_agent`
+- `bus_key_reply_reports_effect_after_tui_applies_it`
+- `bus_single_escape_reports_cancel_needs_second_press`
+- `bus_unknown_key_name_is_refused`
+- `named_act_reply_effects_use_the_spec_labels`
+- `bus_interject_while_children_running_reports_its_effect`
+- `bus_queue_on_idle_l1_starts_a_turn`
+- `bus_queue_while_turn_running_waits_for_turn_end`
+- `look_shows_state_secs_and_secs_since_tool_call`
+- `long_thinking_event_after_threshold_without_tool_call`
+- `long_thinking_never_cancels`
+- `look_works_while_a_plan_is_shown`
+- `look_shows_pool_limits_line_from_shared_snapshot`
+- `bus_limits_is_a_read_method_without_allow_act`
+
+Stream F:
+
+CLI `queue-list`, `controls`, and `press` call the live F1 helpers when AppView is bound. Live press `effect` is `control_applied` or `none`. Empty live effects report `applied: false`. Queue acts, `pause`, and `soft-stop` use the same live AppView path when it is bound. Live queue acts report `applied` plus `n_effects`. When AppView is not bound, `queue-list` and `controls` still print a reply from the empty live view. `limits` stays a snapshot read and does not need AppView. Frozen look `--depth 1` TOON descendant keys stay `{id,layer,parent,state,tool,elapsed}`. Extra Stream E fields stay in JSON and look prose. That dispatch is not a green claim. Older names stay.
+
+- `bus_queue_list_shows_local_and_shared_rows_in_display_order`
+- `look_shows_queue_rows_and_count`
+- `bus_queue_cancel_removes_the_row_like_the_cancel_button`
+- `bus_queue_edit_replaces_text_like_the_edit_button`
+- `bus_queue_send_now_interjects_like_the_send_now_button`
+- `bus_queue_move_reorders_rows`
+- `bus_queue_clear_empties_the_queue`
+- `bus_queue_act_refuses_a_stale_index`
+- `bus_queue_acts_need_allow_act`
+- `bus_pause_on_twice_changes_nothing_the_second_time`
+- `bus_soft_stop_sets_state_and_look_shows_it`
+- `every_visible_control_has_a_bus_control_id`
+- `bus_press_dispatches_the_same_action_as_a_click`
+- `bus_press_plan_approve_needs_allow_plan_approve`
+- `bus_press_tool_permission_needs_allow_approve`
+- `mcp_serve_bus_lists_queue_list_and_controls_read_tools`
+- `operator_keystroke_still_preempts_press`
+
 **Rules (not product class numbers):**
 
 - **`FORK_PATHS` restore is docs and scripts only.** Product seams inside

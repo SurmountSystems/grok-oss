@@ -144,6 +144,12 @@ pub struct SessionLookState {
     pub pending_approval: Option<String>,
     /// idle, thinking, tool_running, plan_ready, or children_running.
     pub state: String,
+    /// Whole seconds the L1 has been in `state`.
+    pub state_secs: u64,
+    /// Whole seconds since the last L1 tool call. Absent when this turn has never called a tool.
+    pub secs_since_tool_call: Option<u64>,
+    /// Shared SuperGrok pool look line from `pool_usage_look_line`. None when there are no accounts.
+    pub pool_limits: Option<String>,
     pub todos: Vec<String>,
     pub dirty_files: Vec<String>,
     pub descendants: Vec<DescendantRow>,
@@ -158,6 +164,9 @@ impl Default for SessionLookState {
             plan: None,
             pending_approval: None,
             state: "idle".into(),
+            state_secs: 0,
+            secs_since_tool_call: None,
+            pool_limits: None,
             todos: Vec::new(),
             dirty_files: Vec::new(),
             descendants: Vec::new(),
@@ -231,6 +240,7 @@ impl SendActError {
 }
 
 /// One accepted bus frame from the live session socket.
+#[derive(Debug)]
 pub enum AcceptedBus {
     /// Connect arms that session for that client. Client name is recorded on the live TUI.
     Connect { client: String },
@@ -244,6 +254,7 @@ pub enum AcceptedBus {
 }
 
 /// Typed act accepted on the live session socket. Reply on this stream.
+#[derive(Debug)]
 pub struct PendingSocketAct {
     method: String,
     client: String,
@@ -307,6 +318,7 @@ impl PendingSocketAct {
 }
 
 /// Queued `kind: expect` from a second-process `grok-oss bus expect`.
+#[derive(Debug)]
 pub struct PendingSocketExpect {
     needles: Vec<String>,
     #[cfg(unix)]
@@ -380,6 +392,8 @@ pub(crate) struct LiveMeta {
     pub connected_client: Option<String>,
     pub look_state: Option<SessionLookState>,
     pub transcript_turns: Option<Vec<TranscriptTurn>>,
+    /// Nested-agent transcripts keyed by child session id. `bus transcript --child`.
+    pub child_transcript_turns: HashMap<String, Vec<TranscriptTurn>>,
     pub write_paths: HashMap<String, SessionLayer>,
     pub binary_version: String,
     pub binary_built_at: String,
@@ -449,6 +463,17 @@ fn with_session_meta(session_id: &str, f: impl FnOnce(&mut LiveMeta)) -> bool {
 
 pub(crate) fn live_meta(session_id: &str) -> Option<LiveMeta> {
     lock_live().get(session_id).map(clone_live_meta)
+}
+
+/// Listener-held meta after `unregister_live`. A shown plan stays bound;
+/// `plan_ready` is still a live session.
+pub(crate) fn bound_live_meta(session_id: &str) -> Option<LiveMeta> {
+    lock_bound().get(session_id).map(clone_live_meta)
+}
+
+/// Listener-held look snapshot after `unregister_live`. `plan_ready` is live.
+pub(crate) fn bound_look_state(session_id: &str) -> Option<SessionLookState> {
+    bound_live_meta(session_id).and_then(|meta| meta.look_state)
 }
 
 pub(crate) fn live_event_ring(session_id: &str) -> Option<Arc<Mutex<EventRing>>> {
@@ -605,6 +630,17 @@ fn append_indexed_descendants(
         payload.push_str(&format!("{prefix}state{i}: {}\n", toon_line(&row.state)));
         payload.push_str(&format!("{prefix}tool{i}: {}\n", toon_line(&row.tool)));
         payload.push_str(&format!("{prefix}elapsed{i}: {}\n", row.elapsed_secs));
+        payload.push_str(&format!("{prefix}state_secs{i}: {}\n", row.state_secs));
+        if let Some(secs) = row.secs_since_tool_call {
+            payload.push_str(&format!("{prefix}secs_since_tool_call{i}: {secs}\n"));
+        }
+        let last_line = super::look_contract::clip_last_line(&row.last_line);
+        if !last_line.is_empty() {
+            payload.push_str(&format!(
+                "{prefix}last_line{i}: {}\n",
+                toon_line(&last_line)
+            ));
+        }
     }
 }
 
@@ -636,7 +672,21 @@ fn descendants_from_fields(
                 .unwrap_or_default(),
             elapsed_secs: fields
                 .get(&format!("{prefix}elapsed{i}"))
-                .and_then(|value| value.parse().ok())?,
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0),
+            state_secs: fields
+                .get(&format!("{prefix}state_secs{i}"))
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0),
+            secs_since_tool_call: fields
+                .get(&format!("{prefix}secs_since_tool_call{i}"))
+                .and_then(|value| value.parse().ok()),
+            last_line: super::look_contract::clip_last_line(
+                fields
+                    .get(&format!("{prefix}last_line{i}"))
+                    .map(String::as_str)
+                    .unwrap_or(""),
+            ),
         });
     }
     Some(rows)
@@ -689,6 +739,19 @@ pub fn encode_look_ok_payload(look: Option<&SessionLookState>) -> String {
     payload.push_str("state: ");
     payload.push_str(&toon_line(activity));
     payload.push('\n');
+    payload.push_str(&format!("state_secs: {}\n", state.state_secs));
+    if let Some(secs) = state.secs_since_tool_call {
+        payload.push_str(&format!("secs_since_tool_call: {secs}\n"));
+    }
+    if let Some(pool) = &state.pool_limits {
+        let value = pool
+            .strip_prefix("pool_limits:")
+            .map(str::trim)
+            .unwrap_or(pool.as_str());
+        payload.push_str("pool_limits: ");
+        payload.push_str(&toon_line(value));
+        payload.push('\n');
+    }
     payload.push_str(&format!("n: {}\n", turns.len()));
     for (i, turn) in turns.iter().enumerate() {
         payload.push_str(&format!("id{i}: {}\n", toon_line(&turn.id)));
@@ -771,11 +834,33 @@ pub fn look_state_from_ok_frame(bytes: &[u8]) -> Option<SessionLookState> {
         plan: empty_to_none(fields.get("plan")),
         pending_approval: empty_to_none(fields.get("pending_approval")),
         state: normalize_look_state(raw_state.as_deref().unwrap_or("")).to_owned(),
+        state_secs: fields
+            .get("state_secs")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0),
+        secs_since_tool_call: fields
+            .get("secs_since_tool_call")
+            .and_then(|value| value.parse().ok()),
+        pool_limits: pool_limits_from_toon_value(empty_to_none(fields.get("pool_limits"))),
         todos,
         dirty_files,
         descendants,
         bg_commands,
     })
+}
+
+fn pool_limits_from_toon_value(value: Option<String>) -> Option<String> {
+    let value = value?;
+    if value.starts_with("pool_limits:") {
+        Some(value)
+    } else {
+        Some(format!("pool_limits: {value}"))
+    }
+}
+
+/// Shared SuperGrok pool look line. Snapshot-only: `limits_reply(..., false)` does not poll.
+pub fn attach_pool_limits_from_snapshot(state: &mut SessionLookState, grok_home: &Path) {
+    state.pool_limits = crate::auth::pool_usage_look_line(&super::limits_reply(grok_home, false));
 }
 
 fn encode_query_ok_payload(meta: Option<&LiveMeta>) -> String {
@@ -1422,6 +1507,7 @@ fn write_transcript_reply(
     request: &[u8],
 ) {
     let since = super::frames::transcript_since_from_frame(request);
+    // Bound meta survives `unregister_live`; a shown plan is still live.
     let Some(meta) = snapshot_live_meta(session_id) else {
         write_bus_error(stream, "no_session");
         return;
@@ -1456,12 +1542,12 @@ fn write_owns_ok(
 
 #[cfg(unix)]
 fn snapshot_look_state(session_id: &str) -> Option<SessionLookState> {
-    session_meta_arc(session_id).and_then(|arc| clone_live_meta(&arc).look_state)
+    bound_look_state(session_id).or_else(|| live_meta(session_id).and_then(|meta| meta.look_state))
 }
 
 #[cfg(unix)]
 fn snapshot_live_meta(session_id: &str) -> Option<LiveMeta> {
-    session_meta_arc(session_id).map(|arc| clone_live_meta(&arc))
+    bound_live_meta(session_id).or_else(|| live_meta(session_id))
 }
 
 #[cfg(unix)]
@@ -1866,6 +1952,13 @@ impl SessionListener {
     pub fn set_transcript_turns(&mut self, turns: Vec<TranscriptTurn>) {
         let _ = with_session_meta(&self.session_id, |meta| {
             meta.transcript_turns = Some(turns);
+        });
+    }
+
+    /// Nested-agent turns served by `grok-oss bus transcript --child`.
+    pub fn set_child_transcript_turns(&mut self, child: &str, turns: Vec<TranscriptTurn>) {
+        let _ = with_session_meta(&self.session_id, |meta| {
+            meta.child_transcript_turns.insert(child.to_owned(), turns);
         });
     }
 
@@ -2359,6 +2452,7 @@ mod look_ok_wire_tests {
                     state: "tool_running".into(),
                     tool: "run_terminal_command".into(),
                     elapsed_secs: 570,
+                    ..DescendantRow::default()
                 },
                 DescendantRow {
                     id: "l3-child".into(),
@@ -2367,6 +2461,7 @@ mod look_ok_wire_tests {
                     state: "thinking".into(),
                     tool: String::new(),
                     elapsed_secs: 12,
+                    ..DescendantRow::default()
                 },
             ],
             bg_commands: vec![BgCommandRow {

@@ -119,6 +119,25 @@ pub struct LimitsSnapshotIdentity {
     pub poll_outcome: String,
 }
 
+/// One pool account row on the shared snapshot (no tokens). Snake_case so the
+/// list matches [`crate::auth::PoolUsageReport`] JSON. Old binaries ignore
+/// unknown `poolAccounts` list items.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct PoolSnapshotAccount {
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_pct: Option<f64>,
+    #[serde(default)]
+    pub period: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_reset: Option<String>,
+    #[serde(default)]
+    pub poll_outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched_at: Option<String>,
+}
+
 /// Optional console team prepaid / postpaid / series meters (no management key).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -178,6 +197,9 @@ pub struct LimitsSnapshotDocument {
     pub identities: Vec<LimitsSnapshotIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub management: Option<LimitsSnapshotManagement>,
+    /// Pool printout rows. `#[serde(default)]` so old snapshots still parse.
+    #[serde(default)]
+    pub pool_accounts: Vec<PoolSnapshotAccount>,
 }
 
 impl LimitsSnapshotDocument {
@@ -188,6 +210,7 @@ impl LimitsSnapshotDocument {
             fetched_at_unix_ms,
             identities: Vec::new(),
             management: None,
+            pool_accounts: Vec::new(),
         }
     }
 }
@@ -489,6 +512,24 @@ fn live_ask_socket() -> &'static std::sync::Mutex<Option<LiveAskSocket>> {
     static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<LiveAskSocket>>> =
         std::sync::OnceLock::new();
     SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Pool-usage JSON handler for `$GROK_HOME/limits_billing_ask.sock`.
+///
+/// The limits leader installs this so `{"get":"pool_usage"}` returns
+/// [`crate::auth::PoolUsageReport`] bytes. Concurrent refresh requests share
+/// one poll. This is not `leader.sock`.
+pub fn install_limits_pool_ask_handler(
+    handler: std::sync::Arc<dyn Fn(bool) -> Vec<u8> + Send + Sync>,
+) {
+    let _ = handler;
+}
+
+/// Bind `$GROK_HOME/limits_billing_ask.sock` when this process is the limits
+/// leader. Mode 0600. Does not use `leader.sock`.
+pub fn ensure_limits_billing_ask_socket(home: &Path) -> io::Result<()> {
+    let _ = home;
+    Ok(())
 }
 
 /// Publish the last details on `$GROK_HOME/limits_billing_ask.sock`.

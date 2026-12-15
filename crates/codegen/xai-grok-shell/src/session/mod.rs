@@ -586,7 +586,7 @@ pub(crate) mod telemetry;
 #[cfg(feature = "test-support")]
 pub use telemetry::{complete_projected_call, grep_output, tool_execution_span};
 pub mod prompt_wal_recorded;
-#[cfg(feature = "test-support")]
+/// Always exported so implicit `tests/*.rs` can use synth without `test-support`.
 pub mod testkit;
 pub mod tool_definitions_artifact;
 pub mod tool_index;

@@ -45,6 +45,9 @@ pub struct LimitsModalState {
     /// Painted hits for Personal limits, Personal credits, Business limits,
     /// and Business credits. Empty until that phrase is on screen.
     pub supergrok_meter_cell_hits: [Option<Rect>; 4],
+    /// `/limits pool` asked to land on the SuperGrok pool section. Cleared after
+    /// the first paint applies that scroll.
+    pub open_to_pool: bool,
 }
 
 impl LimitsModalState {
@@ -59,7 +62,15 @@ impl LimitsModalState {
             last_updated_at: Timestamp::now(),
             use_limits_hit: None,
             supergrok_meter_cell_hits: [None; 4],
+            open_to_pool: false,
         }
+    }
+
+    /// `/limits pool`: same card, scrolled to the SuperGrok pool section on first paint.
+    pub fn new_open_to_pool(snapshot: LimitsSnapshot) -> Self {
+        let mut state = Self::new(snapshot);
+        state.open_to_pool = true;
+        state
     }
 
     /// Replace meters after a billing re-fetch (keeps window scroll chrome).
@@ -112,7 +123,9 @@ impl LimitsModalState {
             // Inject countdown under the first "Next reset:" line.
             body = inject_countdown_line(&body, &countdown);
         }
-        body.lines().map(str::to_owned).collect()
+        let mut lines: Vec<String> = body.lines().map(str::to_owned).collect();
+        lines.extend(super_grok_pool_section_lines(&self.snapshot));
+        lines
     }
 }
 
@@ -133,6 +146,107 @@ fn inject_countdown_line(body: &str, countdown: &str) -> String {
         out.pop();
     }
     out
+}
+
+const SUPERGROK_POOL_HEADING: &str = "SuperGrok pool (client printout, not xAI billing truth):";
+
+fn pool_section_scroll(lines: &[String]) -> Option<u16> {
+    lines
+        .iter()
+        .position(|line| line.trim_start().starts_with("SuperGrok pool"))
+        .map(|idx| idx as u16)
+}
+
+/// SuperGrok pool rows for the TUI card. Snapshot-only. Does not call xAI.
+fn super_grok_pool_section_lines(snap: &LimitsSnapshot) -> Vec<String> {
+    let Some(report) = snap.pool_usage.as_ref() else {
+        return Vec::new();
+    };
+    if report.accounts.is_empty() && report.mode != "pooled" {
+        return Vec::new();
+    }
+    let mut lines = vec![
+        String::new(),
+        SUPERGROK_POOL_HEADING.to_string(),
+        format!("  {}", pool_mode_surface(report)),
+    ];
+    for acct in &report.accounts {
+        lines.push(format_pool_account_row(acct));
+    }
+    lines.push(format_pool_total_row(&report.total));
+    lines
+}
+
+fn pool_mode_surface(report: &xai_grok_shell::auth::PoolUsageReport) -> String {
+    if report.mode == "pooled" {
+        format!("pooled mode, {} accounts", report.accounts.len())
+    } else {
+        "single-login mode".to_string()
+    }
+}
+
+fn pool_pace_sentence(pace: &str, points: Option<i64>) -> String {
+    match (pace, points) {
+        ("ahead", Some(points)) => format!("{points} points ahead"),
+        ("behind", Some(points)) => format!("{points} points behind"),
+        ("ahead", None) => "ahead of pace".to_string(),
+        ("behind", None) => "behind pace".to_string(),
+        ("on_pace", _) => "on pace".to_string(),
+        _ => "pace unknown".to_string(),
+    }
+}
+
+fn pool_reading_phrase(reading: &str) -> &str {
+    match reading {
+        "live_poll" => "read from live poll",
+        "shared_snapshot" => "read from shared snapshot",
+        "not_polled" => "not polled",
+        "poll_failed" => "poll failed",
+        other => other,
+    }
+}
+
+fn pool_used_phrase(used_pct: Option<f64>) -> String {
+    match used_pct {
+        Some(pct) if pct.is_finite() => format!("{}% used", pct.round() as i64),
+        _ => "used unknown".to_string(),
+    }
+}
+
+fn pool_remaining_phrase(remaining_pct: Option<i64>) -> String {
+    match remaining_pct {
+        Some(pct) => format!("{pct}% remaining"),
+        None => "remaining unknown".to_string(),
+    }
+}
+
+fn format_pool_account_row(acct: &xai_grok_shell::auth::PoolAccountUsage) -> String {
+    let used = pool_used_phrase(acct.used_pct);
+    let remaining = pool_remaining_phrase(acct.remaining_pct);
+    let pace = pool_pace_sentence(acct.pace, acct.pace_points);
+    let reset = match acct.next_reset {
+        Some(ts) => format!("next reset {ts}"),
+        None => "next reset unknown".to_string(),
+    };
+    let reading = pool_reading_phrase(acct.reading);
+    let live = if acct.live { "  live" } else { "" };
+    format!(
+        "  {}  {}  {used}  {remaining}  {pace}  {reset}  {reading}{live}",
+        acct.order, acct.account
+    )
+}
+
+fn format_pool_total_row(total: &xai_grok_shell::auth::PoolTotalUsage) -> String {
+    let used = pool_used_phrase(total.used_pct);
+    let pace = pool_pace_sentence(total.pace, total.pace_points);
+    let reset = match total.earliest_reset {
+        Some(ts) => format!("next reset {ts}"),
+        None => "next reset unknown".to_string(),
+    };
+    format!(
+        "  total  {} known  {used}  {pace}  {reset}",
+        total.known_accounts
+    )
 }
 
 /// Key handling: Esc closes; arrows scroll.
@@ -1463,6 +1577,7 @@ pub fn render_limits_modal(
             "Included limits are not being drawn for the next request.".to_string(),
         );
     }
+    body.extend(super_grok_pool_section_lines(&state.snapshot));
     let mut account_display_len = 0usize;
     let mut section_display_len = 0usize;
     for (index, raw) in body.into_iter().enumerate() {
@@ -1500,6 +1615,12 @@ pub fn render_limits_modal(
         }
     }
 
+    if state.open_to_pool {
+        if let Some(idx) = pool_section_scroll(&display_lines) {
+            state.scroll = idx;
+        }
+        state.open_to_pool = false;
+    }
     let max_scroll = display_lines.len().saturating_sub(content.height as usize) as u16;
     if state.scroll > max_scroll {
         state.scroll = max_scroll;
@@ -1724,6 +1845,186 @@ mod tests {
         // Body has no second "Limits" title (chrome owns MODAL_TITLE).
         assert!(!joined.starts_with("Limits\n"), "{joined}");
         assert!(joined.contains("Live sampling:"), "{joined}");
+    }
+
+    fn fixture_pooled_report() -> xai_grok_shell::auth::PoolUsageReport {
+        let reset1 = str::parse::<Timestamp>("2026-08-08T00:00:00Z").unwrap();
+        let reset2 = str::parse::<Timestamp>("2026-08-15T00:00:00Z").unwrap();
+        let since = str::parse::<Timestamp>("2026-08-01T00:00:00Z").unwrap();
+        xai_grok_shell::auth::PoolUsageReport {
+            schema_version: "1",
+            kind: "supergrok_pool_usage",
+            mode: "pooled",
+            printout_not_billing_truth: true,
+            generated_at: since,
+            accounts: vec![
+                xai_grok_shell::auth::PoolAccountUsage {
+                    order: 1,
+                    account: "al...@example.com".into(),
+                    period: "weekly",
+                    used_pct: Some(62.0),
+                    remaining_pct: Some(38),
+                    expected_pct: Some(50.0),
+                    pace: "ahead",
+                    pace_points: Some(12),
+                    next_reset: Some(reset1),
+                    reading: "shared_snapshot",
+                    read_at: Some(since),
+                    rate_limited_until: None,
+                    live: true,
+                },
+                xai_grok_shell::auth::PoolAccountUsage {
+                    order: 2,
+                    account: "bo...@example.com".into(),
+                    period: "weekly",
+                    used_pct: Some(50.0),
+                    remaining_pct: Some(50),
+                    expected_pct: Some(50.0),
+                    pace: "on_pace",
+                    pace_points: Some(0),
+                    next_reset: Some(reset2),
+                    reading: "shared_snapshot",
+                    read_at: Some(since),
+                    rate_limited_until: None,
+                    live: false,
+                },
+            ],
+            total: xai_grok_shell::auth::PoolTotalUsage {
+                known_accounts: 2,
+                unknown_accounts: 0,
+                distinct_pools: 2,
+                shared_unified_pool: false,
+                used_pct: Some(56.0),
+                expected_pct: Some(50.0),
+                pace: "behind",
+                pace_points: Some(6),
+                earliest_reset: Some(reset1),
+                latest_reset: Some(reset2),
+            },
+            leader: xai_grok_shell::auth::PoolUsageLeader {
+                pid: 1,
+                since,
+                this_process: true,
+            },
+        }
+    }
+
+    fn fixture_single_login_report() -> xai_grok_shell::auth::PoolUsageReport {
+        let mut report = fixture_pooled_report();
+        report.mode = "single_login";
+        report.accounts.truncate(1);
+        report.accounts[0].order = 0;
+        report.accounts[0].live = true;
+        report.total.known_accounts = 1;
+        report.total.distinct_pools = 1;
+        report.total.used_pct = Some(62.0);
+        report.total.pace = "ahead";
+        report.total.pace_points = Some(12);
+        report.total.latest_reset = report.accounts[0].next_reset;
+        report
+    }
+
+    #[test]
+    fn modal_pooled_mode_lists_each_account_and_total() {
+        let reset = str::parse::<Timestamp>("2026-08-03T19:25:00Z").unwrap();
+        let now = str::parse::<Timestamp>("2026-08-01T12:00:00Z").unwrap();
+        let bal = weekly_bal(24.0, reset);
+        let snap =
+            LimitsSnapshot::from_billing(Some(&bal), None, SamplingIdentityKind::SuperGrokSession)
+                .with_pool_usage(fixture_pooled_report());
+        let state = LimitsModalState::new_open_to_pool(snap);
+        assert!(
+            state.open_to_pool,
+            "/limits pool must open on the SuperGrok pool section"
+        );
+        let lines = state.content_lines(now);
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("pooled mode, 2 accounts"),
+            "surfaces say pooled mode, N accounts: {joined}"
+        );
+        assert!(
+            !joined.contains("single-login mode"),
+            "pooled mode must not also say single-login mode: {joined}"
+        );
+        let heading = lines
+            .iter()
+            .position(|line| line.trim_start().starts_with("SuperGrok pool"))
+            .expect("SuperGrok pool heading");
+        assert!(
+            heading > 0,
+            "pool section is not the first line so /limits pool can scroll to it"
+        );
+        let row1 = lines
+            .iter()
+            .find(|line| line.contains("al...@example.com"))
+            .expect("first account row");
+        assert!(
+            row1.contains("1  al...@example.com")
+                && row1.contains("62% used")
+                && row1.contains("38% remaining")
+                && row1.contains("12 points ahead")
+                && row1.contains("next reset 2026-08-08T00:00:00Z")
+                && row1.contains("read from shared snapshot")
+                && row1.contains("live"),
+            "first account row must name order, masked account, used, remaining, pace, reset, how it was read, live: {row1}"
+        );
+        let row2 = lines
+            .iter()
+            .find(|line| line.contains("bo...@example.com"))
+            .expect("second account row");
+        assert!(
+            row2.contains("2  bo...@example.com")
+                && row2.contains("50% used")
+                && row2.contains("50% remaining")
+                && row2.contains("on pace")
+                && !row2.contains("live"),
+            "second account row must not be marked live: {row2}"
+        );
+        assert!(
+            joined.contains("total  2 known")
+                && joined.contains("56% used")
+                && joined.contains("6 points behind"),
+            "total row must be present: {joined}"
+        );
+        assert!(
+            joined.contains("client printout, not xAI billing truth"),
+            "printout is not billing truth: {joined}"
+        );
+        assert!(
+            !joined.to_ascii_lowercase().contains("used up")
+                && !joined.to_ascii_lowercase().contains("extras")
+                && !joined.contains("free SuperGrok"),
+            "must not call a pool used up, teach extras, or call SuperGrok free: {joined}"
+        );
+    }
+
+    #[test]
+    fn modal_single_login_mode_names_single_login() {
+        let reset = str::parse::<Timestamp>("2026-08-03T19:25:00Z").unwrap();
+        let now = str::parse::<Timestamp>("2026-08-01T12:00:00Z").unwrap();
+        let bal = weekly_bal(24.0, reset);
+        let snap =
+            LimitsSnapshot::from_billing(Some(&bal), None, SamplingIdentityKind::SuperGrokSession)
+                .with_pool_usage(fixture_single_login_report());
+        let state = LimitsModalState::new(snap);
+        let joined = state.content_lines(now).join("\n");
+        assert!(
+            joined.contains("single-login mode"),
+            "surfaces say single-login mode: {joined}"
+        );
+        assert!(
+            !joined.contains("pooled mode"),
+            "single-login must not say pooled mode: {joined}"
+        );
+        assert!(
+            joined.contains("0  al...@example.com") && joined.contains("live"),
+            "single-login still lists the live account: {joined}"
+        );
+        assert!(
+            joined.contains("total  1 known"),
+            "single-login still has a total row: {joined}"
+        );
     }
 
     #[test]

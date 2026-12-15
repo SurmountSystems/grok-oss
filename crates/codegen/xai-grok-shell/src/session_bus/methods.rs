@@ -1,6 +1,8 @@
-//! `grok-oss bus sessions` / `look` / `transcript` / `owns` / `subscribe` / `events_since` / `bus_wait` / same live L1 ids as `grok-oss running`.
+//! `grok-oss bus sessions` / `look` / `transcript` / `cancel` / `owns` / `subscribe` / `events_since` / `bus_wait` / same live L1 ids as `grok-oss running`.
 
-use super::listen::{self, grok_oss_dir, last_three_look_turns, live_meta};
+use super::act::{self, ActAccepted, ActRequest};
+use super::config::load_bus_config;
+use super::listen::{self, SessionLayer, grok_oss_dir, last_three_look_turns, live_meta};
 use super::look_contract::SubagentsSnapshot;
 use std::collections::HashSet;
 use std::io;
@@ -8,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 pub use super::act::{interject, queue};
 
+pub use super::act::{ActAccepted as CancelAccepted, cancel as send_cancel_act};
 pub use super::events::{
     BusEvent, BusWaitError, BusWaitRequest, EVENT_RING_SIZE, EventRecvError, EventSubscribeError,
     EventSubscription, EventsSinceError, EventsSinceRequest, RaiseEventError, RaiseEventRequest,
@@ -58,6 +61,52 @@ pub enum LookError {
     Io(#[from] io::Error),
 }
 
+impl LookError {
+    /// Wire `error:` code. A shown plan is not `no_session`.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NoSession { .. } => "no_session",
+            Self::NoLookState { .. } => "no_look_state",
+            Self::Io(_) => "io",
+        }
+    }
+}
+
+/// Inputs for `bus cancel`. `--child` is the nested session id; omit it to stop L1.
+#[derive(Debug, Clone, Copy)]
+pub struct CancelRequest<'a> {
+    pub xdg_runtime_dir: &'a Path,
+    pub grok_home: &'a Path,
+    pub session_id: &'a str,
+    pub client: &'a str,
+    pub origin_id: &'a str,
+    pub child: Option<&'a str>,
+}
+
+/// Cancel failures. Missing `[bus] allow_act` is `not_armed`.
+#[derive(Debug, thiserror::Error)]
+pub enum CancelError {
+    #[error("bus act is not armed")]
+    NotArmed,
+    #[error(transparent)]
+    Act(#[from] act::ActError),
+}
+
+impl CancelError {
+    /// Wire `error:` code. Cancel without `[bus] allow_act` is `not_armed`.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NotArmed => "not_armed",
+            Self::Act(err) => match err {
+                act::ActError::ActDisabled | act::ActError::Readonly => "not_armed",
+                other => other.code(),
+            },
+        }
+    }
+}
+
 /// List failures.
 #[derive(Debug, thiserror::Error)]
 pub enum BusListError {
@@ -67,42 +116,68 @@ pub enum BusListError {
 
 /// Last three turns, goal, plan, and pending approval for a live L1.
 /// Does not write `leader.sock` or `eyes/live.json`.
+///
+/// Bound look state survives `unregister_live` until the listener drops, so a
+/// shown plan is not `no_session`. Pool line is the shared snapshot, no network.
 pub fn look(request: LookRequest<'_>) -> Result<SessionLookState, LookError> {
-    let _ = request.grok_home;
-    if live_meta(request.session_id)
-        .and_then(|meta| meta.look_state)
-        .is_some()
-    {
-        return look_from_live_meta(request.session_id);
+    if let Some(state) = listen::bound_look_state(request.session_id) {
+        return Ok(finish_look(state, request.grok_home));
     }
     match listen::send_look(request.xdg_runtime_dir, request.session_id) {
-        Ok(mut state) => {
-            state.turns = last_three_look_turns(&state.turns);
-            Ok(state)
-        }
+        Ok(state) => Ok(finish_look(state, request.grok_home)),
         Err(err)
             if err.kind() == io::ErrorKind::NotFound
                 || err.kind() == io::ErrorKind::ConnectionRefused =>
         {
-            look_from_live_meta(request.session_id)
+            look_from_live_meta(request.session_id, request.grok_home)
         }
-        Err(err) => Err(LookError::Io(err)),
+        Err(err) => {
+            if let Some(state) = listen::bound_look_state(request.session_id) {
+                return Ok(finish_look(state, request.grok_home));
+            }
+            Err(LookError::Io(err))
+        }
     }
 }
 
-fn look_from_live_meta(session_id: &str) -> Result<SessionLookState, LookError> {
-    let Some(meta) = live_meta(session_id) else {
+fn finish_look(mut state: SessionLookState, grok_home: &Path) -> SessionLookState {
+    state.turns = last_three_look_turns(&state.turns);
+    listen::attach_pool_limits_from_snapshot(&mut state, grok_home);
+    state
+}
+
+fn look_from_live_meta(session_id: &str, grok_home: &Path) -> Result<SessionLookState, LookError> {
+    let Some(meta) = listen::bound_live_meta(session_id).or_else(|| live_meta(session_id)) else {
         return Err(LookError::NoSession {
             session_id: session_id.to_owned(),
         });
     };
-    let Some(mut state) = meta.look_state else {
+    let Some(state) = meta.look_state else {
         return Err(LookError::NoLookState {
             session_id: session_id.to_owned(),
         });
     };
-    state.turns = last_three_look_turns(&state.turns);
-    Ok(state)
+    Ok(finish_look(state, grok_home))
+}
+
+/// Stop the L1 turn in one call, or kill a nested agent when `child` is set.
+/// Text on the cancel act is the child id, or empty for L1. Needs `[bus] allow_act`.
+pub fn cancel(request: CancelRequest<'_>) -> Result<ActAccepted, CancelError> {
+    let cfg = load_bus_config(request.grok_home);
+    if cfg.readonly || !cfg.allow_act {
+        return Err(CancelError::NotArmed);
+    }
+    let text = request.child.unwrap_or("");
+    Ok(act::cancel(ActRequest {
+        xdg_runtime_dir: request.xdg_runtime_dir,
+        grok_home: request.grok_home,
+        xdg_state_home: request.grok_home,
+        session_id: request.session_id,
+        client: request.client,
+        origin_id: request.origin_id,
+        text,
+        target_layer: SessionLayer::L1,
+    })?)
 }
 
 /// Session plan path and body.

@@ -1,9 +1,12 @@
 use crate::backend::{ActiveAuthBackend, AuthBackend, LoginRequest};
 use crate::config::LEGACY_AUTH_SCOPE;
+use crate::pool::{PoolError, SuperGrokPool};
 use crate::{AuthManager, GrokAuth, GrokComConfig, parse_output};
 use std::cell::RefCell;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::AsyncBufReadExt as _;
 use tokio::sync::{mpsc, oneshot};
 use xai_grok_config::{Capability, Distribution};
@@ -70,16 +73,129 @@ pub fn persist_auth_into_store(
 
 /// Persist a completed ordinary / OIDC login. Refuses a listed email before
 /// writing auth.json or Secret Service.
+/// `login --pool` sets [`skip_single_login_save`] so this does not write `auth.json`.
 pub async fn persist_completed_login(
     auth_manager: &Arc<AuthManager>,
     auth: GrokAuth,
     refused: &[String],
 ) -> anyhow::Result<GrokAuth> {
     refuse_completed_login(&auth, refused)?;
+    if skip_single_login_save() {
+        return Ok(auth);
+    }
     auth_manager
         .update(auth)
         .await
         .map_err(|e| anyhow::anyhow!("failed to save credentials: {e}"))
+}
+
+/// Set while `login --pool` is running so OIDC, device-code, and external-auth persist skip `auth.json`.
+static SKIP_SINGLE_LOGIN_SAVE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the in-flight CLI login is `--pool` (pool file + SuperGrok-pool secrets only).
+pub fn skip_single_login_save() -> bool {
+    SKIP_SINGLE_LOGIN_SAVE.load(Ordering::Acquire)
+}
+
+struct SkipSingleLoginSaveGuard;
+
+impl Drop for SkipSingleLoginSaveGuard {
+    fn drop(&mut self) {
+        SKIP_SINGLE_LOGIN_SAVE.store(false, Ordering::Release);
+    }
+}
+
+fn begin_pool_login_skip_single_save() -> SkipSingleLoginSaveGuard {
+    SKIP_SINGLE_LOGIN_SAVE.store(true, Ordering::Release);
+    SkipSingleLoginSaveGuard
+}
+
+/// Disk outcome of `login --pool` or `pool add-current-login`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoginSaveReport {
+    pub wrote_pool_file: bool,
+    pub wrote_pool_secrets: bool,
+    pub ran_single_login_save: bool,
+    pub applied_post_login_config: bool,
+    pub copied_current_login_as_peer: bool,
+}
+
+/// Write only the SuperGrok pool file and pool secret items. Does not write `auth.json`.
+pub fn save_completed_login_as_pool(
+    grok_home: &Path,
+    auth: &GrokAuth,
+    refused: &[String],
+) -> Result<LoginSaveReport, PoolError> {
+    refuse_completed_login(auth, refused).map_err(|_| PoolError::Refused)?;
+    SuperGrokPool::open(grok_home).add_account(auth, refused)?;
+    Ok(LoginSaveReport {
+        wrote_pool_file: true,
+        wrote_pool_secrets: true,
+        ran_single_login_save: false,
+        applied_post_login_config: false,
+        copied_current_login_as_peer: false,
+    })
+}
+
+/// Copy the current single login from `auth.json` into the SuperGrok pool as a peer.
+/// Does not rewrite `auth.json`.
+pub fn add_current_login_to_pool(
+    grok_home: &Path,
+    refused: &[String],
+) -> Result<LoginSaveReport, PoolError> {
+    let auth_path = grok_home.join("auth.json");
+    let raw = std::fs::read_to_string(&auth_path)?;
+    let map: crate::model::AuthStore = serde_json::from_str(&raw)?;
+    let auth = map
+        .values()
+        .find(|candidate| {
+            !candidate.user_id.trim().is_empty()
+                && crate::model::stored_account_email(candidate).is_some()
+        })
+        .cloned()
+        .ok_or(PoolError::NoAccounts)?;
+    SuperGrokPool::open(grok_home).add_account(&auth, refused)?;
+    Ok(LoginSaveReport {
+        wrote_pool_file: true,
+        wrote_pool_secrets: true,
+        ran_single_login_save: false,
+        applied_post_login_config: false,
+        copied_current_login_as_peer: true,
+    })
+}
+
+/// Test helper: `login --pool` save path, including skipped `persist_completed_login`.
+#[cfg(test)]
+pub(crate) async fn login_with_pool_flag_for_test(
+    grok_home: &Path,
+    email: &str,
+    user_id: &str,
+) -> anyhow::Result<LoginSaveReport> {
+    let auth = grok_auth_for_pool_test(email, user_id);
+    let _skip = begin_pool_login_skip_single_save();
+    let manager = Arc::new(AuthManager::new(grok_home, GrokComConfig::default()));
+    persist_completed_login(&manager, auth.clone(), &[]).await?;
+    Ok(save_completed_login_as_pool(grok_home, &auth, &[])?)
+}
+
+/// Test helper: `pool add-current-login`.
+#[cfg(test)]
+pub(crate) fn add_current_login_to_pool_for_test(
+    grok_home: &Path,
+) -> anyhow::Result<LoginSaveReport> {
+    Ok(add_current_login_to_pool(grok_home, &[])?)
+}
+
+#[cfg(test)]
+fn grok_auth_for_pool_test(email: &str, user_id: &str) -> GrokAuth {
+    GrokAuth {
+        key: format!("{user_id}-key"),
+        auth_mode: crate::AuthMode::Oidc,
+        user_id: user_id.to_owned(),
+        email: Some(email.to_owned()),
+        refresh_token: Some(format!("{user_id}-refresh")),
+        ..GrokAuth::test_default()
+    }
 }
 
 /// CLI-flag override for the interactive login transport.
@@ -939,8 +1055,14 @@ pub async fn run_cli_login(
     devbox: bool,
     configure_telemetry: impl FnOnce(&AuthManager),
     refused: &[String],
+    pool: bool,
 ) -> anyhow::Result<GrokAuth> {
     refuse_withheld_login()?;
+    let _skip_single_login_save = if pool {
+        Some(begin_pool_login_skip_single_save())
+    } else {
+        None
+    };
     let _ = devbox;
     let auth_manager = Arc::new(AuthManager::new_with_proxy_base_url(
         &grok_home::grok_home(),

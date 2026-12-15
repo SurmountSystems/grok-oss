@@ -97,6 +97,7 @@ fn children_running_look(parent: &str) -> SessionLookState {
                 state: "tool_running".into(),
                 tool: "run_terminal_command".into(),
                 elapsed_secs: 570,
+                ..DescendantRow::default()
             },
             DescendantRow {
                 id: "l3-child".into(),
@@ -105,6 +106,7 @@ fn children_running_look(parent: &str) -> SessionLookState {
                 state: "thinking".into(),
                 tool: String::new(),
                 elapsed_secs: 12,
+                ..DescendantRow::default()
             },
         ],
         bg_commands: vec![BgCommandRow {

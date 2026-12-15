@@ -4,13 +4,13 @@ use crate::app::bus_arm::BusArmError;
 use crate::app::cli::{BusArgs, BusCommand, McpServeArgs, McpServeCommand};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use xai_grok_shell::session_bus::act::ActRequest;
+use xai_grok_shell::session_bus::act::{self, ActAccepted, ActRequest};
 use xai_grok_shell::session_bus::approve::{approve, deny};
 use xai_grok_shell::session_bus::config::load_bus_config;
 use xai_grok_shell::session_bus::events::{
@@ -26,7 +26,8 @@ use xai_grok_shell::session_bus::look_contract::{
 };
 use xai_grok_shell::session_bus::mcp_serve::{McpServeRequest, start_stdio};
 use xai_grok_shell::session_bus::methods::{
-    BusListContext, BusSessionRow, LookRequest, bus_sessions, look, plan, score, subagents,
+    BusListContext, BusSessionRow, CancelRequest, LookRequest, bus_sessions, cancel, look, plan,
+    score, subagents,
 };
 use xai_grok_shell::session_bus::owns::{OwnsRequest, owns};
 use xai_grok_shell::session_bus::resolve::{
@@ -64,6 +65,8 @@ fn fail_printed(message: impl std::fmt::Display) -> Result<()> {
 thread_local! {
     static OUTPUT_FORMAT: Cell<OutputFormat> = const { Cell::new(OutputFormat::Toon) };
     static OUTPUT_VERBOSITY: Cell<Verbosity> = const { Cell::new(Verbosity::Normal) };
+    static LIVE_APP: RefCell<Option<*mut crate::app::app_view::AppView>> =
+        const { RefCell::new(None) };
 }
 
 struct OutputGuard {
@@ -254,7 +257,11 @@ fn run_command(command: &BusCommand) -> Result<()> {
         BusCommand::Plan { session } => run_plan(session),
         BusCommand::Resolve { name } => run_resolve(name),
         BusCommand::Subagents { session, depth } => run_subagents(session, *depth),
-        BusCommand::Transcript { session, since } => run_transcript(session, since.as_deref()),
+        BusCommand::Transcript {
+            session,
+            since,
+            child,
+        } => run_transcript(session, since.as_deref(), child.as_deref()),
         BusCommand::Owns { session, path } => run_owns(session, path),
         BusCommand::Score { session } => run_score(session),
         BusCommand::Subscribe {
@@ -266,7 +273,413 @@ fn run_command(command: &BusCommand) -> Result<()> {
         BusCommand::EventsSince { session, since_seq } => run_events_since(session, since_seq),
         BusCommand::Approve { session, client } => run_tool_permission(session, client, true),
         BusCommand::Deny { session, client } => run_tool_permission(session, client, false),
+        BusCommand::Limits { session, refresh } => run_limits(session, *refresh),
+        BusCommand::Cancel {
+            session,
+            client,
+            child,
+        } => run_cancel(session, client, child.as_deref()),
+        BusCommand::QueueList { session } => run_f1_queue_list(session),
+        BusCommand::QueueCancel {
+            session,
+            index,
+            client,
+        } => run_f1_queue_act_cmd(session, client, "queue-cancel", &index.to_string()),
+        BusCommand::QueueEdit {
+            session,
+            index,
+            text,
+            client,
+        } => run_f1_queue_act_cmd(
+            session,
+            client,
+            "queue-edit",
+            &format!("{index} {}", text.join(" ")),
+        ),
+        BusCommand::QueueSendNow {
+            session,
+            index,
+            client,
+        } => run_f1_queue_act_cmd(session, client, "queue-send-now", &index.to_string()),
+        BusCommand::QueueMove {
+            session,
+            from,
+            to,
+            client,
+        } => run_f1_queue_act_cmd(session, client, "queue-move", &format!("{from} {to}")),
+        BusCommand::QueueClear { session, client } => {
+            run_f1_queue_act_cmd(session, client, "queue-clear", "")
+        }
+        BusCommand::Pause {
+            session,
+            client,
+            state,
+        } => run_f1_press_cmd(session, client, "pause", pause_control_id(state)),
+        BusCommand::SoftStop {
+            session,
+            client,
+            state,
+        } => run_f1_press_cmd(session, client, "soft-stop", soft_stop_control_id(state)),
+        BusCommand::Controls { session } => run_controls(session),
+        BusCommand::Press {
+            session,
+            id,
+            client,
+        } => run_f1_press_cmd(session, client, "press", id),
     }
+}
+
+/// SuperGrok pool printout. Read: no `[bus] allow_act`.
+fn run_limits(session: &str, refresh: bool) -> Result<()> {
+    let (xdg, grok_home) = runtime_paths()?;
+    let _session_id = resolve_unique_session(&xdg, &grok_home, session)?;
+    let report = xai_grok_shell::session_bus::limits_reply(&grok_home, refresh);
+    let value = serde_json::to_value(&report).context("serialize limits")?;
+    let mut fields = match value {
+        Value::Object(map) => map,
+        other => {
+            let mut map = Map::new();
+            map.insert("value".to_owned(), other);
+            map
+        }
+    };
+    let n = fields
+        .get("accounts")
+        .and_then(Value::as_array)
+        .map(|accounts| accounts.len() as u64)
+        .unwrap_or(0);
+    fields.insert("n".to_owned(), Value::from(n));
+    print_ok_fields("limits", Value::Object(fields), 0)
+}
+
+fn run_cancel(session: &str, client: &str, child: Option<&str>) -> Result<()> {
+    let (xdg, grok_home) = runtime_paths()?;
+    let session_id = resolve_unique_session(&xdg, &grok_home, session)?;
+    let origin_id = unique_origin("cancel");
+    match cancel(CancelRequest {
+        xdg_runtime_dir: &xdg,
+        grok_home: &grok_home,
+        session_id: &session_id,
+        client,
+        origin_id: &origin_id,
+        child,
+    }) {
+        Ok(_) => {
+            let mut extra = Map::new();
+            extra.insert("applied".to_owned(), Value::Bool(true));
+            extra.insert(
+                "effect".to_owned(),
+                Value::String("turn_cancelled".to_owned()),
+            );
+            if let Some(child) = child {
+                extra.insert("child".to_owned(), Value::String(child.to_owned()));
+            }
+            print_ok_fields("cancel", Value::Object(extra), 0)
+        }
+        Err(err) => print_err(err.code()),
+    }
+}
+
+pub fn set_live_app(app: Option<&mut crate::app::app_view::AppView>) {
+    LIVE_APP.with(|cell| {
+        *cell.borrow_mut() = app.map(|app| app as *mut crate::app::app_view::AppView);
+    });
+}
+
+fn with_live_app<R>(f: impl FnOnce(&mut crate::app::app_view::AppView) -> R) -> Option<R> {
+    LIVE_APP.with(|cell| {
+        let ptr = *cell.borrow();
+        let ptr = ptr?;
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: set_live_app stores this thread's TUI AppView, or None.
+            Some(f(unsafe { &mut *ptr }))
+        }
+    })
+}
+
+fn pause_control_id(state: &str) -> &'static str {
+    match state {
+        "on" | "true" | "1" => "pause.on",
+        _ => "pause.off",
+    }
+}
+
+fn soft_stop_control_id(state: &str) -> &'static str {
+    match state {
+        "off" | "false" | "0" => "soft_stop.off",
+        _ => "soft_stop.on",
+    }
+}
+
+fn bus_control_err_code(err: crate::app::bus_controls::BusControlError) -> &'static str {
+    use crate::app::bus_controls::BusControlError;
+    match err {
+        BusControlError::NoSuchControl => "no_such_control",
+        BusControlError::Disabled => "disabled",
+        BusControlError::QueueChanged => "queue_changed",
+        BusControlError::NeedsAllowPlanApprove => "needs_allow_plan_approve",
+        BusControlError::NeedsAllowApprove => "needs_allow_approve",
+    }
+}
+
+fn queue_act_from_cmd(
+    method: &str,
+    text: &str,
+    rows: &[crate::app::bus_controls::BusQueueRow],
+) -> Result<crate::app::bus_controls::BusQueueAct, crate::app::bus_controls::BusControlError> {
+    use crate::app::bus_controls::{BusControlError, BusQueueAct};
+    let row_id = |index: usize| {
+        rows.iter()
+            .find(|row| row.index == index)
+            .map(|row| row.id.clone())
+            .ok_or(BusControlError::QueueChanged)
+    };
+    match method {
+        "queue-cancel" => {
+            let index = text
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| BusControlError::QueueChanged)?;
+            Ok(BusQueueAct::Cancel(row_id(index)?))
+        }
+        "queue-edit" => {
+            let text = text.trim();
+            let (idx_s, rest) = match text.split_once(char::is_whitespace) {
+                Some(pair) => pair,
+                None => (text, ""),
+            };
+            let index = idx_s
+                .parse::<usize>()
+                .map_err(|_| BusControlError::QueueChanged)?;
+            Ok(BusQueueAct::Edit(row_id(index)?, rest.to_owned()))
+        }
+        "queue-send-now" => {
+            let index = text
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| BusControlError::QueueChanged)?;
+            Ok(BusQueueAct::SendNow(row_id(index)?))
+        }
+        "queue-move" => {
+            let mut parts = text.split_whitespace();
+            let from = parts
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or(BusControlError::QueueChanged)?;
+            let to = parts
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or(BusControlError::QueueChanged)?;
+            Ok(BusQueueAct::Move(row_id(from)?, to))
+        }
+        "queue-clear" => Ok(BusQueueAct::Clear),
+        _ => Err(BusControlError::NoSuchControl),
+    }
+}
+
+fn press_effect_field(effects: &[crate::app::actions::Effect]) -> Value {
+    if effects.is_empty() {
+        Value::String("none".to_owned())
+    } else {
+        Value::String("control_applied".to_owned())
+    }
+}
+
+fn run_f1_queue_list(session: &str) -> Result<()> {
+    let (xdg, grok_home) = runtime_paths()?;
+    let _session_id = resolve_unique_session(&xdg, &grok_home, session)?;
+    let fields = with_live_app(|app| queue_list_fields(Some(app)))
+        .unwrap_or_else(|| queue_list_fields(None));
+    print_ok_fields("queue-list", Value::Object(fields), 0)
+}
+
+fn run_f1_queue_act_cmd(session: &str, client: &str, method: &str, text: &str) -> Result<()> {
+    let (xdg, grok_home) = runtime_paths()?;
+    let _session_id = resolve_unique_session(&xdg, &grok_home, session)?;
+    if let Some(outcome) = with_live_app(|app| {
+        let Some(agent) = f1_agent(app) else {
+            return Err(crate::app::bus_controls::BusControlError::Disabled);
+        };
+        let rows = f1_queue_rows(app, agent);
+        let act = queue_act_from_cmd(method, text, &rows)?;
+        f1_queue_act(app, agent, act)
+    }) {
+        match outcome {
+            Ok(effects) => print_ok_fields(
+                method,
+                json!({
+                    "applied": !effects.is_empty(),
+                    "n_effects": effects.len(),
+                }),
+                0,
+            ),
+            Err(err) => print_err(bus_control_err_code(err)),
+        }
+    } else {
+        run_typed_act_fields(session, client, method, text, Map::new())
+    }
+}
+
+fn run_controls(session: &str) -> Result<()> {
+    let (xdg, grok_home) = runtime_paths()?;
+    let _session_id = resolve_unique_session(&xdg, &grok_home, session)?;
+    let fields =
+        with_live_app(|app| controls_fields(Some(app))).unwrap_or_else(|| controls_fields(None));
+    print_ok_fields("controls", Value::Object(fields), 0)
+}
+
+fn run_f1_press_cmd(session: &str, client: &str, method: &str, id: &str) -> Result<()> {
+    let (xdg, grok_home) = runtime_paths()?;
+    let _session_id = resolve_unique_session(&xdg, &grok_home, session)?;
+    if let Some(outcome) = with_live_app(|app| {
+        let Some(agent) = f1_agent(app) else {
+            return Err(crate::app::bus_controls::BusControlError::Disabled);
+        };
+        f1_press(app, agent, id)
+    }) {
+        match outcome {
+            Ok(effects) => {
+                let mut extra = Map::new();
+                extra.insert("applied".to_owned(), Value::Bool(!effects.is_empty()));
+                extra.insert("effect".to_owned(), press_effect_field(&effects));
+                extra.insert("id".to_owned(), Value::String(id.to_owned()));
+                extra.insert("n_effects".to_owned(), json!(effects.len()));
+                print_ok_fields(method, Value::Object(extra), 0)
+            }
+            Err(err) => print_err(bus_control_err_code(err)),
+        }
+    } else {
+        let mut extra = Map::new();
+        extra.insert("id".to_owned(), Value::String(id.to_owned()));
+        run_typed_act_fields(session, client, method, id, extra)
+    }
+}
+
+fn run_typed_act_fields(
+    name: &str,
+    client: &str,
+    method: &str,
+    text: &str,
+    extra: Map<String, Value>,
+) -> Result<()> {
+    let (xdg, grok_home) = runtime_paths()?;
+    let session_id = resolve_unique_session(&xdg, &grok_home, name)?;
+    let origin_id = unique_origin(method);
+    let frame = encode_act_frame(method, client, &origin_id, text);
+    let payload = frame.len().saturating_sub(4);
+    if payload > MAX_MESSAGE_BYTES {
+        return print_err("text_too_large");
+    }
+    match send_type(&xdg, &session_id, method, client, &origin_id, text) {
+        Ok(()) => print_ok_fields(method, Value::Object(extra), 0),
+        Err(err) => print_err(err.code()),
+    }
+}
+
+fn queue_list_fields(app: Option<&crate::app::app_view::AppView>) -> Map<String, Value> {
+    if let Some(app) = app {
+        return f1_queue_list_fields(app);
+    }
+    rows_to_queue_fields(Vec::new())
+}
+
+fn f1_agent(app: &crate::app::app_view::AppView) -> Option<crate::app::agent::AgentId> {
+    match app.active_view {
+        crate::app::app_view::ActiveView::Agent(id) => Some(id),
+        _ => None,
+    }
+}
+
+fn f1_queue_rows(
+    app: &crate::app::app_view::AppView,
+    agent: crate::app::agent::AgentId,
+) -> Vec<crate::app::bus_controls::BusQueueRow> {
+    crate::app::bus_controls::bus_queue_rows(app, agent)
+}
+
+fn f1_visible_controls(
+    app: &crate::app::app_view::AppView,
+    agent: crate::app::agent::AgentId,
+) -> Vec<crate::app::bus_controls::BusControl> {
+    crate::app::bus_controls::bus_visible_controls(app, agent)
+}
+
+fn f1_queue_list_fields(app: &crate::app::app_view::AppView) -> Map<String, Value> {
+    match f1_agent(app) {
+        Some(agent) => rows_to_queue_fields(f1_queue_rows(app, agent)),
+        None => rows_to_queue_fields(Vec::new()),
+    }
+}
+
+fn rows_to_queue_fields(rows: Vec<crate::app::bus_controls::BusQueueRow>) -> Map<String, Value> {
+    let mut fields = Map::new();
+    fields.insert("n".to_owned(), Value::from(rows.len() as u64));
+    let queue = rows
+        .into_iter()
+        .map(|row| {
+            json!({
+                "index": row.index,
+                "id": row.id,
+                "source": row.source,
+                "held_for_edit": row.held_for_edit,
+                "preview": row.preview,
+            })
+        })
+        .collect();
+    fields.insert("queue".to_owned(), Value::Array(queue));
+    fields
+}
+
+fn controls_fields(app: Option<&crate::app::app_view::AppView>) -> Map<String, Value> {
+    if let Some(app) = app {
+        return f1_controls_fields(app);
+    }
+    controls_to_fields(Vec::new())
+}
+
+fn f1_controls_fields(app: &crate::app::app_view::AppView) -> Map<String, Value> {
+    match f1_agent(app) {
+        Some(agent) => controls_to_fields(f1_visible_controls(app, agent)),
+        None => controls_to_fields(Vec::new()),
+    }
+}
+
+fn controls_to_fields(controls: Vec<crate::app::bus_controls::BusControl>) -> Map<String, Value> {
+    let mut fields = Map::new();
+    fields.insert("n".to_owned(), Value::from(controls.len() as u64));
+    let rows = controls
+        .into_iter()
+        .map(|ctrl| {
+            json!({
+                "id": ctrl.id,
+                "label": ctrl.label,
+                "area": ctrl.area,
+                "enabled": ctrl.enabled,
+            })
+        })
+        .collect();
+    fields.insert("controls".to_owned(), Value::Array(rows));
+    fields
+}
+
+#[allow(dead_code)]
+fn f1_press(
+    app: &mut crate::app::app_view::AppView,
+    agent: crate::app::agent::AgentId,
+    id: &str,
+) -> Result<Vec<crate::app::actions::Effect>, crate::app::bus_controls::BusControlError> {
+    crate::app::bus_controls::bus_press_control(app, agent, id)
+}
+
+#[allow(dead_code)]
+fn f1_queue_act(
+    app: &mut crate::app::app_view::AppView,
+    agent: crate::app::agent::AgentId,
+    act: crate::app::bus_controls::BusQueueAct,
+) -> Result<Vec<crate::app::actions::Effect>, crate::app::bus_controls::BusControlError> {
+    crate::app::bus_controls::bus_queue_act(app, agent, act)
 }
 
 /// Stdio MCP serve. `mcp-serve bus` stays on stdin until EOF.
@@ -354,6 +767,9 @@ fn look_reply_fields(session_id: &str, snap: &SessionLookState) -> Value {
         "plan": snap.plan.as_deref().unwrap_or(""),
         "pending_approval": snap.pending_approval.as_deref().unwrap_or(""),
         "state": normalize_look_state(&snap.state),
+        "state_secs": snap.state_secs,
+        "secs_since_tool_call": snap.secs_since_tool_call,
+        "pool_limits": snap.pool_limits,
         "turns": snap.turns.iter().map(look_turn_value).collect::<Vec<_>>(),
         "descendants": snap.descendants.iter().map(descendant_value).collect::<Vec<_>>(),
         "bg_commands": snap.bg_commands.iter().map(bg_command_value).collect::<Vec<_>>(),
@@ -409,7 +825,7 @@ fn run_wait(session: &str, state: Option<&str>, timeout: Option<u64>) -> Result<
             timeout: slice,
         }) {
             Ok(_) => {
-                return print_ok("wait");
+                return print_ok_fields("wait", json!({}), 0);
             }
             Err(BusWaitError::NoSession { .. }) => {
                 return print_err("no_session");
@@ -417,7 +833,7 @@ fn run_wait(session: &str, state: Option<&str>, timeout: Option<u64>) -> Result<
             Err(BusWaitError::Timeout) => {
                 if let Ok(snap) = send_look(&xdg, &session_id) {
                     if snap.turns.len() > initial_n {
-                        return print_ok("wait");
+                        return print_ok_fields("wait", json!({}), 0);
                     }
                 }
             }
@@ -435,7 +851,7 @@ fn wait_for_look_state(
     let wanted = normalize_look_state(wanted);
     loop {
         if look_state_token(xdg, grok_home, session_id).as_deref() == Some(wanted) {
-            return print_ok("wait");
+            return print_ok_fields("wait", json!({}), 0);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -490,7 +906,7 @@ fn run_typed_act(name: &str, client: &str, method: &str, text: &str) -> Result<(
     // session socket, same length-prefixed TOON as connect and look. Do not
     // check a process-local map.
     match send_type(&xdg, &session_id, method, client, &origin_id, text) {
-        Ok(()) => print_ok(method),
+        Ok(()) => print_ok_fields(method, json!({}), 0),
         Err(err) => print_err(err.code()),
     }
 }
@@ -502,7 +918,7 @@ fn run_expect(name: &str, needles: &[String], _client: Option<&str>) -> Result<(
     let (xdg, grok_home) = runtime_paths()?;
     let session_id = resolve_unique_session(&xdg, &grok_home, name)?;
     match send_expect(&xdg, &session_id, needles) {
-        Ok(()) => print_ok("expect"),
+        Ok(()) => print_ok_fields("expect", json!({}), 0),
         Err(err) => print_err(err.code()),
     }
 }
@@ -923,7 +1339,7 @@ fn load_subagents_snapshot(xdg: &Path, grok_home: &Path, session_id: &str) -> Su
     }
 }
 
-fn run_transcript(session: &str, since: Option<&str>) -> Result<()> {
+fn run_transcript(session: &str, since: Option<&str>, child: Option<&str>) -> Result<()> {
     let (xdg, grok_home) = runtime_paths()?;
     let session_id = resolve_unique_session(&xdg, &grok_home, session)?;
     let since_turn_id = since.unwrap_or("");
@@ -932,6 +1348,7 @@ fn run_transcript(session: &str, since: Option<&str>) -> Result<()> {
         grok_home: &grok_home,
         session_id: &session_id,
         since_turn_id,
+        child,
     }) {
         Ok(slice) => {
             let turns: Vec<Value> = slice.turns.iter().map(transcript_turn_value).collect();
@@ -1057,7 +1474,7 @@ fn run_tool_permission(session: &str, client: &str, is_approve: bool) -> Result<
         deny(request)
     };
     match result {
-        Ok(_) => print_ok(method),
+        Ok(_) => print_ok_fields(method, json!({}), 0),
         Err(err) => print_err(err.code()),
     }
 }
@@ -1387,6 +1804,9 @@ mod tests {
                     state: "tool_running".to_owned(),
                     tool: "bash".to_owned(),
                     elapsed_secs: 570,
+                    last_line: String::new(),
+                    secs_since_tool_call: None,
+                    state_secs: 0,
                 },
                 DescendantRow {
                     id: NESTED_L3_ID.to_owned(),
@@ -1395,6 +1815,9 @@ mod tests {
                     state: "thinking".to_owned(),
                     tool: String::new(),
                     elapsed_secs: 3,
+                    last_line: String::new(),
+                    secs_since_tool_call: None,
+                    state_secs: 0,
                 },
             ],
             bg_commands: vec![
@@ -2520,6 +2943,7 @@ mod tests {
                         BusCommand::Transcript {
                             session: session.clone(),
                             since: None,
+                            child: None,
                         },
                     ),
                     ("sessions", BusCommand::Sessions),
@@ -2641,6 +3065,7 @@ mod tests {
                         command: BusCommand::Transcript {
                             session: session.to_owned(),
                             since: since.clone(),
+                            child: None,
                         },
                     })
                 });

@@ -26,11 +26,15 @@ pub mod flow;
 pub mod grok_auth_credentials;
 pub mod harness_secrets;
 pub mod jwt;
+#[cfg(test)]
+mod login_pool_isolation;
 pub mod manager;
 pub mod model;
 pub mod oidc;
 pub mod openrouter;
 pub mod pool;
+#[cfg(test)]
+mod pooled_mode_contract_tests;
 pub mod pre_tui;
 pub mod recovery;
 pub mod refresh;
@@ -168,6 +172,7 @@ pub mod secret_store_progress {
 }
 pub mod side_call_bearer;
 pub mod single_flight;
+pub mod startup_migration;
 pub mod storage;
 pub mod token_output;
 pub mod token_type;
@@ -371,9 +376,10 @@ pub use model::{AuthMode, GrokAuth, email_is_refused, lookup_auth};
 pub use model::{TOKEN_TTL, UserInfo, default_coding_data_retention_opt_out, is_expired};
 pub use pool::{
     DEFAULT_LIMIT_WAIT, LoadedPoolAccount, POOL_CAP, POOL_FILE_NAME, PoolError, PoolSlot,
-    SuperGrokPool, pool_refresh_url, pool_secret_url,
+    SuperGrokPool, pool_refresh_url, pool_secret_url, pooled_mode,
 };
 pub use refresh::DiagnosticUploader;
 pub use side_call_bearer::{SharedAuthKeyProvider, shared_api_key_provider};
+pub use startup_migration::{MigrationReport, run_startup_migration_once};
 pub use storage::auth_json_path;
 pub use storage::{clear_api_key, read_api_key, read_auth_json, store_api_key};

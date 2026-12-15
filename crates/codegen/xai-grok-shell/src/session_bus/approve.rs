@@ -79,6 +79,8 @@ fn accept_on_bound_socket(request: ActRequest<'_>, method: &str) -> Result<ActAc
         text: request.text.to_owned(),
         client: request.client.to_owned(),
         origin_id: request.origin_id.to_owned(),
+        applied: true,
+        effect: super::act::ActEffect::Queued,
     })
 }
 

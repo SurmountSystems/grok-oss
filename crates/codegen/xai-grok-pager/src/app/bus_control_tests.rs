@@ -3,10 +3,15 @@
 //! Connect records the client; disconnect clears it. Plan-panel Approve is
 //! gated by `allow_plan_approve` (default false).
 
-use crate::app::agent::AgentId;
-use crate::app::agent_view::ActivePane;
+use crate::app::actions::{Action, Effect};
+use crate::app::agent::{AgentId, AgentState, QueueEntryKind};
+use crate::app::agent_view::{ActivePane, PromptMode};
 use crate::app::app_view::tests::test_app_with_agent;
 use crate::app::app_view::{ActiveView, AppView, PasteProvenance};
+use crate::app::bus_controls::{
+    BusControlError, BusQueueAct, bus_press_control, bus_queue_act, bus_queue_rows, look_paused,
+    look_queue_count, look_queue_rows, look_soft_stop,
+};
 use crate::app::bus_origin::InputOrigin;
 use crate::app::cli::{BusCommand, Command, PagerArgs};
 use crate::app::eyes::SessionUiState;
@@ -90,11 +95,35 @@ fn origin_id(session_id: &str, verb: &str) -> String {
 }
 
 fn write_bus_config(home: &Path, allow_act: bool) {
+    write_bus_config_flags(home, allow_act, false, false);
+}
+
+fn write_bus_config_flags(
+    home: &Path,
+    allow_act: bool,
+    allow_approve: bool,
+    allow_plan_approve: bool,
+) {
     std::fs::write(
         home.join("config.toml"),
-        format!("[bus]\nallow_act = {allow_act}\nallow_approve = false\n"),
+        format!(
+            "[bus]\nallow_act = {allow_act}\nallow_approve = {allow_approve}\nallow_plan_approve = {allow_plan_approve}\n"
+        ),
     )
     .unwrap();
+}
+
+fn shared_wire(id: &str, text: &str) -> crate::app::prompt_queue::QueueEntryWire {
+    crate::app::prompt_queue::QueueEntryWire {
+        id: id.into(),
+        version: 1,
+        owner: None,
+        last_editor: None,
+        kind: "prompt".into(),
+        text: text.into(),
+        combined_texts: None,
+        position: 0,
+    }
 }
 
 fn write_leader_sock(runtime: &Path, session_id: &str) {
@@ -1110,5 +1139,511 @@ fn operator_j_action_then_forward_same_instant_leaves_chip() {
     assert!(
         !arm.is_armed(),
         "the same Operator key twice within 2s must still disarm"
+    );
+}
+
+fn f1_seed_local_and_shared(app: &mut AppView, agent: AgentId) {
+    let av = app.agents.get_mut(&agent).unwrap();
+    av.session.enqueue_prompt("first queued prompt".into());
+    av.shared_queue
+        .push(shared_wire("q-shared-1", "shared queued prompt"));
+}
+
+fn f1_armed(home: &Path, allow_act: bool) -> AppView {
+    write_bus_config(home, allow_act);
+    let mut app = test_app_with_agent();
+    arm_app(&mut app, SESSION);
+    app
+}
+
+fn f1_click_action(action: Action) -> Vec<Effect> {
+    let mut app = test_app_with_agent();
+    arm_app(&mut app, SESSION);
+    crate::app::dispatch::dispatch(action, &mut app)
+}
+
+fn f1_assert_same_action_as_click(effects: &[Effect], action: Action) {
+    let click = f1_click_action(action);
+    assert_eq!(
+        format!("{effects:?}"),
+        format!("{click:?}"),
+        "bus must dispatch the same Action as a click (never simulated keys); bus={effects:?} click={click:?}"
+    );
+}
+
+#[test]
+fn bus_queue_list_shows_local_and_shared_rows_in_display_order() {
+    let mut app = test_app_with_agent();
+    let agent = active_agent_id(&app);
+    let long: String = "L".repeat(200);
+    let local_id;
+    {
+        let av = app.agents.get_mut(&agent).unwrap();
+        av.shared_queue.push(shared_wire("q-shared-1", &long));
+        av.shared_queue
+            .push(shared_wire("q-shared-2", "shared queued prompt"));
+        local_id = av.session.enqueue_prompt("first queued prompt".into());
+        av.prompt_mode = PromptMode::EditingQueued {
+            id: 0,
+            original: long.clone(),
+            server_id: Some("q-shared-1".into()),
+            kind: QueueEntryKind::Prompt,
+        };
+    }
+    let rows = bus_queue_rows(&app, agent);
+    assert_eq!(
+        rows.len(),
+        3,
+        "TUI display order lists shared rows then local"
+    );
+    assert!(
+        rows.iter().all(|r| r.index >= 1),
+        "queue indices are 1-based"
+    );
+    assert!(
+        rows.iter()
+            .all(|r| r.source == "local" || r.source == "shared")
+    );
+    assert!(
+        rows.iter().all(|r| r.preview.chars().count() <= 120),
+        "preview is at most 120 chars"
+    );
+    let expected_preview: String = long.chars().take(120).collect();
+    assert_eq!(rows[0].index, 1);
+    assert_eq!(rows[0].id, "q-shared-1");
+    assert_eq!(rows[0].source, "shared");
+    assert!(
+        rows[0].held_for_edit,
+        "held shared row must set held_for_edit"
+    );
+    assert_eq!(rows[0].preview, expected_preview);
+    assert_eq!(rows[1].index, 2);
+    assert_eq!(rows[1].id, "q-shared-2");
+    assert_eq!(rows[1].source, "shared");
+    assert!(!rows[1].held_for_edit);
+    assert_eq!(rows[1].preview, "shared queued prompt");
+    assert_eq!(rows[2].index, 3);
+    assert_eq!(rows[2].id, local_id.to_string());
+    assert_eq!(rows[2].source, "local");
+    assert!(!rows[2].held_for_edit);
+    assert_eq!(rows[2].preview, "first queued prompt");
+}
+
+#[test]
+#[serial(eyes_live_grok_home)]
+fn look_shows_queue_rows_and_count() {
+    let home = TempDir::new("f1-look");
+    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
+    let mut app = f1_armed(&home.0, true);
+    let agent = active_agent_id(&app);
+    {
+        let av = app.agents.get_mut(&agent).unwrap();
+        for i in 0..12 {
+            av.session.enqueue_prompt(format!("local-{i}"));
+        }
+    }
+    let rows = look_queue_rows(&app, agent);
+    assert!(
+        rows.len() <= 10,
+        "look lists at most 10 rows, got {}",
+        rows.len()
+    );
+    assert_eq!(rows.len(), 10);
+    assert_eq!(look_queue_count(&app, agent), 12);
+    assert!(!look_paused(&app), "paused look starts false");
+    let soft = look_soft_stop(&app).as_str();
+    assert!(
+        matches!(soft, "off" | "on" | "holding"),
+        "soft_stop look is off|on|holding, got {soft:?}"
+    );
+    assert_eq!(soft, "off");
+    let _ = bus_press_control(&mut app, agent, "pause.on").unwrap();
+    assert!(look_paused(&app), "look_paused must track SET pause.on");
+    let _ = bus_press_control(&mut app, agent, "soft_stop.on").unwrap();
+    let after = look_soft_stop(&app).as_str();
+    assert!(
+        matches!(after, "on" | "holding"),
+        "look_soft_stop after SET on is on|holding, got {after:?}"
+    );
+}
+
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_queue_cancel_removes_the_row_like_the_cancel_button() {
+    let home = TempDir::new("f1-home");
+    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
+    let mut app = f1_armed(&home.0, true);
+    let agent = active_agent_id(&app);
+    app.agents
+        .get_mut(&agent)
+        .unwrap()
+        .shared_queue
+        .push(shared_wire("q-shared-1", "shared queued prompt"));
+    let effects = bus_queue_act(&mut app, agent, BusQueueAct::Cancel("q-shared-1".into())).unwrap();
+    assert!(
+        effects.iter().any(|e| matches!(
+            e,
+            Effect::QueueRemove {
+                id,
+                expected_version: 1,
+                ..
+            } if id == "q-shared-1"
+        )),
+        "cancel must dispatch QueueRemoveShared like the cancel button, got {effects:?}"
+    );
+    f1_assert_same_action_as_click(
+        &effects,
+        Action::QueueRemoveShared {
+            id: "q-shared-1".into(),
+            expected_version: 1,
+        },
+    );
+}
+
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_queue_edit_replaces_text_like_the_edit_button() {
+    let home = TempDir::new("f1-home");
+    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
+    let mut app = f1_armed(&home.0, true);
+    let agent = active_agent_id(&app);
+    app.agents
+        .get_mut(&agent)
+        .unwrap()
+        .shared_queue
+        .push(shared_wire("q-shared-1", "old text"));
+    let effects = bus_queue_act(
+        &mut app,
+        agent,
+        BusQueueAct::Edit("q-shared-1".into(), "rewritten".into()),
+    )
+    .unwrap();
+    let id = "q-shared-1".to_string();
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::QueueHoldEdit { id: hid, .. } if hid == &id)),
+        "edit hold must dispatch QueueHoldEditShared like the edit button, got {effects:?}"
+    );
+    assert!(
+        effects.iter().any(|e| matches!(
+            e,
+            Effect::QueueEdit { id: eid, new_text, .. }
+            if eid == &id && new_text == "rewritten"
+        )),
+        "edit must dispatch QueueEditShared with the new text, got {effects:?}"
+    );
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::QueueReleaseEdit { id: rid, .. } if rid == &id)),
+        "edit release must dispatch QueueReleaseEditShared like the edit button, got {effects:?}"
+    );
+    let mut click_app = test_app_with_agent();
+    arm_app(&mut click_app, SESSION);
+    let mut click = crate::app::dispatch::dispatch(
+        Action::QueueHoldEditShared { id: id.clone() },
+        &mut click_app,
+    );
+    click.extend(crate::app::dispatch::dispatch(
+        Action::QueueEditShared {
+            id: id.clone(),
+            new_text: "rewritten".into(),
+        },
+        &mut click_app,
+    ));
+    click.extend(crate::app::dispatch::dispatch(
+        Action::QueueReleaseEditShared { id },
+        &mut click_app,
+    ));
+    assert_eq!(
+        format!("{effects:?}"),
+        format!("{click:?}"),
+        "edit must dispatch hold+edit+release like the edit button"
+    );
+}
+
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_queue_send_now_interjects_like_the_send_now_button() {
+    let home = TempDir::new("f1-home");
+    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
+    let mut app = f1_armed(&home.0, true);
+    let agent = active_agent_id(&app);
+    app.agents
+        .get_mut(&agent)
+        .unwrap()
+        .shared_queue
+        .push(shared_wire("q-shared-1", "shared queued prompt"));
+    let effects =
+        bus_queue_act(&mut app, agent, BusQueueAct::SendNow("q-shared-1".into())).unwrap();
+    assert!(
+        effects.iter().any(|e| matches!(
+            e,
+            Effect::QueueInterject {
+                id,
+                expected_version: 1,
+                new_text: None,
+                ..
+            } if id == "q-shared-1"
+        )),
+        "send-now must dispatch QueueInterjectShared like the send-now button, got {effects:?}"
+    );
+    f1_assert_same_action_as_click(
+        &effects,
+        Action::QueueInterjectShared {
+            id: "q-shared-1".into(),
+            expected_version: 1,
+            new_text: None,
+        },
+    );
+}
+
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_queue_move_reorders_rows() {
+    let home = TempDir::new("f1-home");
+    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
+    let mut app = f1_armed(&home.0, true);
+    let agent = active_agent_id(&app);
+    {
+        let av = app.agents.get_mut(&agent).unwrap();
+        av.shared_queue.push(shared_wire("q-shared-1", "first"));
+        av.shared_queue.push(shared_wire("q-shared-2", "second"));
+    }
+    let effects =
+        bus_queue_act(&mut app, agent, BusQueueAct::Move("q-shared-1".into(), 2)).unwrap();
+    let expected_ids = vec!["q-shared-2".to_string(), "q-shared-1".to_string()];
+    assert!(
+        effects.iter().any(|e| matches!(
+            e,
+            Effect::QueueReorder { ordered_ids, .. } if ordered_ids == &expected_ids
+        )),
+        "move dest is 1-based and must dispatch QueueReorderShared, got {effects:?}"
+    );
+    f1_assert_same_action_as_click(
+        &effects,
+        Action::QueueReorderShared {
+            ordered_ids: expected_ids,
+        },
+    );
+}
+
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_queue_clear_empties_the_queue() {
+    let home = TempDir::new("f1-home");
+    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
+    let mut app = f1_armed(&home.0, true);
+    let agent = active_agent_id(&app);
+    f1_seed_local_and_shared(&mut app, agent);
+    let effects = bus_queue_act(&mut app, agent, BusQueueAct::Clear).unwrap();
+    let want_session = agent_client_protocol::v1::schema::SessionId::new(SESSION);
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::QueueClear { session_id } if session_id == &want_session)),
+        "clear must dispatch QueueClearShared like the clear button, got {effects:?}"
+    );
+    f1_assert_same_action_as_click(&effects, Action::QueueClearShared);
+    assert!(
+        bus_queue_rows(&app, agent).is_empty(),
+        "clear must empty local and shared rows"
+    );
+}
+
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_queue_act_refuses_a_stale_index() {
+    let home = TempDir::new("f1-home");
+    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
+    let mut app = f1_armed(&home.0, true);
+    let agent = active_agent_id(&app);
+    app.agents
+        .get_mut(&agent)
+        .unwrap()
+        .shared_queue
+        .push(shared_wire("q-shared-1", "shared queued prompt"));
+    assert_eq!(bus_queue_rows(&app, agent)[0].index, 1);
+    bus_queue_act(&mut app, agent, BusQueueAct::Cancel("q-shared-1".into())).unwrap();
+    let stale = bus_queue_act(&mut app, agent, BusQueueAct::Cancel("q-shared-1".into()))
+        .expect_err("acting on a removed row is a stale index");
+    assert_eq!(stale, BusControlError::QueueChanged);
+    let missing = bus_queue_act(&mut app, agent, BusQueueAct::Cancel("gone".into())).unwrap_err();
+    assert_eq!(missing, BusControlError::QueueChanged);
+    let bad_dest = bus_queue_act(&mut app, agent, BusQueueAct::Move("gone".into(), 1)).unwrap_err();
+    assert_eq!(bad_dest, BusControlError::QueueChanged);
+}
+
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_queue_acts_need_allow_act() {
+    let home = TempDir::new("f1-no-act");
+    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
+    let mut app = f1_armed(&home.0, false);
+    let agent = active_agent_id(&app);
+    app.agents
+        .get_mut(&agent)
+        .unwrap()
+        .shared_queue
+        .push(shared_wire("q-shared-1", "shared"));
+    let err = bus_queue_act(&mut app, agent, BusQueueAct::Cancel("q-shared-1".into())).unwrap_err();
+    assert_eq!(
+        err,
+        BusControlError::Disabled,
+        "queue acts need [bus] allow_act"
+    );
+    let edit = bus_queue_act(
+        &mut app,
+        agent,
+        BusQueueAct::Edit("q-shared-1".into(), "x".into()),
+    )
+    .unwrap_err();
+    assert_eq!(edit, BusControlError::Disabled);
+    let send =
+        bus_queue_act(&mut app, agent, BusQueueAct::SendNow("q-shared-1".into())).unwrap_err();
+    assert_eq!(send, BusControlError::Disabled);
+    let mv = bus_queue_act(&mut app, agent, BusQueueAct::Move("q-shared-1".into(), 1)).unwrap_err();
+    assert_eq!(mv, BusControlError::Disabled);
+    let clear = bus_queue_act(&mut app, agent, BusQueueAct::Clear).unwrap_err();
+    assert_eq!(clear, BusControlError::Disabled);
+}
+
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_pause_on_twice_changes_nothing_the_second_time() {
+    let home = TempDir::new("f1-home");
+    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
+    let mut app = f1_armed(&home.0, true);
+    let agent = active_agent_id(&app);
+    assert!(!look_paused(&app));
+    let first = bus_press_control(&mut app, agent, "pause.on").unwrap();
+    assert!(look_paused(&app), "pause.on SETS pause");
+    f1_assert_same_action_as_click(&first, Action::ToggleGlobalPause);
+    let second = bus_press_control(&mut app, agent, "pause.on").unwrap();
+    assert!(look_paused(&app), "second identical SET must stay paused");
+    assert!(
+        second.is_empty(),
+        "second identical pause.on SET changes nothing, got {second:?}"
+    );
+}
+
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_soft_stop_sets_state_and_look_shows_it() {
+    let home = TempDir::new("f1-home");
+    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
+    let mut app = f1_armed(&home.0, true);
+    let agent = active_agent_id(&app);
+    assert_eq!(look_soft_stop(&app).as_str(), "off");
+    let first = bus_press_control(&mut app, agent, "soft_stop.on").unwrap();
+    let on = look_soft_stop(&app).as_str();
+    assert!(
+        matches!(on, "on" | "holding"),
+        "soft_stop.on SETS on|holding, got {on:?}"
+    );
+    f1_assert_same_action_as_click(&first, Action::ToggleSoftStop);
+    let second = bus_press_control(&mut app, agent, "soft_stop.on").unwrap();
+    assert_eq!(look_soft_stop(&app).as_str(), on);
+    assert!(
+        second.is_empty(),
+        "second identical soft_stop.on SET changes nothing, got {second:?}"
+    );
+    let _ = bus_press_control(&mut app, agent, "soft_stop.off").unwrap();
+    assert_eq!(look_soft_stop(&app).as_str(), "off");
+}
+
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_press_dispatches_the_same_action_as_a_click() {
+    let home = TempDir::new("f1-home");
+    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
+    let mut app = f1_armed(&home.0, true);
+    let agent = active_agent_id(&app);
+    app.agents.get_mut(&agent).unwrap().session.state = AgentState::TurnRunning;
+    let mut click_app = test_app_with_agent();
+    arm_app(&mut click_app, SESSION);
+    click_app.agents.get_mut(&agent).unwrap().session.state = AgentState::TurnRunning;
+    let press = bus_press_control(&mut app, agent, "pause.on").unwrap();
+    let click = crate::app::dispatch::dispatch(Action::ToggleGlobalPause, &mut click_app);
+    assert_eq!(
+        format!("{press:?}"),
+        format!("{click:?}"),
+        "press must dispatch the same Action as a click"
+    );
+    assert!(look_paused(&app));
+    assert!(click_app.global_work_pause.is_active());
+    let visible = crate::app::bus_controls::bus_visible_controls(&app, agent);
+    assert!(
+        visible
+            .iter()
+            .any(|c| c.id == "pause.off" && c.area == "session"),
+        "frozen area is &'static str session"
+    );
+}
+
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_press_plan_approve_needs_allow_plan_approve() {
+    let home = TempDir::new("f1-home");
+    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
+    write_bus_config_flags(&home.0, true, false, false);
+    let mut app = test_app_with_agent();
+    arm_app(&mut app, SESSION);
+    let agent = active_agent_id(&app);
+    park_isolated_preview(&mut app);
+    assert!(
+        crate::app::bus_controls::bus_visible_controls(&app, agent)
+            .iter()
+            .any(|c| c.id == "plan.approve"),
+        "plan.approve must be visible so the gate is NeedsAllowPlanApprove not NoSuchControl"
+    );
+    let err = bus_press_control(&mut app, agent, "plan.approve").unwrap_err();
+    assert_eq!(err, BusControlError::NeedsAllowPlanApprove);
+}
+
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_press_tool_permission_needs_allow_approve() {
+    let home = TempDir::new("f1-home");
+    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
+    write_bus_config_flags(&home.0, true, false, false);
+    let mut app = test_app_with_agent();
+    arm_app(&mut app, SESSION);
+    let agent = active_agent_id(&app);
+    app.agents
+        .get_mut(&agent)
+        .unwrap()
+        .permission_queue
+        .push_back(crate::app::agent_view::test_fixtures::make_followup_permission_state());
+    assert!(
+        crate::app::bus_controls::bus_visible_controls(&app, agent)
+            .iter()
+            .any(|c| c.id == "permission.approve"),
+        "permission.approve must be visible so the gate is NeedsAllowApprove not NoSuchControl"
+    );
+    let err = bus_press_control(&mut app, agent, "permission.approve").unwrap_err();
+    assert_eq!(err, BusControlError::NeedsAllowApprove);
+}
+
+#[test]
+#[serial(eyes_live_grok_home)]
+fn operator_keystroke_still_preempts_press() {
+    let home = TempDir::new("f1-home");
+    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
+    let mut app = f1_armed(&home.0, true);
+    let agent = active_agent_id(&app);
+    let at = Instant::now();
+    send_terminal_char(&mut app, 'x', at);
+    send_terminal_char(&mut app, 'x', at + Duration::from_secs(1));
+    assert!(
+        !app.agents.get(&agent).unwrap().bus_arm.is_armed(),
+        "two identical operator keys within 2s must preempt the bus"
+    );
+    let err = bus_press_control(&mut app, agent, "pause.on").unwrap_err();
+    assert_eq!(
+        err,
+        BusControlError::Disabled,
+        "operator keystroke still preempts bus control"
     );
 }

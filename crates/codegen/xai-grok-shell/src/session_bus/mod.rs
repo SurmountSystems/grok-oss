@@ -11,6 +11,7 @@ pub mod config;
 pub mod events;
 pub mod frames;
 pub mod ingest;
+mod limits;
 pub mod listen;
 pub mod look_contract;
 pub mod mcp_serve;
@@ -24,7 +25,11 @@ pub use ingest::{
     ConsiderLookChange, EmitSessionEnd, consider_look_change, dedupe_key, emit_session_end,
     ingest_dir, maybe_flush_outbox, occupancy_path_is_nested, should_skip_ingest, ssh_argv,
 };
+pub use limits::limits_reply;
 pub use look_contract::{
     BgCommandRow, DescendantRow, SubagentsSnapshot, descendant_layer, normalize_look_state,
 };
 pub use output::{OutputFormat, RenderOptions, Verbosity, render_error, render_reply};
+
+#[cfg(test)]
+mod e1_bus_command_tests;

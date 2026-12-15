@@ -5457,6 +5457,10 @@ pub(crate) fn sampling_config_for_model(
         session_identity_key: credentials.session_identity_key,
         stashed_bearer_resolver: None,
         session_bearer_resolver: None,
+        auth_pool: Vec::new(),
+        console_api_key: None,
+        rate_limit_home: None,
+        pool_limited_wait_observer: None,
     };
     crate::agent::inference_override::overlay_inference_model(&mut sampling.model);
     sampling

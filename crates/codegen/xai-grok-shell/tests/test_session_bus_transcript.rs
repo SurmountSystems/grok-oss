@@ -119,6 +119,7 @@ fn in_process_transcript(
         grok_home,
         session_id,
         since_turn_id,
+        ..Default::default()
     })
     .map(|slice| slice.turns)
 }
@@ -133,6 +134,7 @@ fn transcript_since_turn_id_returns_deltas_only() {
         grok_home: grok_home.path(),
         session_id: "sess-transcript",
         since_turn_id: "turn-b",
+        ..Default::default()
     })
     .expect("transcript since turn-b");
     let ids: Vec<&str> = slice.turns.iter().map(|turn| turn.id.as_str()).collect();
@@ -165,6 +167,7 @@ fn transcript_does_not_return_the_full_session_text() {
         grok_home: grok_home.path(),
         session_id: "sess-transcript-full",
         since_turn_id: "turn-b",
+        ..Default::default()
     })
     .expect("transcript since turn-b");
     assert!(

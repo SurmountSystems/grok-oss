@@ -915,6 +915,10 @@ impl SessionActor {
             session_identity_key: creds.session_identity_key.clone(),
             stashed_bearer_resolver: None,
             session_bearer_resolver: None,
+            auth_pool: Vec::new(),
+            console_api_key: None,
+            rate_limit_home: None,
+            pool_limited_wait_observer: None,
         };
         let ranked_auto_home = if use_bearer_resolver
             && !self.startup_hints.is_subagent

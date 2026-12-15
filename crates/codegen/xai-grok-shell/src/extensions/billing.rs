@@ -596,6 +596,49 @@ pub async fn fetch_supergrok_credits_snapshot_document(
                 });
             }
         }
+        seen.insert(target.identity_id.clone());
+    }
+
+    // Same poller as auth.json identities. Pool secrets live in SuperGrokPool,
+    // not auth.json. Do not take limits_leader.lock.
+    let pool = xai_grok_login::SuperGrokPool::open(grok_home);
+    if let Ok(accounts) = pool.load_for_use(&[]) {
+        for account in accounts {
+            let identity_id = account.slot.user_id.trim();
+            if identity_id.is_empty() || seen.contains(identity_id) {
+                continue;
+            }
+            let token = account.key.trim();
+            if token.is_empty() {
+                continue;
+            }
+            match fetch_credits_config_with_posted_included_percent(proxy_base, token, identity_id)
+                .await
+            {
+                Ok(resp) => {
+                    if let Some(config) = resp.config.as_ref() {
+                        doc.identities.push(limits_identity_from_credits_config(
+                            identity_id,
+                            config,
+                            crate::auth::POLL_OUTCOME_OK,
+                        ));
+                    }
+                }
+                Err(e) => {
+                    doc.identities.push(crate::auth::LimitsSnapshotIdentity {
+                        identity_id: identity_id.to_owned(),
+                        usage_pct: None,
+                        period_end: None,
+                        period_type: None,
+                        dollar_credits_cents: None,
+                        grok_build_usage_pct: None,
+                        is_unified_billing_user: None,
+                        poll_outcome: poll_outcome_class_from_error(&e).to_owned(),
+                    });
+                }
+            }
+            seen.insert(identity_id.to_owned());
+        }
     }
     doc.management = crate::auth::fetch_management_into_snapshot().await;
     record_personal_credits_post_on_the_personal_row(grok_home, &mut doc, None).await;

@@ -1,6 +1,6 @@
 # Authentication
 
-Grok OSS supports several authentication methods, including interactive browser login, a console API key, enterprise single sign-on (SSO), and headless CI/CD runners. SuperGrok is a **paid** product. This page says **included SuperGrok period limits** for the subscription-included quota in the current SuperGrok billing period. That is not SuperGrok dollar credits, and not console team prepaid.
+Grok OSS supports several authentication methods, including interactive browser login, a console API key, enterprise single sign-on (SSO), and headless CI/CD runners. SuperGrok is a **paid** product. Never call SuperGrok free. This page says **included SuperGrok period limits** for the subscription-included quota in the current SuperGrok billing period. That is not SuperGrok dollar credits, and not console team prepaid. grok-oss limits output is a client printout, not xAI billing truth.
 
 ---
 
@@ -38,8 +38,48 @@ Running `grok-oss login` starts the sign-in flow again. A second `grok-oss login
 |------|-------------|
 | `--oauth` | Sign in through SpaceXAI OAuth at `auth.x.ai`. This is the default, so the flag is optional. |
 | `--device-auth` (alias `--device-code`) | Sign in with the device-code flow for headless or remote environments. |
+| `--pool` | Sign in a SuperGrok pool peer. In pooled mode this writes only `$GROK_HOME/supergrok_pool.json` and Secret Service `supergrok-pool:{user_id}` items. It does not touch `auth.json`, even when the account is also the single login. |
+
+To copy the current single login into the pool as a peer, without rewriting `auth.json`:
+
+```bash
+grok-oss pool add-current-login
+```
 
 To sign out, run `grok-oss logout`. It takes no flags and clears your cached credentials.
+
+### SuperGrok pool
+
+SuperGrok is a paid product. Pooled mode treats every pool account as an equal peer. There is no primary account. Pooled mode is on when `$GROK_HOME/supergrok_pool.json` lists at least one account whose email is not refused and whose secrets load. Single-login mode is on when the pool has no usable account. It works as today: `auth.json` plus Secret Service `supergrok-session:{account}` items, personal and business pins, then console failover.
+
+Pool secrets stay in Secret Service at `supergrok-pool:{user_id}` and `supergrok-pool:{user_id}#refresh_token`. `auth.json` and its Secret Service items stay in place and are never deleted. Switching back to single-login mode loses nothing. In pooled mode the single login is not used for sampling or limits unless its `user_id` is also a pool account.
+
+Sampling in pooled mode uses the first pool account that is not limited as the live key, the other pool accounts in stored order as failover, then the console key last. A pool JWT hops as SuperGrok. A 429 on one pool account skips that account until its reset, then uses it again. When every pool account is limited, grok-oss names the earliest reset and uses console. A real SuperGrok HTTP 402 on a pool account hops like the single login. A client printout of 100% does not skip a pool account. grok-oss limits output is a client printout, not xAI billing truth.
+
+`$GROK_HOME/provider_credentials.json` is leftover. Live store is Secret Service. Startup migration runs once in a new binary after install. It never deletes a Secret Service item. It keeps the single login usable. It writes a dated copy of each metadata file it changes (metadata only, never secrets). If Secret Service is down, it leaves the leftover file, warns once, and does not read it as a live store. Production writes do not create `provider_credentials.json`. No grok-home file holds a credential value.
+
+Named tests for pooled login, leftover sweep, and Gate 0 live in [`FORK.md`](../../../../../FORK.md) under Named tests are contracts. Pool usage printout is on [Limits](25-limits.md).
+
+These tests are the contract:
+
+- `pooled_mode_is_on_when_pool_has_a_usable_account`
+- `pooled_mode_has_no_primary_account`
+- `single_login_mode_unchanged_without_pool`
+- `single_login_kept_on_disk_in_pooled_mode`
+- `switching_back_to_single_login_loses_nothing`
+- `login_pool_writes_only_pool_file_and_pool_secrets`
+- `login_pool_of_current_login_account_leaves_auth_json_unchanged`
+- `pool_add_current_login_copies_without_touching_auth_json`
+- `use_personal_in_pooled_mode_changes_nothing`
+- `new_build_reads_current_auth_json_pool_file_and_snapshot`
+- `old_reader_still_parses_files_written_by_new_build`
+- `migration_runs_once_and_keeps_single_login_usable`
+- `migration_never_deletes_a_secret_service_item`
+- `leftover_file_entry_already_in_secret_service_is_dropped_at_startup`
+- `leftover_file_is_deleted_when_last_entry_is_swept`
+- `secret_service_down_keeps_leftover_file_and_does_not_read_it`
+- `no_production_write_creates_provider_credentials_json`
+- `no_grok_home_file_holds_a_credential_value`
 
 ---
 
@@ -66,6 +106,17 @@ You can also store console API keys in the OS secret store. Interactive `grok-os
 # Default true on a new or empty Grok home. Explicit false is kept.
 auto_use_included_limits = true
 ```
+
+Session-bus gates live in the same file, under `[bus]`. The operator adds those lines themselves. Never edit `~/.grok/config.toml` from this tree or from a nested agent. Defaults are false.
+
+```toml
+[bus]
+allow_act = false
+allow_approve = false
+allow_plan_approve = false
+```
+
+`allow_act` gates `grok-oss bus connect` and other act verbs. `allow_approve` gates tool-permission `approve` / `deny` and `press` on a tool-permission control. `allow_plan_approve` gates plan-panel Approve (`touch approve` and `press` on `plan.approve`). `grok-oss bus limits`, `queue-list`, and `controls` are reads. They do not need `allow_act`. `limits` stays a snapshot read and does not need AppView. `grok-oss mcp-serve bus` lists those three as read tools. When the live TUI AppView is bound, `queue-list`, `controls`, and `press` call the live F1 helpers. Live press `effect` is `control_applied` or `none`. Empty live effects report `applied: false`. When AppView is not bound, `queue-list` and `controls` still print a reply from the empty live view. The three `[bus]` gates stay as written. grok-oss limits output is a client printout of **included SuperGrok period limits**, not xAI billing truth. SuperGrok is paid. Never call SuperGrok free. This page does not claim those named tests green. See [Session Bus](28-session-bus.md) and [Limits](25-limits.md).
 
 `[auth] auto_use_included_limits` is a **rank preference**. Grok OSS spends included SuperGrok period limits on a stored personal SuperGrok login first. A Team / Business SuperGrok JWT is not the paying source while that personal login exists (that JWT settles as team postpaid OAuth / Grok Build and can debit the Billing Credits card). Then SuperGrok dollar credits that never expire, then console team prepaid / console API credits. Stay on the SuperGrok session while included SuperGrok period limits still have room. After those included SuperGrok period limits are full (every distinct stored included pool), sampling hops to SuperGrok dollar credits, then to the console API as failover. When SuperGrok dollar credits are known positive, SuperGrok stays primary and the console key is failover. When they are zero or unknown, fail-open keeps SuperGrok primary; the console API key is failover for a real SuperGrok HTTP 402.
 
@@ -107,7 +158,9 @@ A grok-oss limits JSON or compact printout of included 100%, remaining 0, or Sup
 
 Named commands, same words on TUI `/limits` and CLI `grok-oss limits`: `stay-supergrok`, `use-console`, `use-personal`, `use-business`, `meter included|dollar-credits|console|combined`, `refresh` (ForceRefresh). `use-personal` and `use-business` persist the sidecar `$GROK_HOME/limits_pins.json` field `supergrok_identity`. Personal SuperGrok and business SuperGrok are distinct weekly pools; they do not combine. SuperGrok is a paid product. `use-business` is valid even when business has no included period-limits payload. grok-oss fails loud if no stored Team login exists. A second `grok-oss login` stores the Team principal. Pins live in `$GROK_HOME/limits_pins.json`, a sibling of `exhausted_credits/`. No new `[auth]` keys. Stock `preferred_method = "api_key"` still pins console. `stay-supergrok` hop-back does not require console credits. Fail-open: a client 100% / remaining 0 / SuperGrok dollar credits $0 printout must not mark SuperGrok used up or hop to console. Automatic HonorTtl is at most once an hour. `/limits refresh` (ForceRefresh) still fetches even when that snapshot is younger than one hour.
 
-See [Slash Commands → `/limits`](04-slash-commands.md#limits) and [Configuration → Token Economy](05-configuration.md#token-economy).
+In pooled mode, `use-console` and `stay-supergrok` keep their meaning. `use-personal` and `use-business` print that pooled mode has no main account and change nothing. `meter` and `refresh` keep their meaning. In single-login mode every pin works as today.
+
+See [Slash Commands → `/limits`](04-slash-commands.md#limits), [Limits](25-limits.md), and [Configuration → Token Economy](05-configuration.md#token-economy).
 
 The small uptime window sits beside the status line. It is not this compact meter, and it does not replace the token chrome. See [Uptime window](04-slash-commands.md#uptime-window).
 

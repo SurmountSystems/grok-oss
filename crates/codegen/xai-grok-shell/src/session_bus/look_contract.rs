@@ -14,6 +14,15 @@ pub struct DescendantRow {
     pub tool: String,   // current tool title, empty when none
     #[serde(rename = "elapsed")]
     pub elapsed_secs: u64, // whole seconds since the child started
+    /// Whole seconds this descendant has been in `state`.
+    #[serde(default)]
+    pub state_secs: u64,
+    /// Whole seconds since the last tool call. Absent when this child has never called a tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secs_since_tool_call: Option<u64>,
+    /// Latest visible line, capped at 120 characters.
+    #[serde(default)]
+    pub last_line: String,
 }
 
 pub fn normalize_look_state(raw: &str) -> &str {
@@ -92,7 +101,24 @@ pub(crate) fn project_descendant_row(row: &DescendantRow, quiet: bool) -> Value 
     object.insert("state".to_owned(), Value::String(row.state.clone()));
     object.insert("tool".to_owned(), Value::String(row.tool.clone()));
     object.insert("elapsed".to_owned(), Value::from(row.elapsed_secs));
+    object.insert("state_secs".to_owned(), Value::from(row.state_secs));
+    if let Some(secs) = row.secs_since_tool_call {
+        object.insert("secs_since_tool_call".to_owned(), Value::from(secs));
+    }
+    let last_line = clip_last_line(&row.last_line);
+    if !last_line.is_empty() {
+        object.insert("last_line".to_owned(), Value::String(last_line));
+    }
     Value::Object(object)
+}
+
+/// Nested last-line column. Longer values are cut at 120 characters.
+#[must_use]
+pub fn clip_last_line(raw: &str) -> String {
+    match raw.char_indices().nth(120) {
+        Some((idx, _)) => raw[..idx].to_owned(),
+        None => raw.to_owned(),
+    }
 }
 
 /// Background-command rows are `{owner,command,elapsed}` at every verbosity that prints them.

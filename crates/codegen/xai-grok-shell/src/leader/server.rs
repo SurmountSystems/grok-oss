@@ -1368,6 +1368,9 @@ fn handle_control_command(
         ControlCommand::RelaunchForUpdate { .. } => {
             unreachable!("RelaunchForUpdate must be handled asynchronously")
         }
+        ControlCommand::GetPoolUsage { .. } => {
+            unreachable!("GetPoolUsage must be handled asynchronously")
+        }
         ControlCommand::ApplyIncludedLimits { account } => {
             apply_included_limits_choice_here(account)
         }
@@ -1394,6 +1397,26 @@ fn apply_included_limits_choice_here(
         }
     })?;
     Ok(ControlPayload::IncludedLimitsApplied { account })
+}
+
+/// SuperGrok pool usage printout from [`crate::auth::limits_leader_report`].
+/// Does not call xAI. grok-oss limits output is a client printout, not xAI
+/// billing truth. Pool usage in general does not require `leader.sock`.
+async fn handle_get_pool_usage(refresh: bool) -> Result<ControlPayload, ControlError> {
+    // Live `$GROK_HOME`: `grok_home()` is OnceLock and misses EnvGuard/tests.
+    let grok_home = xai_dirs::resolve_grok_home().unwrap_or_else(crate::util::grok_home::grok_home);
+    let report = crate::auth::limits_leader_report(&grok_home, refresh).await;
+    let value = serde_json::to_value(&report).map_err(|error| ControlError {
+        code: ControlErrorCode::InternalError,
+        message: "pool usage report was not serialized".to_string(),
+        details: Some(serde_json::json!({ "error": error.to_string() })),
+    })?;
+    let report = serde_json::from_value(value).map_err(|error| ControlError {
+        code: ControlErrorCode::InternalError,
+        message: "pool usage report was not decoded".to_string(),
+        details: Some(serde_json::json!({ "error": error.to_string() })),
+    })?;
+    Ok(ControlPayload::PoolUsage(report))
 }
 async fn handle_stop_cpu_profile(
     control_state: LeaderServerControlState,
@@ -1919,6 +1942,9 @@ pub async fn run_leader_server(
                                         to_version,
                                         &relaunching,
                                     )
+                                }
+                                ControlCommand::GetPoolUsage { refresh } => {
+                                    handle_get_pool_usage(refresh).await
                                 }
                                 other => handle_control_command(&control_state, other),
                             };

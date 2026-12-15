@@ -508,6 +508,17 @@ pub(super) fn dispatch_show_tasks(app: &mut AppView) -> Vec<Effect> {
 
 /// `/limits` opens the limits modal from the cached billing snapshot.
 pub(super) fn dispatch_show_limits(app: &mut AppView) -> Vec<Effect> {
+    open_limits_modal(app, false)
+}
+
+/// `/limits pool` opens the limits modal scrolled to the SuperGrok pool section.
+/// Snapshot-only. TUI does not call xAI. grok-oss limits is a client printout,
+/// not xAI billing truth.
+pub(super) fn dispatch_show_limits_pool(app: &mut AppView) -> Vec<Effect> {
+    open_limits_modal(app, true)
+}
+
+fn open_limits_modal(app: &mut AppView, open_to_pool: bool) -> Vec<Effect> {
     let ActiveView::Agent(id) = app.active_view else {
         return vec![];
     };
@@ -520,9 +531,15 @@ pub(super) fn dispatch_show_limits(app: &mut AppView) -> Vec<Effect> {
         balance.as_ref(),
         autotopup.as_ref(),
         crate::views::credit_bar::SamplingIdentityKind::SuperGrokSession,
-    );
+    )
+    .with_pool_usage_from_shared_snapshot();
+    let state = if open_to_pool {
+        crate::views::limits_modal::LimitsModalState::new_open_to_pool(snap)
+    } else {
+        crate::views::limits_modal::LimitsModalState::new(snap)
+    };
     agent.active_modal = Some(crate::views::modal::ActiveModal::Limits {
-        state: Box::new(crate::views::limits_modal::LimitsModalState::new(snap)),
+        state: Box::new(state),
     });
     vec![]
 }

@@ -990,6 +990,10 @@ async fn read_parent_sampling_config(
                 session_identity_key: ctx.sampling_config.session_identity_key.clone(),
                 stashed_bearer_resolver: ctx.sampling_config.stashed_bearer_resolver.clone(),
                 session_bearer_resolver: ctx.sampling_config.session_bearer_resolver.clone(),
+                auth_pool: ctx.sampling_config.auth_pool.clone(),
+                console_api_key: ctx.sampling_config.console_api_key.clone(),
+                rate_limit_home: ctx.sampling_config.rate_limit_home.clone(),
+                pool_limited_wait_observer: ctx.sampling_config.pool_limited_wait_observer.clone(),
             };
             let model_id = ctx.model_id.clone();
             let global_model_id = ctx.models_manager.current_model_id();

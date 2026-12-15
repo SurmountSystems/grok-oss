@@ -154,6 +154,19 @@ pub struct SamplerConfig {
     /// Per-request header injector (e.g. OTel traceparent). Called in `post()`.
     #[serde(skip)]
     pub header_injector: Option<SharedHeaderInjector>,
+
+    /// Pooled SuperGrok accounts walked on HTTP 429. SuperGrok is a paid product.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth_pool: Vec<crate::auth::AuthEntry>,
+    /// Console API key tried after the pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console_api_key: Option<String>,
+    /// `$GROK_HOME` for [`grok_rate_limit::SharedRateLimitStore`] (tests pin a temp dir).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_home: Option<PathBuf>,
+    /// Shell wires this to `SuperGrokPool::observe_limited_wait`. Sampler does not depend on login.
+    #[serde(skip)]
+    pub pool_limited_wait_observer: Option<crate::auth::SharedPoolLimitedWaitObserver>,
 }
 
 /// Debug helper: show map keys, redact values (auth headers / query secrets).
@@ -295,6 +308,24 @@ impl Default for SamplerConfig {
             compaction_at_tokens: None,
             doom_loop_recovery: None,
             header_injector: None,
+            auth_pool: Vec::new(),
+            console_api_key: None,
+            rate_limit_home: None,
+            pool_limited_wait_observer: None,
+        }
+    }
+}
+
+impl SamplerConfig {
+    /// Minimal config for pooled-failover integration tests.
+    pub fn test_defaults(base_url: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into(),
+            model: "grok-3".to_string(),
+            max_retries: Some(16),
+            rate_limit_retry_threshold: Some(16),
+            idle_timeout_secs: Some(30),
+            ..Default::default()
         }
     }
 }

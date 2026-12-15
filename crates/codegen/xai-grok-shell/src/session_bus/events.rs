@@ -1,4 +1,4 @@
-//! Session-bus events: `subscribe`, `events_since`, `bus_wait` (0015 4.10 / 4.11).
+//! Session-bus events: `subscribe`, `events_since`, `bus_wait`, `consider_long_thinking`.
 //!
 //! The ring holds the last 1024 events. `seq` increases within a session.
 //! A missing seq is a `gap` event. `subscribe` requires `max_tokens_per_min`.
@@ -48,6 +48,9 @@ fn ring_for_session(xdg_runtime_dir: &Path, session_id: &str) -> Option<Arc<Mute
 
 /// Last N events retained per session (0015 4.10).
 pub const EVENT_RING_SIZE: usize = 1024;
+
+/// Default `[bus] long_thinking_secs` when the caller does not pass another value.
+pub const DEFAULT_LONG_THINKING_SECS: u64 = 600;
 
 /// One bus event. `seq` increases within `session`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -320,6 +323,55 @@ pub fn raise_event(request: RaiseEventRequest<'_>) -> Result<(), RaiseEventError
             Err(mpsc::TrySendError::Disconnected(_)) => false,
         });
     Ok(())
+}
+
+fn thinking_past_threshold_without_tool(
+    state: &str,
+    state_secs: u64,
+    secs_since_tool_call: Option<u64>,
+    threshold: u64,
+) -> bool {
+    super::look_contract::normalize_look_state(state) == "thinking"
+        && secs_since_tool_call.is_none()
+        && state_secs > threshold
+}
+
+fn long_thinking_should_raise(state: &super::listen::SessionLookState, threshold: u64) -> bool {
+    thinking_past_threshold_without_tool(
+        &state.state,
+        state.state_secs,
+        state.secs_since_tool_call,
+        threshold,
+    ) || state.descendants.iter().any(|row| {
+        thinking_past_threshold_without_tool(
+            &row.state,
+            row.state_secs,
+            row.secs_since_tool_call,
+            threshold,
+        )
+    })
+}
+
+/// Raise `long_thinking` when this session or a nested agent has been thinking
+/// with no tool call longer than `long_thinking_secs`. Never cancels. Never
+/// sends a cancel act. `bus cancel` is the cancel path.
+pub fn consider_long_thinking(request: EventsSinceRequest<'_>, long_thinking_secs: u64) -> bool {
+    let Some(state) = super::listen::live_meta(request.session_id).and_then(|meta| meta.look_state)
+    else {
+        return false;
+    };
+    if !long_thinking_should_raise(&state, long_thinking_secs) {
+        return false;
+    }
+    raise_event(RaiseEventRequest {
+        xdg_runtime_dir: request.xdg_runtime_dir,
+        grok_home: request.grok_home,
+        session_id: request.session_id,
+        kind: "long_thinking",
+        turn_id: state.turns.last().map(|turn| turn.id.as_str()),
+        summary: "thinking with no tool call past long_thinking_secs",
+    })
+    .is_ok()
 }
 
 impl EventSubscription {

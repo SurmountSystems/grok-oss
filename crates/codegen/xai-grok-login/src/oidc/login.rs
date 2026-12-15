@@ -516,9 +516,7 @@ pub async fn run_login_flow_with_config(
 
     let mut auth = build_grok_auth(tokens, user_info, &oidc.issuer, &oidc.client_id);
     auth_manager.enrich_auth_inline(&mut auth).await;
-    crate::flow::refuse_completed_login(&auth, refused)?;
-    let auth = auth_manager
-        .update(auth)
+    let auth = crate::flow::persist_completed_login(auth_manager, auth, refused)
         .await
         .map_err(|e| anyhow::Error::new(OidcError::SaveAuth(e.to_string())))?;
     tracing::info!(user_id = %auth.user_id, "OIDC: login complete, credentials saved");

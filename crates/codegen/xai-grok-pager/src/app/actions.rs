@@ -778,6 +778,8 @@ pub enum Action {
     ShowSpend,
     /// `/limits --json` — same meters as JSON in scrollback.
     ShowLimitsJson,
+    /// `/limits pool` — open the limits modal on the SuperGrok pool section.
+    ShowLimitsPool,
     /// Clear completed/cancelled todos from the live board.
     ClearCompletedTodos,
     /// Session `/clear`: hide leftover/ghost Subagents rows on this conversation.

@@ -13,6 +13,7 @@
 
 pub mod actor;
 pub mod attribution;
+pub mod auth;
 pub mod client;
 pub mod commands;
 pub mod config;
@@ -22,6 +23,7 @@ pub mod events;
 /// Process-local credit/allowance-exhausted credential fingerprints (dual-auth).
 pub mod exhausted_identity;
 pub mod handle;
+pub mod limits;
 pub mod metrics;
 pub mod prefer_live_primary;
 mod prewarm;
@@ -55,6 +57,7 @@ pub use exhausted_identity::{
     mark_exhausted, sync_allowance_exhaust_from_usage,
 };
 pub use handle::{CollectedSamplingResult, DoomLoopRecoveryAttempt, SamplerHandle};
+pub use limits::request_once_for_test;
 pub use metrics::{InferenceLatencyStats, compute_percentiles};
 pub use prefer_live_primary::{
     both_included_session_and_console_key_refused,

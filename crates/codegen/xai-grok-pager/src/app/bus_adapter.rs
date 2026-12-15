@@ -9,6 +9,7 @@ use std::time::Instant;
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
 };
+use xai_grok_shell::session_bus::act::{is_known_key_name, with_skip_apply_wait};
 use xai_grok_shell::session_bus::act_inbox::{self, PendingAct};
 use xai_grok_shell::session_bus::config::load_bus_config;
 use xai_grok_shell::session_bus::events::{RaiseEventRequest, raise_event};
@@ -16,8 +17,14 @@ use xai_grok_shell::session_bus::events::{RaiseEventRequest, raise_event};
 use super::actions::{Action, Effect};
 use super::agent::{AgentId, InFlightPrompt};
 use super::agent_view::AgentView;
-use super::app_view::{ActiveView, AppView, InputOutcome, PasteProvenance};
+use super::app_view::{
+    ActiveView, AppView, InputOutcome, PasteProvenance, PendingAction, esc_double_press_ttl,
+};
+use super::bus_controls::{
+    BusControlError, BusQueueAct, bus_press_control, bus_queue_act, bus_queue_rows,
+};
 use super::bus_origin::InputOrigin;
+use crate::input::key::KeyShortcut;
 use crate::scrollback::ScrollbackState;
 use crate::views::file_search::line_viewer::SelectedPlanCta;
 use crate::views::list_pane::ListPaneState;
@@ -70,7 +77,7 @@ pub(crate) fn poll(app: &mut AppView) -> bool {
             .iter()
             .map(|(id, agent)| (*id, agent.bus_arm.status_chip()))
             .collect();
-        let pulsing = super::bus_listen::poll_connects(app);
+        let pulsing = with_skip_apply_wait(|| super::bus_listen::poll_connects(app));
         let connected = before.iter().any(|(id, chip)| {
             app.agents
                 .get(id)
@@ -109,7 +116,9 @@ fn drain_acts_for_agent(app: &mut AppView, target: AgentId, session_id: &str) ->
     app.active_view = ActiveView::Agent(target);
     let mut drained = false;
     for act in acts {
-        if apply_act(app, &act) {
+        let (applied, effect) = apply_act(app, target, &act);
+        act_inbox::complete(&act.origin_id, applied, effect);
+        if applied {
             drained = true;
         }
     }
@@ -117,41 +126,186 @@ fn drain_acts_for_agent(app: &mut AppView, target: AgentId, session_id: &str) ->
     drained
 }
 
-fn apply_act(app: &mut AppView, act: &PendingAct) -> bool {
-    let changed = match act.method.as_str() {
+fn apply_act(app: &mut AppView, agent_id: AgentId, act: &PendingAct) -> (bool, &'static str) {
+    let (applied, effect) = match act.method.as_str() {
         "type" => {
             drain_type(app, &act.text);
-            true
+            (true, "typed")
         }
-        "key" => {
-            drain_key(app, &act.text, &act.origin_id);
-            true
-        }
-        "touch" => drain_touch(app, &act.text),
+        "key" => drain_key(app, &act.text, &act.origin_id),
+        "touch" => drain_touch(app, agent_id, &act.text),
         "scroll" => {
             drain_scroll(app, &act.text);
-            true
+            (true, "key_sent")
         }
-        "interject" => {
-            crate::app::dispatch::dispatch(
-                Action::Interject {
-                    text: act.text.clone(),
-                    images: Vec::new(),
-                },
-                app,
-            );
-            true
+        "press" => drain_press_control(app, agent_id, act.text.trim()),
+        "pause" => drain_press_control(app, agent_id, pause_control_id(&act.text)),
+        "soft-stop" | "soft_stop" => {
+            drain_press_control(app, agent_id, soft_stop_control_id(&act.text))
         }
-        "queue" => {
-            ensure_queued(app, &act.text);
-            true
+        "interject" => drain_interject(app, &act.text),
+        "queue" => drain_queue_act(app, agent_id, &act.text),
+        "queue-cancel" | "queue-edit" | "queue-send-now" | "queue-move" | "queue-clear" => {
+            drain_f1_queue_act(app, agent_id, act.method.as_str(), &act.text)
         }
-        _ => false,
+        "cancel" => {
+            dispatch_and_keep_effects(app, Action::CancelTurn);
+            (true, "turn_cancelled")
+        }
+        _ => (false, "not_applied_timeout"),
     };
-    if changed {
+    if applied {
         note_bus_activity(app);
     }
-    changed
+    (applied, effect)
+}
+
+fn drain_queue_act(app: &mut AppView, agent_id: AgentId, text: &str) -> (bool, &'static str) {
+    let was_idle = app
+        .agents
+        .get(&agent_id)
+        .is_some_and(|agent| agent.session.state.is_idle());
+    ensure_queued(app, text);
+    // Idle L1 starts a turn here. Global pause and soft stop still block drain.
+    let effects = crate::app::dispatch::maybe_drain_queue_and_note_peek(app, agent_id);
+    app.pending_effects.extend(effects);
+    let running = app
+        .agents
+        .get(&agent_id)
+        .is_some_and(|agent| agent.session.state.is_turn_running());
+    if was_idle && running {
+        (true, "turn_started")
+    } else {
+        (true, "queued")
+    }
+}
+
+fn drain_interject(app: &mut AppView, text: &str) -> (bool, &'static str) {
+    // Real ACP send. Uniquely named live L2, else this L1 session (including children_running).
+    dispatch_and_keep_effects(
+        app,
+        Action::Interject {
+            text: text.to_owned(),
+            images: Vec::new(),
+        },
+    );
+    let applied = mut_agent(app).is_some_and(|agent| !agent.self_interjection_ids.is_empty());
+    if applied {
+        (true, "interjected")
+    } else {
+        (false, "not_applied_timeout")
+    }
+}
+
+fn pause_control_id(text: &str) -> &'static str {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "off" | "false" | "0" => "pause.off",
+        _ => "pause.on",
+    }
+}
+
+fn soft_stop_control_id(text: &str) -> &'static str {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "off" | "false" | "0" => "soft_stop.off",
+        _ => "soft_stop.on",
+    }
+}
+
+fn drain_press_control(app: &mut AppView, agent: AgentId, id: &str) -> (bool, &'static str) {
+    if id.is_empty() {
+        return (false, "unknown_key");
+    }
+    match bus_press_control(app, agent, id) {
+        Ok(effects) => {
+            app.pending_effects.extend(effects);
+            (true, "key_sent")
+        }
+        Err(BusControlError::NoSuchControl) => (false, "unknown_key"),
+        Err(_) => (false, "not_applied_timeout"),
+    }
+}
+
+fn drain_f1_queue_act(
+    app: &mut AppView,
+    agent: AgentId,
+    method: &str,
+    text: &str,
+) -> (bool, &'static str) {
+    let Some(act) = parse_f1_queue_act(app, agent, method, text) else {
+        return (false, "not_applied_timeout");
+    };
+    let send_now = matches!(act, BusQueueAct::SendNow(_));
+    match bus_queue_act(app, agent, act) {
+        Ok(effects) => {
+            app.pending_effects.extend(effects);
+            if send_now {
+                (true, "interjected")
+            } else {
+                (true, "queued")
+            }
+        }
+        Err(_) => (false, "not_applied_timeout"),
+    }
+}
+
+fn parse_f1_queue_act(
+    app: &AppView,
+    agent: AgentId,
+    method: &str,
+    text: &str,
+) -> Option<BusQueueAct> {
+    match method {
+        "queue-clear" => Some(BusQueueAct::Clear),
+        "queue-cancel" => Some(BusQueueAct::Cancel(resolve_queue_row_id(app, agent, text)?)),
+        "queue-send-now" => Some(BusQueueAct::SendNow(resolve_queue_row_id(
+            app, agent, text,
+        )?)),
+        "queue-edit" => {
+            let (token, rest) = split_first_token(text);
+            Some(BusQueueAct::Edit(
+                resolve_queue_row_id(app, agent, token)?,
+                rest.to_owned(),
+            ))
+        }
+        "queue-move" => {
+            let (token, rest) = split_first_token(text);
+            let dest = rest.trim().parse::<usize>().ok()?;
+            Some(BusQueueAct::Move(
+                resolve_queue_row_id(app, agent, token)?,
+                dest,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn split_first_token(text: &str) -> (&str, &str) {
+    let text = text.trim();
+    match text.split_once(char::is_whitespace) {
+        Some((token, rest)) => (token, rest.trim()),
+        None => (text, ""),
+    }
+}
+
+fn resolve_queue_row_id(app: &AppView, agent: AgentId, token: &str) -> Option<String> {
+    let token = token.trim();
+    if token.is_empty() {
+        return None;
+    }
+    let rows = bus_queue_rows(app, agent);
+    if let Ok(index) = token.parse::<usize>() {
+        if let Some(id) = rows
+            .iter()
+            .find(|row| row.index == index)
+            .map(|row| row.id.clone())
+        {
+            return Some(id);
+        }
+    }
+    rows.into_iter()
+        .find(|row| row.id == token)
+        .map(|row| row.id)
+        .or_else(|| Some(token.to_owned()))
 }
 
 fn note_bus_activity(app: &mut AppView) {
@@ -184,15 +338,21 @@ fn drain_type(app: &mut AppView, text: &str) {
     agent.bus_arm.note_bus_type(&composer);
 }
 
-fn drain_key(app: &mut AppView, name: &str, origin_id: &str) {
+fn drain_key(app: &mut AppView, name: &str, origin_id: &str) -> (bool, &'static str) {
+    if !is_known_key_name(name) {
+        return (false, "unknown_key");
+    }
     crate::app::dispatch::dispatch(Action::FocusPrompt, app);
+    if name.eq_ignore_ascii_case("esc") || name.eq_ignore_ascii_case("escape") {
+        return drain_escape(app);
+    }
     let enter = name.eq_ignore_ascii_case("enter") || name.eq_ignore_ascii_case("return");
     let captured = mut_agent(app)
         .map(|agent| agent.prompt.text().to_string())
         .unwrap_or_default();
     if !enter {
         inject_bus(app, Event::Key(parse_bus_key(name)));
-        return;
+        return (true, "key_sent");
     }
     // Live-submit tuple before this Enter. Inject may fill it via maybe_drain_queue.
     let already_holds = bus_enter_live_submit_holds(app, &captured);
@@ -207,6 +367,33 @@ fn drain_key(app: &mut AppView, name: &str, origin_id: &str) {
         type_then_enter,
         eyes_key_enter,
     );
+    (true, "key_sent")
+}
+
+/// One bus Escape arms cancel. A second press in the confirm window cancels the turn.
+fn drain_escape(app: &mut AppView) -> (bool, &'static str) {
+    let running = mut_agent(app).is_some_and(|agent| agent.session.state.is_turn_running());
+    let already_armed = matches!(
+        app.pending_action.as_ref(),
+        Some(pending) if matches!(pending.action, Action::CancelTurn) && !pending.expired()
+    );
+    if already_armed {
+        app.pending_action = None;
+        crate::app::dispatch::dispatch(Action::CancelTurn, app);
+        return (true, "turn_cancelled");
+    }
+    if running {
+        let key = parse_bus_key("Escape");
+        app.pending_action = Some(PendingAction::with_ttl(
+            Action::CancelTurn,
+            KeyShortcut::from(key),
+            Some("cancel"),
+            esc_double_press_ttl(),
+        ));
+        return (true, "cancel_needs_second_press");
+    }
+    inject_bus(app, Event::Key(parse_bus_key("Escape")));
+    (true, "key_sent")
 }
 
 /// grok-oss eyes tags each act as `eyes-{method}-{pid}-{seq}`.
@@ -214,7 +401,40 @@ fn eyes_originated_act(origin_id: &str) -> bool {
     origin_id.starts_with("eyes-")
 }
 
-fn drain_touch(app: &mut AppView, label: &str) -> bool {
+/// Map plan labels onto F1 control ids, then [`bus_press_control`].
+fn drain_touch(app: &mut AppView, agent_id: AgentId, label: &str) -> (bool, &'static str) {
+    let lowered = label.trim().to_ascii_lowercase();
+    let id = match lowered.as_str() {
+        "revise" => "plan.revise",
+        "comment" => "plan.comment",
+        "exit" => "plan.exit",
+        "approve" => "plan.approve",
+        other if other.contains('.') => other,
+        _ => {
+            return if drain_touch_legacy(app, label) {
+                (true, "key_sent")
+            } else {
+                (false, "not_applied_timeout")
+            };
+        }
+    };
+    match bus_press_control(app, agent_id, id) {
+        Ok(effects) => {
+            app.pending_effects.extend(effects);
+            (true, "key_sent")
+        }
+        Err(BusControlError::NoSuchControl) => {
+            if drain_touch_legacy(app, label) {
+                (true, "key_sent")
+            } else {
+                (false, "unknown_key")
+            }
+        }
+        Err(_) => (false, "not_applied_timeout"),
+    }
+}
+
+fn drain_touch_legacy(app: &mut AppView, label: &str) -> bool {
     let cta = match label.trim().to_ascii_lowercase().as_str() {
         "revise" => SelectedPlanCta::Revise,
         "comment" => SelectedPlanCta::Comment,

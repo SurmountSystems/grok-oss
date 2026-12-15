@@ -160,3 +160,5 @@ pub use session::{EyesError, run};
 mod bus_act_tests;
 #[cfg(all(test, unix))]
 mod bus_look_tests;
+#[cfg(all(test, unix))]
+mod e2_act_reply_tests;

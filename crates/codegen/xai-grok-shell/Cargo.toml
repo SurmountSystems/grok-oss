@@ -169,7 +169,10 @@ xai-grok-foreign-sessions = { workspace = true }
 xai-grok-subagent-resolution = { path = "../xai-grok-subagent-resolution" }
 xai-grok-agent = { path = "../xai-grok-agent" }
 xai-grok-bundle = { workspace = true }
-xai-grok-cloud-config = { workspace = true }
+# Integration tests compile this crate without cfg(test). They call
+# `reset_startup_settings_for_tests` through the shell re-export; that
+# item is gated on cloud-config's `test-support`.
+xai-grok-cloud-config = { workspace = true, features = ["test-support"] }
 xai-grok-config = { workspace = true }
 xai-grok-external-agent-migration = { workspace = true }
 xai-grok-feedback = { workspace = true }

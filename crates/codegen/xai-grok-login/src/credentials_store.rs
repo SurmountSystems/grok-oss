@@ -73,7 +73,9 @@ pub const SERVICE_NAME: &str = "grok-build";
 /// Username role stored with Bearer API keys (matches Zed's `ApiKeyState`).
 pub const BEARER_USERNAME: &str = "Bearer";
 
-const FILE_NAME: &str = "provider_credentials.json";
+/// Leftover file under `$GROK_HOME`. Not a live store.
+pub const LEFTOVER_CREDENTIALS_FILE: &str = "provider_credentials.json";
+const FILE_NAME: &str = LEFTOVER_CREDENTIALS_FILE;
 
 /// Set to `1`/`true` to skip the OS keyring and use the file store only
 /// (tests, headless CI without a Secret Service). **Not** interactive recovery
@@ -273,6 +275,17 @@ impl CredentialsStore {
         }
     }
 
+    /// Leftover file under `grok_home`. Secret Service is the live store.
+    ///
+    /// Startup leftover sweep uses this so `GROK_CREDENTIALS_FORCE_FILE` cannot
+    /// skip dropping leftover URLs that Secret Service already holds.
+    pub fn leftover_at_grok_home(grok_home: &Path) -> Self {
+        Self {
+            file_path: grok_home.join(FILE_NAME),
+            force_file: false,
+        }
+    }
+
     /// Explicit path, **file backend only** (tests).
     pub fn at_path(file_path: PathBuf) -> Self {
         Self {
@@ -295,6 +308,47 @@ impl CredentialsStore {
 
     pub fn file_path(&self) -> &Path {
         &self.file_path
+    }
+
+    /// True when this store is the file-only backend (tests / `GROK_CREDENTIALS_FORCE_FILE`).
+    pub(crate) fn uses_file_backend(&self) -> bool {
+        self.force_file
+    }
+
+    /// Leftover file URLs. Does not treat leftover as a live store.
+    pub(crate) fn leftover_file_urls(&self) -> Result<Vec<String>, CredentialsStoreError> {
+        let store = self.load_file()?;
+        Ok(store.credentials.keys().cloned().collect())
+    }
+
+    /// Probe Secret Service without reading leftover as a live store.
+    ///
+    /// Always probes. Leftover sweep must not treat `GROK_CREDENTIALS_FORCE_FILE`
+    /// as Secret Service being up.
+    pub(crate) fn probe_secret_service(&self) -> Result<(), CredentialsStoreError> {
+        keyring_read("grok-build:startup-migration-probe").map(|_| ())
+    }
+
+    /// Sweep leftover URLs into Secret Service. Never deletes a Secret Service item.
+    ///
+    /// Always talks to Secret Service. A file-only store still has leftover JSON
+    /// that must drop URLs already in Secret Service.
+    pub(crate) fn sweep_leftover_file(&self) -> Result<(), CredentialsStoreError> {
+        let urls = self.leftover_file_urls()?;
+        for url in urls {
+            match keyring_read(&url) {
+                Ok(Some(_)) => self.delete_leftover_file_secret(&url)?,
+                Ok(None) => {
+                    self.migrate_leftover_file_secret(&url)?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let leftover = self.load_file()?;
+        if leftover.credentials.is_empty() && self.file_path.exists() {
+            fs::remove_file(&self.file_path)?;
+        }
+        Ok(())
     }
 
     /// Read `(username, secret)` for `url`, if present.
@@ -511,11 +565,7 @@ impl CredentialsStore {
         if !self.force_file {
             let _ = keyring_delete(url);
         }
-        let mut store = self.load_file()?;
-        if store.credentials.remove(url).is_some() {
-            self.save_file(&store)?;
-        }
-        Ok(())
+        self.delete_leftover_file_secret(url)
     }
 
     /// Drop one cached probe. The next [`Self::read`] hits the backend again
@@ -613,6 +663,12 @@ impl CredentialsStore {
     }
 
     fn save_file(&self, store: &FileStore) -> Result<(), CredentialsStoreError> {
+        if store.credentials.is_empty() {
+            if self.file_path.exists() {
+                fs::remove_file(&self.file_path)?;
+            }
+            return Ok(());
+        }
         if let Some(parent) = self.file_path.parent() {
             fs::create_dir_all(parent)?;
         }

@@ -6,6 +6,7 @@
 
 use super::act::ActRequest;
 use super::approve::{approve, deny};
+use super::limits_reply;
 use super::listen::SessionLayer;
 use super::look_contract::{BgCommandRow, DescendantRow, SubagentsSnapshot, normalize_look_state};
 use super::methods::{
@@ -19,7 +20,7 @@ use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const TOOL_NAMES: [&str; 12] = [
+const TOOL_NAMES: [&str; 16] = [
     "look",
     "sessions",
     "transcript",
@@ -32,6 +33,10 @@ const TOOL_NAMES: [&str; 12] = [
     "subscribe",
     "approve",
     "deny",
+    "limits",
+    "queue-list",
+    "queue_list",
+    "controls",
 ];
 
 /// Default `bus_wait` limit when the tool arguments omit `timeout_ms`.
@@ -100,6 +105,9 @@ impl McpServe {
             "subscribe" => self.tool_subscribe(arguments),
             "approve" => self.tool_permission("approve", arguments),
             "deny" => self.tool_permission("deny", arguments),
+            "limits" => self.tool_limits(arguments),
+            "queue-list" | "queue_list" => self.tool_queue_list(arguments),
+            "controls" => self.tool_controls(arguments),
             _ => Err(McpServeError::UnknownTool {
                 name: name.to_owned(),
             }),
@@ -242,6 +250,7 @@ impl McpServe {
             grok_home: &self.grok_home,
             session_id,
             since_turn_id,
+            child: optional_str(&args, "child")?,
         })
         .map_err(transcript_failed)?;
         let flatten = !output.given();
@@ -564,6 +573,61 @@ impl McpServe {
         fields.insert("text".to_owned(), Value::String(accepted.text));
         reply(method, fields, &output, 0)
     }
+
+    /// Snapshot-only SuperGrok pool printout. Same fields as `grok-oss bus limits`.
+    fn tool_limits(&self, arguments: &str) -> Result<String, McpServeError> {
+        let args = parse_object(arguments)?;
+        let output = parse_output_args(&args)?;
+        let refresh = optional_bool(&args, "refresh", false)?;
+        let report = limits_reply(&self.grok_home, refresh);
+        let value = serde_json::to_value(&report).map_err(|err| tool_failed("limits", err))?;
+        let fields = match value {
+            Value::Object(map) => map,
+            other => {
+                let mut map = Map::new();
+                map.insert("value".to_owned(), other);
+                map
+            }
+        };
+        reply("limits", fields, &output, 0)
+    }
+
+    /// Queued local and shared rows in display order. Does not need `[bus] allow_act`.
+    fn tool_queue_list(&self, arguments: &str) -> Result<String, McpServeError> {
+        self.tool_session_table("queue-list", "queue", arguments)
+    }
+
+    /// On-screen controls the TUI shows right now. Does not need `[bus] allow_act`.
+    fn tool_controls(&self, arguments: &str) -> Result<String, McpServeError> {
+        self.tool_session_table("controls", "controls", arguments)
+    }
+
+    /// Session-scoped read table. Rows come from the live TUI; this process
+    /// has no AppView, so the table is empty until a socket read exists.
+    fn tool_session_table(
+        &self,
+        method: &'static str,
+        table_key: &'static str,
+        arguments: &str,
+    ) -> Result<String, McpServeError> {
+        let args = parse_object(arguments)?;
+        let output = parse_output_args(&args)?;
+        let session_id = required_str(&args, "session_id")?;
+        let _ = look(LookRequest {
+            xdg_runtime_dir: &self.xdg_runtime_dir,
+            grok_home: &self.grok_home,
+            session_id,
+        })
+        .map_err(|err| tool_failed(method, err))?;
+        let mut fields = Map::new();
+        fields.insert(
+            "session_id".to_owned(),
+            Value::String(session_id.to_owned()),
+        );
+        fields.insert("n".to_owned(), Value::from(0u64));
+        fields.insert(table_key.to_owned(), Value::Array(Vec::new()));
+        reply(method, fields, &output, 0)
+    }
 }
 
 /// Start stdio MCP serve over the live L1 session bus. Does not bind TCP or Unix.
@@ -805,6 +869,27 @@ fn optional_u64(args: &Map<String, Value>, key: &str, default: u64) -> Result<u6
     }
 }
 
+fn optional_bool(
+    args: &Map<String, Value>,
+    key: &str,
+    default: bool,
+) -> Result<bool, McpServeError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(Value::String(text)) => match text.as_str() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(McpServeError::InvalidArguments {
+                detail: format!("{key} must be a boolean"),
+            }),
+        },
+        Some(_) => Err(McpServeError::InvalidArguments {
+            detail: format!("{key} must be a boolean"),
+        }),
+    }
+}
+
 fn toon_v1(fields: Map<String, Value>) -> Result<String, McpServeError> {
     let mut object = Map::new();
     object.insert("v".to_owned(), Value::from(1u64));
@@ -904,5 +989,54 @@ mod wave1_mcp_serve_tests {
             }
             Err(_) => {}
         }
+    }
+
+    #[test]
+    fn mcp_serve_bus_lists_queue_list_and_controls_read_tools() {
+        let tools = serve().list_tools();
+        assert!(
+            tools
+                .iter()
+                .any(|name| name == "queue_list" || name == "queue-list"),
+            "mcp-serve bus must list queue_list as a read tool, got {tools:?}"
+        );
+        assert!(
+            tools.iter().any(|name| name == "controls"),
+            "mcp-serve bus must list controls as a read tool, got {tools:?}"
+        );
+        assert!(
+            tools.iter().any(|name| name == "limits"),
+            "mcp-serve bus must list limits as a read tool, got {tools:?}"
+        );
+    }
+
+    #[test]
+    fn mcp_serve_call_tool_limits_queue_list_controls_are_not_unknown_tool() {
+        let serve = serve();
+        for (name, args) in [
+            ("limits", "{}"),
+            ("queue-list", r#"{"session_id":"s"}"#),
+            ("queue_list", r#"{"session_id":"s"}"#),
+            ("controls", r#"{"session_id":"s"}"#),
+        ] {
+            match serve.call_tool(name, args) {
+                Ok(_) => {}
+                Err(McpServeError::UnknownTool { name }) => {
+                    panic!("{name} must be a read tool, got UnknownTool {name}")
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_serve_limits_matches_bus_limits_printout() {
+        let body = serve()
+            .call_tool("limits", "{}")
+            .expect("limits is a read tool");
+        assert!(
+            body.contains("supergrok_pool_usage") || body.contains("printout_not_billing_truth"),
+            "limits must be the bus limits printout, got {body}"
+        );
     }
 }

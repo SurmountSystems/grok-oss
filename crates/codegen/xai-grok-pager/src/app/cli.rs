@@ -85,6 +85,8 @@ pub enum Command {
         #[arg(long = "pool")]
         pool: bool,
     },
+    /// SuperGrok failover pool. `add-current-login` copies the single login as a peer.
+    Pool(super::pool_cmd::PoolArgs),
     /// Manage MCP server configurations
     Mcp(crate::mcp_cmd::McpArgs),
     /// Manage plugins and marketplace sources
@@ -215,7 +217,7 @@ See ~/.grok/README.md for more information.
     /// Later eyes verbs use that same session. A pseudoterminal starts only when no session is open.
     /// This does not call the model.
     Eyes(EyesArgs),
-    /// Session bus client: sessions, look, connect, disconnect, type, key, touch, scroll, expect, resolve, subagents, transcript, owns, score, subscribe, events-since, approve, deny.
+    /// Session bus client: sessions, look, connect, disconnect, type, key, touch, scroll, expect, resolve, subagents, transcript, owns, score, subscribe, events-since, approve, deny, limits, cancel, queue-list, queue-cancel, queue-edit, queue-send-now, queue-move, queue-clear, pause, soft-stop, controls, press.
     Bus(BusArgs),
     /// Stdio MCP serve over the live L1 session bus.
     #[command(name = "mcp-serve")]
@@ -430,6 +432,9 @@ pub enum BusCommand {
         /// Turn id to start after.
         #[arg(long)]
         since: Option<String>,
+        /// Nested session id. Reads that agent's turns through the L1 socket.
+        #[arg(long)]
+        child: Option<String>,
     },
     /// Report which layer owns a write-set path.
     Owns {
@@ -477,6 +482,140 @@ pub enum BusCommand {
     Deny {
         /// Live L1 name or session id.
         session: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+    },
+    /// SuperGrok pool printout. Read: no `[bus] allow_act`.
+    Limits {
+        /// Live L1 name or session id.
+        session: String,
+        /// Ask the limits leader to poll now. Without this flag, no network.
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Stop the L1 turn in one call, or kill a nested agent with `--child`.
+    Cancel {
+        /// Live L1 name or session id.
+        session: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+        /// Nested session id. Without this flag, cancel stops the L1 turn.
+        #[arg(long)]
+        child: Option<String>,
+    },
+    /// Print every queued row, local and shared, in display order.
+    #[command(name = "queue-list")]
+    QueueList {
+        /// Live L1 name or session id.
+        session: String,
+    },
+    /// Remove the displayed queue row, like the cancel button.
+    #[command(name = "queue-cancel")]
+    QueueCancel {
+        /// Live L1 name or session id.
+        session: String,
+        /// Displayed 1-based queue index.
+        #[arg(value_name = "INDEX")]
+        index: usize,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+    },
+    /// Replace that row's text, like the edit button.
+    #[command(name = "queue-edit")]
+    QueueEdit {
+        /// Live L1 name or session id.
+        session: String,
+        /// Displayed 1-based queue index.
+        #[arg(value_name = "INDEX")]
+        index: usize,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+        /// Replacement text.
+        /// Not a trailing vararg: `--client` after the text must stay a flag.
+        #[arg(required = true, num_args = 1.., value_name = "TEXT")]
+        text: Vec<String>,
+    },
+    /// Interject that row now, like the send-now button.
+    #[command(name = "queue-send-now")]
+    QueueSendNow {
+        /// Live L1 name or session id.
+        session: String,
+        /// Displayed 1-based queue index.
+        #[arg(value_name = "INDEX")]
+        index: usize,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+    },
+    /// Reorder rows by displayed index.
+    #[command(name = "queue-move")]
+    QueueMove {
+        /// Live L1 name or session id.
+        session: String,
+        /// Displayed 1-based source index.
+        #[arg(value_name = "FROM")]
+        from: usize,
+        /// Displayed 1-based destination index.
+        #[arg(value_name = "TO")]
+        to: usize,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+    },
+    /// Empty the queue.
+    #[command(name = "queue-clear")]
+    QueueClear {
+        /// Live L1 name or session id.
+        session: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+    },
+    /// Set pause. Does not toggle. `on` twice leaves pause on.
+    Pause {
+        /// Live L1 name or session id.
+        session: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+        /// `on` or `off`.
+        #[arg(
+            value_name = "STATE",
+            value_parser = clap::builder::PossibleValuesParser::new(["on", "off"])
+        )]
+        state: String,
+    },
+    /// Set soft-stop. Does not toggle. Look shows `off`, `on`, or `holding`.
+    #[command(name = "soft-stop")]
+    SoftStop {
+        /// Live L1 name or session id.
+        session: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+        /// `on` or `off`.
+        #[arg(
+            value_name = "STATE",
+            value_parser = clap::builder::PossibleValuesParser::new(["on", "off"])
+        )]
+        state: String,
+    },
+    /// List every control the TUI shows right now.
+    Controls {
+        /// Live L1 name or session id.
+        session: String,
+    },
+    /// Dispatch the same Action as a click on that control.
+    Press {
+        /// Live L1 name or session id.
+        session: String,
+        /// Control id from `bus controls`.
+        #[arg(value_name = "ID")]
+        id: String,
         /// Client name. Falls back to `GROK_BUS_CLIENT`.
         #[arg(long, env = "GROK_BUS_CLIENT")]
         client: String,
@@ -2493,6 +2632,18 @@ mod tests {
             ("events-since", &["sess", "0"]),
             ("approve", &["sess", "--client", "e2e"]),
             ("deny", &["sess", "--client", "e2e"]),
+            ("limits", &["sess"]),
+            ("cancel", &["sess", "--client", "e2e"]),
+            ("queue-list", &["sess"]),
+            ("queue-cancel", &["sess", "1", "--client", "e2e"]),
+            ("queue-edit", &["sess", "1", "hello", "--client", "e2e"]),
+            ("queue-send-now", &["sess", "1", "--client", "e2e"]),
+            ("queue-move", &["sess", "1", "2", "--client", "e2e"]),
+            ("queue-clear", &["sess", "--client", "e2e"]),
+            ("pause", &["sess", "on", "--client", "e2e"]),
+            ("soft-stop", &["sess", "off", "--client", "e2e"]),
+            ("controls", &["sess"]),
+            ("press", &["sess", "pause.on", "--client", "e2e"]),
         ];
         for (verb, rest) in verbs {
             for flags in [
@@ -2551,6 +2702,102 @@ mod tests {
                 assert_eq!(verbosity, BusVerbosity::Normal);
             }
             other => panic!("expected bus look, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bus_cancel_transcript_child_limits_and_stream_f_parse() {
+        let cancel = PagerArgs::try_parse_from([
+            "grok-oss", "bus", "cancel", "sess", "--client", "e2e", "--child", "l2-id",
+        ])
+        .expect("bus cancel --child must parse");
+        match cancel.command {
+            Some(Command::Bus(BusArgs {
+                command:
+                    BusCommand::Cancel {
+                        session,
+                        client,
+                        child,
+                    },
+                ..
+            })) => {
+                assert_eq!(session, "sess");
+                assert_eq!(client, "e2e");
+                assert_eq!(child.as_deref(), Some("l2-id"));
+            }
+            other => panic!("expected bus cancel --child, got {other:?}"),
+        }
+        let cancel_l1 =
+            PagerArgs::try_parse_from(["grok-oss", "bus", "cancel", "sess", "--client", "e2e"])
+                .expect("bus cancel without --child must parse");
+        match cancel_l1.command {
+            Some(Command::Bus(BusArgs {
+                command: BusCommand::Cancel { child, .. },
+                ..
+            })) => {
+                assert_eq!(child, None, "without --child, cancel stops the L1 turn");
+            }
+            other => panic!("expected bus cancel L1, got {other:?}"),
+        }
+        let transcript = PagerArgs::try_parse_from([
+            "grok-oss",
+            "bus",
+            "transcript",
+            "sess",
+            "--child",
+            "l2-id",
+        ])
+        .expect("bus transcript --child must parse");
+        match transcript.command {
+            Some(Command::Bus(BusArgs {
+                command: BusCommand::Transcript { session, child, .. },
+                ..
+            })) => {
+                assert_eq!(session, "sess");
+                assert_eq!(child.as_deref(), Some("l2-id"));
+            }
+            other => panic!("expected bus transcript --child, got {other:?}"),
+        }
+        let limits = PagerArgs::try_parse_from(["grok-oss", "bus", "limits", "sess", "--refresh"])
+            .expect("bus limits --refresh must parse");
+        match limits.command {
+            Some(Command::Bus(BusArgs {
+                command: BusCommand::Limits { session, refresh },
+                ..
+            })) => {
+                assert_eq!(session, "sess");
+                assert!(refresh);
+            }
+            other => panic!("expected bus limits, got {other:?}"),
+        }
+        let queue_list = PagerArgs::try_parse_from(["grok-oss", "bus", "queue-list", "sess"])
+            .expect("bus queue-list must parse");
+        match queue_list.command {
+            Some(Command::Bus(BusArgs {
+                command: BusCommand::QueueList { session },
+                ..
+            })) => assert_eq!(session, "sess"),
+            other => panic!("expected bus queue-list, got {other:?}"),
+        }
+        let press = PagerArgs::try_parse_from([
+            "grok-oss", "bus", "press", "sess", "pause.on", "--client", "e2e",
+        ])
+        .expect("bus press must parse");
+        match press.command {
+            Some(Command::Bus(BusArgs {
+                command:
+                    BusCommand::Press {
+                        session,
+                        id,
+                        client,
+                    },
+                ..
+            })) => {
+                assert_eq!(session, "sess");
+                assert_eq!(id, "pause.on");
+                assert_eq!(client, "e2e");
+            }
+            other => panic!("expected bus press, got {other:?}"),
         }
     }
 
@@ -2822,6 +3069,21 @@ mod tests {
                 assert!(pool, "login --pool must set pool");
             }
             other => panic!("expected Login, got {other:?}"),
+        }
+
+        let parsed = PagerArgs::try_parse_from(["grok-oss", "pool", "add-current-login"])
+            .expect("pool add-current-login must parse");
+        match parsed.command {
+            Some(Command::Pool(args)) => {
+                assert!(
+                    matches!(
+                        args.command,
+                        crate::app::pool_cmd::PoolCommand::AddCurrentLogin
+                    ),
+                    "pool add-current-login must select AddCurrentLogin"
+                );
+            }
+            other => panic!("expected Pool, got {other:?}"),
         }
 
         let login_cargo =

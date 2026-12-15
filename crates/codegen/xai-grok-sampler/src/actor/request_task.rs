@@ -33,7 +33,9 @@ use crate::stream::responses::stream_responses_tracked;
 use crate::stream::{stream_chat_completions, stream_messages};
 use crate::types::RequestId;
 
-use grok_rate_limit::{ProviderKey, SharedRateLimitStore, fingerprint_secret};
+use grok_rate_limit::{
+    DEFAULT_RATE_LIMIT_WAIT, ProviderKey, RateLimitMeta, SharedRateLimitStore, fingerprint_secret,
+};
 
 fn provider_key_for_config(config: &SamplerConfig) -> ProviderKey {
     match config.api_key.as_deref() {
@@ -71,8 +73,51 @@ async fn wait_shared_or_cancel(
 ///
 /// Returns `false` if cancelled during the wait.
 async fn wait_before_attempt(config: &SamplerConfig, cancel_token: &CancellationToken) -> bool {
-    let store = SharedRateLimitStore::process_default();
+    let store = crate::limits::store_for_config(config);
     wait_shared_or_cancel(&store, &provider_key_for_config(config), cancel_token).await
+}
+
+/// Write HTTP 429 onto [`SharedRateLimitStore`] for this identity, then the
+/// sampler seam (`SharedPoolLimitedWaitObserver` → SuperGrokPool::observe_limited_wait).
+/// SuperGrok is a paid product. This is not a credit memo.
+fn record_http_429_shared_limit(config: &SamplerConfig, err: &SamplingError) {
+    let wait = err
+        .retry_after()
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_RATE_LIMIT_WAIT);
+    let secret = config.api_key.as_deref().unwrap_or("");
+    let store = crate::limits::store_for_config(config);
+    let key = crate::limits::provider_key_for_secret(config, secret);
+    if let Err(e) = store.observe(
+        &key,
+        wait,
+        RateLimitMeta {
+            status: Some(429),
+            reason: Some("HTTP 429".into()),
+        },
+    ) {
+        tracing::debug!(error = %e, provider = key.as_str(), "shared rate limit observe failed");
+    }
+    let active = secret.trim();
+    let user_id = config
+        .auth_pool
+        .iter()
+        .find(|entry| entry.api_key.trim() == active)
+        .map(|entry| {
+            if entry.user_id.is_empty() {
+                entry.email.clone()
+            } else {
+                entry.user_id.clone()
+            }
+        })
+        .or_else(|| config.user_id.clone())
+        .unwrap_or_default();
+    if !user_id.is_empty()
+        && let Some(observe) = &config.pool_limited_wait_observer
+    {
+        observe(&user_id, wait);
+    }
 }
 
 /// Default per-chunk idle timeout when neither config nor caller supplies one.
@@ -547,24 +592,25 @@ async fn apply_retry_decision(
 
     // Plain HTTP 429 with another identity hops now. Same-key backoff stays
     // for a single key. RateLimited does not write the credit memo.
-    if err.is_rate_limited()
-        && let Some(hop_reason) = try_rotate_to_failover_key(
+    if err.is_rate_limited() {
+        record_http_429_shared_limit(config, err);
+        if let Some(hop_reason) = try_rotate_to_failover_key(
             config,
             client,
             crate::exhausted_identity::HopCause::RateLimited,
-        )
-    {
-        *retry_count += 1;
-        emit_retrying_with_reason(
-            event_tx,
-            request_id,
-            *retry_count,
-            max_retries,
-            err,
-            config,
-            hop_reason,
-        );
-        return true;
+        ) {
+            *retry_count += 1;
+            emit_retrying_with_reason(
+                event_tx,
+                request_id,
+                *retry_count,
+                max_retries,
+                err,
+                config,
+                hop_reason,
+            );
+            return true;
+        }
     }
 
     // HTTP 400 invalid API key is an auth error; classify_error would

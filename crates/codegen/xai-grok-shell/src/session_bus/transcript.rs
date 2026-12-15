@@ -1,4 +1,5 @@
 //! `grok-oss bus transcript --since TURN_ID`: later turns only, not the full session text.
+//! `--child ID` reads that nested agent's turns, not the L1 dump.
 
 use super::listen::{
     live_meta, sanitize_transcript_turns, transcript_over_socket, turns_after_since,
@@ -14,6 +15,20 @@ pub struct TranscriptRequest<'a> {
     pub grok_home: &'a Path,
     pub session_id: &'a str,
     pub since_turn_id: &'a str,
+    /// Nested agent id for `bus transcript --child`. `None` reads the L1 dump.
+    pub child: Option<&'a str>,
+}
+
+impl<'a> Default for TranscriptRequest<'a> {
+    fn default() -> Self {
+        Self {
+            xdg_runtime_dir: Path::new(""),
+            grok_home: Path::new(""),
+            session_id: "",
+            since_turn_id: "",
+            child: None,
+        }
+    }
 }
 
 /// Turns after `since_turn_id`. Does not include the cursor or earlier history.
@@ -54,22 +69,38 @@ impl TranscriptError {
 /// Turns strictly after `since_turn_id`. Empty since is every turn.
 ///
 /// live_meta cuts here. The socket path is already cut by the listener.
+/// `--child` reads `child_transcript_turns` on that L1 live meta.
 pub fn transcript(request: TranscriptRequest<'_>) -> Result<TranscriptSlice, TranscriptError> {
     let _ = request.grok_home;
     let unknown = || TranscriptError::UnknownTurn {
         session_id: request.session_id.to_owned(),
         since_turn_id: request.since_turn_id.to_owned(),
     };
+    let child = request.child.filter(|id| !id.is_empty());
     if let Some(meta) = live_meta(request.session_id) {
-        let stored = meta
-            .transcript_turns
-            .ok_or_else(|| TranscriptError::NoTranscript {
-                session_id: request.session_id.to_owned(),
-            })?;
+        let stored = match child {
+            Some(child) => meta
+                .child_transcript_turns
+                .get(child)
+                .cloned()
+                .ok_or_else(|| TranscriptError::NoTranscript {
+                    session_id: child.to_owned(),
+                })?,
+            None => meta
+                .transcript_turns
+                .ok_or_else(|| TranscriptError::NoTranscript {
+                    session_id: request.session_id.to_owned(),
+                })?,
+        };
         let sanitized = sanitize_transcript_turns(&stored);
         let turns = transcript_from_stored(sanitized, request.since_turn_id, false)
             .map_err(|()| unknown())?;
         return Ok(TranscriptSlice { turns });
+    }
+    if let Some(child) = child {
+        return Err(TranscriptError::NoTranscript {
+            session_id: child.to_owned(),
+        });
     }
     let stored = stored_transcript_turns(
         request.xdg_runtime_dir,

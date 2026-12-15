@@ -334,6 +334,24 @@ impl SuperGrokPool {
     }
 }
 
+/// Usable SuperGrok pool accounts. `None` is single-login.
+///
+/// Pooled mode is on when at least one stored pool account is not a refused
+/// email and has a secret. SuperGrok is a paid product.
+pub fn pooled_mode(grok_home: &Path, refused: &[String]) -> Option<Vec<LoadedPoolAccount>> {
+    let pool = SuperGrokPool::open(grok_home);
+    let loaded = pool.load_for_use(refused).ok()?;
+    let usable: Vec<LoadedPoolAccount> = loaded
+        .into_iter()
+        .filter(|account| !account.key.trim().is_empty())
+        .collect();
+    if usable.is_empty() {
+        None
+    } else {
+        Some(usable)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

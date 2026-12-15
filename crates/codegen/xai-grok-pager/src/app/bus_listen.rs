@@ -18,6 +18,7 @@ use xai_grok_shell::session_bus::listen::{
     SessionLookState, TranscriptTurn, TurnSummary, bind_session_socket, bus_prompt_text,
     set_session_act_armed,
 };
+use xai_grok_shell::session_bus::look_contract::clip_last_line;
 use xai_grok_shell::session_bus::{
     BgCommandRow, ConsiderLookChange, DescendantRow, EmitSessionEnd, SubagentsSnapshot,
     consider_look_change, descendant_layer, emit_session_end, maybe_flush_outbox,
@@ -483,6 +484,24 @@ fn look_live_from_agent(agent: &AgentView) -> SubagentsSnapshot {
                 state: descendant_row_state(*view, has_running_nested),
                 tool: descendant_tool(*view),
                 elapsed_secs: info.attempt.started_at.elapsed().as_secs(),
+                state_secs: view
+                    .and_then(|v| v.activity_started_at)
+                    .map(|at| at.elapsed().as_secs())
+                    .unwrap_or(0),
+                secs_since_tool_call: (descendant_has_running_tool(*view)
+                    || !info.attempt.tools_used.is_empty()
+                    || info
+                        .attempt
+                        .tool_call_count
+                        .or(info.attempt.tool_calls)
+                        .is_some_and(|n| n > 0))
+                .then(|| {
+                    view.and_then(|v| v.activity_started_at)
+                        .unwrap_or(info.attempt.last_progress_at)
+                        .elapsed()
+                        .as_secs()
+                }),
+                last_line: clip_last_line(info.attempt.activity_label.as_deref().unwrap_or("")),
             };
             (info.attempt.started_at, row)
         })
@@ -1588,6 +1607,7 @@ mod look_children_running_tests {
                 state: "idle".into(),
                 tool: String::new(),
                 elapsed_secs: look.descendants[0].elapsed_secs,
+                ..DescendantRow::default()
             }
         );
         elapsed_near(look.descendants[0].elapsed_secs, started);

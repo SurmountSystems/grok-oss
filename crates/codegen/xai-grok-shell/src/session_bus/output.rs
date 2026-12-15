@@ -136,6 +136,9 @@ fn project_look(out: &mut Map<String, Value>, src: &Map<String, Value>, opts: &R
         copy_if_present(out, src, "pending_approval");
     }
     copy_if_present(out, src, "state");
+    copy_if_present(out, src, "state_secs");
+    copy_if_present(out, src, "secs_since_tool_call");
+    copy_if_present(out, src, "pool_limits");
     if let Some(turns) = turns {
         out.insert("turns".to_owned(), turns);
     }
@@ -449,6 +452,16 @@ fn descendant_from_value(value: &Value) -> DescendantRow {
         state: value_string(value, "state"),
         tool: value_string(value, "tool"),
         elapsed_secs: value_u64(value.get("elapsed").or_else(|| value.get("elapsed_secs"))),
+        state_secs: value_u64(value.get("state_secs")),
+        secs_since_tool_call: value.get("secs_since_tool_call").and_then(|v| match v {
+            Value::Null => None,
+            Value::Number(n) => n
+                .as_u64()
+                .or_else(|| n.as_i64().and_then(|i| u64::try_from(i).ok())),
+            Value::String(s) => s.parse().ok(),
+            _ => None,
+        }),
+        last_line: super::look_contract::clip_last_line(&value_string(value, "last_line")),
     }
 }
 
