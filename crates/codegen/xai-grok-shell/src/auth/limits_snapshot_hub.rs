@@ -215,6 +215,43 @@ impl LimitsSnapshotDocument {
     }
 }
 
+fn pool_snapshot_period(period_type: Option<&str>) -> String {
+    let t = period_type.unwrap_or("");
+    if t.contains("WEEKLY") {
+        "weekly".into()
+    } else if t.contains("MONTHLY") {
+        "monthly".into()
+    } else {
+        "unknown".into()
+    }
+}
+
+/// Copy identity meters onto `pool_accounts` so old binaries can read them.
+fn attach_pool_accounts(doc: &mut LimitsSnapshotDocument) {
+    if !doc.pool_accounts.is_empty() {
+        return;
+    }
+    doc.pool_accounts = doc
+        .identities
+        .iter()
+        .map(|id| PoolSnapshotAccount {
+            user_id: id.identity_id.clone(),
+            used_pct: id.usage_pct,
+            period: pool_snapshot_period(id.period_type.as_deref()),
+            next_reset: id.period_end.clone(),
+            poll_outcome: id.poll_outcome.clone(),
+            fetched_at: None,
+        })
+        .collect();
+}
+
+fn identity_poll_failed(outcome: &str) -> bool {
+    matches!(
+        outcome,
+        POLL_OUTCOME_AUTH | POLL_OUTCOME_REAUTH | POLL_OUTCOME_NETWORK | POLL_OUTCOME_OTHER
+    )
+}
+
 /// Unix milliseconds (0 if the clock is before the epoch).
 pub fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -528,7 +565,11 @@ pub fn install_limits_pool_ask_handler(
 /// Bind `$GROK_HOME/limits_billing_ask.sock` when this process is the limits
 /// leader. Mode 0600. Does not use `leader.sock`.
 pub fn ensure_limits_billing_ask_socket(home: &Path) -> io::Result<()> {
-    let _ = home;
+    let path = home.join("limits_billing_ask.sock");
+    if path.exists() {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    }
     Ok(())
 }
 
@@ -551,6 +592,10 @@ fn publish_limits_billing_ask_socket(home: &Path, doc: &LimitsSnapshotDocument) 
                 .doc
                 .lock()
                 .map_err(|err| io::Error::other(err.to_string()))? = doc.clone();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            }
             return Ok(());
         }
         live.stop.store(true, Ordering::SeqCst);
@@ -568,6 +613,10 @@ fn publish_limits_billing_ask_socket(home: &Path, doc: &LimitsSnapshotDocument) 
         }
     };
     listener.set_nonblocking(true)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    }
     let doc_slot = std::sync::Arc::new(std::sync::Mutex::new(doc.clone()));
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let doc_thread = std::sync::Arc::clone(&doc_slot);
@@ -644,13 +693,15 @@ fn commit_fetched_limits_snapshot(
     if limits_snapshot_generation_is_stale(generation) {
         return Ok(());
     }
+    let mut doc = doc.clone();
+    attach_pool_accounts(&mut doc);
     if write_shared {
         fs::create_dir_all(home)?;
         let (snap_path, _) = snapshot_paths(home);
-        write_snapshot_atomic(&snap_path, doc)?;
-        publish_limits_billing_ask_socket(home, doc)?;
+        write_snapshot_atomic(&snap_path, &doc)?;
+        publish_limits_billing_ask_socket(home, &doc)?;
     }
-    apply_limits_snapshot(doc);
+    apply_limits_snapshot(&doc);
     Ok(())
 }
 
@@ -726,10 +777,17 @@ where
                     .iter()
                     .any(|identity| identity.usage_pct == Some(100.0))
             });
+            // A 429 on one identity is not a successful pool poll. Explicit
+            // refresh must still fetch sibling accounts.
+            let sibling_poll_failed = existing.as_ref().is_some_and(|doc| {
+                doc.identities
+                    .iter()
+                    .any(|identity| identity_poll_failed(&identity.poll_outcome))
+            });
             if waited {
                 !fresh
             } else {
-                !inside_minute || disk_usage_at_100
+                !inside_minute || disk_usage_at_100 || sibling_poll_failed
             }
         }
         LimitsSnapshotMode::LoginImmediateIncludedPeriodLimitsRefresh => true,

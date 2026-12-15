@@ -523,14 +523,18 @@ async fn control_requests_bypass_acp_routing() {
         response,
         ServerMessage::ControlResult {
             request_id,
-            result: Ok(ControlPayload::CpuProfileStatus {
-                active: false,
-                stopping: false,
-                started_at: None,
-                svg_path: None,
-                frequency_hz: None,
-            }),
+            result,
         } if request_id == "status-1"
+            && matches!(
+                *result,
+                Ok(ControlPayload::CpuProfileStatus {
+                    active: false,
+                    stopping: false,
+                    started_at: None,
+                    svg_path: None,
+                    frequency_hz: None,
+                })
+            )
     ));
 
     assert!(

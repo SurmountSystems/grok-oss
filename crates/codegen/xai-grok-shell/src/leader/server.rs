@@ -1950,9 +1950,13 @@ pub async fn run_leader_server(
                             };
                             let arm_relaunch =
                                 matches!(result, Ok(ControlPayload::Relaunching { .. }));
-                            if let Err(e) = client_tx
-                                .send(ServerMessage::ControlResult { request_id, result }.into())
-                            {
+                            if let Err(e) = client_tx.send(
+                                ServerMessage::ControlResult {
+                                    request_id,
+                                    result: Box::new(result),
+                                }
+                                .into(),
+                            ) {
                                 warn!(client_id = id.0, error = %e, "Failed to send control response to client");
                             }
                             if arm_relaunch {

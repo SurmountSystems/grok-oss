@@ -57,8 +57,12 @@ fn look_req<'a>(xdg: &'a Path, grok_home: &'a Path, session_id: &'a str) -> Look
 fn send_bytes(path: &Path, bytes: &[u8]) {
     let mut stream = UnixStream::connect(path).expect("connect L1 sock");
     let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     stream.write_all(bytes).expect("write frame");
     let _ = stream.flush();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut tmp = [0u8; 512];
+    let _ = stream.read(&mut tmp);
 }
 
 fn accept_act(listener: &SessionListener) -> AcceptedBus {
@@ -200,7 +204,6 @@ fn subagents_rows_show_state_secs_and_secs_since_tool_call() {
             state_secs: 17,
             secs_since_tool_call: Some(9),
             last_line: "still thinking".into(),
-            ..DescendantRow::default()
         }],
         ..SessionLookState::default()
     });

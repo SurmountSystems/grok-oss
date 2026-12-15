@@ -123,7 +123,16 @@ impl LimitsModalState {
             // Inject countdown under the first "Next reset:" line.
             body = inject_countdown_line(&body, &countdown);
         }
-        let mut lines: Vec<String> = body.lines().map(str::to_owned).collect();
+        let mut lines: Vec<String> = body
+            .lines()
+            .map(|line| {
+                if line == NOTE_LIMITS_PRINTOUT_NOT_USAGE {
+                    TUI_PRINTOUT_BANNER.to_string()
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect();
         lines.extend(super_grok_pool_section_lines(&self.snapshot));
         lines
     }
@@ -1585,10 +1594,10 @@ pub fn render_limits_modal(
         let is_section = index >= account_count && index < account_count + section_count;
         let is_allowance_meter = is_included_allowance_used_line(&raw);
         let is_included_usage = raw.contains("Included usage:");
-        // The fail-open printout note is required in the body text (CLI /
-        // agents) before percents. Full wrap at modal width is ~15 rows and
-        // buries the remaining bar under the fold. TUI shows a one-sentence
-        // banner; the full note stays in content_lines.
+        // The fail-open printout note is required in CLI / JSON notes before
+        // percents. Full wrap at modal width is ~15 rows and buries the
+        // remaining bar under the fold. TUI and content_lines show a
+        // one-sentence banner.
         let display_src = if raw.as_str() == NOTE_LIMITS_PRINTOUT_NOT_USAGE {
             TUI_PRINTOUT_BANNER.to_string()
         } else if on_credits_tab {

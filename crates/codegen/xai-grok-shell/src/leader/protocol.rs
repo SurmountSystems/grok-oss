@@ -607,7 +607,8 @@ pub enum ServerMessage {
     },
     ControlResult {
         request_id: String,
-        result: Result<ControlPayload, ControlError>,
+        /// Boxed so unit variants stay small (`clippy::large_enum_variant`).
+        result: Box<Result<ControlPayload, ControlError>>,
     },
     Pong,
     Error {

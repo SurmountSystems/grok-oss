@@ -313,9 +313,9 @@ fn ensure_poll_worker() {
     drop(slot);
     tokio::spawn(async move {
         while let Some(first) = rx.recv().await {
+            let mut refresh = first.refresh;
+            let home = first.home.clone();
             let mut batch = vec![first];
-            let mut refresh = batch[0].refresh;
-            let home = batch[0].home.clone();
             while let Ok(more) = rx.try_recv() {
                 refresh |= more.refresh;
                 batch.push(more);
