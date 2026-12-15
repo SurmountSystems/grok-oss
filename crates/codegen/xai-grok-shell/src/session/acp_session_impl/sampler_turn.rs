@@ -285,7 +285,10 @@ fn error_after_stream_drain(
     outcome: StreamDrainOutcome,
     original: xai_grok_sampler::SamplingErrorInfo,
 ) -> xai_grok_sampler::SamplingErrorInfo {
-    if outcome == StreamDrainOutcome::Revoked {
+    // RateLimited + Retry-After must survive Revoked so the pacer can Wait.
+    if outcome == StreamDrainOutcome::Revoked
+        && original.kind != xai_grok_sampler::SamplingErrorKind::RateLimited
+    {
         revoked_sampling_info()
     } else {
         original
@@ -2470,6 +2473,12 @@ impl SessionActor {
                 // Detector labels are already merged from the awaited result.
                 // Wait briefly for the UI/error event rail, then fail open so a stuck drainer cannot prevent recovery or turn teardown
                 let original = xai_grok_sampler::SamplingErrorInfo::from(&rich_err);
+                if original.kind == xai_grok_sampler::SamplingErrorKind::RateLimited {
+                    // 429 waits belong to the pacer. Drain Revoked must not
+                    // rewrite RateLimited, and the 5s barrier must not stack.
+                    self.turn_stream_drained.lock().remove(&request_id);
+                    return Err(Box::new(original));
+                }
                 let outcome = if terminal_event_queued {
                     self.wait_for_stream_drain(
                         &request_id,
@@ -2986,8 +2995,8 @@ mod stream_drain_tests {
     #[test]
     fn failed_drain_revocation_supersedes_original_error() {
         let original = xai_grok_sampler::SamplingErrorInfo {
-            kind: xai_grok_sampler::SamplingErrorKind::RateLimited,
-            status_code: Some(429),
+            kind: xai_grok_sampler::SamplingErrorKind::Api,
+            status_code: Some(500),
             message: "original sampling failure".to_string(),
             is_retryable: true,
             retry_after_secs: Some(1),
@@ -3005,6 +3014,31 @@ mod stream_drain_tests {
             "sampling result revoked by turn cancellation or rewind"
         );
         assert!(!result.is_retryable);
+    }
+
+    #[test]
+    fn failed_drain_revocation_preserves_rate_limited() {
+        let original = xai_grok_sampler::SamplingErrorInfo {
+            kind: xai_grok_sampler::SamplingErrorKind::RateLimited,
+            status_code: Some(429),
+            message: "original sampling failure".to_string(),
+            is_retryable: true,
+            retry_after_secs: Some(1),
+            should_retry: None,
+            error_code: None,
+            model_metadata: None,
+            empty_response_context: None,
+            doom_loop_triggers: None,
+            doom_loop_aborted_at_chunk: None,
+            credential: xai_grok_sampling_types::SentCredential::Unknown,
+        };
+        let result = error_after_stream_drain(StreamDrainOutcome::Revoked, original);
+        assert_eq!(
+            result.kind,
+            xai_grok_sampler::SamplingErrorKind::RateLimited
+        );
+        assert_eq!(result.retry_after_secs, Some(1));
+        assert!(result.is_retryable);
     }
 }
 

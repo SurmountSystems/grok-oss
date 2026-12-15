@@ -2344,7 +2344,7 @@ mod tests {
         let parsed = PagerArgs::try_parse_from(["grok-oss", "bus", "connect", session_id.as_str()])
             .expect("missing --client falls back to GROK_BUS_CLIENT");
         let command = match parsed.command {
-            Some(Command::Bus(BusArgs { command, .. })) => command,
+            Some(Command::Bus(boxed_bus)) => { let BusArgs { command, .. } = *boxed_bus; command }
             other => panic!("expected bus connect, got {other:?}"),
         };
         let (name, client) = match command {
@@ -2377,7 +2377,7 @@ mod tests {
 
     fn bus_command(parsed: PagerArgs) -> BusCommand {
         match parsed.command {
-            Some(Command::Bus(BusArgs { command, .. })) => command,
+            Some(Command::Bus(boxed_bus)) => { let BusArgs { command, .. } = *boxed_bus; command }
             other => panic!("expected bus command, got {other:?}"),
         }
     }
@@ -2708,12 +2708,12 @@ mod tests {
             "e2e",
         ])
         .expect("disconnect --client is a flag");
-        match parsed.command {
-            Some(Command::Bus(BusArgs {
+        match parsed.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
                 command: BusCommand::Disconnect { name, client },
                 format: _,
                 verbosity: _,
-            })) => {
+            } => {
                 assert_eq!(name, "sess-1");
                 assert_eq!(client.as_deref(), Some("e2e"));
             }
@@ -2725,12 +2725,12 @@ mod tests {
     fn grok_oss_bus_resolve_is_a_clap_verb() {
         let parsed = PagerArgs::try_parse_from(["grok-oss", "bus", "resolve", "sess-1"])
             .expect("bus resolve is a clap verb");
-        match parsed.command {
-            Some(Command::Bus(BusArgs {
+        match parsed.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
                 command: BusCommand::Resolve { name },
                 format: _,
                 verbosity: _,
-            })) => assert_eq!(name, "sess-1"),
+            } => assert_eq!(name, "sess-1"),
             other => panic!("expected bus resolve, got {other:?}"),
         }
     }
@@ -2759,15 +2759,15 @@ mod tests {
             "e2e",
         ])
         .expect("subscribe --client is a flag");
-        match parsed.command {
-            Some(Command::Bus(BusArgs {
+        match parsed.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
                 command:
                     BusCommand::Subscribe {
                         session, client, ..
                     },
                 format: _,
                 verbosity: _,
-            })) => {
+            } => {
                 assert_eq!(session, "sess-1");
                 assert_eq!(client.as_deref(), Some("e2e"));
             }
@@ -2779,12 +2779,12 @@ mod tests {
     fn grok_oss_bus_events_since_alias_is_a_clap_verb() {
         let parsed = PagerArgs::try_parse_from(["grok-oss", "bus", "events_since", "sess-1", "0"])
             .expect("bus events_since is a clap alias");
-        match parsed.command {
-            Some(Command::Bus(BusArgs {
+        match parsed.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
                 command: BusCommand::EventsSince { session, since_seq },
                 format: _,
                 verbosity: _,
-            })) => {
+            } => {
                 assert_eq!(session, "sess-1");
                 assert_eq!(since_seq, "0");
             }
@@ -2899,6 +2899,9 @@ mod tests {
             "plan: plan-token\n",
             "pending_approval: approval-token\n",
             "state: children_running\n",
+            "state_secs: 0\n",
+            "secs_since_tool_call: null\n",
+            "pool_limits: null\n",
             "turns[1]{id,summary}:\n",
             "  t1,one turn\n",
         );
@@ -3217,7 +3220,7 @@ mod tests {
         ]);
         result.expect("bus look --depth 1");
         assert!(
-            stdout.contains("descendants[1]{id,layer,parent,state,tool,elapsed}:"),
+            stdout.contains("descendants[1]{id,layer,parent,state,tool,elapsed,state_secs}:"),
             "depth 1 prints one L2 descendant row, got {stdout:?}"
         );
         assert!(
@@ -3270,7 +3273,7 @@ mod tests {
         ]);
         result.expect("bus look --depth 2");
         assert!(
-            stdout.contains("descendants[2]{id,layer,parent,state,tool,elapsed}:"),
+            stdout.contains("descendants[2]{id,layer,parent,state,tool,elapsed,state_secs}:"),
             "depth 2 prints L2 and L3 descendant rows, got {stdout:?}"
         );
         assert!(
@@ -3343,7 +3346,7 @@ mod tests {
             "subagents n is the live descendant count, got {stdout:?}"
         );
         assert!(
-            stdout.contains("descendants[2]{id,layer,parent,state,tool,elapsed}:"),
+            stdout.contains("descendants[2]{id,layer,parent,state,tool,elapsed,state_secs}:"),
             "subagents prints the same descendant table as look --depth 2, got {stdout:?}"
         );
         assert!(

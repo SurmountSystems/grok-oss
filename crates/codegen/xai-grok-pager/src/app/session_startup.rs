@@ -774,6 +774,7 @@ impl MaterializeCtx {
     pub const fn default_allow_remote_restore() -> bool {
         false
     }
+    #[inline(never)]
     pub fn from_pager_args(args: &PagerArgs) -> Self {
         Self {
             has_worktree: args.worktree.is_some(),
@@ -906,7 +907,15 @@ pub async fn materialize_startup(
     materialize_startup_for_cwd(ctx, intent, &cwd).await
 }
 /// Same as [`materialize_startup`] but with an explicit process cwd (tests, headless).
+/// Heap-pin: the inner match future is too large to sit on a `#[tokio::test]` stack next to `PagerArgs`.
 pub async fn materialize_startup_for_cwd(
+    ctx: MaterializeCtx,
+    intent: SessionStartupIntent,
+    cwd: &str,
+) -> anyhow::Result<MaterializedStartup> {
+    Box::pin(materialize_startup_for_cwd_inner(ctx, intent, cwd)).await
+}
+async fn materialize_startup_for_cwd_inner(
     ctx: MaterializeCtx,
     intent: SessionStartupIntent,
     cwd: &str,

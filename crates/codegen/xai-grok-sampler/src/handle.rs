@@ -171,7 +171,7 @@ impl SamplerHandle {
 
     /// Nested resume after login: restamp the inherit resolver fallback with the recovered parent sampler JWT.
     /// Writing `SamplerConfig.api_key` alone is not enough: nested POST Authorization comes from the resolver.
-    /// The handle restamps the shared resolver immediately so AuthComplete POST does not wait on the actor mailbox.
+    /// The handle restamps the shared resolver immediately so AuthComplete POST does not wait on the mailbox.
     pub fn set_api_key(&self, api_key: Option<String>) {
         self.replace_live_api_key(api_key.clone());
         self.restamp_handle_resolvers(api_key.clone());
@@ -253,8 +253,9 @@ impl SamplerHandle {
         request_id: RequestId,
         request: ConversationRequest,
     ) -> CollectedSamplingResult {
-        // RAII guard: when this future is dropped (cancel, panic, or normal return), tell the sampler actor to cancel the in-flight request_id
-        // No-op if the actor already finished and removed it from its active set
+        // RAII guard: when this future is dropped (cancel, panic, or abort), tell the sampler actor to cancel the in-flight request_id.
+        // No-op if the actor already finished and removed it from its active set.
+        // After the completion oneshot fires, the guard is forgotten so a follow-up Submit that reused this request id is not cancelled.
         struct CancelOnDrop {
             cmd_tx: mpsc::UnboundedSender<SamplerCommand>,
             request_id: RequestId,
@@ -270,8 +271,8 @@ impl SamplerHandle {
         let (completion_tx, completion_rx) = oneshot::channel();
         let cancel_id = request_id.clone();
 
-        // Only create the guard if Submit actually reached the actor
-        let _guard = self
+        // Only create the guard if Submit actually reached the actor.
+        let cancel_on_drop = self
             .cmd_tx
             .send(SamplerCommand::Submit {
                 request_id,
@@ -284,7 +285,7 @@ impl SamplerHandle {
                 cmd_tx: self.cmd_tx.clone(),
                 request_id: cancel_id,
             });
-        completion_rx
+        let collected = completion_rx
             .await
             .unwrap_or_else(|_| CollectedSamplingResult {
                 result: Err(SamplingError::auth_unknown(
@@ -293,7 +294,12 @@ impl SamplerHandle {
                 terminal_event_queued: false,
                 doom_loop_signals: Vec::new(),
                 doom_loop_recovery_attempts: Vec::new(),
-            })
+            });
+        // Terminal oneshot already fired. Dropping CancelOnDrop here would
+        // Cancel a follow-up Submit that reused this request id. Abort of this
+        // future still runs Drop.
+        std::mem::forget(cancel_on_drop);
+        collected
     }
 }
 

@@ -161,14 +161,24 @@ fn apply_act(app: &mut AppView, agent_id: AgentId, act: &PendingAct) -> (bool, &
 }
 
 fn drain_queue_act(app: &mut AppView, agent_id: AgentId, text: &str) -> (bool, &'static str) {
-    let was_idle = app
+    let (was_idle, interject_in_flight) = app
         .agents
         .get(&agent_id)
-        .is_some_and(|agent| agent.session.state.is_idle());
+        .map(|agent| {
+            (
+                agent.session.state.is_idle(),
+                !agent.self_interjection_ids.is_empty(),
+            )
+        })
+        .unwrap_or((false, false));
     ensure_queued(app, text);
-    // Idle L1 starts a turn here. Global pause and soft stop still block drain.
-    let effects = crate::app::dispatch::maybe_drain_queue_and_note_peek(app, agent_id);
-    app.pending_effects.extend(effects);
+    // Idle L1 starts a turn here. An in-flight interject is not idle for
+    // drain: keep the queued bytes (including newlines) until that send
+    // finishes. Global pause and soft stop still block drain.
+    if !interject_in_flight {
+        let effects = crate::app::dispatch::maybe_drain_queue_and_note_peek(app, agent_id);
+        app.pending_effects.extend(effects);
+    }
     let running = app
         .agents
         .get(&agent_id)

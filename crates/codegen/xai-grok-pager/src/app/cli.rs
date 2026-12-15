@@ -218,7 +218,7 @@ See ~/.grok/README.md for more information.
     /// This does not call the model.
     Eyes(EyesArgs),
     /// Session bus client: sessions, look, connect, disconnect, type, key, touch, scroll, expect, resolve, subagents, transcript, owns, score, subscribe, events-since, approve, deny, limits, cancel, queue-list, queue-cancel, queue-edit, queue-send-now, queue-move, queue-clear, pause, soft-stop, controls, press.
-    Bus(BusArgs),
+    Bus(Box<BusArgs>),
     /// Stdio MCP serve over the live L1 session bus.
     #[command(name = "mcp-serve")]
     McpServe(McpServeArgs),
@@ -253,6 +253,16 @@ pub struct BusArgs {
     pub verbosity: BusVerbosity,
     #[command(subcommand)]
     pub command: BusCommand,
+}
+
+impl Command {
+    /// Unbox `Command::Bus`.
+    pub fn into_bus_args(self) -> Option<BusArgs> {
+        match self {
+            Self::Bus(args) => Some(*args),
+            _ => None,
+        }
+    }
 }
 
 /// `grok-oss mcp-serve` subcommands. Bus is stdio JSON-RPC only.
@@ -2399,8 +2409,8 @@ mod tests {
             "grok-oss", "bus", "touch", "sess", "approve", "--client", "e2e",
         ])
         .expect("bus touch approve must parse");
-        match bus.command {
-            Some(Command::Bus(bus)) => match bus.command {
+        match bus.command.and_then(Command::into_bus_args) {
+            Some(args) => match args.command {
                 BusCommand::Touch { label, .. } => assert_eq!(label, "approve"),
                 other => panic!("expected Bus Touch, got {other:?}"),
             },
@@ -2416,8 +2426,8 @@ mod tests {
                 "grok-oss", "bus", "touch", "sess", label, "--client", "e2e",
             ])
             .unwrap_or_else(|err| panic!("bus touch {label} must parse: {err}"));
-            match parsed.command {
-                Some(Command::Bus(bus)) => match bus.command {
+            match parsed.command.and_then(Command::into_bus_args) {
+                Some(args) => match args.command {
                     BusCommand::Touch { label: got, .. } => assert_eq!(&got, label),
                     other => panic!("expected Bus Touch, got {other:?}"),
                 },
@@ -2516,8 +2526,8 @@ mod tests {
             "e2e",
         ])
         .expect("bus interject must parse");
-        let command = match parsed.command {
-            Some(Command::Bus(BusArgs { command, .. })) => command,
+        let command = match parsed.command.and_then(Command::into_bus_args) {
+            Some(args) => args.command,
             other => panic!("expected bus interject, got {other:?}"),
         };
         assert!(
@@ -2541,8 +2551,8 @@ mod tests {
             "grok-oss", "bus", "queue", "sess", "queued", "--client", "e2e",
         ])
         .expect("bus queue must parse");
-        let command = match parsed.command {
-            Some(Command::Bus(BusArgs { command, .. })) => command,
+        let command = match parsed.command.and_then(Command::into_bus_args) {
+            Some(args) => args.command,
             other => panic!("expected bus queue, got {other:?}"),
         };
         assert!(
@@ -2558,8 +2568,8 @@ mod tests {
         assert_eq!(verb, "wait");
         let parsed = PagerArgs::try_parse_from(["grok-oss", "bus", "wait", "sess"])
             .expect("bus wait must parse");
-        let command = match parsed.command {
-            Some(Command::Bus(BusArgs { command, .. })) => command,
+        let command = match parsed.command.and_then(Command::into_bus_args) {
+            Some(args) => args.command,
             other => panic!("expected bus wait, got {other:?}"),
         };
         assert!(
@@ -2572,11 +2582,11 @@ mod tests {
     fn bus_look_parses_depth_flag() {
         let parsed = PagerArgs::try_parse_from(["grok-oss", "bus", "look", "sess", "--depth", "2"])
             .expect("bus look --depth 2 must parse");
-        match parsed.command {
-            Some(Command::Bus(BusArgs {
+        match parsed.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
                 command: BusCommand::Look { session, .. },
                 ..
-            })) => {
+            } => {
                 assert_eq!(session.as_deref(), Some("sess"));
             }
             other => panic!("expected bus look, got {other:?}"),
@@ -2657,12 +2667,12 @@ mod tests {
                 let parsed = PagerArgs::try_parse_from(&after_bus).unwrap_or_else(|err| {
                     panic!("bus {verb} must parse format/verbosity before the verb {after_bus:?}: {err}")
                 });
-                match parsed.command {
-                    Some(Command::Bus(BusArgs {
+                match parsed.command.and_then(Command::into_bus_args) {
+                    Some(BusArgs {
                         format,
                         verbosity,
                         command,
-                    })) => {
+                    } => {
                         assert_eq!(format.to_string(), flags[1], "format before {verb}");
                         assert_eq!(verbosity.to_string(), flags[3], "verbosity before {verb}");
                         let debug = format!("{command:?}").to_ascii_lowercase();
@@ -2681,10 +2691,10 @@ mod tests {
                 let parsed = PagerArgs::try_parse_from(&after_verb).unwrap_or_else(|err| {
                     panic!("bus {verb} must parse format/verbosity after the verb {after_verb:?}: {err}")
                 });
-                match parsed.command {
-                    Some(Command::Bus(BusArgs {
+                match parsed.command.and_then(Command::into_bus_args) {
+                    Some(BusArgs {
                         format, verbosity, ..
-                    })) => {
+                    } => {
                         assert_eq!(format.to_string(), flags[1], "format after {verb}");
                         assert_eq!(verbosity.to_string(), flags[3], "verbosity after {verb}");
                     }
@@ -2694,10 +2704,10 @@ mod tests {
         }
         let parsed =
             PagerArgs::try_parse_from(["grok-oss", "bus", "look", "sess"]).expect("look defaults");
-        match parsed.command {
-            Some(Command::Bus(BusArgs {
+        match parsed.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
                 format, verbosity, ..
-            })) => {
+            } => {
                 assert_eq!(format, BusOutputFormat::Toon);
                 assert_eq!(verbosity, BusVerbosity::Normal);
             }
@@ -2711,8 +2721,8 @@ mod tests {
             "grok-oss", "bus", "cancel", "sess", "--client", "e2e", "--child", "l2-id",
         ])
         .expect("bus cancel --child must parse");
-        match cancel.command {
-            Some(Command::Bus(BusArgs {
+        match cancel.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
                 command:
                     BusCommand::Cancel {
                         session,
@@ -2720,7 +2730,7 @@ mod tests {
                         child,
                     },
                 ..
-            })) => {
+            } => {
                 assert_eq!(session, "sess");
                 assert_eq!(client, "e2e");
                 assert_eq!(child.as_deref(), Some("l2-id"));
@@ -2730,11 +2740,11 @@ mod tests {
         let cancel_l1 =
             PagerArgs::try_parse_from(["grok-oss", "bus", "cancel", "sess", "--client", "e2e"])
                 .expect("bus cancel without --child must parse");
-        match cancel_l1.command {
-            Some(Command::Bus(BusArgs {
+        match cancel_l1.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
                 command: BusCommand::Cancel { child, .. },
                 ..
-            })) => {
+            } => {
                 assert_eq!(child, None, "without --child, cancel stops the L1 turn");
             }
             other => panic!("expected bus cancel L1, got {other:?}"),
@@ -2748,11 +2758,11 @@ mod tests {
             "l2-id",
         ])
         .expect("bus transcript --child must parse");
-        match transcript.command {
-            Some(Command::Bus(BusArgs {
+        match transcript.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
                 command: BusCommand::Transcript { session, child, .. },
                 ..
-            })) => {
+            } => {
                 assert_eq!(session, "sess");
                 assert_eq!(child.as_deref(), Some("l2-id"));
             }
@@ -2760,11 +2770,11 @@ mod tests {
         }
         let limits = PagerArgs::try_parse_from(["grok-oss", "bus", "limits", "sess", "--refresh"])
             .expect("bus limits --refresh must parse");
-        match limits.command {
-            Some(Command::Bus(BusArgs {
+        match limits.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
                 command: BusCommand::Limits { session, refresh },
                 ..
-            })) => {
+            } => {
                 assert_eq!(session, "sess");
                 assert!(refresh);
             }
@@ -2772,19 +2782,19 @@ mod tests {
         }
         let queue_list = PagerArgs::try_parse_from(["grok-oss", "bus", "queue-list", "sess"])
             .expect("bus queue-list must parse");
-        match queue_list.command {
-            Some(Command::Bus(BusArgs {
+        match queue_list.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
                 command: BusCommand::QueueList { session },
                 ..
-            })) => assert_eq!(session, "sess"),
+            } => assert_eq!(session, "sess"),
             other => panic!("expected bus queue-list, got {other:?}"),
         }
         let press = PagerArgs::try_parse_from([
             "grok-oss", "bus", "press", "sess", "pause.on", "--client", "e2e",
         ])
         .expect("bus press must parse");
-        match press.command {
-            Some(Command::Bus(BusArgs {
+        match press.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
                 command:
                     BusCommand::Press {
                         session,
@@ -2792,7 +2802,7 @@ mod tests {
                         client,
                     },
                 ..
-            })) => {
+            } => {
                 assert_eq!(session, "sess");
                 assert_eq!(id, "pause.on");
                 assert_eq!(client, "e2e");
@@ -2805,40 +2815,40 @@ mod tests {
     fn bus_look_and_subagents_parse_depth() {
         let look_default = PagerArgs::try_parse_from(["grok-oss", "bus", "look", "sess"])
             .expect("look default depth");
-        match look_default.command {
-            Some(Command::Bus(BusArgs {
+        match look_default.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
                 command: BusCommand::Look { depth, .. },
                 ..
-            })) => assert_eq!(depth, 0, "look default depth is 0"),
+            } => assert_eq!(depth, 0, "look default depth is 0"),
             other => panic!("expected look, got {other:?}"),
         }
         let look_two =
             PagerArgs::try_parse_from(["grok-oss", "bus", "look", "sess", "--depth", "2"])
                 .expect("look --depth 2");
-        match look_two.command {
-            Some(Command::Bus(BusArgs {
+        match look_two.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
                 command: BusCommand::Look { depth, .. },
                 ..
-            })) => assert_eq!(depth, 2),
+            } => assert_eq!(depth, 2),
             other => panic!("expected look, got {other:?}"),
         }
         let sub_default = PagerArgs::try_parse_from(["grok-oss", "bus", "subagents", "sess"])
             .expect("subagents default depth");
-        match sub_default.command {
-            Some(Command::Bus(BusArgs {
+        match sub_default.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
                 command: BusCommand::Subagents { depth, .. },
                 ..
-            })) => assert_eq!(depth, 2, "subagents default depth is 2"),
+            } => assert_eq!(depth, 2, "subagents default depth is 2"),
             other => panic!("expected subagents, got {other:?}"),
         }
         let sub_one =
             PagerArgs::try_parse_from(["grok-oss", "bus", "subagents", "sess", "--depth", "1"])
                 .expect("subagents --depth 1");
-        match sub_one.command {
-            Some(Command::Bus(BusArgs {
+        match sub_one.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
                 command: BusCommand::Subagents { depth, .. },
                 ..
-            })) => assert_eq!(depth, 1),
+            } => assert_eq!(depth, 1),
             other => panic!("expected subagents, got {other:?}"),
         }
         for argv in [
@@ -2866,11 +2876,11 @@ mod tests {
             "5",
         ])
         .expect("bus wait --state idle --timeout 5 must parse");
-        match parsed.command {
-            Some(Command::Bus(BusArgs {
+        match parsed.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
                 command: BusCommand::Wait { session, .. },
                 ..
-            })) => {
+            } => {
                 assert_eq!(session, "sess");
             }
             other => panic!("expected bus wait, got {other:?}"),
@@ -2919,8 +2929,8 @@ mod tests {
         assert_eq!(verb, "plan");
         let parsed = PagerArgs::try_parse_from(["grok-oss", "bus", "plan", "sess"])
             .expect("bus plan must parse");
-        let command = match parsed.command {
-            Some(Command::Bus(BusArgs { command, .. })) => command,
+        let command = match parsed.command.and_then(Command::into_bus_args) {
+            Some(args) => args.command,
             other => panic!("expected bus plan, got {other:?}"),
         };
         assert!(
@@ -2965,14 +2975,14 @@ mod tests {
             "grok-oss", "bus", "type", "sess", "--stdin", "--submit", "--client", "e2e",
         ])
         .expect("type --stdin --submit must parse");
-        match parsed.command {
-            Some(Command::Bus(BusArgs {
+        match parsed.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
                 command:
                     BusCommand::Type {
                         session, client, ..
                     },
                 ..
-            })) => {
+            } => {
                 assert_eq!(session, "sess");
                 assert_eq!(client, "e2e");
             }

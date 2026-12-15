@@ -178,7 +178,7 @@ const CTRL_MODAL_CANCEL_CONTINUE: &str = "modal.cancel_continue";
 const CTRL_MODAL_CANCEL_ALWAYS_STOP: &str = "modal.cancel_always_stop";
 const CTRL_MODAL_CANCEL_ALWAYS_CONTINUE: &str = "modal.cancel_always_continue";
 
-const BUS_VISIBLE_CONTROL_CATALOG: &[(&str, &str, &'static str)] = &[
+const BUS_VISIBLE_CONTROL_CATALOG: &[(&str, &str, &str)] = &[
     ("session_board.row", "Session board", "session"),
     ("tasks.clear", "Clear tasks", "tasks"),
     ("tasks.kill", "Kill task", "tasks"),
@@ -428,7 +428,7 @@ pub fn bus_visible_controls(app: &AppView, agent: AgentId) -> Vec<BusControl> {
         out.push(BusControl {
             id: (*id).to_string(),
             label: (*label).to_string(),
-            area: *area,
+            area,
             enabled: true,
         });
     }
@@ -501,7 +501,7 @@ pub fn bus_visible_controls(app: &AppView, agent: AgentId) -> Vec<BusControl> {
         }
     }
     let mut seen: std::collections::HashSet<String> = out.iter().map(|c| c.id.clone()).collect();
-    const TABLE: &[(&str, &str, &'static str)] = &[
+    const TABLE: &[(&str, &str, &str)] = &[
         (CTRL_SESSION_BOARD_ROW, "Open session board row", "session"),
         (CTRL_TASKS_CLEAR, "Clear completed tasks", "tasks"),
         (CTRL_TASKS_KILL, "Kill task", "tasks"),
@@ -850,10 +850,20 @@ fn press_plan_cta(
     use crate::views::plan_approval_view::PlanPromptIntent;
     let outcome = match app.active_view {
         ActiveView::Agent(id) => app.agents.get_mut(&id).map(|agent| match cta {
-            SelectedPlanCta::Revise => agent.focus_plan_prompt(PlanPromptIntent::Revise),
-            SelectedPlanCta::Comment => agent.focus_plan_prompt(PlanPromptIntent::Comment),
+            SelectedPlanCta::Revise | SelectedPlanCta::Comment => {
+                if let Some(viewer) = agent.line_viewer.as_mut() {
+                    viewer.plan_mut().selected_cta = Some(cta);
+                }
+                let intent = if cta == SelectedPlanCta::Revise {
+                    PlanPromptIntent::Revise
+                } else {
+                    PlanPromptIntent::Comment
+                };
+                agent.focus_plan_prompt(intent)
+            }
             SelectedPlanCta::Exit => {
                 agent.leave_parked_isolated_preview();
+                agent.plan_approval_view = None;
                 InputOutcome::Changed
             }
             _ => InputOutcome::Unchanged,
@@ -1128,7 +1138,9 @@ fn edit_row(
         return Ok(effects);
     }
     if let Some(idx) = find_local_index(av, id) {
-        let local_id = av.session.pending_prompts[idx].id;
+        let Some(local_id) = av.session.pending_prompts.get(idx).map(|p| p.id) else {
+            return Err(BusControlError::QueueChanged);
+        };
         if let Some(av) = agent_mut(app, agent) {
             if let Some(row) = av
                 .session
@@ -1165,7 +1177,9 @@ fn send_now_row(
         ));
     }
     if let Some(idx) = find_local_index(av, id) {
-        let local_id = av.session.pending_prompts[idx].id;
+        let Some(local_id) = av.session.pending_prompts.get(idx).map(|p| p.id) else {
+            return Err(BusControlError::QueueChanged);
+        };
         let Some(av) = agent_mut(app, agent) else {
             return Err(BusControlError::QueueChanged);
         };

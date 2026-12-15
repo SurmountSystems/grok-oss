@@ -6,6 +6,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use axum::Router;
@@ -66,6 +67,17 @@ impl MockServer {
 // Config + request helpers
 // ---------------------------------------------------------------------------
 
+
+fn isolated_rate_limit_home() -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    std::env::temp_dir().join(format!(
+        "xai-grok-sampler-test-actor-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
 fn test_config(base_url: String, model: &str) -> SamplerConfig {
     SamplerConfig {
         api_key: Some("test-key".into()),
@@ -77,10 +89,12 @@ fn test_config(base_url: String, model: &str) -> SamplerConfig {
         // Keep retries minimal so tests don't take forever.
         max_retries: Some(2),
         idle_timeout_secs: Some(30),
+        // Unique home so wait_before_attempt does not open real $GROK_HOME
+        // and does not share 127.0.0.1+test-key with a sibling 429 test.
+        rate_limit_home: Some(isolated_rate_limit_home()),
         ..Default::default()
     }
 }
-
 fn user_request(text: &str) -> ConversationRequest {
     ConversationRequest {
         items: vec![ConversationItem::User(UserItem {

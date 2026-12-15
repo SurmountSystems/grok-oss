@@ -245,8 +245,10 @@ pub(crate) async fn run_request_task(
             return request_id;
         }
 
-        // Cross-process rate-limit coordination: wait until peers say the provider is open.
-        if !wait_before_attempt(&config, &cancel_token).await {
+        // Peers wait here on first attempt. Same-request HTTP 429 retries already
+        // slept Retry-After or jittered backoff in apply_retry_decision; this
+        // request's own observe of DEFAULT_RATE_LIMIT_WAIT must not sleep again.
+        if retry_count == 0 && !wait_before_attempt(&config, &cancel_token).await {
             handle_cancellation(&event_tx, &request_id, &mut completion);
             return request_id;
         }

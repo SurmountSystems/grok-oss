@@ -859,7 +859,7 @@ mod tests {
                     );
                     assert_exact_row_keys(
                         json.get("descendants").expect("normal look descendants"),
-                        &["id", "layer", "parent", "state", "tool", "elapsed"],
+                        &["id", "layer", "parent", "state", "tool", "elapsed", "state_secs"],
                     );
                     assert_exact_row_keys(
                         json.get("bg_commands").expect("normal look bg_commands"),
@@ -884,7 +884,7 @@ mod tests {
                     );
                     assert_exact_row_keys(
                         json.get("descendants").expect("full look descendants"),
-                        &["id", "layer", "parent", "state", "tool", "elapsed"],
+                        &["id", "layer", "parent", "state", "tool", "elapsed", "state_secs"],
                     );
                     assert_exact_row_keys(
                         json.get("bg_commands").expect("full look bg_commands"),
@@ -920,7 +920,7 @@ mod tests {
                     assert_has_keys(&json, &["n", "note", "bg_commands"]);
                     assert_exact_row_keys(
                         agent_rows(&json),
-                        &["id", "layer", "parent", "state", "tool", "elapsed"],
+                        &["id", "layer", "parent", "state", "tool", "elapsed", "state_secs"],
                     );
                     assert_exact_row_keys(
                         json.get("bg_commands").expect("subagents bg_commands"),

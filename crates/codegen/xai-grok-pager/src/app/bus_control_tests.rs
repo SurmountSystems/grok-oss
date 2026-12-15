@@ -763,8 +763,8 @@ fn bus_touch_approve_is_rejected_and_plan_approve_has_no_bus_path() {
         "grok-oss", "bus", "touch", "sess", "approve", "--client", "e2e",
     ]);
     let bus = bus_clap.expect("bus touch approve must parse");
-    match bus.command {
-        Some(Command::Bus(bus)) => match bus.command {
+    match bus.command.and_then(Command::into_bus_args) {
+        Some(args) => match args.command {
             BusCommand::Touch { label, .. } => assert_eq!(label, "approve"),
             other => panic!("expected Bus Touch, got {other:?}"),
         },

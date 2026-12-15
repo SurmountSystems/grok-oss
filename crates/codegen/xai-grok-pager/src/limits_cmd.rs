@@ -248,7 +248,10 @@ pub fn parse_limits_named_args(args: &str) -> Result<LimitsNamedAction, String> 
 fn pool_slash_leftovers_ok(rest: &[&str]) -> bool {
     let mut i = 0;
     while i < rest.len() {
-        let w = limits_word_alias(rest[i]);
+        let Some(tok) = rest.get(i) else {
+            return false;
+        };
+        let w = limits_word_alias(tok);
         match w {
             "json" | "refresh" => i += 1,
             "format" => match rest.get(i + 1).map(|s| limits_word_alias(s)) {
