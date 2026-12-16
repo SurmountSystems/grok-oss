@@ -262,7 +262,9 @@ fn to_system_reminder_inner(
             elapsed_secs: w.elapsed_ms / 1000,
         })
         .collect();
-    let mut active = reminder::format_active_agent_sections(
+    // Shared formatter already teaches issue 291: waiting is one blocking
+    // wait that returns once. Do not rewrite that intro into a poll loop.
+    let active = reminder::format_active_agent_sections(
         &ActiveAgentReminderState {
             running_commands: &commands,
             todos: &todos,
@@ -279,7 +281,6 @@ fn to_system_reminder_inner(
             })
             .as_ref(),
     );
-    rewrite_running_subagent_intro(&mut active, subagent_tool_names);
 
     let mut after_active = Vec::new();
     // Connected MCP servers (shell-only)
@@ -325,39 +326,6 @@ fn to_system_reminder_inner(
     sections.extend(after_active);
 
     reminder::wrap_system_reminder(sections)
-}
-
-/// The shell contract's Running Subagents intro is shorter than the shared
-/// formatter. Rewrite that paragraph here so the shared crate stays unchanged.
-fn rewrite_running_subagent_intro(sections: &mut [String], names: Option<&SubagentToolNames>) {
-    let Some(names) = names else {
-        return;
-    };
-    let old_prefix = format!(
-        "## Running Subagents\n\
-         These subagents were launched before this compaction and are still running. \
-         Keep working; completion is a notification. \
-         Use follow_up with the subagent_id to continue a still-running nested specialist. \
-         A completed id uses resume_from. Do not kill or respawn. \
-         Use `{}` with the subagent_id for an optional snapshot (omit timeout or pass 0). \
-         Do not start a blocking wait on a long-running builder. \
-         Use `{}` with the subagent_id to cancel a subagent.\n",
-        names.poll, names.cancel
-    );
-    let new_prefix = format!(
-        "## Running Subagents\n\
-         These subagents were launched before this compaction and are still running. \
-         Use follow_up with the subagent_id to continue a still-running nested specialist. \
-         A completed id uses resume_from. Do not kill or respawn. \
-         Use `{}` with the subagent_id to check their status or retrieve results. \
-         Use `{}` with the subagent_id to cancel a subagent.\n",
-        names.poll, names.cancel
-    );
-    for section in sections {
-        if let Some(rest) = section.strip_prefix(&old_prefix) {
-            *section = format!("{new_prefix}{rest}");
-        }
-    }
 }
 
 #[cfg(test)]
@@ -704,8 +672,13 @@ mod tests {
         );
     }
 
+    /// GitHub issue 291. Waiting on a subagent is one blocking wait that
+    /// returns once. Snapshots do not add progress turns to the parent.
+    /// The exact reminder is this session's live state only: it omits a
+    /// sibling session id.
     #[test]
     fn reminder_omits_a_sibling_session_id() {
+        let sibling_session_id = "sibling-session-id";
         let ctx = CompactionStateContext {
             running_tasks: vec![BackgroundTaskSummary {
                 task_id: "task-1".into(),
@@ -729,7 +702,34 @@ mod tests {
             to_system_reminder_sync(&ctx, &[], &[], Some(&names), None, None).expect("reminder");
         assert_eq!(
             text,
-            "<system-reminder>\n## Running Background Tasks\nThese tasks are still running:\n- \"task-1\": `cargo test` (running, run_terminal_command)\n\n## Running Subagents\nThese subagents were launched before this compaction and are still running. Use follow_up with the subagent_id to continue a still-running nested specialist. A completed id uses resume_from. Do not kill or respawn. Use `get_task_output` with the subagent_id to check their status or retrieve results. Use `kill_task` with the subagent_id to cancel a subagent.\n- \"child-1\": `find files` (running for 5s, explore)\n</system-reminder>"
+            "<system-reminder>\n## Running Background Tasks\nThese tasks are still running:\n- \"task-1\": `cargo test` (running, run_terminal_command)\n\n## Running Subagents\nThese subagents were launched before this compaction and are still running. Keep working; completion is a notification. Use follow_up with the subagent_id to continue a still-running nested specialist. A completed id uses resume_from. Do not kill or respawn. Waiting on a still-running subagent is one blocking wait via `get_task_output` that returns once, when the subagent finishes or reports. Do not poll. Snapshots do not add progress turns or progress narration to the parent. Use `kill_task` with the subagent_id to cancel a subagent.\n- \"child-1\": `find files` (running for 5s, explore)\n</system-reminder>"
+        );
+        let lower = text.to_ascii_lowercase();
+        assert!(
+            lower.contains("one blocking") && lower.contains("returns once"),
+            "issue 291: waiting on a subagent is one blocking wait that returns once: {text}"
+        );
+        assert!(
+            lower.contains("do not poll"),
+            "issue 291: compaction reminder must not teach a poll loop: {text}"
+        );
+        assert!(
+            lower.contains("progress turn") || lower.contains("progress narration"),
+            "issue 291: snapshots do not add progress turns to the parent: {text}"
+        );
+        assert!(
+            !lower.contains("check their status or retrieve results")
+                && !lower.contains("optional snapshot")
+                && !lower.contains("omit timeout or pass 0"),
+            "issue 291: reminder must not tell the model to poll: {text}"
+        );
+        assert!(
+            text.contains("\"task-1\"") && text.contains("\"child-1\""),
+            "this session's live ids stay in the reminder: {text}"
+        );
+        assert!(
+            !text.contains(sibling_session_id),
+            "reminder omits a sibling session id: {text}"
         );
     }
 

@@ -135,3 +135,52 @@ pub struct SubagentsSnapshot {
     pub descendants: Vec<DescendantRow>,
     pub bg_commands: Vec<BgCommandRow>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bus `descendant_layer` is the same depth rule the UI list uses:
+    /// depth 0 / 1 / None is L2 (`is_l2_list_row`), depth 2 or more is L3.
+    #[test]
+    fn bus_subagents_layer_matches_ui_layer() {
+        assert_eq!(descendant_layer(None), "L2");
+        assert_eq!(descendant_layer(Some(0)), "L2");
+        assert_eq!(descendant_layer(Some(1)), "L2");
+        assert_eq!(descendant_layer(Some(2)), "L3");
+        assert_eq!(descendant_layer(Some(3)), "L3");
+
+        let l2 = DescendantRow {
+            id: "sess-l2".to_owned(),
+            layer: descendant_layer(Some(1)).to_string(),
+            parent: "sess-l1".to_owned(),
+            ..Default::default()
+        };
+        let l3 = DescendantRow {
+            id: "sess-l3".to_owned(),
+            layer: descendant_layer(Some(2)).to_string(),
+            parent: "sess-l2".to_owned(),
+            ..Default::default()
+        };
+
+        assert_eq!(l2.layer, "L2");
+        assert_eq!(l3.layer, "L3");
+        assert_ne!(l2.layer, l3.layer);
+        assert!(descendant_visible_at_depth(1, &l2.layer));
+        assert!(
+            !descendant_visible_at_depth(1, &l3.layer),
+            "depth-1 look must hide L3 the same way the L1 UI list hides depth-2 rows"
+        );
+        assert!(descendant_visible_at_depth(2, &l2.layer));
+        assert!(descendant_visible_at_depth(2, &l3.layer));
+        let visible = filter_descendants_by_depth(&[l2.clone(), l3.clone()], 1);
+        assert_eq!(
+            visible
+                .iter()
+                .map(|row| row.layer.as_str())
+                .collect::<Vec<_>>(),
+            vec!["L2"],
+            "bus look depth 1 must match the L1 UI list: L2 only, not L3"
+        );
+    }
+}

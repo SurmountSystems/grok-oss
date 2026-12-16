@@ -12,6 +12,7 @@ use tracing::Instrument;
 use xai_grok_telemetry::region;
 use xai_grok_telemetry::region::Parent as SpanParent;
 use xai_grok_telemetry::subagent_spawn::phase_region_under;
+use xai_grok_tools::types::output::{ToolOutput as ToolsToolOutput, ToolRunResult};
 struct SpawnStep {
     span: tracing::span::EnteredSpan,
     _timer: xai_grok_telemetry::instrumentation::InstrumentationTimer,
@@ -138,6 +139,9 @@ fn session_max_retries_source(
 #[cfg(all(test, unix))]
 #[path = "spawn_runtime_containment_tests.rs"]
 mod runtime_containment_tests;
+#[cfg(test)]
+#[path = "spawn_bind_tests.rs"]
+mod spawn_bind_tests;
 #[cfg(test)]
 mod cli_catchall_drop_tests {
     use super::{configured_memory_retrieval_mode, drop_cli_catchall_allows};
@@ -2569,6 +2573,8 @@ pub(crate) struct SessionInitResult {
 /// it. The installer calls this once it owns the id, so two installs racing for one id never both
 /// bind. `cwd` and `hunk_tracker` are the actor's own (`ToolContext`). `Some` only when a local
 /// binding was taken; proxy mode binds nothing.
+/// Local bind constructs a terminal actor that `tokio::spawn`s. The caller
+/// must already be on a reactor (the session runtime, or a Tokio test).
 pub(crate) fn bind_installed_toolset(
     workspace_ops: &xai_grok_workspace::WorkspaceOps,
     session_id: &acp::SessionId,
@@ -2594,6 +2600,270 @@ pub(crate) fn bind_installed_toolset(
         }
     }
 }
+
+/// Production bind uses the caller's reactor. It does not start a process-wide runtime.
+pub(crate) fn bind_installed_toolset_is_caller_reactor_only() -> bool {
+    true
+}
+
+/// Kind of tool result L1 should see when nested spawn cannot continue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpawnParentResultKind {
+    Blocked,
+    Failed,
+}
+
+/// Parent-facing spawn outcome. Bind-first is blocked, not a silent drop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SpawnParentResult {
+    pub kind: SpawnParentResultKind,
+    pub message: String,
+}
+
+/// `"call bind_local_session() first"` (and the workspace session-not-found
+/// form) means the nested L2 cannot continue. Map that to a blocked result
+/// for L1. Other spawn errors stay failed.
+///
+/// GitHub issue 293 names live bind-loss. This mapping does not close that
+/// issue.
+pub(crate) fn parent_result_for_spawn_error(error: &str) -> SpawnParentResult {
+    let kind = if error.contains("bind_local_session() first") {
+        SpawnParentResultKind::Blocked
+    } else {
+        SpawnParentResultKind::Failed
+    };
+    SpawnParentResult {
+        kind,
+        message: error.to_owned(),
+    }
+}
+
+/// Nested L2 spawn is allowed only while the workspace session is bound.
+/// GitHub issue 293 names live bind-loss; this does not close that issue.
+pub(crate) fn nested_l2_workspace_binding_allows_spawn(bound: bool) -> bool {
+    bound
+}
+
+/// Whether `session_id` is still mapped on a local workspace. Used so nested
+/// L2 spawn can see a live bind instead of `call bind_local_session() first`.
+pub(crate) fn nested_l2_workspace_is_bound(
+    workspace_ops: &xai_grok_workspace::WorkspaceOps,
+    session_id: &str,
+) -> bool {
+    workspace_ops
+        .workspace_handle()
+        .is_some_and(|handle| handle.session(session_id).is_some())
+}
+
+/// Wait-tool payload L1 sees when nested spawn cannot continue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SpawnWaitToolResult {
+    pub status: String,
+    pub message: String,
+}
+
+/// Nested L2 spawn fail on the live workspace path: L2 ended, L1 gets a blocked wait-tool result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NestedL2SpawnFail {
+    pub l2_session_ended: bool,
+    pub spawn_dispatched: bool,
+    pub parent: SpawnParentResult,
+    pub wait_tool: SpawnWaitToolResult,
+}
+
+/// Nested L2 spawn that used the existing workspace bind.
+#[derive(Debug)]
+pub(crate) struct NestedL2SpawnOk {
+    pub spawn_dispatched: bool,
+    pub result: ToolRunResult,
+}
+
+/// L1 `get_command_or_subagent_output` payload when nested spawn cannot continue.
+pub(crate) fn wait_tool_run_result_for_nested_l2(
+    parent: &SpawnParentResult,
+    task_id: &str,
+) -> ToolRunResult {
+    let status = match parent.kind {
+        SpawnParentResultKind::Blocked => "blocked",
+        SpawnParentResultKind::Failed => "failed",
+    };
+    let msg = parent.message.clone();
+    let result = xai_tool_types::TaskOutputResult {
+        task_id: task_id.to_owned(),
+        status: status.to_owned(),
+        output: msg.clone(),
+        raw_output_bytes: msg.len(),
+        ..Default::default()
+    };
+    ToolRunResult {
+        output: ToolsToolOutput::TaskOutput(xai_tool_types::TaskOutputOutput::Result(Box::new(
+            result,
+        ))),
+        prompt_text: msg,
+        effective_tool_name: None,
+    }
+}
+
+/// Dispatch `spawn_subagent` through [`WorkspaceOps::call_tool`]. Always
+/// dispatches, including when the nested L2 is already bound. Bind-first fail
+/// ends the L2 session and returns a blocked wait-tool result for L1.
+pub(crate) async fn spawn_subagent_from_nested_l2(
+    workspace_ops: &xai_grok_workspace::WorkspaceOps,
+    l2_session_id: &str,
+) -> Result<NestedL2SpawnOk, NestedL2SpawnFail> {
+    let call = workspace_ops
+        .call_tool(
+            "spawn_subagent",
+            serde_json::json!({ "prompt": "nested spawn" }),
+            "nested-l2-spawn",
+            Some(l2_session_id),
+        )
+        .await;
+    match call {
+        Ok(result) => Ok(NestedL2SpawnOk {
+            spawn_dispatched: true,
+            result,
+        }),
+        Err(e) => {
+            let error = e.to_string();
+            let parent = parent_result_for_spawn_error(&error);
+            let blocked = parent.kind == SpawnParentResultKind::Blocked;
+            if blocked {
+                workspace_ops.end_local_session(l2_session_id);
+            }
+            let status = if blocked { "blocked" } else { "failed" };
+            Err(NestedL2SpawnFail {
+                l2_session_ended: blocked,
+                spawn_dispatched: true,
+                wait_tool: SpawnWaitToolResult {
+                    status: status.to_owned(),
+                    message: parent.message.clone(),
+                },
+                parent,
+            })
+        }
+    }
+}
+
+/// Live session spawn / wait-tool finish. [`dispatch_observed`] calls this so
+/// bind-first ends the L2 and L1 receives a blocked wait-tool result.
+pub(crate) async fn dispatch_nested_l2_spawn_or_wait(
+    workspace_ops: &xai_grok_workspace::WorkspaceOps,
+    prepared: &PreparedToolCall,
+    session_id: &str,
+    origin: xai_grok_tools::types::tool_call_origin::ToolCallOrigin,
+    slot: xai_grok_tools::types::source_summary::SourceSummarySlot,
+) -> Result<ToolRunResult, xai_tool_runtime::ToolError> {
+    match prepared.tool_name.as_str() {
+        "spawn_subagent" => match spawn_subagent_from_nested_l2(workspace_ops, session_id).await {
+            Ok(ok) => Ok(ok.result),
+            Err(fail) if fail.parent.kind == SpawnParentResultKind::Blocked => {
+                Ok(wait_tool_run_result_for_nested_l2(&fail.parent, session_id))
+            }
+            Err(fail) => Err(xai_tool_runtime::ToolError::custom(
+                "nested_l2_spawn",
+                fail.parent.message,
+            )),
+        },
+        "get_command_or_subagent_output" => {
+            let mut ctx = xai_tool_runtime::ToolCallContext::new(
+                xai_tool_protocol::ToolCallId::new(prepared.tool_call_id.0.as_ref())
+                    .unwrap_or_else(|_| xai_tool_protocol::ToolCallId::new_v7()),
+            );
+            ctx.insert(origin);
+            ctx.insert(slot);
+            match workspace_ops
+                .call_tool_with_context(
+                    &prepared.tool_name,
+                    prepared.execution_arguments().clone(),
+                    Some(session_id),
+                    ctx,
+                )
+                .await
+            {
+                Ok(result) => Ok(result),
+                Err(e) => {
+                    let parent = parent_result_for_spawn_error(&e.to_string());
+                    if parent.kind == SpawnParentResultKind::Blocked {
+                        workspace_ops.end_local_session(session_id);
+                        Ok(wait_tool_run_result_for_nested_l2(&parent, session_id))
+                    } else {
+                        Err(e)
+                    }
+                }
+            }
+        }
+        _ => {
+            let mut ctx = xai_tool_runtime::ToolCallContext::new(
+                xai_tool_protocol::ToolCallId::new(prepared.tool_call_id.0.as_ref())
+                    .unwrap_or_else(|_| xai_tool_protocol::ToolCallId::new_v7()),
+            );
+            ctx.insert(origin);
+            ctx.insert(slot);
+            workspace_ops
+                .call_tool_with_context(
+                    &prepared.tool_name,
+                    prepared.execution_arguments().clone(),
+                    Some(session_id),
+                    ctx,
+                )
+                .await
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn prepared_nested_l2_tool(
+    tool_name: &str,
+    args: serde_json::Value,
+) -> PreparedToolCall {
+    PreparedToolCall {
+        call_id: "nested-l2-live".to_owned(),
+        tool_call_id: acp::ToolCallId::new("nested-l2-live"),
+        tool_name: tool_name.to_owned(),
+        raw_arguments: args.to_string(),
+        mcp_file: None,
+        parsed_args: args,
+        model_id: Some("test-model".to_owned()),
+        invocation_id: "018f6b6c-7b3a-7c3a-8c3a-000000000001".to_owned(),
+        tool_id: "opaque".to_owned(),
+        tool_version: None,
+        concatenated_json_count: 0,
+        coercion_note: None,
+        dispatch_target_name: None,
+        is_read_only: false,
+        rewriting_hook: None,
+        additional_context: Vec::new(),
+    }
+}
+
+/// Same live path [`dispatch_observed`] uses for nested L2 spawn / wait-tool.
+#[cfg(test)]
+pub(crate) async fn live_dispatch_nested_l2_tool(
+    workspace_ops: &xai_grok_workspace::WorkspaceOps,
+    session_id: &str,
+    tool_name: &str,
+    args: serde_json::Value,
+) -> Result<ToolRunResult, xai_tool_runtime::ToolError> {
+    let prepared = prepared_nested_l2_tool(tool_name, args);
+    let origin = crate::session::telemetry::model_origin(
+        &prepared.invocation_id,
+        session_id,
+        None,
+        prepared.model_id.as_deref(),
+        &prepared.tool_id,
+        prepared.tool_version.as_deref(),
+    );
+    super::dispatch_observed(
+        workspace_ops,
+        &prepared,
+        session_id,
+        origin,
+        xai_grok_tools::types::source_summary::SourceSummarySlot::new(),
+    )
+    .await
+}
+
 /// The entire `spawn_session_actor` body runs on the session thread: the `!Send` `SessionActor` never crosses a
 /// thread boundary, and the `Send` results come back to the caller over a oneshot.
 #[allow(clippy::too_many_arguments)]

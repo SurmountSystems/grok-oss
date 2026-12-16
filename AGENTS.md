@@ -77,7 +77,7 @@ Nested 401 `reason=no auth context` while the L1 session still talks does not pa
 
 ### File lock
 
-Operator-facing language for the Unix lock on the login auth file is **file lock**. Do not say bare flock in chat, board titles, spawn descriptions, reports, residual, plans, user-guide, or comments humans read. Nextest names the Operator pastes must say file_lock / file lock. libc `flock(2)` wrapper identifiers may stay when they name the syscall, with a short comment that this is the file lock. Dual-pin: [`FORK.md`](FORK.md) and host `~/.grok/AGENTS.md` same headings.
+Operator-facing language for any exclusive Unix lock (login auth file, named-test wait at `/tmp/grok-oss-builder.lock`, and the same class) is **file lock**. Do not say **builder lock**. Example title: "Wait for the file lock, then run the pager hierarchy tests". Never write the bare word flock in titles, spawn descriptions, reports, residual, plans, user-guide, comments humans read, or the PR description. Put this in every L2 and L3 spawn instruction. Nextest names the Operator pastes must say file_lock / file lock. The flock command and libc `flock(2)` identifiers may stay in shell commands and code, with a short comment that this is the file lock. Dual-pin: [`FORK.md`](FORK.md) and host `~/.grok/AGENTS.md` same headings.
 
 ### A direct instruction is work
 

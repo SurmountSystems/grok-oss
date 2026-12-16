@@ -16,7 +16,7 @@ impl AsyncTerminalRunner for DummyTerminal {
     }
 }
 /// Create a minimal SessionActor for testing auto-compact logic.
-async fn create_test_actor(
+pub(crate) async fn create_test_actor(
     total_tokens: u64,
     context_window: u64,
     threshold_percent: u8,

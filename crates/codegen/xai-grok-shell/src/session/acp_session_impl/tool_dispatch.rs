@@ -42,13 +42,20 @@ pub(super) async fn dispatch_tool(
     .await
 }
 
-pub(super) async fn dispatch_observed(
+pub(crate) async fn dispatch_observed(
     workspace_ops: &xai_grok_workspace::WorkspaceOps,
     prepared: &PreparedToolCall,
     session_id: &str,
     origin: xai_grok_tools::types::tool_call_origin::ToolCallOrigin,
     slot: xai_grok_tools::types::source_summary::SourceSummarySlot,
 ) -> Result<ToolRunResult, xai_tool_runtime::ToolError> {
+    if matches!(
+        prepared.tool_name.as_str(),
+        "spawn_subagent" | "get_command_or_subagent_output"
+    ) {
+        return dispatch_nested_l2_spawn_or_wait(workspace_ops, prepared, session_id, origin, slot)
+            .await;
+    }
     let mut ctx = xai_tool_runtime::ToolCallContext::new(
         xai_tool_protocol::ToolCallId::new(prepared.tool_call_id.0.as_ref())
             .unwrap_or_else(|_| xai_tool_protocol::ToolCallId::new_v7()),

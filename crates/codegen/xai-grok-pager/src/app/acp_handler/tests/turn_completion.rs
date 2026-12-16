@@ -3776,13 +3776,12 @@
         }
         fn block_label(app: &AppView, child_sid: &str) -> Option<String> {
             let agent = app.agents.get(&AgentId(0)).unwrap();
+            // Nested turn-end does not mint a scrollback id. A second spawn
+            // while one L2 is still live is an L3 with no L1 Subagent block.
             let entry_id = agent
                 .subagent_sessions
                 .get(child_sid)
-                .unwrap()
-                .attempt
-                .scrollback_entry_id
-                .unwrap();
+                .and_then(|info| info.attempt.scrollback_entry_id)?;
             let entry = agent.scrollback.get_by_id(entry_id).unwrap();
             let crate::scrollback::block::RenderBlock::Subagent(sb) = &entry.block else {
                 panic!("expected Subagent block");
@@ -3814,6 +3813,8 @@
             "TurnCompleted must clear the collapsed block label"
         );
 
+        // Fresh parent so this rail stays an L2 with an L1 collapsed block.
+        let mut app = make_app_with_agent("sess-parent");
         let pc_sid = "child-activity-pc";
         let _ = handle(
             make_ext_session_notification("sess-parent", test_subagent_spawned("sess-parent", pc_sid)),

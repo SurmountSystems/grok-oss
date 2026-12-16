@@ -19,7 +19,9 @@ use crate::scrollback::render::ScratchBuffer;
 use crate::views::prompt_widget::PromptWidget;
 use crate::views::welcome::WelcomePromptFocus;
 use agent_client_protocol::v1::schema as acp;
-use crossterm::event::{Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+};
 use indexmap::IndexMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -595,6 +597,10 @@ pub struct AppView {
     pub cursor: CursorState,
     /// Pending double-press confirmation (quit, etc.).
     pub pending_action: Option<PendingAction>,
+    /// Confirm window after a Ctrl+C / Ctrl+Shift+C `CancelTurn`.
+    /// A second press inside this window quits even if nested work kept `TurnRunning`.
+    /// This is not the idle pending-quit flag.
+    pub(crate) cancel_then_quit_until: Option<Instant>,
     /// Pending exit-session confirmation for slash command path.
     /// Set when `/home` is first typed; confirmed on second invocation within TTL.
     pub exit_session_pending: Option<Instant>,
@@ -1468,6 +1474,7 @@ impl AppView {
             scratch: ScratchBuffer::new(),
             cursor: CursorState::new(),
             pending_action: None,
+            cancel_then_quit_until: None,
             exit_session_pending: None,
             scroll_state: MouseScrollState::default(),
             scroll_config: ScrollConfig::from_settings(),
@@ -2396,7 +2403,8 @@ impl AppView {
 
     /// Handle a terminal event. Routes through the input layer stack:
     /// Pending action check (double-press confirmation)
-    /// Quit always goes through double-press confirmation, even when escalated from agent-level (e.g., Ctrl-C while cancelling).
+    /// Idle quit still uses double-press confirmation.
+    /// A second Ctrl+C or Ctrl+Shift+C inside the cancel-then-quit window quits immediately, even if nested work kept TurnRunning.
     pub fn handle_input(&mut self, ev: &Event) -> InputOutcome {
         self.handle_input_at_with_paste_provenance(
             ev,
@@ -2417,7 +2425,15 @@ impl AppView {
             "non-paste events cannot carry paste provenance"
         );
         let normalized = self.keyboard_normalizer.rescue(ev);
-        let ev: &Event = &normalized;
+        let folded_ctrl_c;
+        let ev: &Event = if let Event::Key(key) = normalized.as_ref()
+            && is_ctrl_shift_c(key)
+        {
+            folded_ctrl_c = Event::Key(as_plain_ctrl_c(key));
+            &folded_ctrl_c
+        } else {
+            normalized.as_ref()
+        };
         let key_event = match ev {
             Event::Key(k) if k.kind != KeyEventKind::Release => Some(k),
             _ => None,
@@ -2472,6 +2488,15 @@ impl AppView {
                 }
             } else {
                 self.pending_action = None;
+            }
+        }
+        if let Some(key) = key_event {
+            if self.cancel_then_quit_armed(arrived_at) {
+                if is_ctrl_c_quit_chord(key) {
+                    self.cancel_then_quit_until = None;
+                    return InputOutcome::Action(Action::Quit);
+                }
+                self.cancel_then_quit_until = None;
             }
         }
         let modal_open = self.is_scroll_blocking_modal_open();
@@ -3032,6 +3057,11 @@ impl AppView {
         {
             return self.apply_exit_session_confirmation(key_event);
         }
+        if matches!(outcome, InputOutcome::Action(Action::CancelTurn))
+            && key_event.is_some_and(is_ctrl_c_quit_chord)
+        {
+            self.arm_cancel_then_quit(arrived_at);
+        }
         if matches!(
             outcome,
             InputOutcome::Action(Action::NewSession | Action::NewWorktreeSession { .. })
@@ -3163,6 +3193,12 @@ impl AppView {
         } else {
             InputOutcome::Action(action)
         }
+    }
+    fn arm_cancel_then_quit(&mut self, now: Instant) {
+        self.cancel_then_quit_until = Some(now + PendingAction::TTL);
+    }
+    fn cancel_then_quit_armed(&self, now: Instant) -> bool {
+        self.cancel_then_quit_until.is_some_and(|until| now < until)
     }
     /// Apply quit confirmation (double-press).
     /// Used both for direct global quit and for escalated quit from agent-level cancel.
@@ -4205,7 +4241,20 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
 }
 /// Handle Up/Down arrow key cycling through a menu of `count` items.
 fn is_quit_signal(key: &crossterm::event::KeyEvent) -> bool {
-    key!('c', CONTROL).matches(key) || key!('d', CONTROL).matches(key)
+    is_ctrl_c_quit_chord(key) || key!('d', CONTROL).matches(key)
+}
+/// Ctrl+C and Ctrl+Shift+C are the same cancel-then-quit chord.
+fn is_ctrl_c_quit_chord(key: &KeyEvent) -> bool {
+    key!('c', CONTROL).matches(key) || is_ctrl_shift_c(key)
+}
+fn is_ctrl_shift_c(key: &KeyEvent) -> bool {
+    key!('c', CONTROL | SHIFT).matches(key)
+}
+fn as_plain_ctrl_c(key: &KeyEvent) -> KeyEvent {
+    let mut out = *key;
+    out.code = KeyCode::Char('c');
+    out.modifiers = KeyModifiers::CONTROL;
+    out
 }
 /// `shortcuts[i]` triggers `menu_dispatch(i)`.
 fn handle_menu_shortcuts(
@@ -5434,6 +5483,90 @@ impl AppView {
         }
         false
     }
+    /// Stall watchdog plus parent wait-tool finish (cancelled or blocked).
+    pub(crate) fn apply_reasoning_stall(
+        &mut self,
+        now: Instant,
+    ) -> Vec<crate::app::actions::Effect> {
+        let mut stall_effects = Vec::new();
+        crate::app::subagent::reasoning_stall::with_app_stall_map(|map| {
+            let agent_ids: Vec<_> = self.agents.keys().copied().collect();
+            for agent_id in agent_ids {
+                let Some(agent) = self.agents.get_mut(&agent_id) else {
+                    continue;
+                };
+                let Some(parent_session_id) = agent.session.session_id.clone() else {
+                    continue;
+                };
+                let child_sids: Vec<String> = agent.subagent_sessions.keys().cloned().collect();
+                for child_sid in child_sids {
+                    let Some(info) = agent.subagent_sessions.get(&child_sid) else {
+                        continue;
+                    };
+                    if !info.is_running() {
+                        let subagent_id = info.subagent_id.to_string();
+                        map.forget(&subagent_id);
+                        continue;
+                    }
+                    let child_session_id = info.child_session_id.clone();
+                    let output_len = agent.subagent_views.get(&child_sid).map(|view| {
+                        crate::app::subagent::reasoning_stall::non_reasoning_output_len(
+                            &view.scrollback,
+                        )
+                    });
+                    let activity_busy = agent
+                        .subagent_views
+                        .get(&child_sid)
+                        .and_then(|view| view.resolve_turn_activity())
+                        .is_some_and(|activity| {
+                            matches!(
+                                activity,
+                                crate::acp::tracker::TurnActivity::ToolRunning { .. }
+                                    | crate::acp::tracker::TurnActivity::WritingToolCall(_)
+                            )
+                        });
+                    let nested_busy = agent.subagent_sessions.values().any(|nested| {
+                        nested.is_running()
+                            && (nested.attempt.parent_session_id.as_deref()
+                                == Some(child_sid.as_str())
+                                || nested.attempt.parent_session_id.as_deref()
+                                    == Some(child_session_id.as_ref()))
+                    });
+                    let busy_with_work = activity_busy || nested_busy;
+                    let subagent_id = {
+                        let Some(info) = agent.subagent_sessions.get_mut(&child_sid) else {
+                            continue;
+                        };
+                        let subagent_id = info.subagent_id.to_string();
+                        stall_effects.extend(
+                            crate::app::subagent::reasoning_stall::tick_reasoning_stall(
+                                map,
+                                crate::app::subagent::reasoning_stall::ReasoningStallTick {
+                                    now,
+                                    agent_id,
+                                    parent_session_id: parent_session_id.clone(),
+                                    child_session_id: acp::SessionId::new(child_sid.as_str()),
+                                    subagent_id: &subagent_id,
+                                    info: &mut info.attempt,
+                                    non_reasoning_output_len: output_len,
+                                    busy_with_work,
+                                },
+                            ),
+                        );
+                        subagent_id
+                    };
+                    if let Some(status) = map.parent_finish(&subagent_id) {
+                        agent.complete_parent_wait_tools_for_stall_finish(
+                            child_sid.as_str(),
+                            &subagent_id,
+                            status,
+                        );
+                    }
+                }
+            }
+        });
+        stall_effects
+    }
     /// Advance animation timers and drain tracing channel.
     /// Called at a fixed rate (~30fps) from the event loop.
     /// Produces redraws when there are running entries with animated accents.
@@ -5495,73 +5628,7 @@ impl AppView {
             }
         }
         {
-            let mut stall_effects = Vec::new();
-            crate::app::subagent::reasoning_stall::with_app_stall_map(|map| {
-                let agent_ids: Vec<_> = self.agents.keys().copied().collect();
-                for agent_id in agent_ids {
-                    let Some(agent) = self.agents.get_mut(&agent_id) else {
-                        continue;
-                    };
-                    let Some(parent_session_id) = agent.session.session_id.clone() else {
-                        continue;
-                    };
-                    let child_sids: Vec<String> = agent.subagent_sessions.keys().cloned().collect();
-                    for child_sid in child_sids {
-                        let Some(info) = agent.subagent_sessions.get(&child_sid) else {
-                            continue;
-                        };
-                        if !info.is_running() {
-                            let subagent_id = info.subagent_id.to_string();
-                            map.forget(&subagent_id);
-                            continue;
-                        }
-                        let child_session_id = info.child_session_id.clone();
-                        let output_len = agent.subagent_views.get(&child_sid).map(|view| {
-                            crate::app::subagent::reasoning_stall::non_reasoning_output_len(
-                                &view.scrollback,
-                            )
-                        });
-                        let activity_busy = agent
-                            .subagent_views
-                            .get(&child_sid)
-                            .and_then(|view| view.resolve_turn_activity())
-                            .is_some_and(|activity| {
-                                matches!(
-                                    activity,
-                                    crate::acp::tracker::TurnActivity::ToolRunning { .. }
-                                        | crate::acp::tracker::TurnActivity::WritingToolCall(_)
-                                )
-                            });
-                        let nested_busy = agent.subagent_sessions.values().any(|nested| {
-                            nested.is_running()
-                                && (nested.attempt.parent_session_id.as_deref()
-                                    == Some(child_sid.as_str())
-                                    || nested.attempt.parent_session_id.as_deref()
-                                        == Some(child_session_id.as_ref()))
-                        });
-                        let busy_with_work = activity_busy || nested_busy;
-                        let Some(info) = agent.subagent_sessions.get_mut(&child_sid) else {
-                            continue;
-                        };
-                        let subagent_id = info.subagent_id.to_string();
-                        stall_effects.extend(
-                            crate::app::subagent::reasoning_stall::tick_reasoning_stall(
-                                map,
-                                crate::app::subagent::reasoning_stall::ReasoningStallTick {
-                                    now,
-                                    agent_id,
-                                    parent_session_id: parent_session_id.clone(),
-                                    child_session_id: acp::SessionId::new(child_sid.as_str()),
-                                    subagent_id: &subagent_id,
-                                    info: &mut info.attempt,
-                                    non_reasoning_output_len: output_len,
-                                    busy_with_work,
-                                },
-                            ),
-                        );
-                    }
-                }
-            });
+            let stall_effects = self.apply_reasoning_stall(now);
             if !stall_effects.is_empty() {
                 self.pending_effects.extend(stall_effects);
                 needs_redraw = true;

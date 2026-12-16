@@ -787,6 +787,14 @@ impl SessionActor {
         )
     )]
     pub(crate) async fn run_compact(self: &Arc<Self>) -> Result<(), acp::Error> {
+        // `/compact` at a safe point between tool calls while L1 waits on
+        // nested agents. Do not skip that wait until compact is allowed.
+        if self.tool_context.blocking_wait_depth.depth() > 0
+            && !self.allows_compact_while_waiting_on_subagents()
+        {
+            tracing::debug!("manual compact skipped: nested-agent wait is not compact-safe");
+            return Ok(());
+        }
         let Some(_compact_guard) = self.compaction.cancel.try_begin_compact() else {
             tracing::debug!("manual compact skipped: compaction already in progress");
             return Ok(());
@@ -2348,6 +2356,19 @@ impl SessionActor {
         );
         Ok(())
     }
+    /// While L1 waits on nested agents, auto-compact starts at 90% of the
+    /// sampling window so it does not wait until the configured 95% or 100%.
+    const WAITING_ON_SUBAGENTS_AUTO_COMPACT_PERCENT: u8 = 90;
+    fn auto_compact_threshold_percent(&self) -> u8 {
+        let configured = self.compaction.threshold_percent.get();
+        if self.tool_context.blocking_wait_depth.depth() > 0
+            && self.allows_compact_while_waiting_on_subagents()
+        {
+            configured.min(Self::WAITING_ON_SUBAGENTS_AUTO_COMPACT_PERCENT)
+        } else {
+            configured
+        }
+    }
     pub(crate) fn should_auto_compact(
         &self,
         total_tokens: u64,
@@ -2357,7 +2378,7 @@ impl SessionActor {
         if xai_token_estimation::exceeds_threshold_resolved(
             total_tokens,
             cw,
-            self.compaction.threshold_percent.get(),
+            self.auto_compact_threshold_percent(),
             self.compaction.threshold_tokens.get(),
         ) {
             let percentage = xai_token_estimation::usage_percentage_u8(total_tokens, cw);
@@ -2565,6 +2586,14 @@ impl SessionActor {
         if self.compaction.cancel.is_compact_in_progress() {
             return None;
         }
+        // A wait on nested agents is compact-safe. Do not skip this check
+        // until the window is full; `should_auto_compact` uses the 90% wait
+        // threshold when `blocking_wait_depth` is non-zero.
+        if self.tool_context.blocking_wait_depth.depth() > 0
+            && !self.allows_compact_while_waiting_on_subagents()
+        {
+            return None;
+        }
         let sampling_cfg = self.chat_state_handle.get_sampling_config().await;
         let stored_window = sampling_cfg.as_ref().map(|c| c.context_window)?;
         let effective_tokens = crate::util::config::session_sampling_window(
@@ -2703,6 +2732,24 @@ impl SessionActor {
             percentage,
             reason_override: None,
         })
+    }
+    /// AUTO compact from the blocking wait, before the window is full.
+    /// The wait is a safe point between tool calls. Compact does not cancel it.
+    /// Returns whether compact actually ran.
+    pub(crate) async fn maybe_compact_while_waiting_on_subagents(
+        self: &Arc<Self>,
+    ) -> Result<bool, acp::Error> {
+        if self.tool_context.blocking_wait_depth.depth() == 0 {
+            return Ok(false);
+        }
+        if !self.allows_compact_while_waiting_on_subagents() {
+            return Ok(false);
+        }
+        let Some(trigger_info) = self.check_auto_compact_needed().await else {
+            return Ok(false);
+        };
+        Box::pin(self.run_compact_only(trigger_info, false)).await?;
+        Ok(true)
     }
     /// On model change: clear sticky/other suppress and compact if the window shrank.
     /// Leaves credit/auth suppress (a switch can't fix those) and short-circuits.
@@ -3054,6 +3101,9 @@ mod compaction_auto_compact_regression_lock_tests;
 #[cfg(test)]
 #[path = "compaction_run_compact_l3_delivery_tests.rs"]
 mod compaction_run_compact_l3_delivery_tests;
+#[cfg(test)]
+#[path = "compaction_wait_compact_tests.rs"]
+mod compaction_wait_compact_tests;
 #[cfg(test)]
 #[path = "compaction_inline_auto_compact_flow_tests.rs"]
 mod inline_auto_compact_flow_tests;

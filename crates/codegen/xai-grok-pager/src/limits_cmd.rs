@@ -4848,6 +4848,79 @@ mod tests {
         .expect("pool fixture");
     }
 
+    /// Fixture emails `user1@example.com` through `user4@example.com` with stored orders.
+    fn write_pool_orders(home: &std::path::Path, orders: &[u8]) {
+        let rows: Vec<serde_json::Value> = orders
+            .iter()
+            .enumerate()
+            .map(|(i, order)| {
+                let n = i + 1;
+                serde_json::json!({
+                    "email": format!("user{n}@example.com"),
+                    "user_id": format!("user-{n}"),
+                    "order": order,
+                })
+            })
+            .collect();
+        std::fs::write(
+            home.join("supergrok_pool.json"),
+            serde_json::json!({ "slots": rows }).to_string(),
+        )
+        .expect("pool orders fixture");
+    }
+
+    fn printed_account_orders(value: &serde_json::Value) -> Vec<u64> {
+        value
+            .get("accounts")
+            .and_then(serde_json::Value::as_array)
+            .expect("accounts array")
+            .iter()
+            .map(|row| {
+                row.get("order")
+                    .and_then(serde_json::Value::as_u64)
+                    .expect("account order")
+            })
+            .collect()
+    }
+
+    fn assert_printout_orders_one_through_four_once(value: &serde_json::Value, surface: &str) {
+        let orders = printed_account_orders(value);
+        assert_eq!(
+            orders,
+            vec![1, 2, 3, 4],
+            "{surface} must print orders 1,2,3,4 once each, got {orders:?}"
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for order in &orders {
+            assert!(
+                seen.insert(*order),
+                "{surface} repeated order {order} in {orders:?}"
+            );
+        }
+    }
+
+    fn write_auth_fail_snapshot(home: &std::path::Path) {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(1);
+        let mut doc = xai_grok_shell::auth::LimitsSnapshotDocument::empty(now_ms);
+        for n in 1..=4 {
+            doc.identities
+                .push(xai_grok_shell::auth::LimitsSnapshotIdentity {
+                    identity_id: format!("user-{n}"),
+                    usage_pct: None,
+                    period_end: None,
+                    period_type: None,
+                    dollar_credits_cents: None,
+                    grok_build_usage_pct: None,
+                    is_unified_billing_user: None,
+                    poll_outcome: xai_grok_shell::auth::POLL_OUTCOME_AUTH.into(),
+                });
+        }
+        xai_grok_shell::auth::write_limits_snapshot_file(home, &doc).expect("auth-fail snapshot");
+    }
+
     fn json_field_names(value: &serde_json::Value) -> std::collections::BTreeSet<String> {
         let mut names = std::collections::BTreeSet::new();
         walk_json_field_names(value, &mut names);
@@ -5005,6 +5078,193 @@ mod tests {
             json_val["mode"] == "pooled" || json_val["mode"] == "single_login",
             "mode: {json_val}"
         );
+    }
+
+    /// Named contract: `grok-oss limits pool` and `grok-oss bus limits` show
+    /// each pool account's order once, 1 to 4, in stored order, for 0-based
+    /// and 1-based pool files. JSON and TOON agree. Single-login stays 0.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn limits_pool_shows_each_order_once() {
+        use tempfile::TempDir;
+        use xai_grok_test_support::EnvGuard;
+
+        fn print_orders(
+            home: &std::path::Path,
+            report: &xai_grok_shell::auth::PoolUsageReport,
+        ) -> (serde_json::Value, serde_json::Value) {
+            let mut json_buf = Vec::new();
+            write_pool_usage_report(report, LimitsPoolFormat::Json, &mut json_buf)
+                .expect("write pool json");
+            let mut toon_buf = Vec::new();
+            write_pool_usage_report(report, LimitsPoolFormat::Toon, &mut toon_buf)
+                .expect("write pool toon");
+            let json_text = String::from_utf8(json_buf).expect("utf8 json");
+            let toon_text = String::from_utf8(toon_buf).expect("utf8 toon");
+            let json_val: serde_json::Value =
+                serde_json::from_str(json_text.trim()).expect("pool json parses");
+            let toon_val: serde_json::Value =
+                xai_grok_tools::toon_decode(toon_text.trim()).expect("pool toon decodes");
+            let _ = home;
+            (json_val, toon_val)
+        }
+
+        let home = TempDir::new().expect("temp grok home");
+        let _env = EnvGuard::set("GROK_HOME", home.path());
+        let _xai = EnvGuard::unset("XAI_API_KEY");
+        let _legacy = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
+
+        write_pool_orders(home.path(), &[0, 1, 2, 3]);
+        let parsed = pool_args_from_cli(parse_limits_argv(&["grok-oss", "limits", "pool"]));
+        let mut cli_buf = Vec::new();
+        run_limits_pool_at(home.path(), &parsed, &mut cli_buf)
+            .await
+            .expect("limits pool 0-based");
+        let cli_text = String::from_utf8(cli_buf).expect("utf8 cli");
+        let cli_val: serde_json::Value =
+            xai_grok_tools::toon_decode(cli_text.trim()).expect("cli toon decodes");
+        assert_printout_orders_one_through_four_once(&cli_val, "limits pool 0-based");
+
+        let pool_report =
+            xai_grok_shell::auth::build_pool_usage_report(home.path(), jiff::Timestamp::now());
+        let (json_val, toon_val) = print_orders(home.path(), &pool_report);
+        assert_printout_orders_one_through_four_once(&json_val, "limits pool json 0-based");
+        assert_printout_orders_one_through_four_once(&toon_val, "limits pool toon 0-based");
+        assert_eq!(
+            printed_account_orders(&json_val),
+            printed_account_orders(&toon_val),
+            "JSON and TOON must agree on 0-based orders"
+        );
+
+        let bus_report = xai_grok_shell::session_bus::limits_reply(home.path(), false);
+        let (bus_json, bus_toon) = print_orders(home.path(), &bus_report);
+        assert_printout_orders_one_through_four_once(&bus_json, "bus limits json 0-based");
+        assert_printout_orders_one_through_four_once(&bus_toon, "bus limits toon 0-based");
+
+        write_pool_orders(home.path(), &[1, 2, 3, 4]);
+        let ones_report =
+            xai_grok_shell::auth::build_pool_usage_report(home.path(), jiff::Timestamp::now());
+        let (ones_json, ones_toon) = print_orders(home.path(), &ones_report);
+        assert_printout_orders_one_through_four_once(&ones_json, "limits pool json 1-based");
+        assert_printout_orders_one_through_four_once(&ones_toon, "limits pool toon 1-based");
+        let ones_bus = xai_grok_shell::session_bus::limits_reply(home.path(), false);
+        let (ones_bus_json, _) = print_orders(home.path(), &ones_bus);
+        assert_printout_orders_one_through_four_once(&ones_bus_json, "bus limits json 1-based");
+
+        std::fs::remove_file(home.path().join("supergrok_pool.json")).expect("drop pool file");
+        let single_now = jiff::Timestamp::now();
+        let auth = serde_json::json!({
+            "https://auth.example-host.test::personal": {
+                "key": "session-token-fixture",
+                "auth_mode": "oidc",
+                "create_time": single_now.to_string(),
+                "user_id": "user-single",
+                "email": "user1@example.com"
+            }
+        });
+        std::fs::write(
+            home.path().join("auth.json"),
+            serde_json::to_string(&auth).expect("auth json"),
+        )
+        .expect("write single-login auth.json");
+        let single = xai_grok_shell::auth::build_pool_usage_report(home.path(), single_now);
+        assert_eq!(
+            single.mode, "single_login",
+            "no pool file is single-login mode"
+        );
+        assert!(
+            !single.accounts.is_empty(),
+            "single-login fixture must list the personal account"
+        );
+        let single_orders: Vec<u8> = single.accounts.iter().map(|a| a.order).collect();
+        assert!(
+            single_orders.iter().all(|order| *order == 0),
+            "account_from_listing still passes 0 for single-login, got {single_orders:?}"
+        );
+    }
+
+    /// Named contract: `limits pool` and `bus limits` print a short reason for
+    /// each account that failed to poll (for example "sign-in rejected"), never
+    /// a token. Lands even when the cause is expired pool sign-ins.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn limits_pool_shows_why_an_account_failed_to_poll() {
+        use tempfile::TempDir;
+        use xai_grok_test_support::EnvGuard;
+
+        let home = TempDir::new().expect("temp grok home");
+        let _env = EnvGuard::set("GROK_HOME", home.path());
+        let _xai = EnvGuard::unset("XAI_API_KEY");
+        let _legacy = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
+        write_pool_orders(home.path(), &[1, 2, 3, 4]);
+        write_auth_fail_snapshot(home.path());
+        let fake_jwt = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJ1c2VyLTEifQ.";
+        std::fs::write(
+            home.path().join("provider_credentials.json"),
+            serde_json::json!({ "not-a-printout": fake_jwt }).to_string(),
+        )
+        .expect("seed a token that must not print");
+
+        let report =
+            xai_grok_shell::auth::build_pool_usage_report(home.path(), jiff::Timestamp::now());
+        assert_eq!(report.mode, "pooled");
+        assert_eq!(report.accounts.len(), 4);
+
+        let mut json_buf = Vec::new();
+        write_pool_usage_report(&report, LimitsPoolFormat::Json, &mut json_buf)
+            .expect("write pool json");
+        let mut toon_buf = Vec::new();
+        write_pool_usage_report(&report, LimitsPoolFormat::Toon, &mut toon_buf)
+            .expect("write pool toon");
+        let json_text = String::from_utf8(json_buf).expect("utf8 json");
+        let toon_text = String::from_utf8(toon_buf).expect("utf8 toon");
+        let json_val: serde_json::Value =
+            serde_json::from_str(json_text.trim()).expect("pool json parses");
+        let toon_val: serde_json::Value =
+            xai_grok_tools::toon_decode(toon_text.trim()).expect("pool toon decodes");
+
+        let bus_report = xai_grok_shell::session_bus::limits_reply(home.path(), false);
+        let mut bus_buf = Vec::new();
+        write_pool_usage_report(&bus_report, LimitsPoolFormat::Json, &mut bus_buf)
+            .expect("write bus json");
+        let bus_text = String::from_utf8(bus_buf).expect("utf8 bus");
+        let bus_val: serde_json::Value =
+            serde_json::from_str(bus_text.trim()).expect("bus json parses");
+
+        for (surface, value, text) in [
+            ("limits pool json", &json_val, json_text.as_str()),
+            ("limits pool toon", &toon_val, toon_text.as_str()),
+            ("bus limits json", &bus_val, bus_text.as_str()),
+        ] {
+            let accounts = value
+                .get("accounts")
+                .and_then(serde_json::Value::as_array)
+                .expect("accounts");
+            assert_eq!(accounts.len(), 4, "{surface} four accounts");
+            for row in accounts {
+                assert_eq!(
+                    row.get("reading").and_then(serde_json::Value::as_str),
+                    Some("poll_failed"),
+                    "{surface} reading stays poll_failed: {row}"
+                );
+                let reason = row
+                    .get("poll_fail_reason")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                assert_eq!(
+                    reason, "sign-in rejected",
+                    "{surface} must print why the poll failed, not only poll_failed: {row}"
+                );
+                assert!(
+                    !reason.contains("eyJ") && !reason.contains(fake_jwt),
+                    "{surface} reason must never be a token: {reason}"
+                );
+            }
+            assert!(
+                !text.contains(fake_jwt) && !text.contains("eyJ"),
+                "{surface} must never print a token: {text}"
+            );
+        }
     }
 
     /// Named contract: `grok-oss limits pool` without `--refresh` does not

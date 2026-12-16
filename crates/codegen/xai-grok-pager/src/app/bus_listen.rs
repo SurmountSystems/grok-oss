@@ -47,6 +47,8 @@ thread_local! {
     static LISTENERS: RefCell<HashMap<String, SessionListener>> = RefCell::new(HashMap::new());
     static PREV_LOOK: RefCell<HashMap<String, SessionLookState>> = RefCell::new(HashMap::new());
     static INGEST_CTX: RefCell<HashMap<String, IngestSessionCtx>> = RefCell::new(HashMap::new());
+    static BUS_ACT_SESSION: RefCell<Option<String>> = const { RefCell::new(None) };
+    static BUS_ACT_CHILD: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn publish_live_sessions(app: &AppView) {
@@ -244,15 +246,13 @@ fn handle_socket_expect(app: &AppView, session_id: &str, pending: PendingSocketE
 /// Latest look text for `bus expect`: titles, last-turn summary, last three
 /// allowed user turns, goal, plan, pending, and searchable non-user-prompt
 /// scrollback (agent messages). Connect arms that session for that client. Expect is a read.
-fn look_haystack(app: &AppView, session_id: &str) -> Option<String> {
-    let agent = app.agents.values().find(|agent| {
-        agent
-            .session
-            .session_id
-            .as_ref()
-            .is_some_and(|id| id.to_string() == session_id)
-    })?;
-    Some(look_haystack_from_agent(agent))
+pub(crate) fn look_haystack(app: &AppView, session_id: &str) -> Option<String> {
+    bus_look_haystack(app, session_id, None)
+}
+
+/// Live transcript for `bus transcript` with an L1 session id.
+pub(crate) fn live_transcript_texts(app: &AppView, session_id: &str) -> Option<Vec<String>> {
+    bus_transcript_texts(app, session_id, None)
 }
 
 /// Look body from the live TUI. Last three allowed user turns, goal, plan,
@@ -1079,6 +1079,112 @@ fn emit_ingest_session_end_for_agent(agent: &AgentView) {
 pub(crate) fn emit_ingest_session_ends(app: &AppView) {
     for agent in app.agents.values() {
         emit_ingest_session_end_for_agent(agent);
+    }
+}
+
+fn agent_for_bus_session<'a>(app: &'a AppView, session_id: &str) -> Option<&'a AgentView> {
+    app.agents.values().find(|agent| {
+        agent
+            .session
+            .session_id
+            .as_ref()
+            .is_some_and(|id| id.to_string() == session_id)
+    })
+}
+
+fn agent_for_bus_session_mut<'a>(
+    app: &'a mut AppView,
+    session_id: &str,
+) -> Option<&'a mut AgentView> {
+    app.agents.values_mut().find(|agent| {
+        agent
+            .session
+            .session_id
+            .as_ref()
+            .is_some_and(|id| id.to_string() == session_id)
+    })
+}
+
+/// Bus look/transcript source. `child` is the explicit nested option. Without
+/// it, the L1 session is the source even when an L2 overlay is open.
+fn bus_read_view<'a>(agent: &'a AgentView, child: Option<&str>) -> &'a AgentView {
+    if let Some(child) = child {
+        return child_view(agent, child).unwrap_or(agent);
+    }
+    agent
+}
+
+pub(crate) fn with_bus_act_target<R>(
+    session_id: &str,
+    child: Option<&str>,
+    f: impl FnOnce() -> R,
+) -> R {
+    BUS_ACT_SESSION.with(|cell| *cell.borrow_mut() = Some(session_id.to_owned()));
+    BUS_ACT_CHILD.with(|cell| *cell.borrow_mut() = child.map(str::to_owned));
+    let out = f();
+    BUS_ACT_SESSION.with(|cell| *cell.borrow_mut() = None);
+    BUS_ACT_CHILD.with(|cell| *cell.borrow_mut() = None);
+    out
+}
+
+/// Explicit bus target: `--child` wins, else the L1 session id on the act.
+pub(crate) fn bus_act_explicit_session() -> Option<String> {
+    if let Some(child) = BUS_ACT_CHILD.with(|cell| cell.borrow().clone()) {
+        return Some(child);
+    }
+    BUS_ACT_SESSION.with(|cell| cell.borrow().clone())
+}
+
+/// Bus interject with an L1 session id. Child targeting is the explicit `child`
+/// option, not overlay_operator_clarify.
+pub(crate) fn apply_bus_interject(
+    app: &mut AppView,
+    session_id: &str,
+    text: &str,
+    child: Option<&str>,
+) -> Vec<crate::app::actions::Effect> {
+    with_bus_act_target(session_id, child, || {
+        crate::app::dispatch::dispatch(
+            crate::app::actions::Action::Interject {
+                text: text.to_string(),
+                images: vec![],
+            },
+            app,
+        )
+    })
+}
+
+pub(crate) fn bus_look_haystack(
+    app: &AppView,
+    session_id: &str,
+    child: Option<&str>,
+) -> Option<String> {
+    let agent = agent_for_bus_session(app, session_id)?;
+    Some(look_haystack_from_agent(bus_read_view(agent, child)))
+}
+
+pub(crate) fn bus_transcript_texts(
+    app: &AppView,
+    session_id: &str,
+    child: Option<&str>,
+) -> Option<Vec<String>> {
+    let agent = agent_for_bus_session(app, session_id)?;
+    Some(
+        transcript_turns_from_agent(bus_read_view(agent, child))
+            .into_iter()
+            .map(|turn| turn.text)
+            .collect(),
+    )
+}
+
+/// Bus Escape with the L1 session id leaves the L2 overlay. The nested turn
+/// keeps running.
+pub(crate) fn apply_bus_escape(app: &mut AppView, session_id: &str) {
+    let Some(agent) = agent_for_bus_session_mut(app, session_id) else {
+        return;
+    };
+    if agent.active_subagent.is_some() {
+        agent.close_subagent_fullscreen();
     }
 }
 

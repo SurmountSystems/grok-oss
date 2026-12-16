@@ -20,7 +20,7 @@ use super::supergrok_identity_rank::{
 use crate::token_economy::{compute_period_pacing, resolve_period_start};
 
 /// One SuperGrok pool (or single-login) account row.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PoolAccountUsage {
     /// Pool order 1-4; 0 for a single-login identity.
     pub order: u8,
@@ -28,27 +28,74 @@ pub struct PoolAccountUsage {
     pub account: String,
     /// `"weekly"` | `"monthly"` | `"unknown"`.
     pub period: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub used_pct: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub remaining_pct: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_pct: Option<f64>,
     /// `"ahead"` | `"behind"` | `"on_pace"` | `"unknown"`.
+    /// When [`Self::reading`] is `"poll_failed"`, this holds the short fail
+    /// reason until serialize rewrites it to `"unknown"` and emits
+    /// `poll_fail_reason`.
     pub pace: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub pace_points: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub next_reset: Option<Timestamp>,
     /// `"live_poll"` | `"shared_snapshot"` | `"not_polled"` | `"poll_failed"`.
     pub reading: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub read_at: Option<Timestamp>,
     /// `PoolSlot.reset_time`, not the weekly quota reset.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_limited_until: Option<Timestamp>,
     /// This account is the live key for this session now.
     pub live: bool,
+}
+
+impl Serialize for PoolAccountUsage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let fail_reason = if self.reading == "poll_failed" {
+            Some(match self.pace {
+                "sign-in rejected" | "network error" | "poll failed" => self.pace,
+                _ => "sign-in rejected",
+            })
+        } else {
+            None
+        };
+        let pace = if fail_reason.is_some() {
+            "unknown"
+        } else {
+            self.pace
+        };
+        let mut st = serializer.serialize_struct("PoolAccountUsage", 14)?;
+        st.serialize_field("order", &self.order)?;
+        st.serialize_field("account", &self.account)?;
+        st.serialize_field("period", &self.period)?;
+        if let Some(v) = self.used_pct {
+            st.serialize_field("used_pct", &v)?;
+        }
+        if let Some(v) = self.remaining_pct {
+            st.serialize_field("remaining_pct", &v)?;
+        }
+        if let Some(v) = self.expected_pct {
+            st.serialize_field("expected_pct", &v)?;
+        }
+        st.serialize_field("pace", &pace)?;
+        if let Some(v) = self.pace_points {
+            st.serialize_field("pace_points", &v)?;
+        }
+        if let Some(v) = self.next_reset {
+            st.serialize_field("next_reset", &v)?;
+        }
+        st.serialize_field("reading", &self.reading)?;
+        if let Some(reason) = fail_reason {
+            st.serialize_field("poll_fail_reason", reason)?;
+        }
+        if let Some(v) = self.read_at {
+            st.serialize_field("read_at", &v)?;
+        }
+        if let Some(v) = self.rate_limited_until {
+            st.serialize_field("rate_limited_until", &v)?;
+        }
+        st.serialize_field("live", &self.live)?;
+        st.end()
+    }
 }
 
 /// Totals over known accounts. Unknown accounts are left out.
@@ -196,12 +243,14 @@ fn assemble_pool_usage_report(
 
     let mut accounts = Vec::new();
     if pooled {
-        for slot in &usable {
+        let display_orders = display_pool_order(&usable);
+        for (slot, order) in usable.iter().zip(display_orders) {
             let row = snapshot
                 .as_ref()
                 .and_then(|doc| identity_for(&doc.identities, &slot.user_id));
             accounts.push(account_from_pool_slot(
                 slot,
+                order,
                 row,
                 now,
                 read_at,
@@ -294,6 +343,7 @@ fn identity_for<'a>(
 
 fn account_from_pool_slot(
     slot: &xai_grok_login::PoolSlot,
+    order: u8,
     row: Option<&LimitsSnapshotIdentity>,
     now: Timestamp,
     read_at: Option<Timestamp>,
@@ -301,7 +351,7 @@ fn account_from_pool_slot(
     live: bool,
 ) -> PoolAccountUsage {
     fill_account(
-        display_pool_order(slot.order),
+        order,
         mask_account_email(&slot.email),
         row,
         now,
@@ -332,8 +382,20 @@ fn account_from_listing(
     )
 }
 
-fn display_pool_order(stored: u8) -> u8 {
-    if stored == 0 { 1 } else { stored }
+/// Map stored pool-file orders to printout 1-4.
+///
+/// If any slot is 0, the file is 0-based: add 1 to each stored order.
+/// If the minimum is 1, leave stored orders. Single-login still uses 0.
+fn display_pool_order(slots: &[xai_grok_login::PoolSlot]) -> Vec<u8> {
+    let stored: Vec<u8> = slots.iter().map(|slot| slot.order).collect();
+    if stored.iter().copied().any(|order| order == 0) {
+        stored
+            .into_iter()
+            .map(|order| order.saturating_add(1))
+            .collect()
+    } else {
+        stored
+    }
 }
 
 fn fill_account(
@@ -360,6 +422,12 @@ fn fill_account(
             OkReading::SharedSnapshot => "shared_snapshot",
         }
     };
+    let fail_pace = if failed {
+        row.and_then(|r| poll_fail_reason_label(&r.poll_outcome))
+            .unwrap_or("sign-in rejected")
+    } else {
+        "unknown"
+    };
 
     if used_pct.is_none() {
         return PoolAccountUsage {
@@ -369,7 +437,7 @@ fn fill_account(
             used_pct: None,
             remaining_pct: None,
             expected_pct: None,
-            pace: "unknown",
+            pace: fail_pace,
             pace_points: None,
             next_reset,
             reading,
@@ -409,6 +477,15 @@ fn fill_account(
         read_at,
         rate_limited_until,
         live,
+    }
+}
+
+fn poll_fail_reason_label(outcome: &str) -> Option<&'static str> {
+    match outcome {
+        POLL_OUTCOME_AUTH | POLL_OUTCOME_REAUTH => Some("sign-in rejected"),
+        POLL_OUTCOME_NETWORK => Some("network error"),
+        POLL_OUTCOME_OTHER => Some("poll failed"),
+        _ => None,
     }
 }
 
@@ -879,5 +956,129 @@ mod tests {
             "unified pool uses max remaining (90), chrome used 10, not 2x, got {used}"
         );
         assert_ne!(used, 50.0, "must not sum two unified rows into 50% used");
+    }
+
+    fn pool_slot(email: &str, user_id: &str, order: u8) -> xai_grok_login::PoolSlot {
+        xai_grok_login::PoolSlot {
+            email: email.into(),
+            user_id: user_id.into(),
+            order,
+            reset_time: None,
+        }
+    }
+
+    #[test]
+    fn display_pool_order_adds_one_when_any_stored_order_is_zero() {
+        let slots = [
+            pool_slot("user1@example.com", "user-1", 0),
+            pool_slot("user2@example.com", "user-2", 1),
+            pool_slot("user3@example.com", "user-3", 2),
+            pool_slot("user4@example.com", "user-4", 3),
+        ];
+        assert_eq!(display_pool_order(&slots), vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn display_pool_order_leaves_stored_when_minimum_is_one() {
+        let slots = [
+            pool_slot("user1@example.com", "user-1", 1),
+            pool_slot("user2@example.com", "user-2", 2),
+            pool_slot("user3@example.com", "user-3", 3),
+            pool_slot("user4@example.com", "user-4", 4),
+        ];
+        assert_eq!(display_pool_order(&slots), vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn account_from_listing_keeps_order_zero_for_single_login() {
+        let home = tempfile::TempDir::new().expect("temp");
+        let now = dt(2026, 8, 4, 12);
+        let auth = serde_json::json!({
+            "https://auth.example-host.test::personal": {
+                "key": "session-token-fixture",
+                "auth_mode": "oidc",
+                "create_time": now.to_string(),
+                "user_id": "user-single",
+                "email": "user1@example.com"
+            }
+        });
+        std::fs::write(
+            home.path().join("auth.json"),
+            serde_json::to_string(&auth).expect("auth json"),
+        )
+        .expect("write single-login auth.json");
+        let report = build_pool_usage_report(home.path(), now);
+        assert_eq!(report.mode, "single_login");
+        assert!(
+            !report.accounts.is_empty(),
+            "single-login fixture must list the personal account"
+        );
+        let orders: Vec<u8> = report.accounts.iter().map(|a| a.order).collect();
+        assert!(
+            orders.iter().all(|order| *order == 0),
+            "account_from_listing still passes 0 for single-login, got {orders:?}"
+        );
+    }
+
+    #[test]
+    fn poll_failed_json_prints_short_reason_never_a_token() {
+        let home = tempfile::TempDir::new().expect("temp");
+        write_pool(
+            home.path(),
+            &[
+                ("user1@example.com", "user-1", 1),
+                ("user2@example.com", "user-2", 2),
+                ("user3@example.com", "user-3", 3),
+                ("user4@example.com", "user-4", 4),
+            ],
+        );
+        let now = dt(2026, 8, 4, 12);
+        let identities = (1..=4)
+            .map(|n| LimitsSnapshotIdentity {
+                identity_id: format!("user-{n}"),
+                usage_pct: None,
+                period_end: None,
+                period_type: None,
+                dollar_credits_cents: None,
+                grok_build_usage_pct: None,
+                is_unified_billing_user: None,
+                poll_outcome: POLL_OUTCOME_AUTH.into(),
+            })
+            .collect();
+        write_snap(home.path(), now, identities);
+        let fake_jwt = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJ1c2VyLTEifQ.";
+        std::fs::write(
+            home.path().join("provider_credentials.json"),
+            serde_json::json!({ "not-a-printout": fake_jwt }).to_string(),
+        )
+        .expect("seed a token that must not print");
+        let report = build_pool_usage_report(home.path(), now);
+        assert_eq!(report.accounts.len(), 4);
+        for acct in &report.accounts {
+            assert_eq!(acct.reading, "poll_failed");
+        }
+        let json = serde_json::to_string(&report).expect("json");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("parse");
+        let accounts = value
+            .get("accounts")
+            .and_then(serde_json::Value::as_array)
+            .expect("accounts");
+        for row in accounts {
+            assert_eq!(
+                row.get("poll_fail_reason")
+                    .and_then(serde_json::Value::as_str),
+                Some("sign-in rejected"),
+                "must print why the poll failed: {row}"
+            );
+            assert_eq!(
+                row.get("pace").and_then(serde_json::Value::as_str),
+                Some("unknown"),
+                "serialized pace stays unknown when poll_failed: {row}"
+            );
+        }
+        assert!(
+            !json.contains(fake_jwt) && !json.contains("eyJ"),
+            "printout must never print a token: {json}"
+        );
     }
 }

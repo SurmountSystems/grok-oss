@@ -1,5 +1,6 @@
 use super::goal_role_stop::{
-    stop_goal_role_row_if_goal_already_complete, stop_live_goal_role_nested_rows,
+    keep_l1_goal_role_as_l2, stop_goal_role_row_if_goal_already_complete,
+    stop_live_goal_role_nested_rows,
 };
 use super::*;
 use xai_grok_shell::extensions::notification::HookAnnotationKind;
@@ -814,11 +815,11 @@ pub(super) fn handle_session_notification_with_origin(
                     .filter(|eid| agent.scrollback.get_by_id(*eid).is_some())
             };
             // Parent already in this registry is nested: that row's depth
-            // saturating-add 1 (missing parent depth counts as L2). Else this
-            // is an L1-spawned L2, unless the L2 overlay is open and the wire
-            // parent is this L1 session: that spawn is the L3 of the overlay
-            // L2. Parallel L2 coordinators keep depth 1 when the overlay is
-            // closed. Match apply_nested_subagent_update.
+            // saturating-add 1. An open L2 overlay whose wire parent is this
+            // L1 session still stores L3 depth and that L2 as parent. Overlay
+            // closed: spawn_depth_and_parent adopts the unique live L2 so a
+            // resumed specialist still stores L3 depth. Zero or two-plus live
+            // L2s stay an L1-spawned L2. Match apply_nested_subagent_update.
             let overlay_l2 = agent.active_subagent.as_deref().filter(|sid| {
                 agent
                     .session
@@ -830,23 +831,20 @@ pub(super) fn handle_session_notification_with_origin(
                         sid,
                     )
             });
-            let (depth, effective_parent) =
-                if let Some(parent) = agent.subagent_sessions.get(parent_session_id.as_str()) {
-                    (
-                        Some(parent.attempt.depth.unwrap_or(1).saturating_add(1)),
-                        parent_session_id.clone(),
-                    )
-                } else if let Some(l2_sid) = overlay_l2 {
-                    let nested = agent
-                        .subagent_sessions
-                        .get(l2_sid)
-                        .and_then(|parent| parent.attempt.depth)
-                        .unwrap_or(1)
-                        .saturating_add(1);
-                    (Some(nested), l2_sid.to_string())
-                } else {
-                    (Some(1), parent_session_id.clone())
-                };
+            let (depth, effective_parent) = crate::app::subagent::spawn_depth_and_parent(
+                &agent.subagent_sessions,
+                parent_session_id.as_str(),
+                overlay_l2,
+            );
+            let (depth, effective_parent) = keep_l1_goal_role_as_l2(
+                &description,
+                parent_session_id.as_str(),
+                agent
+                    .subagent_sessions
+                    .contains_key(parent_session_id.as_str()),
+                depth,
+                effective_parent,
+            );
             let attempt = crate::app::subagent::SubagentAttemptInfo {
                 lifecycle,
                 persona: persona.map(Arc::from),
@@ -2072,7 +2070,7 @@ pub(super) fn handle_child_session_notification(
         | XaiSessionUpdate::SubagentProgress { .. }
         | XaiSessionUpdate::SubagentFinished { .. } => {
             let is_replay = NotificationMeta::from_json(meta.and_then(|v| v.as_object())).is_replay;
-            apply_nested_subagent_update(agent, update, is_replay)
+            apply_nested_subagent_update(agent, update, is_replay, child_sid)
         }
         _ => false,
     }
@@ -2183,6 +2181,7 @@ fn apply_nested_subagent_update(
     agent: &mut AgentView,
     update: XaiSessionUpdate,
     is_replay: bool,
+    addressed_to: &str,
 ) -> bool {
     match update {
         XaiSessionUpdate::SubagentSpawned {
@@ -2213,14 +2212,18 @@ fn apply_nested_subagent_update(
             // registers on the L1 session is an L3. Depth 2 is what keeps
             // operator text off that specialist. A parent depth, when the
             // L2 row has one, still wins so a deeper spawn stays deeper.
-            let depth = Some(
-                agent
-                    .subagent_sessions
-                    .get(parent_session_id.as_str())
-                    .and_then(|parent| parent.attempt.depth)
-                    .map(|parent_depth| parent_depth.saturating_add(1))
-                    .unwrap_or(2),
+            // Wire parent L1 still stores L3 depth and that L2 as parent.
+            // Overlay does not have to be open.
+            let nested_l2 = agent
+                .subagent_sessions
+                .contains_key(addressed_to)
+                .then_some(addressed_to);
+            let (depth, effective_parent) = crate::app::subagent::spawn_depth_and_parent(
+                &agent.subagent_sessions,
+                parent_session_id.as_str(),
+                nested_l2,
             );
+            let depth = depth.or(Some(2));
             let lifecycle = match SubagentLifecycleState::default().reduce(
                 SubagentLifecycleTransition::Spawned,
                 attempt_id.as_deref(),
@@ -2247,7 +2250,7 @@ fn apply_nested_subagent_update(
                 workflow_run_id: workflow_run_id.map(Arc::from),
                 context_normalized,
                 parent_prompt_id: parent_prompt_id.map(Arc::from),
-                parent_session_id: Some(Arc::from(parent_session_id)),
+                parent_session_id: Some(Arc::from(effective_parent.as_str())),
                 depth,
                 started_at: now,
                 last_progress_at: now,

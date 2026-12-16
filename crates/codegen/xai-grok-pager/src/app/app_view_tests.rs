@@ -104,6 +104,7 @@ pub(crate) fn test_app() -> AppView {
         scratch: crate::scrollback::render::ScratchBuffer::new(),
         cursor: CursorState::new(),
         pending_action: None,
+        cancel_then_quit_until: None,
         exit_session_pending: None,
         scroll_state: MouseScrollState::default(),
         scroll_config: ScrollConfig::default(),
@@ -631,6 +632,32 @@ fn ctrl_q() -> Event {
 }
 fn ctrl_c() -> Event {
     key_event(KeyCode::Char('c'), KeyModifiers::CONTROL)
+}
+fn ctrl_shift_c_upper() -> Event {
+    key_event(
+        KeyCode::Char('C'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    )
+}
+fn ctrl_shift_c_lower() -> Event {
+    key_event(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    )
+}
+fn insert_live_nested_children(app: &mut AppView) {
+    let id = super::super::agent::AgentId(0);
+    let agent = app.agents.get_mut(&id).unwrap();
+    agent.session.state = AgentState::TurnRunning;
+    let mut l2 = crate::app::agent_view::test_fixtures::running_subagent_info("l2-child");
+    l2.attempt.depth = Some(1);
+    l2.attempt.activity_label = Some("Thinking".into());
+    agent.subagent_sessions.insert("l2-child".into(), l2);
+    let mut l3 = crate::app::agent_view::test_fixtures::running_subagent_info("l3-child");
+    l3.attempt.depth = Some(2);
+    l3.attempt.parent_session_id = Some(std::sync::Arc::from("l2-child"));
+    l3.attempt.activity_label = Some("Thinking".into());
+    agent.subagent_sessions.insert("l3-child".into(), l3);
 }
 fn left_mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
     Event::Mouse(MouseEvent {
@@ -3970,6 +3997,119 @@ fn ctrl_c_consumed_by_cancel_does_not_set_pending() {
     let outcome = app.handle_input(&ctrl_c());
     assert!(matches!(outcome, InputOutcome::Action(Action::CancelTurn)));
     assert!(app.pending_action.is_none());
+}
+#[test]
+fn ctrl_c_double_press_quits_while_children_are_running() {
+    let mut app = test_app_with_agent();
+    insert_live_nested_children(&mut app);
+    let first = app.handle_input(&ctrl_c());
+    assert!(matches!(first, InputOutcome::Action(Action::CancelTurn)));
+    assert!(
+        app.pending_action.is_none(),
+        "first Ctrl+C while children run is CancelTurn, not idle pending quit"
+    );
+    let id = super::super::agent::AgentId(0);
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.state = AgentState::TurnRunning;
+        assert!(
+            agent.subagent_sessions.values().any(|s| s.is_running()),
+            "nested L2/L3 children stay live after the first CancelTurn"
+        );
+    }
+    let second = app.handle_input(&ctrl_c());
+    assert!(
+        matches!(second, InputOutcome::Action(Action::Quit)),
+        "second Ctrl+C while children keep the turn running must Quit, got {second:?}"
+    );
+}
+#[test]
+fn ctrl_c_double_press_quits_while_a_watchdog_nudge_restarts_the_turn() {
+    crate::app::subagent::reasoning_stall::with_app_stall_map(|map| {
+        map.forget("sa-l2-child");
+        map.forget("sa-l3-child");
+    });
+    let mut app = test_app_with_agent();
+    insert_live_nested_children(&mut app);
+    let id = super::super::agent::AgentId(0);
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.insert_test_child(
+            "l2-child".into(),
+            Box::new(crate::app::agent_view::test_fixtures::make_agent()),
+        );
+        crate::app::agent_view::test_fixtures::simulate_task_output_wait(agent, "sa-l2-child");
+    }
+    let t0 = Instant::now();
+    let _ = app.apply_reasoning_stall(t0);
+    let first = app.handle_input(&ctrl_c());
+    assert!(matches!(first, InputOutcome::Action(Action::CancelTurn)));
+    assert!(app.pending_action.is_none());
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.state = AgentState::TurnCancelling;
+    }
+    let _nudge = app.apply_reasoning_stall(t0 + crate::app::subagent::reasoning_stall::NUDGE_AFTER);
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.state = AgentState::TurnRunning;
+        assert!(
+            agent.subagent_sessions.values().any(|s| s.is_running()),
+            "nested children stay live after the stall nudge restarts TurnRunning"
+        );
+    }
+    let second = app.handle_input(&ctrl_c());
+    assert!(
+        matches!(second, InputOutcome::Action(Action::Quit)),
+        "second Ctrl+C after a watchdog nudge restart must Quit, got {second:?}"
+    );
+}
+#[test]
+fn ctrl_shift_c_is_treated_as_ctrl_c_for_quit() {
+    for event in [ctrl_shift_c_upper(), ctrl_shift_c_lower()] {
+        let mut app = test_app_with_agent();
+        let id = super::super::agent::AgentId(0);
+        app.agents.get_mut(&id).unwrap().session.state = AgentState::TurnRunning;
+        let first = app.handle_input(&event);
+        assert!(
+            matches!(first, InputOutcome::Action(Action::CancelTurn)),
+            "first Ctrl+Shift+C must CancelTurn like Ctrl+C, got {first:?} for {event:?}"
+        );
+        assert!(app.pending_action.is_none());
+        app.agents.get_mut(&id).unwrap().session.state = AgentState::TurnRunning;
+        let second = app.handle_input(&event);
+        assert!(
+            matches!(second, InputOutcome::Action(Action::Quit)),
+            "second Ctrl+Shift+C must Quit like Ctrl+C, got {second:?} for {event:?}"
+        );
+    }
+}
+#[test]
+fn ctrl_shift_c_double_press_quits_while_children_are_running() {
+    for event in [ctrl_shift_c_upper(), ctrl_shift_c_lower()] {
+        let mut app = test_app_with_agent();
+        insert_live_nested_children(&mut app);
+        let first = app.handle_input(&event);
+        assert!(
+            matches!(first, InputOutcome::Action(Action::CancelTurn)),
+            "first Ctrl+Shift+C while children run is CancelTurn, got {first:?} for {event:?}"
+        );
+        assert!(app.pending_action.is_none());
+        let id = super::super::agent::AgentId(0);
+        {
+            let agent = app.agents.get_mut(&id).unwrap();
+            agent.session.state = AgentState::TurnRunning;
+            assert!(
+                agent.subagent_sessions.values().any(|s| s.is_running()),
+                "nested L2/L3 children stay live after the first Ctrl+Shift+C CancelTurn"
+            );
+        }
+        let second = app.handle_input(&event);
+        assert!(
+            matches!(second, InputOutcome::Action(Action::Quit)),
+            "second Ctrl+Shift+C while children keep the turn running must Quit, got {second:?} for {event:?}"
+        );
+    }
 }
 #[test]
 fn ctrl_c_consumed_by_text_clear_does_not_set_pending() {

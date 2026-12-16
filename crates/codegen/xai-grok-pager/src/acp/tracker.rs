@@ -389,6 +389,8 @@ pub struct AcpUpdateTracker {
     /// Suppressed-but-blocking tool calls, keyed by tool-call ID, holding the reason the turn is waiting. The turn *is*
     /// blocked on them, though; without this map the spinner falls back to a generic "Waiting…".
     blocking_waits: std::collections::HashMap<String, BlockingWait>,
+    /// Wait-tool finish status after stall kill or bind-first block.
+    wait_tool_finishes: std::collections::HashMap<String, String>,
     /// Task tool `run_in_background` flags, keyed by `task_id` (subagent_id).
     /// Populated when a task tool call is detected (variant == "Task"), consumed by the acp_handler when `SubagentSpawned` arrives.
     pub(crate) task_tool_background: std::collections::HashMap<String, bool>,
@@ -638,6 +640,20 @@ impl AcpUpdateTracker {
                 _ => None,
             })
             .collect()
+    }
+    pub(crate) fn record_wait_tool_finish(&mut self, tool_call_id: &str, status: &str) {
+        self.wait_tool_finishes
+            .insert(tool_call_id.to_owned(), status.to_owned());
+    }
+    pub(crate) fn wait_tool_finish_status(&self, tool_call_id: &str) -> Option<&str> {
+        self.wait_tool_finishes
+            .get(tool_call_id)
+            .map(String::as_str)
+    }
+    pub(crate) fn wait_tool_finishes_cancelled_or_blocked(&self) -> bool {
+        self.wait_tool_finishes
+            .values()
+            .any(|status| status == "cancelled" || status == "blocked")
     }
     pub(crate) fn remove_blocking_waits(&mut self, keys: &[String]) {
         for key in keys {

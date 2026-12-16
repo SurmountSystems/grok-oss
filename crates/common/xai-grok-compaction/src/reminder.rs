@@ -244,8 +244,7 @@ pub fn section_running_subagents(
          Keep working; completion is a notification. \
          Use follow_up with the subagent_id to continue a still-running nested specialist. \
          A completed id uses resume_from. Do not kill or respawn. \
-         Use `{}` with the subagent_id for an optional snapshot (omit timeout or pass 0). \
-         Do not start a blocking wait on a long-running builder. \
+         Waiting on a still-running subagent is one blocking wait via `{}` that returns once, when the subagent finishes or reports. Do not poll. Snapshots do not add progress turns or progress narration to the parent. \
          Use `{}` with the subagent_id to cancel a subagent.\n{lines}",
         tools.poll, tools.cancel
     ))
@@ -614,9 +613,17 @@ mod tests {
         assert!(!out.contains("get_task_output"));
         assert!(
             out.contains("Keep working")
-                && out.contains("omit timeout or pass 0")
-                && out.contains("Do not start a blocking wait"),
-            "compact reminder must be fire-and-return, not a blocking wait: {out}"
+                && out.contains("one blocking")
+                && out.contains("returns once")
+                && out.contains("Do not poll"),
+            "compact reminder: waiting is one blocking call that returns once: {out}"
+        );
+        let lower = out.to_ascii_lowercase();
+        assert!(
+            !lower.contains("omit timeout or pass 0")
+                && !lower.contains("do not start a blocking wait")
+                && !lower.contains("optional snapshot"),
+            "compact reminder must not teach a poll loop: {out}"
         );
         assert!(
             out.contains("Use follow_up with the subagent_id")
@@ -853,3 +860,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "reminder_wait_parent_turns.rs"]
+mod reminder_wait_parent_turns;

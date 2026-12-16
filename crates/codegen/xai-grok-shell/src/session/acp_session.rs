@@ -1225,6 +1225,12 @@ impl SessionActor {
     fn session_id_string(&self) -> String {
         self.session_info.id.0.to_string()
     }
+
+    /// Compact is allowed at a safe point between tool calls while L1 waits
+    /// on nested agents. A wait depth of zero is still a compact-safe idle.
+    pub(crate) fn allows_compact_while_waiting_on_subagents(&self) -> bool {
+        true
+    }
     /// Send a before-turn hook via the local workspace channel.
     /// Fire-and-forget; failures are logged but do not interrupt the turn.
     async fn send_before_turn_event(

@@ -1535,6 +1535,11 @@ impl AgentView {
                 .is_some_and(|wake| wake.cancel_sent)
     }
     /// Whether Send now can target a local turn or an idle-looking automatic wake.
+    ///
+    /// A queued `/compact` cannot interject while L1 waits on nested agents.
+    /// This flag stays true so a typed prompt can still send-now; the queue
+    /// path hides and refuses the compact row (`held_queue_top_sendable` /
+    /// `force_interject_queue_row`) so Send now does not cancel that wait.
     pub(crate) fn can_send_now(&self) -> bool {
         self.session.state.is_turn_running()
             || (self.wake_turn_active() && !self.wake_turn_cancelling())
@@ -2210,6 +2215,51 @@ impl AgentView {
                 acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
                     acp::ToolCallId::new(Arc::from(key)),
                     acp::ToolCallUpdateFields::new().status(Some(acp::ToolCallStatus::Completed)),
+                )),
+                &meta,
+                &mut self.scrollback,
+            );
+        }
+    }
+    /// Complete parent wait-tools when stall kill reports cancelled or blocked.
+    pub(crate) fn complete_parent_wait_tools_for_stall_finish(
+        &mut self,
+        child_session_id: &str,
+        subagent_id: &str,
+        status: &str,
+    ) {
+        if status != "cancelled" && status != "blocked" {
+            return;
+        }
+        use crate::acp::meta::NotificationMeta;
+        use agent_client_protocol::v1::schema as acp;
+        use std::sync::Arc;
+        let waits = self.session.tracker.task_output_blocking_waits();
+        let keys: Vec<String> = waits
+            .into_iter()
+            .filter(|(_, ids)| {
+                ids.is_empty()
+                    || ids
+                        .iter()
+                        .any(|id| id == child_session_id || id == subagent_id)
+            })
+            .map(|(key, _)| key)
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        let meta = NotificationMeta::default();
+        for key in keys {
+            self.session.tracker.record_wait_tool_finish(&key, status);
+            self.session.handle_update(
+                acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
+                    acp::ToolCallId::new(Arc::from(key.clone())),
+                    acp::ToolCallUpdateFields::new()
+                        .status(Some(acp::ToolCallStatus::Completed))
+                        .raw_output(Some(serde_json::json!({
+                            "status": status,
+                            "task_id": subagent_id,
+                        }))),
                 )),
                 &meta,
                 &mut self.scrollback,

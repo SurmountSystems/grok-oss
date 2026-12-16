@@ -638,8 +638,8 @@ impl BackgroundNoticeNaming<'static> {
 }
 
 /// Shared retrieval line for background notices: names this id and the
-/// host-facing get-output tool/params. Fire-and-return is the default:
-/// keep working, completion is a notification, snapshot is optional.
+/// host-facing get-output tool/params. Keep working if other parent work
+/// remains; waiting on this child is one blocking call that returns once.
 fn background_result_line(subagent_id: &str, naming: &BackgroundNoticeNaming) -> String {
     let BackgroundNoticeNaming {
         task_output_tool,
@@ -647,7 +647,7 @@ fn background_result_line(subagent_id: &str, naming: &BackgroundNoticeNaming) ->
         timeout_ms_param,
     } = *naming;
     format!(
-        "Keep working. Completion is a notification. Optional snapshot: {task_output_tool} with {task_ids_param}=[\"{subagent_id}\"] (omit {timeout_ms_param} or pass 0). Use a positive {timeout_ms_param} only when you must join this result before continuing."
+        "Keep working. Completion is a notification. Waiting on this child is one blocking call that returns once, when the child finishes or reports. Do not poll. Snapshots do not add progress turns or progress narration to the parent. Optional snapshot: {task_output_tool} with {task_ids_param}=[\"{subagent_id}\"] (omit {timeout_ms_param} or pass 0). Use a positive {timeout_ms_param} only when you must join this result before continuing."
     )
 }
 
@@ -872,7 +872,7 @@ pub struct TaskOutputToolInput {
     /// with "Provide a non-empty task_ids list", after which they abandoned
     /// the background-task workflow for shell polling.
     #[schemars(
-        description = "Task IDs to get output from. Pass one or more; for a single task use a one-element array. Omit timeout_ms or pass 0 for a non-blocking snapshot (the default for a long-running builder). With a positive timeout_ms, multiple ids wait until all complete; use that only when you must join."
+        description = "Task IDs to get output from. Pass one or more; for a single task use a one-element array. Waiting is one blocking call that returns once, when the child finishes or reports. Do not poll. Snapshots do not add progress turns or progress narration to the parent. With a positive timeout_ms, multiple ids wait until all complete."
     )]
     #[serde(
         default,
@@ -881,13 +881,14 @@ pub struct TaskOutputToolInput {
     )]
     pub task_ids: Vec<String>,
 
-    /// When set and positive, wait up to this many milliseconds; omit or `0` polls.
+    /// When set and positive, wait up to this many milliseconds; omit or `0`
+    /// is a non-blocking snapshot.
     ///
     /// `{max_wait_ms}` is resolved at finalize from the session's wait ceiling,
     /// which also pins it as the schema `maximum` — the tool description cannot
     /// carry the bound alone, since randomization may replace it wholesale.
     #[schemars(
-        description = "Max wait time in milliseconds, up to {max_wait_ms}. Omit or pass 0 for a non-blocking snapshot. A positive value waits for completion only when you must join; do not use a blocking wait as the default for a long-running builder."
+        description = "Max wait time in milliseconds, up to {max_wait_ms}. Waiting is one blocking call that returns once, when the child finishes or reports. Do not poll. Snapshots do not add progress turns or progress narration to the parent. A positive value waits for completion. Omit or pass 0 only for a non-blocking snapshot when you are not waiting."
     )]
     #[serde(default)]
     pub timeout_ms: Option<u64>,
@@ -1691,7 +1692,7 @@ pub fn build_task_output_description(naming: &TaskOutputToolNaming) -> String {
         "Get output and status from a background task{target_suffix}.\n\n\
          Usage notes:\n\
          - Pass {task_ids_param} with one or more ids from {sources}{monitor_note}; for a single task use a one-element array. Multiple ids with a positive {timeout_ms_param} wait until all complete\n\
-         - Omit {timeout_ms_param} or pass 0 for a non-blocking status snapshot; set a positive {timeout_ms_param} only when you must join this result before continuing, capped at {wait_cap}\n\
+         - Waiting is one blocking call that returns once, when the child finishes or reports. Do not poll. Snapshots do not add progress turns or progress narration to the parent. Omit {timeout_ms_param} or pass 0 only for a non-blocking status snapshot when you are not waiting; set a positive {timeout_ms_param} only when you must join this result before continuing, capped at {wait_cap}\n\
          - Returns current output, status, and exit code if completed{read_note}"
     )
 }
@@ -1759,7 +1760,7 @@ pub fn build_wait_tasks_description(naming: &WaitTasksToolNaming) -> String {
 
     format!(
         "Wait for multiple background tasks or subagents to complete.\n\n\
-         Prefer {background_retrieval_tool} with task_ids (omit timeout_ms or pass 0 for a snapshot). A positive timeout_ms waits only when you must join. This tool is kept for compatibility.\n\n\
+         Waiting is one blocking call that returns once, when the child finishes or reports. Do not poll. Snapshots do not add progress turns or progress narration to the parent. Prefer {background_retrieval_tool} with task_ids. A positive timeout_ms waits until the wait returns once. This tool is kept for compatibility.\n\n\
          Usage notes:\n\
          - task_ids: list of task IDs from {sources}\n\
          - mode: 'wait_all' or 'wait_any'\n\
@@ -2650,7 +2651,7 @@ mod tests {
             "Get output and status from a background task, monitor, or subagent.\n\n\
              Usage notes:\n\
              - Pass task_ids with one or more ids from background=true commands or subagents (a monitor's task_id is returned by monitor); for a single task use a one-element array. Multiple ids with a positive timeout_ms wait until all complete\n\
-             - Omit timeout_ms or pass 0 for a non-blocking status snapshot; set a positive timeout_ms only when you must join this result before continuing, capped at {max_wait_ms}\n\
+             - Waiting is one blocking call that returns once, when the child finishes or reports. Do not poll. Snapshots do not add progress turns or progress narration to the parent. Omit timeout_ms or pass 0 only for a non-blocking status snapshot when you are not waiting; set a positive timeout_ms only when you must join this result before continuing, capped at {max_wait_ms}\n\
              - Returns current output, status, and exit code if completed\n\
              - If output is large, use read_file on the output_file path"
         );
@@ -2673,7 +2674,7 @@ mod tests {
             "Get output and status from a background task or subagent.\n\n\
              Usage notes:\n\
              - Pass task_ids with one or more ids from run_in_background=true subagents; for a single task use a one-element array. Multiple ids with a positive timeout_ms wait until all complete\n\
-             - Omit timeout_ms or pass 0 for a non-blocking status snapshot; set a positive timeout_ms only when you must join this result before continuing, capped at {max_wait_ms}\n\
+             - Waiting is one blocking call that returns once, when the child finishes or reports. Do not poll. Snapshots do not add progress turns or progress narration to the parent. Omit timeout_ms or pass 0 only for a non-blocking status snapshot when you are not waiting; set a positive timeout_ms only when you must join this result before continuing, capped at {max_wait_ms}\n\
              - Returns current output, status, and exit code if completed\n\
              - If output is large, use read_file on the output_file path"
         );
@@ -2690,7 +2691,7 @@ mod tests {
         assert_eq!(
             desc,
             "Wait for multiple background tasks or subagents to complete.\n\n\
-             Prefer get_command_or_subagent_output with task_ids (omit timeout_ms or pass 0 for a snapshot). A positive timeout_ms waits only when you must join. This tool is kept for compatibility.\n\n\
+             Waiting is one blocking call that returns once, when the child finishes or reports. Do not poll. Snapshots do not add progress turns or progress narration to the parent. Prefer get_command_or_subagent_output with task_ids. A positive timeout_ms waits until the wait returns once. This tool is kept for compatibility.\n\n\
              Usage notes:\n\
              - task_ids: list of task IDs from background=true commands or subagents\n\
              - mode: 'wait_all' or 'wait_any'\n\
@@ -2951,3 +2952,7 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "task_wait_parent_turns.rs"]
+mod task_wait_parent_turns;

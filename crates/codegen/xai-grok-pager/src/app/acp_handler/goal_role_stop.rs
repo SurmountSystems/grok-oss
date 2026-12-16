@@ -9,6 +9,22 @@ fn is_goal_role_stop_description(description: &str) -> bool {
     description == GOAL_ACHIEVEMENT_SKEPTIC || description == GOAL_SUMMARIZER
 }
 
+/// L1-spawned reserved-description rows stay L2 coordinators.
+/// Unique-live-L2 adoption is for resumed L3 specialists, not a second
+/// live `goal achievement skeptic` or `goal summarizer` on L1.
+pub(super) fn keep_l1_goal_role_as_l2(
+    description: &str,
+    wire_parent: &str,
+    wire_parent_is_listed_child: bool,
+    depth: Option<u32>,
+    effective_parent: String,
+) -> (Option<u32>, String) {
+    if !is_goal_role_stop_description(description) || wire_parent_is_listed_child {
+        return (depth, effective_parent);
+    }
+    (Some(1), wire_parent.to_string())
+}
+
 /// Goal Complete (`[Goal: Done]`) must not leave skeptic or summarizer rows
 /// painted live or Responding with a running timer.
 pub(super) fn stop_live_goal_role_nested_rows(agent: &mut AgentView, is_replay: bool) {

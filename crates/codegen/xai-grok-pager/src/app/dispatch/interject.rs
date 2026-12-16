@@ -94,13 +94,20 @@ fn dispatch_interject_on_inner(
         agent.release_hook_block_hold();
     }
 
-    let routed_session = match overlay_operator_clarify(agent) {
-        OverlayOperatorClarify::L3Unbothered => {
-            agent.show_toast("This overlay is an L3. Type on the L2 that owns it.");
-            return vec![];
+    let routed_session = if let Some(explicit) = crate::app::bus_listen::bus_act_explicit_session()
+    {
+        Some(acp::SessionId::new(explicit))
+    } else {
+        match overlay_operator_clarify(agent) {
+            OverlayOperatorClarify::L3Unbothered => {
+                agent.show_toast("This overlay is an L3. Type on the L2 that owns it.");
+                return vec![];
+            }
+            OverlayOperatorClarify::L2(session_id) => Some(session_id),
+            OverlayOperatorClarify::None => {
+                super::prompt::resolve_uniquely_named_live_l2(agent, &text)
+            }
         }
-        OverlayOperatorClarify::L2(session_id) => Some(session_id),
-        OverlayOperatorClarify::None => super::prompt::resolve_uniquely_named_live_l2(agent, &text),
     };
 
     let Some(session_id) = routed_session.or_else(|| agent.session.session_id.clone()) else {
@@ -2134,6 +2141,231 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Effect::SendPromptNow { .. } | Effect::SendPrompt { .. })),
             "must not cancel-and-send L1 while naming the waited-on L2; got {effects:?}"
+        );
+    }
+
+    /// Issue 294: `grok-oss bus interject` with the L1 session id must reach L1
+    /// while an L2 overlay is open. Child targeting is an explicit option, not
+    /// overlay_operator_clarify. Live drain is bus_adapter::drain_interject.
+    #[test]
+    fn bus_interject_with_l1_id_reaches_l1_while_l2_view_is_open() {
+        let mut app = app_with_overlay("l2-coord", 1);
+        let l1 = app.agents[&AgentId(0)]
+            .session
+            .session_id
+            .clone()
+            .expect("l1");
+        assert_eq!(l1.0.as_ref(), "test-session");
+        let body = "bus follow-up for user1@example.com on example-host";
+        crate::app::bus_adapter::drain_interject(&mut app, l1.0.as_ref(), body);
+        match app.pending_effects.as_slice() {
+            [
+                Effect::SendInterject {
+                    session_id, text, ..
+                },
+            ] => {
+                assert_eq!(
+                    session_id, &l1,
+                    "bus interject with L1 id must target L1 while L2 view is open"
+                );
+                assert_ne!(session_id.0.as_ref(), "l2-coord");
+                assert_eq!(text, body);
+            }
+            other => panic!("expected L1 SendInterject from bus listen path, got {other:?}"),
+        }
+    }
+
+    /// Issue 294: `grok-oss bus look` with the L1 session id must read L1 while
+    /// an L2 overlay is open. Nested turns take `--child`.
+    #[test]
+    fn bus_look_with_l1_id_reads_l1_while_l2_view_is_open() {
+        let mut app = app_with_overlay("l2-coord", 1);
+        let id = AgentId(0);
+        app.agents
+            .get_mut(&id)
+            .unwrap()
+            .scrollback
+            .push_block(RenderBlock::user_prompt(
+                "l1 look user1@example.com on example-host",
+            ));
+        app.agents
+            .get_mut(&id)
+            .unwrap()
+            .subagent_views
+            .get_mut("l2-coord")
+            .unwrap()
+            .scrollback
+            .push_block(RenderBlock::user_prompt("l2 overlay-only look"));
+        let hay =
+            crate::app::bus_listen::look_haystack(&app, "test-session").expect("bus look for L1");
+        assert!(
+            hay.contains("l1 look user1@example.com"),
+            "bus look with L1 id must read L1, got {hay:?}"
+        );
+        assert!(
+            !hay.contains("l2 overlay-only look"),
+            "bus look with L1 id must not follow the overlay, got {hay:?}"
+        );
+    }
+
+    /// Issue 294: `grok-oss bus transcript` with the L1 session id must read L1
+    /// while an L2 overlay is open. Nested turns take `--child`.
+    #[test]
+    fn bus_transcript_with_l1_id_reads_l1_while_l2_view_is_open() {
+        let mut app = app_with_overlay("l2-coord", 1);
+        let id = AgentId(0);
+        app.agents
+            .get_mut(&id)
+            .unwrap()
+            .scrollback
+            .push_block(RenderBlock::user_prompt(
+                "l1 transcript user1@example.com on example-host",
+            ));
+        app.agents
+            .get_mut(&id)
+            .unwrap()
+            .subagent_views
+            .get_mut("l2-coord")
+            .unwrap()
+            .scrollback
+            .push_block(RenderBlock::user_prompt("l2 overlay-only transcript"));
+        let texts = crate::app::bus_listen::live_transcript_texts(&app, "test-session")
+            .expect("bus transcript for L1");
+        let joined = texts.join("\n");
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("l1 transcript user1@example.com")),
+            "bus transcript with L1 id must read L1, got {joined:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .all(|text| !text.contains("l2 overlay-only transcript")),
+            "bus transcript with L1 id must not follow the overlay, got {joined:?}"
+        );
+    }
+
+    /// Issue 294: `grok-oss bus key SESSION Escape` leaves the L2 overlay.
+    #[test]
+    fn bus_escape_leaves_l2_view() {
+        let mut app = app_with_overlay("l2-coord", 1);
+        let id = AgentId(0);
+        assert!(
+            app.agents[&id].active_subagent.is_some(),
+            "fixture must open the L2 overlay"
+        );
+        crate::app::bus_adapter::drain_escape(&mut app, "test-session");
+        let parent = app.agents.get(&id).unwrap();
+        assert!(
+            parent.active_subagent.is_none(),
+            "bus Escape with L1 session id must leave the L2 view"
+        );
+        let child = parent.subagent_views.get("l2-coord").unwrap();
+        assert!(
+            child.session.state.is_turn_running(),
+            "L2 must keep working after bus Escape"
+        );
+        assert!(
+            !child.session.state.is_cancelling(),
+            "bus Escape must not start Cancelling"
+        );
+    }
+
+    #[test]
+    fn bus_interject_with_child_option_targets_l2_while_overlay_is_open() {
+        let mut app = app_with_overlay("l2-coord", 1);
+        let l1 = app.agents[&AgentId(0)]
+            .session
+            .session_id
+            .clone()
+            .expect("l1");
+        let body = "bus follow-up for the nested coordinator";
+        let effects = crate::app::bus_listen::apply_bus_interject(
+            &mut app,
+            l1.0.as_ref(),
+            body,
+            Some("l2-coord"),
+        );
+        match effects.as_slice() {
+            [
+                Effect::SendInterject {
+                    session_id, text, ..
+                },
+            ] => {
+                assert_eq!(session_id.0.as_ref(), "l2-coord");
+                assert_ne!(session_id, &l1);
+                assert_eq!(text, body);
+            }
+            other => panic!("expected nested SendInterject from --child, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bus_look_with_child_option_reads_l2_while_overlay_is_open() {
+        let mut app = app_with_overlay("l2-coord", 1);
+        let id = AgentId(0);
+        app.agents
+            .get_mut(&id)
+            .unwrap()
+            .scrollback
+            .push_block(RenderBlock::user_prompt(
+                "l1 look user1@example.com on example-host",
+            ));
+        app.agents
+            .get_mut(&id)
+            .unwrap()
+            .subagent_views
+            .get_mut("l2-coord")
+            .unwrap()
+            .scrollback
+            .push_block(RenderBlock::user_prompt("l2 overlay-only look"));
+        let hay = crate::app::bus_listen::bus_look_haystack(&app, "test-session", Some("l2-coord"))
+            .expect("bus look for --child");
+        assert!(
+            hay.contains("l2 overlay-only look"),
+            "bus look --child must read the nested agent, got {hay:?}"
+        );
+        assert!(
+            !hay.contains("l1 look user1@example.com"),
+            "bus look --child must not read L1, got {hay:?}"
+        );
+    }
+
+    #[test]
+    fn bus_transcript_with_child_option_reads_l2_while_overlay_is_open() {
+        let mut app = app_with_overlay("l2-coord", 1);
+        let id = AgentId(0);
+        app.agents
+            .get_mut(&id)
+            .unwrap()
+            .scrollback
+            .push_block(RenderBlock::user_prompt(
+                "l1 transcript user1@example.com on example-host",
+            ));
+        app.agents
+            .get_mut(&id)
+            .unwrap()
+            .subagent_views
+            .get_mut("l2-coord")
+            .unwrap()
+            .scrollback
+            .push_block(RenderBlock::user_prompt("l2 overlay-only transcript"));
+        let texts =
+            crate::app::bus_listen::bus_transcript_texts(&app, "test-session", Some("l2-coord"))
+                .expect("bus transcript for --child");
+        let joined = texts.join("\n");
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("l2 overlay-only transcript")),
+            "bus transcript --child must read the nested agent, got {joined:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .all(|text| !text.contains("l1 transcript user1@example.com")),
+            "bus transcript --child must not read L1, got {joined:?}"
         );
     }
 }

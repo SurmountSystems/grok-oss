@@ -116,7 +116,7 @@ fn drain_acts_for_agent(app: &mut AppView, target: AgentId, session_id: &str) ->
     app.active_view = ActiveView::Agent(target);
     let mut drained = false;
     for act in acts {
-        let (applied, effect) = apply_act(app, target, &act);
+        let (applied, effect) = apply_act(app, target, session_id, &act);
         act_inbox::complete(&act.origin_id, applied, effect);
         if applied {
             drained = true;
@@ -126,13 +126,18 @@ fn drain_acts_for_agent(app: &mut AppView, target: AgentId, session_id: &str) ->
     drained
 }
 
-fn apply_act(app: &mut AppView, agent_id: AgentId, act: &PendingAct) -> (bool, &'static str) {
+fn apply_act(
+    app: &mut AppView,
+    agent_id: AgentId,
+    session_id: &str,
+    act: &PendingAct,
+) -> (bool, &'static str) {
     let (applied, effect) = match act.method.as_str() {
         "type" => {
             drain_type(app, &act.text);
             (true, "typed")
         }
-        "key" => drain_key(app, &act.text, &act.origin_id),
+        "key" => drain_key(app, &act.text, &act.origin_id, session_id),
         "touch" => drain_touch(app, agent_id, &act.text),
         "scroll" => {
             drain_scroll(app, &act.text);
@@ -143,7 +148,7 @@ fn apply_act(app: &mut AppView, agent_id: AgentId, act: &PendingAct) -> (bool, &
         "soft-stop" | "soft_stop" => {
             drain_press_control(app, agent_id, soft_stop_control_id(&act.text))
         }
-        "interject" => drain_interject(app, &act.text),
+        "interject" => drain_interject(app, session_id, &act.text),
         "queue" => drain_queue_act(app, agent_id, &act.text),
         "queue-cancel" | "queue-edit" | "queue-send-now" | "queue-move" | "queue-clear" => {
             drain_f1_queue_act(app, agent_id, act.method.as_str(), &act.text)
@@ -190,16 +195,16 @@ fn drain_queue_act(app: &mut AppView, agent_id: AgentId, text: &str) -> (bool, &
     }
 }
 
-fn drain_interject(app: &mut AppView, text: &str) -> (bool, &'static str) {
-    // Real ACP send. Uniquely named live L2, else this L1 session (including children_running).
-    dispatch_and_keep_effects(
-        app,
-        Action::Interject {
-            text: text.to_owned(),
-            images: Vec::new(),
-        },
-    );
-    let applied = mut_agent(app).is_some_and(|agent| !agent.self_interjection_ids.is_empty());
+pub(crate) fn drain_interject(
+    app: &mut AppView,
+    session_id: &str,
+    text: &str,
+) -> (bool, &'static str) {
+    let effects = crate::app::bus_listen::apply_bus_interject(app, session_id, text, None);
+    let applied = effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::SendInterject { .. }));
+    app.pending_effects.extend(effects);
     if applied {
         (true, "interjected")
     } else {
@@ -348,13 +353,18 @@ fn drain_type(app: &mut AppView, text: &str) {
     agent.bus_arm.note_bus_type(&composer);
 }
 
-fn drain_key(app: &mut AppView, name: &str, origin_id: &str) -> (bool, &'static str) {
+fn drain_key(
+    app: &mut AppView,
+    name: &str,
+    origin_id: &str,
+    session_id: &str,
+) -> (bool, &'static str) {
     if !is_known_key_name(name) {
         return (false, "unknown_key");
     }
     crate::app::dispatch::dispatch(Action::FocusPrompt, app);
     if name.eq_ignore_ascii_case("esc") || name.eq_ignore_ascii_case("escape") {
-        return drain_escape(app);
+        return drain_escape(app, session_id);
     }
     let enter = name.eq_ignore_ascii_case("enter") || name.eq_ignore_ascii_case("return");
     let captured = mut_agent(app)
@@ -381,7 +391,13 @@ fn drain_key(app: &mut AppView, name: &str, origin_id: &str) -> (bool, &'static 
 }
 
 /// One bus Escape arms cancel. A second press in the confirm window cancels the turn.
-fn drain_escape(app: &mut AppView) -> (bool, &'static str) {
+/// An open L2 overlay is left first, the same as the key a person presses.
+pub(crate) fn drain_escape(app: &mut AppView, session_id: &str) -> (bool, &'static str) {
+    let overlay_open = mut_agent(app).is_some_and(|agent| agent.active_subagent.is_some());
+    crate::app::bus_listen::apply_bus_escape(app, session_id);
+    if overlay_open && mut_agent(app).is_some_and(|agent| agent.active_subagent.is_none()) {
+        return (true, "key_sent");
+    }
     let running = mut_agent(app).is_some_and(|agent| agent.session.state.is_turn_running());
     let already_armed = matches!(
         app.pending_action.as_ref(),

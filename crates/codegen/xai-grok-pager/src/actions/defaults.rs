@@ -528,14 +528,14 @@ pub(super) fn default_actions(
             label: "cancel",
             description: "Cancel turn",
             default_key: key!('c', CONTROL),
-            alt_keys: vec![],
+            alt_keys: vec![key!('c', CONTROL | SHIFT)],
             category: Category::GettingStarted,
             context: When::AgentScreen,
             hint_priority: None,
             hint_key_display: None,
             requires_confirmation: false,
             long_help: Some(
-                "Interrupts the agent's current turn and stops generation, keeping the session open.\nCtrl+C cancels when the prompt is empty; with a non-empty draft it clears the prompt first and leaves the turn running.\nEsc never cancels a turn; pressed mid-turn it shows a reminder to use Ctrl+C.\nIt stops the turn, not the app; use the quit shortcut to exit.",
+                "Interrupts the agent's current turn and stops generation, keeping the session open on the first press.\nCtrl+C and Ctrl+Shift+C cancel when the prompt is empty; with a non-empty draft they clear the prompt first and leave the turn running.\nA second Ctrl+C or Ctrl+Shift+C inside the confirm window always quits, including while nested agents are still running.\nEsc never cancels a turn; pressed mid-turn it shows a reminder to use Ctrl+C.",
             ),
         },
         ActionDef {

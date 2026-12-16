@@ -13,7 +13,9 @@ use crate::scrollback::render::ScratchBuffer;
 const L2: &str = "l2-coord";
 
 fn specialist_id(index: u32) -> String {
-    format!("01a21791-c631-75fb-8941-{index:04}")
+    // Distinct 8-glyph prefixes: overlay `[↗]` prefix-match must not
+    // land on a collapsed sibling's id.
+    format!("{index:02}a21791-c631-75fb-8941-{index:04}")
 }
 
 fn buffer_text(buf: &Buffer, area: Rect) -> String {
@@ -92,7 +94,9 @@ fn l2_click_on_show_5_more_reveals_all_11_subagent_rows() {
     let ids: Vec<String> = (1..=11).map(specialist_id).collect();
     for id in &ids {
         let mut info = running_subagent_info(id);
-        info.description = Arc::from(format!("specialist {id}"));
+        // Id first so a collapsed L2 dock row still shows it when `[↗]`
+        // takes the right side (#295: L2 lists L3s; L1 does not).
+        info.description = Arc::from(format!("{id} specialist"));
         info.attempt.depth = Some(2);
         info.attempt.parent_session_id = Some(Arc::from(L2));
         l1.subagent_sessions.insert(id.clone(), info);

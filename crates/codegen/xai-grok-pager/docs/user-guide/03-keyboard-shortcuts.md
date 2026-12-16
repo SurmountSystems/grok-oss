@@ -141,7 +141,7 @@ The title always includes the MCP server name.
 | `Enter` on Accept | Submit (form validates first; URL opens the browser) |
 | `d` / Decline | Decline the request |
 | `Esc` | Step back: leave text editing first, then park focus in the scrollback (`Tab` returns). Only while waiting on an accepted URL does it dismiss the card |
-| `Ctrl+C` | Cancel the request |
+| `Ctrl+C` / `Ctrl+Shift+C` | Cancel the request |
 | `o` | Reopen URL while waiting for completion |
 
 ### Question card (`ask_user_question`)
@@ -207,7 +207,7 @@ upload and still sends the report).
 | `Ctrl+F` | Expand / collapse the full arguments |
 | `Ctrl+O` | Turn on always-approve mode |
 | `Esc` | Park focus in the scrollback (`Tab` returns). It never answers or dismisses the request |
-| `Ctrl+C` | Cancel the request |
+| `Ctrl+C` / `Ctrl+Shift+C` | Cancel the request |
 
 Typing on the "No" row starts a message back to the agent instead; `Enter`
 sends it and `Esc` returns to the options.
@@ -284,7 +284,7 @@ answer rows; every other key goes to the text field.
 | `Ctrl+F` | Expand / collapse the full arguments |
 | `Ctrl+O` | Turn on always-approve mode |
 | `Esc` | Park focus in the scrollback (`Tab` returns). It never answers or dismisses the request |
-| `Ctrl+C` | Cancel the request |
+| `Ctrl+C` / `Ctrl+Shift+C` | Cancel the request |
 
 Typing on the "No" row starts a message back to the agent instead; `Enter`
 sends it and `Esc` returns to the options.
@@ -302,7 +302,7 @@ sends it and `Esc` returns to the options.
 | State | Gesture | Effect |
 |--------|---------|--------|
 | Turn running (every mode and pane) | `Esc` | Does **not** cancel. Shows a "Press Ctrl+c to cancel the turn" toast; the draft is untouched. Use `Ctrl+C` (or palette / other cancel entry points). |
-| Turn cancelling | `Esc` | Swallowed no-op. `Ctrl+C` in this state escalates toward quit. |
+| Turn cancelling | `Esc` | Swallowed no-op. `Ctrl+C` or `Ctrl+Shift+C` in this state escalates toward quit. |
 | Idle + non-empty prompt (text or image chips), **prompt focused** | **2× `Esc` within 800ms** | Clear the prompt; the cleared draft is stashed (`Ctrl+S`, `Alt+S`, or `Ctrl+Z` pressed right after the clear restores it, images included). First press shows “press again to clear”. |
 | Idle + empty prompt + conversation messages, **prompt or scrollback focused** | **2× `Esc` within 800ms** | Open the rewind picker (same as `/rewind`). First press is silent (no toast). |
 | Idle + empty + no messages, **or scrollback focused with a draft / moded (`!` `#`) composer / pending needs-input overlay / open history search** | `Esc` | Swallowed no-op (does not focus scrollback). Clear is prompt-pane only; rewind requires an empty Normal-mode composer, no pending overlay, and no open history search. Reading the scrollback never mutates your draft, your composer mode, a question awaiting an answer, or an in-progress search. |
@@ -311,7 +311,7 @@ sends it and `Esc` returns to the options.
 
 **Steal-Esc (runs before the mid-turn hint and clear / rewind):** overlays, modals, slash/file/completion dropdowns, history search, scrollback search, text selection, link highlight, voice, and **Bash / Remember mode exit** when the prompt is empty (Esc leaves `!` / `#` mode and returns to the normal prompt, even while a turn is running). Bare `/feedback` opens the feedback form; Esc closes it.
 
-**Ctrl+C vs Esc:** with a non-empty draft while a turn is running, Ctrl+C clears the draft and keeps the turn; a second Ctrl+C on an empty prompt cancels. Esc never cancels: mid-turn it only points you at Ctrl+C and leaves the draft alone. Idle non-empty Ctrl+C clears in one press; Esc requires two presses within 800ms. The two clears differ in what they leave behind: `Esc Esc` stashes the draft, so `Ctrl+S` (or `Ctrl+Z` pressed right after) brings it back, while `Ctrl+C` discards it (`Ctrl+Z` still undoes that clear, text only).
+**Ctrl+C vs Esc:** with a non-empty draft while a turn is running, Ctrl+C or Ctrl+Shift+C clears the draft and keeps the turn; a second Ctrl+C or Ctrl+Shift+C on an empty prompt cancels. A second Ctrl+C or Ctrl+Shift+C inside the confirm window always quits, including while nested agents are still running. Esc never cancels: mid-turn it only points you at Ctrl+C and leaves the draft alone. Idle non-empty Ctrl+C clears in one press; Esc requires two presses within 800ms. The two clears differ in what they leave behind: `Esc Esc` stashes the draft, so `Ctrl+S` (or `Ctrl+Z` pressed right after) brings it back, while `Ctrl+C` discards it (`Ctrl+Z` still undoes that clear, text only).
 
 ---
 
@@ -325,7 +325,7 @@ Actions that affect the agent session, available from the agent screen.
 | `?` (Shift+/) | Agent screen | Open the command palette (alt binding) |
 | `Ctrl+M` | Agent screen | Open the model picker / switch model |
 | `Ctrl+M` | Prompt focused | Toggle multiline input mode |
-| `Ctrl+C` | Agent screen | Hard cancel the current turn (or clear a non-empty draft first; see Escape table). Same action as the turn-status **`[stop]`** chip while a turn is running. |
+| `Ctrl+C` / `Ctrl+Shift+C` | Agent screen | Hard cancel the current turn (or clear a non-empty draft first; see Escape table). Same action as the turn-status **`[stop]`** chip while a turn is running. A second press inside the confirm window always quits, including while nested agents are running. |
 | `Ctrl+Shift+Space` | Always | Pause or resume **all** in-process agent sessions (not only the focused one). Cancels in-flight turns, holds queues, then resumes unfinished work once. Status is meant to show **`[pause]`** / **`[resume]`** for the same action. Soft-stop paint is not this control. `/start` also unpauses or continues interrupted work; it does not toggle pause on. |
 | `Ctrl+Shift+S` | Always | **Soft stop** (chord only): after the current top-level turn finishes, queued work does not start. Does not cancel mid-flight. There is no soft-stop button. |
 | `F9` | Always | Capture the current TUI frame as a PNG (`/screenshot`). When plan approval is open, the PNG auto-attaches to the plan composer. |
@@ -345,7 +345,7 @@ Actions that affect the agent session, available from the agent screen.
 | `Ctrl+.` (alt: `Ctrl+X`) | Agent screen | Open the keyboard shortcuts help |
 | `F2` (alt: `Ctrl+,` / `Cmd+,`) | Agent screen | Open the settings modal |
 
-**Note:** While a **nested fullscreen view** is open, the L2 floor prompt sends to that L2. The L3 view has no prompt. `q` or `Esc` from the L3 returns to the L2. `q` or `Esc` from the L2 returns to L1. Root-only chords (`Ctrl+P`, `Ctrl+M`, `Ctrl+R`, `Ctrl+O`, `Ctrl+B`, settings, extensions, Shift+Tab) do nothing. `Ctrl+C` cancels the **nested session's** turn. `Ctrl+Q` still quits (`Ctrl+D` on VS Code family). See [Viewing Subagents in the TUI](16-subagents.md#fullscreen-framed-view-the-nested-transcript).
+**Note:** While a **nested fullscreen view** is open, the L2 floor prompt sends to that L2. The L3 view has no prompt. `q` or `Esc` from the L3 returns to the L2. `q` or `Esc` from the L2 returns to L1. Root-only chords (`Ctrl+P`, `Ctrl+M`, `Ctrl+R`, `Ctrl+O`, `Ctrl+B`, settings, extensions, Shift+Tab) do nothing. `Ctrl+C` or `Ctrl+Shift+C` cancels the **nested session's** turn. A second press inside the confirm window always quits. `Ctrl+Q` still quits (`Ctrl+D` on VS Code family). See [Viewing Subagents in the TUI](16-subagents.md#fullscreen-framed-view-the-nested-transcript).
 
 **Note:** `Ctrl+M` is context-dependent. When the prompt is focused, it toggles multiline input mode. Otherwise, it opens the model picker.
 
@@ -439,7 +439,7 @@ Three work controls exist. They are not interchangeable:
 
 | Control | How to find it | What it does |
 |---------|----------------|--------------|
-| **Hard stop / cancel** | Status-row **`[stop]`**, `Esc` (see Escape), or empty-prompt `Ctrl+C` | Cancels the focused session's current turn. |
+| **Hard stop / cancel** | Status-row **`[stop]`**, `Esc` (see Escape), or empty-prompt `Ctrl+C` / `Ctrl+Shift+C` | Cancels the focused session's current turn. A second `Ctrl+C` or `Ctrl+Shift+C` inside the confirm window always quits, including while nested agents are running. |
 | **Global pause** | **`Ctrl+Shift+Space`**. Status is meant to show **`[pause]`** / **`[resume]`** for the same action. | Pauses **all** sessions in this process: cancels in-flight turns, holds queues, then resumes only unfinished work. Not a freeze of a single stream. |
 | **Soft stop** | **`Ctrl+Shift+S` only** (no status-row button) | Lets the **current** turn finish, then holds the queue. |
 
@@ -586,7 +586,7 @@ Select text:      Shift+←/→ (char) · Alt+Shift+←/→ (word) ·
                   Shift+↑/↓ (row)
 Copy / Cut:       Cmd+C / Cmd+X (with a selection; Kitty-protocol terminals)
 Leave:            Tab (back to scrollback)
-Cancel (running): Ctrl+C (empty prompt; non-empty draft clears first)
+Cancel (running): Ctrl+C or Ctrl+Shift+C (empty prompt; non-empty draft clears first; second press inside the confirm window always quits)
 Clear (idle):     Esc Esc within 800ms (non-empty prompt)
 Rewind (idle):    Esc Esc within 800ms (empty prompt + messages)
 ```
@@ -645,7 +645,7 @@ focused the same chords jump between turns (see Navigation above).
 ```
 Command palette:  Ctrl+P or ?
 Model picker:     Ctrl+M (from scrollback)
-Cancel:           Ctrl+C (see Escape table)
+Cancel:           Ctrl+C or Ctrl+Shift+C (see Escape table; second press inside the confirm window always quits)
 Always-approve:   Ctrl+O (toggle YOLO)
 New session:      Ctrl+N (press again, then choose normal/worktree)
 Quit:             Ctrl+Q (or Ctrl+D in VSCode)

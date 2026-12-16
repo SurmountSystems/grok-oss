@@ -57,6 +57,9 @@ pub(crate) struct ReasoningStallEntry {
     pub nudged: bool,
     pub stall_reason: Option<String>,
     last_non_reasoning_output_len: Option<usize>,
+    /// Wait-tool finish for the parent. Kill does not stamp `attempt.status`
+    /// while the row is still running (that hides a live dock row).
+    parent_finish: Option<&'static str>,
 }
 
 #[derive(Debug, Default)]
@@ -73,6 +76,13 @@ impl ReasoningStallMap {
     /// id starts fresh.
     pub(crate) fn forget(&mut self, subagent_id: &str) {
         self.entries.remove(subagent_id);
+    }
+
+    /// Parent wait-tool finish after kill: cancelled or blocked, not a nudge.
+    pub(crate) fn parent_finish(&self, subagent_id: &str) -> Option<&str> {
+        self.entries
+            .get(subagent_id)
+            .and_then(|entry| entry.parent_finish)
     }
 }
 
@@ -94,7 +104,9 @@ pub(crate) struct ReasoningStallTick<'a> {
 }
 
 /// Watchdog step. Real progress is `tool_call_count`, `turn_count`, or
-/// non-reasoning output length. Reasoning-only `last_progress_at` is not.
+/// non-reasoning output length before the 10-minute nudge. Reasoning-only
+/// `last_progress_at` is not. After the nudge, idle leftover text is not
+/// progress and must not reset the 15-minute kill clock.
 pub(crate) fn tick_reasoning_stall(
     map: &mut ReasoningStallMap,
     tick: ReasoningStallTick<'_>,
@@ -116,12 +128,18 @@ pub(crate) fn tick_reasoning_stall(
             nudged: false,
             stall_reason: None,
             last_non_reasoning_output_len: output,
+            parent_finish: None,
         });
 
+    let leftover_after_nudge =
+        entry.nudged && output_advanced(entry.last_non_reasoning_output_len, output);
     let progressed = tick.busy_with_work
         || count_advanced(entry.last_tool_call_count, tools)
         || count_advanced(entry.last_turn_count, turns)
-        || output_advanced(entry.last_non_reasoning_output_len, output);
+        || (!entry.nudged && output_advanced(entry.last_non_reasoning_output_len, output));
+    if leftover_after_nudge {
+        entry.last_non_reasoning_output_len = output;
+    }
     if progressed {
         entry.last_tool_call_count = tools;
         entry.last_turn_count = turns;
@@ -129,6 +147,7 @@ pub(crate) fn tick_reasoning_stall(
         entry.last_real_progress_at = tick.now;
         entry.nudged = false;
         entry.stall_reason = None;
+        entry.parent_finish = None;
         return Vec::new();
     }
 
@@ -138,6 +157,9 @@ pub(crate) fn tick_reasoning_stall(
     if stalled_for >= KILL_AFTER {
         tick.info.pending_kill = true;
         tick.info.kill_requested_at = Some(tick.now);
+        // Parent wait-tool finish is cancelled. Do not stamp attempt.status
+        // while the row is still running.
+        entry.parent_finish = Some("cancelled");
         entry.stall_reason =
             Some("no tool call, turn, or non-reasoning output for 15 minutes".to_owned());
         return vec![Effect::KillSubagent {
@@ -176,6 +198,15 @@ fn output_advanced(prev: Option<usize>, next: Option<usize>) -> bool {
         _ => false,
     }
 }
+
+/// Kill is a cancelled or blocked finish for the parent, not another nudge.
+pub(crate) fn stall_parent_finish_is_cancelled_or_blocked(status: Option<&str>) -> bool {
+    matches!(status, Some("cancelled" | "blocked"))
+}
+
+#[cfg(test)]
+#[path = "reasoning_stall_watchdog_tests.rs"]
+mod reasoning_stall_watchdog_tests;
 
 #[cfg(test)]
 mod tests {
