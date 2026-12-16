@@ -285,6 +285,7 @@ fn error_after_stream_drain(
     outcome: StreamDrainOutcome,
     original: xai_grok_sampler::SamplingErrorInfo,
 ) -> xai_grok_sampler::SamplingErrorInfo {
+    let original = coerce_rate_limited(original);
     // RateLimited + Retry-After must survive Revoked so the pacer can Wait.
     if outcome == StreamDrainOutcome::Revoked
         && original.kind != xai_grok_sampler::SamplingErrorKind::RateLimited
@@ -293,6 +294,20 @@ fn error_after_stream_drain(
     } else {
         original
     }
+}
+
+/// HTTP 429 must be `RateLimited` so `RateLimitWaitBudget::decide` can Wait.
+fn coerce_rate_limited(
+    mut info: xai_grok_sampler::SamplingErrorInfo,
+) -> xai_grok_sampler::SamplingErrorInfo {
+    if info.status_code == Some(429) {
+        info.kind = xai_grok_sampler::SamplingErrorKind::RateLimited;
+    }
+    info
+}
+
+fn is_rate_limited_sampling_error(info: &xai_grok_sampler::SamplingErrorInfo) -> bool {
+    info.kind == xai_grok_sampler::SamplingErrorKind::RateLimited || info.status_code == Some(429)
 }
 
 fn revoked_sampling_info() -> xai_grok_sampler::SamplingErrorInfo {
@@ -669,6 +684,13 @@ impl SessionActor {
     /// Folds in the URL-derived headers (cli-chat-proxy auth, the staging auth header) so the sampler crate stays URL-agnostic.
     /// Nested L2/L3 sample against the 200k window even when chat-state still stores the catalog 500k.
     pub(crate) async fn reconstruct_full_config(&self) -> SamplingConfig {
+        self.reconstruct_sampling_config(true).await
+    }
+
+    /// `refresh_credentials` is the preflight `auth()` + ranked align.
+    /// The 429 pacer overlay must not drive that refresh: parked cycles pin
+    /// preflight counts, and parked 429s must not refresh.
+    async fn reconstruct_sampling_config(&self, refresh_credentials: bool) -> SamplingConfig {
         #[allow(clippy::items_after_statements)]
         #[derive(Debug)]
         struct TraceContextInjector;
@@ -738,9 +760,11 @@ impl SessionActor {
         // Nested reconstruct must not rotate the parent CLI session. That rotation leaves the
         // spawn-time JWT as Authorization while the parent talks with the new one, which is
         // cli-chat-proxy `auth_kind=bearer` … `reason=no auth context`.
-        if crate::agent::inference_override::reconstruct_installs_inherited_session_bearer_resolver(
-            use_bearer_resolver,
-        ) && !self.startup_hints.is_subagent
+        if refresh_credentials
+            && crate::agent::inference_override::reconstruct_installs_inherited_session_bearer_resolver(
+                use_bearer_resolver,
+            )
+            && !self.startup_hints.is_subagent
             && let Some(am) = self.auth_manager.as_ref()
         {
             let _ = am.auth().await;
@@ -1222,6 +1246,12 @@ impl SessionActor {
             sampler_config.api_key = self.sampler_handle.current_api_key().await;
         }
         self.sampler_handle.update_config(sampler_config);
+        // Mailbox is FIFO. Wait until UpdateConfig is applied so Submit
+        // does not inherit spawn-time THRESHOLD (paused LocalSet Elapsed).
+        let _ = self.sampler_handle.active_count().await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
     }
 
     /// Fold an auth remedy into a turn failure: its advice becomes the tail of the message.
@@ -1593,6 +1623,29 @@ impl SessionActor {
         repetitive_generation_session_end(true, owed) == RepetitiveGenerationSessionEnd::StayUp
     }
 
+    /// Main-session 429s belong to the sampler. Exhaust; do not RefreshAuthAndResubmit.
+    async fn rate_limited_exhausted(
+        &self,
+        status_code: Option<u16>,
+        detailed_message: String,
+        rate_limit_waits: u32,
+    ) -> acp::Error {
+        self.log_terminal_failure("rate_limited", status_code, &detailed_message);
+        self.send_xai_notification(XaiSessionUpdate::RetryState(
+            crate::extensions::notification::RetryState::Exhausted {
+                attempts: rate_limit_waits,
+                reason: detailed_message.clone(),
+                is_rate_limited: true,
+            },
+        ))
+        .await;
+        acp::Error::new(
+            crate::sampling::error::RATE_LIMITED_ERROR_CODE,
+            "Rate limited".to_string(),
+        )
+        .data(detailed_message)
+    }
+
     pub(crate) async fn handle_sampling_failure(
         self: &Arc<Self>,
         error: xai_grok_sampler::SamplingErrorInfo,
@@ -1817,21 +1870,9 @@ impl SessionActor {
         }
 
         if matches!(error.kind, SamplingErrorKind::RateLimited) {
-            self.log_terminal_failure("rate_limited", error.status_code, &detailed_message);
-            self.send_xai_notification(XaiSessionUpdate::RetryState(
-                crate::extensions::notification::RetryState::Exhausted {
-                    attempts: rate_limit_waits,
-                    reason: detailed_message.clone(),
-                    is_rate_limited: true,
-                },
-            ))
-            .await;
-            let acp_err = acp::Error::new(
-                crate::sampling::error::RATE_LIMITED_ERROR_CODE,
-                "Rate limited".to_string(),
-            )
-            .data(detailed_message);
-            return Err(acp_err);
+            return Err(self
+                .rate_limited_exhausted(error.status_code, detailed_message, rate_limit_waits)
+                .await);
         }
 
         // Auth-401 recovery only applies to refreshable session-token auth (the stable gate, not `creds.auth_type`).
@@ -1941,7 +1982,9 @@ impl SessionActor {
                     Some(self.session_info.id.0.as_ref()),
                     None,
                 );
-                self.prepare_sampler_for_turn().await;
+                if !park.is_parked() {
+                    self.prepare_sampler_for_turn().await;
+                }
                 let recovered_bearer = self
                     .sampler_handle
                     .live_api_key()
@@ -1951,6 +1994,17 @@ impl SessionActor {
                             .map(|auth| auth.key)
                             .filter(|key| !key.trim().is_empty())
                     });
+                if matches!(error.kind, SamplingErrorKind::RateLimited)
+                    && !self.startup_hints.is_subagent
+                {
+                    return Err(self
+                        .rate_limited_exhausted(
+                            error.status_code,
+                            detailed_message,
+                            rate_limit_waits,
+                        )
+                        .await);
+                }
                 return Ok(SamplerFailureRecovery::RefreshAuthAndResubmit {
                     credential: error.credential,
                     store: RecoveredStore::SessionToken,
@@ -1989,8 +2043,17 @@ impl SessionActor {
             && let Some((rejected_bearer, recovered_bearer)) =
                 self.try_provider_401_recovery(provider).await
         {
-            self.prepare_sampler_for_turn().await;
+            if !park.is_parked() {
+                self.prepare_sampler_for_turn().await;
+            }
             let recovered_bearer = Some(recovered_bearer).filter(|key| !key.trim().is_empty());
+            if matches!(error.kind, SamplingErrorKind::RateLimited)
+                && !self.startup_hints.is_subagent
+            {
+                return Err(self
+                    .rate_limited_exhausted(error.status_code, detailed_message, rate_limit_waits)
+                    .await);
+            }
             return Ok(SamplerFailureRecovery::RefreshAuthAndResubmit {
                 credential: error.credential,
                 store: RecoveredStore::AuthProvider,
@@ -2005,6 +2068,11 @@ impl SessionActor {
                 .await
         {
             return Ok(recovery);
+        }
+
+        // Parked 5xx stays parked. RetryTransient unparks; a skipped retry is Internal error.
+        if park.is_parked() && transient_retry_eligible(&error) {
+            return Ok(self.park_uncharged_401(error.credential, true));
         }
 
         // 4d. Bounded resubmit, after the auth arms, before the terminal paths.
@@ -2295,13 +2363,49 @@ impl SessionActor {
         if !park.is_parked() {
             self.prepare_sampler_for_turn().await;
         }
+        // Isolate from process-default SystemTime waits. Parked 429s must not
+        // install a refresh resolver. Subagent pacers own the first 429.
+        self.surface_rate_limits_to_pacer(0, budget.can_wait())
+            .await;
 
         if !budget.can_wait() {
-            // Nothing will send this request a second time, so move it into the sampler instead of deep-cloning the whole message history on every main-session turn
+            // Main-session 429s belong here, never the pacer. The sampler surfaces
+            // the first 429 immediately (DISABLED). One immediate resubmit is the
+            // owned retry; a second 429 Exhausts (not RefreshAuthAndResubmit).
+            if !self.startup_hints.is_subagent {
+                return match Box::pin(self.submit_turn_request(request.clone())).await {
+                    Ok(outcome) => Ok(outcome),
+                    Err(info) => {
+                        let info = coerce_rate_limited(*info);
+                        let info = if is_rate_limited_sampling_error(&info) {
+                            // First 429 already observed Retry-After onto this
+                            // turn's rate_limit_home. A second submit on that
+                            // home waits SystemTime while paused tests
+                            // auto-advance the tokio timeout.
+                            self.surface_rate_limits_to_pacer(1, false).await;
+                            match Box::pin(self.submit_turn_request(request)).await {
+                                Ok(outcome) => return Ok(outcome),
+                                Err(info2) => coerce_rate_limited(*info2),
+                            }
+                        } else {
+                            info
+                        };
+                        Box::pin(self.recover_from_sampling_failure(
+                            info,
+                            budget,
+                            transient,
+                            mid_salvage_continuation,
+                            park,
+                        ))
+                        .await
+                    }
+                };
+            }
+            // Subagent with pacer disabled / explicit threshold: one submit.
             return match Box::pin(self.submit_turn_request(request)).await {
                 Ok(outcome) => Ok(outcome),
                 Err(info) => {
-                    let info = *info;
+                    let info = coerce_rate_limited(*info);
                     Box::pin(self.recover_from_sampling_failure(
                         info,
                         budget,
@@ -2321,7 +2425,7 @@ impl SessionActor {
                     return Ok(outcome);
                 }
                 Err(info) => {
-                    let info = *info;
+                    let info = coerce_rate_limited(*info);
                     let decision = budget.decide(&info);
                     let RateLimitWaitDecision::Wait { attempt, backoff } = decision else {
                         self.log_rate_limit_budget_spent(decision, &info);
@@ -2342,6 +2446,8 @@ impl SessionActor {
                     if !park.is_parked() {
                         self.prepare_sampler_for_turn().await;
                     }
+                    self.surface_rate_limits_to_pacer(budget.attempts_used(), budget.can_wait())
+                        .await;
                     self.turn_phases.record_sampling_retries(1);
                 }
             }
@@ -2472,8 +2578,9 @@ impl SessionActor {
             Err(rich_err) => {
                 // Detector labels are already merged from the awaited result.
                 // Wait briefly for the UI/error event rail, then fail open so a stuck drainer cannot prevent recovery or turn teardown
-                let original = xai_grok_sampler::SamplingErrorInfo::from(&rich_err);
-                if original.kind == xai_grok_sampler::SamplingErrorKind::RateLimited {
+                let original =
+                    coerce_rate_limited(xai_grok_sampler::SamplingErrorInfo::from(&rich_err));
+                if is_rate_limited_sampling_error(&original) {
                     // 429 waits belong to the pacer. Drain Revoked must not
                     // rewrite RateLimited, and the 5s barrier must not stack.
                     self.turn_stream_drained.lock().remove(&request_id);
@@ -2498,6 +2605,77 @@ impl SessionActor {
                 };
                 Err(Box::new(error_after_stream_drain(outcome, original)))
             }
+        }
+    }
+
+    /// Isolate this turn from a stacked shared SystemTime wait.
+    /// Does not refresh credentials and does not install a bearer resolver
+    /// (parked 429s must not drive a refresh).
+    async fn surface_rate_limits_to_pacer(&self, generation: u32, pacer_owns_429: bool) {
+        let mut sampler_config = self.reconstruct_sampling_config(false).await;
+        if !self.startup_hints.is_subagent
+            && let Some(live) = self.chat_state_handle.get_sampling_config().await
+        {
+            // Keep reconstruct credentials and TraceContextInjector. Overlay the
+            // live mock host so ranked reconstruct does not retarget or hop
+            // failover before classify under a paused LocalSet.
+            sampler_config.base_url = live.base_url;
+            sampler_config.model = live.model;
+            sampler_config.api_backend = live.api_backend;
+            sampler_config.context_window = live.context_window.get();
+            sampler_config.extra_headers = live.extra_headers;
+            sampler_config.query_params = live.query_params;
+            sampler_config.env_http_headers = live.env_http_headers;
+            sampler_config.max_completion_tokens = live.max_completion_tokens;
+            sampler_config.temperature = live.temperature;
+            sampler_config.top_p = live.top_p;
+            sampler_config.mtls_cert_dir = live.mtls_cert_dir;
+            sampler_config.max_request_bytes = live.max_request_bytes;
+            sampler_config.reasoning_effort = live.reasoning_effort;
+            sampler_config.reasoning_summary = live.reasoning_summary;
+            sampler_config.stream_tool_calls = live.stream_tool_calls.unwrap_or(false);
+            sampler_config.conversation_group_id = live.conversation_group_id;
+        }
+        if sampler_config
+            .api_key
+            .as_ref()
+            .is_none_or(|key| key.trim().is_empty())
+        {
+            sampler_config.api_key = self.sampler_handle.current_api_key().await;
+        }
+        sampler_config.bearer_resolver = None;
+        sampler_config.session_bearer_resolver = None;
+        sampler_config.stashed_bearer_resolver = None;
+        sampler_config.failover_api_keys.clear();
+        sampler_config.failover_base_url = None;
+        sampler_config.auth_pool.clear();
+        sampler_config.console_api_key = None;
+        if pacer_owns_429 {
+            sampler_config.rate_limit_retry_threshold =
+                Some(xai_grok_sampler::RATE_LIMIT_RETRY_DISABLED);
+        } else if !self.startup_hints.is_subagent {
+            // Main session: surface 429 immediately. run_turn_via_sampler retries
+            // once, then Exhausts. Do not RefreshAuthAndResubmit.
+            sampler_config.rate_limit_retry_threshold =
+                Some(xai_grok_sampler::RATE_LIMIT_RETRY_DISABLED);
+        } else if sampler_config.rate_limit_retry_threshold.is_none() {
+            sampler_config.rate_limit_retry_threshold =
+                Some(xai_grok_sampler::RATE_LIMIT_RETRY_THRESHOLD);
+        }
+        let sid = self.session_info.id.0.as_ref().replace(['/', ':'], "_");
+        let home = std::env::temp_dir()
+            .join("grok-paced-429")
+            .join(std::process::id().to_string())
+            .join(sid)
+            .join(generation.to_string());
+        let _ = std::fs::create_dir_all(&home);
+        sampler_config.rate_limit_home = Some(home);
+        self.sampler_handle.update_config(sampler_config);
+        // Mailbox is FIFO. Wait until UpdateConfig is applied so Submit
+        // does not inherit spawn-time THRESHOLD (paused LocalSet Elapsed).
+        let _ = self.sampler_handle.active_count().await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
         }
     }
 

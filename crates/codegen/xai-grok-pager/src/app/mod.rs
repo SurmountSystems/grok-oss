@@ -2475,12 +2475,12 @@ mod tests {
         let args = try_parse_pager(&["grok-pager", "completions", "zsh"]).unwrap();
         assert!(matches!(
             args.command,
-            Some(Command::Completions { shell: Shell::Zsh })
+            Some(Command::Completions(args)) if args.shell == Shell::Zsh
         ));
         let args = try_parse_pager(&["grok-pager", "completions", "bash"]).unwrap();
         assert!(matches!(
             args.command,
-            Some(Command::Completions { shell: Shell::Bash })
+            Some(Command::Completions(args)) if args.shell == Shell::Bash
         ));
     }
     /// Always fails writes with EIO (os error 5), like a closed-pane stderr.

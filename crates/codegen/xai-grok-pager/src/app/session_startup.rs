@@ -1059,6 +1059,13 @@ async fn resolve_existing_session(
     session_id: &str,
     cwd: &str,
 ) -> anyhow::Result<ResolvedExisting> {
+    Box::pin(resolve_existing_session_inner(ctx, session_id, cwd)).await
+}
+async fn resolve_existing_session_inner(
+    ctx: MaterializeCtx,
+    session_id: &str,
+    cwd: &str,
+) -> anyhow::Result<ResolvedExisting> {
     if let Some(local_id) = xai_grok_shell::session::resolve_local_session(session_id, cwd) {
         tracing::info!(session_id = %session_id, local_id = %local_id, "Session found locally");
         if !in_place_restore_code_allowed(ctx.restore_code, ctx.has_worktree, session_id, &local_id)
@@ -1207,6 +1214,18 @@ pub(crate) fn plan_remote_miss(ctx: MaterializeCtx, arg_is_uuid: bool) -> Remote
 /// Always restores session state and memory only.
 /// Codebase checkout is refused in-place ([`RemoteMissPlan::RejectInPlaceCodeRestore`]) or deferred to the worktree handler.
 async fn restore_session_from_remote(
+    session_id: &str,
+    cwd: &str,
+    progress_on_stdout: bool,
+) -> anyhow::Result<ResolvedExisting> {
+    Box::pin(restore_session_from_remote_inner(
+        session_id,
+        cwd,
+        progress_on_stdout,
+    ))
+    .await
+}
+async fn restore_session_from_remote_inner(
     session_id: &str,
     cwd: &str,
     progress_on_stdout: bool,

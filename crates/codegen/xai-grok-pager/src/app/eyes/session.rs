@@ -647,7 +647,7 @@ mod tests {
         argv.extend(args.iter().copied());
         let parsed = PagerArgs::try_parse_from(argv).expect("eyes argv parses");
         match parsed.command {
-            Some(Command::Eyes(eyes)) => eyes.command,
+            Some(Command::Eyes(eyes)) => eyes.command.clone(),
             other => panic!("not eyes: {other:?}"),
         }
     }

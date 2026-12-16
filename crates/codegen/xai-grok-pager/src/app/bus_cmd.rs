@@ -2344,7 +2344,10 @@ mod tests {
         let parsed = PagerArgs::try_parse_from(["grok-oss", "bus", "connect", session_id.as_str()])
             .expect("missing --client falls back to GROK_BUS_CLIENT");
         let command = match parsed.command {
-            Some(Command::Bus(boxed_bus)) => { let BusArgs { command, .. } = *boxed_bus; command }
+            Some(Command::Bus(boxed_bus)) => {
+                let BusArgs { command, .. } = *boxed_bus;
+                command
+            }
             other => panic!("expected bus connect, got {other:?}"),
         };
         let (name, client) = match command {
@@ -2377,7 +2380,10 @@ mod tests {
 
     fn bus_command(parsed: PagerArgs) -> BusCommand {
         match parsed.command {
-            Some(Command::Bus(boxed_bus)) => { let BusArgs { command, .. } = *boxed_bus; command }
+            Some(Command::Bus(boxed_bus)) => {
+                let BusArgs { command, .. } = *boxed_bus;
+                command
+            }
             other => panic!("expected bus command, got {other:?}"),
         }
     }
@@ -2713,7 +2719,7 @@ mod tests {
                 command: BusCommand::Disconnect { name, client },
                 format: _,
                 verbosity: _,
-            } => {
+            }) => {
                 assert_eq!(name, "sess-1");
                 assert_eq!(client.as_deref(), Some("e2e"));
             }
@@ -2730,7 +2736,7 @@ mod tests {
                 command: BusCommand::Resolve { name },
                 format: _,
                 verbosity: _,
-            } => assert_eq!(name, "sess-1"),
+            }) => assert_eq!(name, "sess-1"),
             other => panic!("expected bus resolve, got {other:?}"),
         }
     }
@@ -2741,9 +2747,7 @@ mod tests {
         let parsed = PagerArgs::try_parse_from(["grok-oss", "mcp-serve", "bus"])
             .expect("mcp-serve bus is a clap verb");
         match parsed.command {
-            Some(Command::McpServe(McpServeArgs {
-                command: McpServeCommand::Bus,
-            })) => {}
+            Some(Command::McpServe(args)) if matches!(args.command, McpServeCommand::Bus) => {}
             other => panic!("expected mcp-serve bus, got {other:?}"),
         }
     }
@@ -2767,7 +2771,7 @@ mod tests {
                     },
                 format: _,
                 verbosity: _,
-            } => {
+            }) => {
                 assert_eq!(session, "sess-1");
                 assert_eq!(client.as_deref(), Some("e2e"));
             }
@@ -2784,7 +2788,7 @@ mod tests {
                 command: BusCommand::EventsSince { session, since_seq },
                 format: _,
                 verbosity: _,
-            } => {
+            }) => {
                 assert_eq!(session, "sess-1");
                 assert_eq!(since_seq, "0");
             }

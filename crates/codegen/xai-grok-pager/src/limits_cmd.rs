@@ -4881,10 +4881,10 @@ mod tests {
 
     fn pool_args_from_cli(parsed: crate::app::cli::PagerArgs) -> LimitsPoolArgs {
         match parsed.command {
-            Some(crate::app::cli::Command::Limits(LimitsArgs {
-                command: Some(LimitsCommand::Pool(pool)),
-                ..
-            })) => pool,
+            Some(crate::app::cli::Command::Limits(args)) => match args.command {
+                Some(LimitsCommand::Pool(pool)) => pool,
+                other => panic!("expected limits pool, got {other:?}"),
+            },
             other => panic!("expected limits pool, got {other:?}"),
         }
     }

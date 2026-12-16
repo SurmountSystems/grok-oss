@@ -4,9 +4,9 @@
 //! Happy-path SSE payloads come from `xai_grok_test_support::sse`.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::path::PathBuf;
 use std::time::Duration;
 
 use axum::Router;
@@ -66,7 +66,6 @@ impl MockServer {
 // ---------------------------------------------------------------------------
 // Config + request helpers
 // ---------------------------------------------------------------------------
-
 
 fn isolated_rate_limit_home() -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};

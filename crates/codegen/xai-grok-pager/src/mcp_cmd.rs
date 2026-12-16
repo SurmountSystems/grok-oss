@@ -793,9 +793,10 @@ mod tests {
     fn parse_add(argv: &[&str]) -> AddArgs {
         let args = PagerArgs::try_parse_from(argv).expect("args should parse");
         match args.command {
-            Some(Command::Mcp(McpArgs {
-                command: McpCommand::Add(add),
-            })) => add,
+            Some(Command::Mcp(args)) => match args.command {
+                McpCommand::Add(add) => add,
+                other => panic!("expected mcp add, got {other:?}"),
+            },
             other => panic!("expected mcp add, got {other:?}"),
         }
     }
@@ -1297,12 +1298,13 @@ mod tests {
         let args = PagerArgs::try_parse_from(["grok", "mcp", "remove", "fs", "-s", "project"])
             .expect("remove with scope parses");
         match args.command {
-            Some(Command::Mcp(McpArgs {
-                command: McpCommand::Remove { name, scope },
-            })) => {
-                assert_eq!(name, "fs");
-                assert_eq!(scope, Some(McpScope::Project));
-            }
+            Some(Command::Mcp(args)) => match args.command {
+                McpCommand::Remove { name, scope } => {
+                    assert_eq!(name, "fs");
+                    assert_eq!(scope, Some(McpScope::Project));
+                }
+                other => panic!("expected mcp remove, got {other:?}"),
+            },
             other => panic!("expected mcp remove, got {other:?}"),
         }
     }
@@ -1373,18 +1375,20 @@ url = "https://mcp.example.test/sse"
         let args = PagerArgs::try_parse_from(["grok", "mcp", "enable", "user-grafana"])
             .expect("enable should parse");
         match args.command {
-            Some(Command::Mcp(McpArgs {
-                command: McpCommand::Enable { name },
-            })) => assert_eq!(name, "user-grafana"),
+            Some(Command::Mcp(args)) => match args.command {
+                McpCommand::Enable { name } => assert_eq!(name, "user-grafana"),
+                other => panic!("expected mcp enable, got {other:?}"),
+            },
             other => panic!("expected mcp enable, got {other:?}"),
         }
 
         let args = PagerArgs::try_parse_from(["grok", "mcp", "disable", "user-slack"])
             .expect("disable should parse");
         match args.command {
-            Some(Command::Mcp(McpArgs {
-                command: McpCommand::Disable { name },
-            })) => assert_eq!(name, "user-slack"),
+            Some(Command::Mcp(args)) => match args.command {
+                McpCommand::Disable { name } => assert_eq!(name, "user-slack"),
+                other => panic!("expected mcp disable, got {other:?}"),
+            },
             other => panic!("expected mcp disable, got {other:?}"),
         }
     }
