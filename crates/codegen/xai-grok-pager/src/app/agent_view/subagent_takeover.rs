@@ -275,7 +275,7 @@ impl AgentView {
         Option<(u16, u16)>,
         Option<crate::terminal::overlay::PostFlush>,
     ) {
-        use crate::app::subagent::{format_context_badge, format_subagent_label};
+        use crate::app::subagent::{format_context_badge, format_subagent_hierarchy_label};
         use ratatui::style::Modifier;
         use unicode_width::UnicodeWidthStr;
         self.hit_overlay_nested_status.clear();
@@ -334,7 +334,7 @@ impl AgentView {
                 .map(|s| crate::util::format_duration(s.display_elapsed()))
                 .unwrap_or_default();
             let (type_label, description): (String, String) = match info {
-                Some(s) => format_subagent_label(s),
+                Some(s) => format_subagent_hierarchy_label(s),
                 None => (String::new(), raw_description.to_string()),
             };
             let completed = info.is_some_and(|s| {
@@ -784,65 +784,118 @@ impl AgentView {
         }
     }
 
+    /// Map a painted dock or list id to the L3 view on L1. The L2 child's
+    /// `subagent_views` map is empty; L3 views live on this view.
+    fn overlay_l3_open_sid(&self, sid: &str, overlay_l2: &str) -> Option<String> {
+        if self.subagent_views.contains_key(sid) && sid != overlay_l2 {
+            return Some(sid.to_string());
+        }
+        let resolved = self
+            .subagent_sessions
+            .iter()
+            .find(|(key, info)| {
+                key.as_str() == sid
+                    || info.subagent_id.as_ref() == sid
+                    || info.child_session_id.as_ref() == sid
+            })
+            .and_then(|(key, info)| {
+                [
+                    info.child_session_id.as_ref(),
+                    key.as_str(),
+                    sid,
+                    info.subagent_id.as_ref(),
+                ]
+                .into_iter()
+                .find(|id| self.subagent_views.contains_key(*id) && *id != overlay_l2)
+                .map(str::to_owned)
+            });
+        if resolved.is_some() {
+            return resolved;
+        }
+        let mut running: Vec<String> =
+            crate::app::subagent::l3_rows_for_l2(self.subagent_sessions.values(), sid)
+                .into_iter()
+                .filter(|info| {
+                    self.subagent_views
+                        .contains_key(info.child_session_id.as_ref())
+                })
+                .map(|info| info.child_session_id.to_string())
+                .collect();
+        running.sort();
+        running.into_iter().next()
+    }
+
     /// Left-click target for an overlay L3 open-arrow. The live L2 overlay
     /// tasks pane paints `[↗]` on the child view. Those hits open that L3
-    /// on this view. Per-row overlay hits still win over the single status
-    /// sid so two named specialists do not share the first painted sid.
-    fn overlay_nested_open_sid_at(&self, column: u16, row: u16) -> Option<String> {
+    /// on this view. Dock row hits on the overlay and on L1 are the same
+    /// control. Per-row overlay hits still win over the single status sid
+    /// so two named specialists do not share the first painted sid.
+    pub(crate) fn overlay_nested_open_sid_at(&self, column: u16, row: u16) -> Option<String> {
         let point = (column, row).into();
-        // Live L2 overlay: the inner tasks pane `[↗]` is the control the
-        // Operator clicks. It lives on the child view, not on L1 hits.
-        if let Some(child_sid) = self.active_subagent.as_deref()
-            && let Some(child) = self.subagent_views.get(child_sid)
-        {
+        let overlay_l2 = self.active_subagent.as_deref().unwrap_or("");
+        if let Some(child) = self.subagent_views.get(overlay_l2) {
+            for (rect, sid) in &child.dock_specialist_hits {
+                if rect.contains(point)
+                    && let Some(open) = self.overlay_l3_open_sid(sid, overlay_l2)
+                {
+                    return Some(open);
+                }
+            }
+            let dock = child.pane_areas.dock;
+            if dock.height > 0
+                && dock.contains(point)
+                && let Some(crate::views::dock::DockItem::Row(
+                    crate::views::dock::Section::Subagents,
+                    i,
+                )) = child.dock_item_at(dock, row)
+                && let Some((sid, _, dock_row)) = child.dock_subagent_rows().get(i)
+                && dock_row.openable
+                && let Some(open) = self.overlay_l3_open_sid(sid, overlay_l2)
+            {
+                return Some(open);
+            }
             for (id, rect) in &child.tasks.view_button_rects {
                 if rect.contains(point)
                     && let TaskEntryId::Agent(sid) = id
+                    && let Some(open) = self.overlay_l3_open_sid(sid, overlay_l2)
                 {
-                    // Native chip stores TaskEntry.subagent_id (sa-l3-first),
-                    // not the L1 view key (l3-first). Match registry key,
-                    // subagent_id, or child_session_id, then pick the id that
-                    // is actually in subagent_views. Skip the L2 floor.
-                    if self.subagent_views.contains_key(sid) && sid.as_str() != child_sid {
-                        return Some(sid.clone());
-                    }
-                    let native_sid = sid.as_str();
-                    let resolved = self
-                        .subagent_sessions
-                        .iter()
-                        .find(|(key, info)| {
-                            key.as_str() == native_sid
-                                || info.subagent_id.as_ref() == native_sid
-                                || info.child_session_id.as_ref() == native_sid
-                        })
-                        .and_then(|(key, info)| {
-                            [
-                                info.child_session_id.as_ref(),
-                                key.as_str(),
-                                native_sid,
-                                info.subagent_id.as_ref(),
-                            ]
-                            .into_iter()
-                            .find(|id| self.subagent_views.contains_key(*id))
-                            .map(str::to_owned)
-                        });
-                    if let Some(view_sid) = resolved
-                        && view_sid != child_sid
-                    {
-                        return Some(view_sid);
-                    }
+                    return Some(open);
                 }
             }
+        }
+        for (rect, sid) in &self.dock_specialist_hits {
+            if rect.contains(point)
+                && let Some(open) = self.overlay_l3_open_sid(sid, overlay_l2)
+            {
+                return Some(open);
+            }
+        }
+        let dock = self.pane_areas.dock;
+        if dock.height > 0
+            && dock.contains(point)
+            && let Some(crate::views::dock::DockItem::Row(
+                crate::views::dock::Section::Subagents,
+                i,
+            )) = self.dock_item_at(dock, row)
+            && let Some((sid, _, dock_row)) = self.dock_subagent_rows().get(i)
+            && dock_row.openable
+            && let Some(open) = self.overlay_l3_open_sid(sid, overlay_l2)
+        {
+            return Some(open);
         }
         for (id, rect) in &self.tasks.view_button_rects {
             if rect.contains(point)
                 && let TaskEntryId::Agent(sid) = id
+                && let Some(open) = self.overlay_l3_open_sid(sid, overlay_l2)
             {
-                return Some(sid.clone());
+                return Some(open);
             }
         }
         if self.hit_overlay_nested_status.contains(column, row) {
-            self.overlay_nested_status_child_sid.clone()
+            self.overlay_nested_status_child_sid
+                .as_deref()
+                .and_then(|sid| self.overlay_l3_open_sid(sid, overlay_l2))
+                .or_else(|| self.overlay_nested_status_child_sid.clone())
         } else {
             None
         }

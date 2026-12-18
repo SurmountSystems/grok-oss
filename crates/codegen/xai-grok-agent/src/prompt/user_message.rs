@@ -90,6 +90,7 @@ pub fn format_rules_section(
         out.push_str("</user_rules>\n");
     }
     out.push_str("</rules>");
+    let _ = crate::prompt::rules_block::warn_rules_block_if_over_budget(&out);
     Some(out)
 }
 pub fn append_rules_section(

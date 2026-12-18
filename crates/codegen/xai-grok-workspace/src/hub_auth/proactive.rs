@@ -640,7 +640,7 @@ fn persist_refresh_event_after(
     };
     let seq = inner.persist.seq.fetch_add(1, Ordering::AcqRel) + 1;
     let persist = inner.persist.clone();
-    // Runs off the refresh task so a contended flock cannot stall its cancel/select!
+    // Runs off the refresh task so a contended file lock cannot stall its cancel/select!
     // The seq and mutex drop a stale write that finishes after a newer persist
     std::thread::spawn(move || {
         if !delay.is_zero() {

@@ -223,6 +223,16 @@ struct ActorShape {
     park_disabled: bool,
 }
 
+/// Keeps this test's auth managers on the file credential store. The
+/// keyring backend caches credentials process-wide by credential URL, and
+/// every manager here uses the same default config, so two tests running at
+/// once read each other's bearers: old_bearer_401_is_not_inside_the_new_bearer_exhaustion
+/// next to authenticated_401s_still_exhaust_after_three_retries sent the
+/// other test's token and stopped after one NEW send.
+fn file_credentials() -> xai_grok_test_support::EnvGuard {
+    xai_grok_test_support::EnvGuard::set(crate::auth::credentials_store::FORCE_FILE_ENV, "1")
+}
+
 /// Actor wired for session-token auth against the mock server: a real sampler, the `cached_token` method, and the supplied auth manager.
 /// `NotByok` model facts keep the session-token gate active against the loopback URL.
 async fn session_token_actor(
@@ -256,6 +266,17 @@ async fn session_token_actor(
     drain_persistence(persistence_rx);
 
     let mut actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+    // A session id of its own. Every test actor is "test-actor", and the paced
+    // 429 path keeps its shared rate-limit store under
+    // grok-paced-429/<pid>/<session id>/<generation>, so the Retry-After
+    // cooldown that parked_429_wait_does_not_drive_refreshes records was read
+    // by the next test in the same process: its parked turn then waited on
+    // that wall-clock cooldown and never finished.
+    static ACTOR_SEQ: AtomicU32 = AtomicU32::new(0);
+    actor.session_info.id = acp::SessionId::new(format!(
+        "test-actor-auth-retry-{}",
+        ACTOR_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     actor.sampler_handle = sampler_handle;
     actor.auth_manager = Some(auth_manager);
     actor.auth_method_id = test_auth_method_id("cached_token");
@@ -391,7 +412,9 @@ fn run_current_thread<F: std::future::Future>(paused: bool, fut: impl FnOnce() -
 /// The wake sequence: the resolver has nothing wire-valid, so the send goes out with no `Authorization` header and the server 401s it.
 /// Recovery lands a fresh token; the turn must survive and resubmit with the fresh bearer.
 #[test]
+#[serial_test::serial]
 fn fail_closed_401_is_uncharged_and_turn_survives() {
+    let _credentials = file_credentials();
     on_session_stack(|| {
         run_current_thread(false, || async {
             let server = MockInferenceServer::start_with_required_auth(
@@ -457,7 +480,9 @@ fn fail_closed_401_is_uncharged_and_turn_survives() {
 /// Rule: kill switch off, a recovered fail-closed 401 resubmits un-parked (no
 /// prepare/preflight skips) — full pre-park behavior on rollback.
 #[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
 async fn park_disabled_recovered_401_still_resubmits() {
+    let _credentials = file_credentials();
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -524,7 +549,9 @@ async fn park_disabled_recovered_401_still_resubmits() {
 /// The failure names authenticated rejections, not a generic budget message.
 /// `start_paused` auto-advances the backoff ladder.
 #[test]
+#[serial_test::serial]
 fn authenticated_401s_still_exhaust_after_three_retries() {
+    let _credentials = file_credentials();
     on_session_stack(|| {
         run_current_thread(true, || async {
             // The server only accepts a token the refresher never mints, so every authenticated send is rejected
@@ -590,7 +617,9 @@ fn authenticated_401s_still_exhaust_after_three_retries() {
 /// Those two digits are format arguments in the failure text.
 /// They are not the HTTP send count and not the Retrying update fields.
 #[test]
+#[serial_test::serial]
 fn exhaust_sentence_prints_rejection_count_and_retry_cap() {
+    let _credentials = file_credentials();
     on_session_stack(|| {
         run_current_thread(true, || async {
             let server = MockInferenceServer::start_with_required_auth(
@@ -644,7 +673,9 @@ fn exhaust_sentence_prints_rejection_count_and_retry_cap() {
 /// A non-nested 401 on bearer OLD, then recovery stores bearer NEW.
 /// The next request must send NEW, and the turn must not exhaust.
 #[test]
+#[serial_test::serial]
 fn recovered_bearer_is_what_the_next_send_uses() {
+    let _credentials = file_credentials();
     on_session_stack(|| {
         run_current_thread(true, || async {
             let server = MockInferenceServer::start_with_required_auth(
@@ -731,7 +762,9 @@ fn recovered_bearer_is_what_the_next_send_uses() {
 /// The give-up sentence may still appear, but only after NEW itself has been rejected
 /// `MAX_RETRIES + 1` times. OLD must not sit inside that four.
 #[test]
+#[serial_test::serial]
 fn old_bearer_401_is_not_inside_the_new_bearer_exhaustion() {
+    let _credentials = file_credentials();
     on_session_stack(|| {
         run_current_thread(true, || async {
             let server = MockInferenceServer::start_with_required_auth(
@@ -847,7 +880,9 @@ impl xai_grok_login::refresh::TokenRefresher for DeferredRefreshNeverLands {
 /// turn completes once a refresh lands. Deliberate exclusions (budgeted children,
 /// compact-path 401s) stay terminal.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial]
 async fn deferred_recovery_credential_less_401_parks_and_survives() {
+    let _credentials = file_credentials();
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -944,7 +979,9 @@ async fn deferred_recovery_credential_less_401_parks_and_survives() {
 /// Rule: budgeted workflow children are excluded from the park — the output-budget gate
 /// fails the turn closed before the auth arms run.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial]
 async fn budgeted_workflow_child_credential_less_401_stays_terminal() {
+    let _credentials = file_credentials();
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -998,7 +1035,9 @@ async fn budgeted_workflow_child_credential_less_401_stays_terminal() {
 /// Rule: a transient Api 5xx mid-park proves nothing about the credential — the next
 /// credential-less 401 re-parks without a fresh recovery dispatch.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial]
 async fn api_5xx_during_park_does_not_unpark_or_redispatch() {
+    let _credentials = file_credentials();
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -1062,7 +1101,9 @@ async fn api_5xx_during_park_does_not_unpark_or_redispatch() {
 /// re-prepare is park-gated, else each wait drives one refresh through the
 /// shared budget. Subagent-shaped: only subagent turns get a wait budget.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial]
 async fn parked_429_wait_does_not_drive_refreshes() {
+    let _credentials = file_credentials();
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -1127,7 +1168,9 @@ async fn parked_429_wait_does_not_drive_refreshes() {
 /// Rule: two-pass prefire must not re-arm while parked — pass-1 drives auth, and each
 /// spawn costs an extra credential-less send the runaway guard never counts.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial]
 async fn parked_turn_does_not_respawn_two_pass_prefire() {
+    let _credentials = file_credentials();
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -1213,7 +1256,9 @@ async fn parked_turn_does_not_respawn_two_pass_prefire() {
 /// credential-less compact 401s into `surface_compact_auth_failure` and aborts
 /// the very turn the park is keeping alive.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial]
 async fn parked_turn_past_compact_threshold_does_not_auto_compact() {
+    let _credentials = file_credentials();
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -1331,7 +1376,9 @@ impl xai_grok_login::refresh::TokenRefresher for DeferredThenRecovers {
 /// Rule: a `Sent` rejection leaves the park path onto the charged budget (terminating
 /// after `MAX_RETRIES`) — pins the `is_missing()` conjunct of the re-park arm.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial]
 async fn parked_turn_authenticated_rejection_dispatches_and_exhausts_charged() {
+    let _credentials = file_credentials();
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -1422,7 +1469,9 @@ async fn parked_turn_authenticated_rejection_dispatches_and_exhausts_charged() {
 /// Rule: with a refresh that never lands, the runaway guard fails the turn with a
 /// client-visible terminal retryState — not an infinite loop.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial]
 async fn never_recovering_credential_less_401_hits_runaway_guard() {
+    let _credentials = file_credentials();
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -1477,4 +1526,162 @@ async fn never_recovering_credential_less_401_hits_runaway_guard() {
             );
         })
         .await;
+}
+
+/// Rejects every refresh for good, like a main SuperGrok login whose refresh
+/// token the identity provider no longer accepts.
+struct RejectEveryRefresh;
+
+#[async_trait::async_trait]
+impl xai_grok_login::refresh::TokenRefresher for RejectEveryRefresh {
+    async fn refresh(
+        &self,
+        _reason: xai_grok_login::refresh::RefreshReason,
+    ) -> xai_grok_login::refresh::RefreshOutcome {
+        xai_grok_login::refresh::RefreshOutcome::permanent(
+            xai_grok_login::error::RefreshTokenFailedReason::RefreshTokenRejected,
+            None,
+        )
+    }
+}
+
+/// Runs one turn in pooled mode while the main SuperGrok login is dead: its
+/// key was loaded at startup and the sampler was spawned with it, but every
+/// refresh is rejected for good. The pool has two slots whose ids and keys
+/// start with tag, so no two tests share a pool slot. The mock server
+/// accepts only accepted_bearer. Returns the turn outcome and every bearer
+/// the turn sent.
+fn pooled_turn_with_dead_main_login(
+    tag: &'static str,
+    accepted_bearer: String,
+) -> (bool, String, Vec<Option<String>>) {
+    let _credentials = file_credentials();
+    let home = tempfile::tempdir().expect("grok home");
+    let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+    let pool = crate::auth::SuperGrokPool::open(home.path());
+    for n in 1..=2 {
+        let key = format!("{tag}-pool-slot-{n}-key");
+        pool.add_account(
+            &GrokAuth {
+                key: key.clone(),
+                auth_mode: AuthMode::Oidc,
+                user_id: format!("{tag}-pool-user-{n}"),
+                email: Some(format!("{tag}-pool{n}@example.com")),
+                refresh_token: Some(format!("{key}-refresh")),
+                ..GrokAuth::test_default()
+            },
+            &[],
+        )
+        .expect("seed pool slot");
+    }
+    let grok_home = home.path().to_path_buf();
+    let result = std::sync::Arc::new(parking_lot::Mutex::new(None));
+    let out = result.clone();
+    on_session_stack(move || {
+        run_current_thread(true, || async move {
+            let server = MockInferenceServer::start_with_required_auth(
+                vec![MockModelEntry::new("test")],
+                &accepted_bearer,
+            )
+            .await
+            .expect("mock inference server");
+            let am = Arc::new(AuthManager::new(&grok_home, GrokComConfig::default()));
+            am.hot_swap(GrokAuth {
+                key: format!("{tag}-dead-main-login-key"),
+                auth_mode: AuthMode::Oidc,
+                refresh_token: Some(format!("{tag}-dead-main-login-rt")),
+                expires_at: Some(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1)),
+                ..GrokAuth::test_default()
+            });
+            am.set_refresher(Arc::new(RejectEveryRefresh));
+            let (actor, _updates) = session_token_actor(&server, am, ActorShape::default()).await;
+            let outcome = run_prompt_with_cap(&actor, tag, 600).await;
+            let rendered = match &outcome {
+                Ok(_) => String::new(),
+                Err(err) => serde_json::to_string(&err.data).unwrap_or_default(),
+            };
+            let sent: Vec<Option<String>> = server
+                .requests()
+                .into_iter()
+                .filter(|r| r.path.contains("/responses"))
+                .map(|r| r.authorization.clone())
+                .collect();
+            *out.lock() = Some((outcome.is_ok(), rendered, sent));
+        });
+    });
+    let taken = result.lock().take();
+    taken.expect("turn ran")
+}
+
+/// Pooled mode with a dead main login and a healthy pool slot: the turn must
+/// send on the pool slot instead of failing with "run grok login". Field
+/// case, Dec 17, 2026 on the operator's laptop: the relaunched planning
+/// session had 4 pool slots on disk, its main login's secret was a test
+/// fixture, and every send went out rejected with "reason=no auth context".
+#[test]
+#[serial_test::serial]
+fn pooled_turn_uses_pool_slot_when_main_login_is_dead() {
+    let tag = "pooled-dead-main-ok";
+    let (ok, rendered, sent) =
+        pooled_turn_with_dead_main_login(tag, format!("{tag}-pool-slot-1-key"));
+    assert!(
+        sent.iter()
+            .any(|a| a.as_deref() == Some(&format!("Bearer {tag}-pool-slot-1-key"))),
+        "a pooled turn must send on a pool slot when the main login is dead; sent: {sent:?}"
+    );
+    assert!(
+        ok,
+        "a healthy pool slot must carry the turn; sent: {sent:?}, error: {rendered}"
+    );
+}
+
+/// Pooled mode with a dead main login, a rejected first slot and a healthy
+/// second slot: the turn fails over to the second slot (#304).
+#[test]
+#[serial_test::serial]
+fn pooled_turn_fails_over_to_next_slot_when_main_login_is_dead() {
+    let tag = "pooled-dead-main-failover";
+    let (ok, rendered, sent) =
+        pooled_turn_with_dead_main_login(tag, format!("{tag}-pool-slot-2-key"));
+    assert!(
+        sent.iter()
+            .any(|a| a.as_deref() == Some(&format!("Bearer {tag}-pool-slot-2-key"))),
+        "the turn must fail over to the healthy second slot; sent: {sent:?}"
+    );
+    assert!(
+        ok,
+        "the healthy second slot must carry the turn; sent: {sent:?}, error: {rendered}"
+    );
+}
+
+/// Pooled mode with a dead main login and every pool slot rejected: each slot
+/// is tried, nothing goes out without a bearer or on the dead main login's
+/// key, and the turn ends with the pooled every-slot-out message instead of
+/// "run grok login".
+#[test]
+#[serial_test::serial]
+fn pooled_turn_tries_every_slot_and_never_the_dead_main_login() {
+    let tag = "pooled-dead-main-all-out";
+    let (ok, rendered, sent) =
+        pooled_turn_with_dead_main_login(tag, "never-issued-token".to_string());
+    assert!(
+        !ok,
+        "no slot is accepted, so the turn fails; sent: {sent:?}"
+    );
+    for n in 1..=2 {
+        assert!(
+            sent.iter()
+                .any(|a| a.as_deref() == Some(&format!("Bearer {tag}-pool-slot-{n}-key"))),
+            "pool slot {n} must be tried; sent: {sent:?}"
+        );
+    }
+    assert!(
+        sent.iter()
+            .all(|a| a.as_deref().is_some_and(|a| a.contains("-pool-slot-"))),
+        "in pooled mode every send carries a pool slot key; sent: {sent:?}"
+    );
+    assert!(
+        !rendered.contains("grok login"),
+        "with pool slots on disk the error must not tell the operator to run grok login: {rendered}"
+    );
 }

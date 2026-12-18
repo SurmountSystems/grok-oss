@@ -18,6 +18,8 @@ pub mod included_poll_history;
 mod jwt;
 pub mod limits_pins;
 pub mod limits_snapshot_hub;
+mod limits_leader;
+mod pool_usage;
 pub(crate) mod manager;
 // The login crate owns this model. Do not add a second copy under shell.
 use xai_grok_login::model;
@@ -107,15 +109,20 @@ pub use included_poll_history::{
     included_debit_unproven, included_poll_history_for, record_included_poll_now,
     record_included_poll_sample,
 };
+pub use limits_leader::limits_leader_report;
 pub use limits_snapshot_hub::{
     LimitsSnapshotDocument, LimitsSnapshotIdentity, LimitsSnapshotManagement, LimitsSnapshotMode,
     LimitsSnapshotRole, POLL_OUTCOME_AUTH, POLL_OUTCOME_NETWORK, POLL_OUTCOME_NEVER,
-    POLL_OUTCOME_OK, POLL_OUTCOME_OTHER, SNAPSHOT_FILE_NAME, SNAPSHOT_LOCK_FILE_NAME, SNAPSHOT_TTL,
-    SNAPSHOT_TTL_SECS, apply_limits_snapshot, coordinate_limits_snapshot,
-    coordinate_limits_snapshot_immediate, fetch_management_into_snapshot,
-    read_limits_snapshot_file, select_team_prepaid_meter, shared_limits_snapshot_disabled,
-    should_also_call_management_prepaid_balance, snapshot_is_stale, snapshot_json_contains_secrets,
-    write_limits_snapshot_file,
+    POLL_OUTCOME_OK, POLL_OUTCOME_OTHER, PoolSnapshotAccount, SNAPSHOT_FILE_NAME,
+    SNAPSHOT_LOCK_FILE_NAME, SNAPSHOT_TTL, SNAPSHOT_TTL_SECS, apply_limits_snapshot,
+    coordinate_limits_snapshot, coordinate_limits_snapshot_immediate,
+    fetch_management_into_snapshot, read_limits_snapshot_file, select_team_prepaid_meter,
+    shared_limits_snapshot_disabled, should_also_call_management_prepaid_balance, snapshot_is_stale,
+    snapshot_json_contains_secrets, write_limits_snapshot_file,
+};
+pub use pool_usage::{
+    PoolAccountUsage, PoolTotalUsage, PoolUsageLeader, PoolUsageReport, build_pool_usage_report,
+    pool_usage_look_line, refresh_pool_usage,
 };
 pub use manager::{AuthManager, shared_api_key_provider};
 pub(crate) use manager::{AuthRemedy, SilentRefresh};

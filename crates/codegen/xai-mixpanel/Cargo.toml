@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "Lightweight Mixpanel HTTP tracking client (replaces mixpanel-rs to avoid pulling reqwest 0.11)"
 
+[lib]
+doctest = false
+
 [dependencies]
 reqwest = { workspace = true }
 serde_json = { workspace = true }

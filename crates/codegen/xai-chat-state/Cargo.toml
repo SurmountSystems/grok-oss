@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "Actor-based chat state management for xAI agents"
 
+[lib]
+doctest = false
+
 [features]
 default-bazel = []
 

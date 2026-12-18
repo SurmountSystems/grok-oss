@@ -978,15 +978,21 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             attempt_id,
             outcome,
         } => {
-            if let SubagentKillOutcome::NothingLive { status } = outcome {
-                let status = status.as_deref().unwrap_or("cancelled");
-                crate::app::acp_handler::finalize_killed_subagent(
-                    app,
-                    &session_id,
-                    &subagent_id,
-                    attempt_id.as_deref(),
-                    status,
-                );
+            match outcome {
+                SubagentKillOutcome::NothingLive { status } => {
+                    let status = status.as_deref().unwrap_or("cancelled");
+                    crate::app::acp_handler::finalize_killed_subagent(
+                        app,
+                        &session_id,
+                        &subagent_id,
+                        attempt_id.as_deref(),
+                        status,
+                    );
+                }
+                // StoppedLive: a live child is stopping. SubagentFinished should
+                // close the row; reconcile_overdue_subagent_kills finalizes if it
+                // never arrives. RpcFailed: leave the row so the user can retry.
+                SubagentKillOutcome::StoppedLive | SubagentKillOutcome::RpcFailed => {}
             }
             vec![]
         }

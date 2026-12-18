@@ -222,6 +222,7 @@ identifier that has no matching `fn`.
   `interjection_echo_does_not_duplicate_last_human_prompt`,
   `image_interject_leaves_one_prompt_and_empty_queue`,
   `after_rebuild_or_resume_plus_plan_exit_follow_up_must_not_wait_for_the_model_with_no_sampler`.
+  When Goal status is Done (`[Goal: Done]`), live `goal achievement skeptic` nested rows (and `goal summarizer` on the same spawn or stop path) must stop instead of staying Responding with a running timer, and a second skeptic or summarizer must not spawn while one is already live (`goal_done_stops_live_goal_achievement_skeptics`, `second_goal_achievement_skeptic_is_not_spawned_while_one_is_live`, `goal_done_does_not_leave_live_goal_summarizer_started_after_complete`). Pager `GoalUpdated` with status `complete` applies the host-exit nested stop to those rows, a `goal summarizer` SubagentSpawned after Complete gets that same stop, coordinator spawn rejects a second live `goal achievement skeptic` or `goal summarizer`, and Goal Complete cancels the host goal-role tokens those children hold so they actually end. Coordinator uniqueness `SpawnError::Runtime` whose message contains `A live subagent already has description 'goal achievement skeptic'` must not map to `skeptic_failure` / `no verdict produced`. L1 gets Achieved / not-refuted (join the live skeptic's verdict onto uniqueness-admitted cold rows; fail-open not-refuted when there is no live parse-class verdict), or an explicit FAIL that names the spawn error, not a hang and not an INFRA pause. Issue 277 (https://github.com/SurmountSystems/grok-oss/issues/277). Tests: `uniqueness_reject_of_goal_achievement_skeptic_still_returns_not_refuted_to_l1`, `n3_cold_panel_does_not_synthetic_refute_when_uniqueness_admits_only_one`, `uniqueness_runtime_error_does_not_render_no_verdict_produced_hang`, `finished_goal_achievement_skeptic_releases_description_for_second_default_spawn`, `resume_from_live_goal_achievement_skeptic_joins_instead_of_uniqueness_reject`. Do not mark 277 closed until the coordinator uniqueness join (skip uniqueness reject when `resume_from` is the live reserved-description child; release the reserved description from `active` as soon as the child finished) lands with this harness mapping. Stacking a second truly-live spawn without `resume_from` stays rejected (`second_goal_achievement_skeptic_is_not_spawned_while_one_is_live`).
 - [x] **Soft process-rule reminders (I)**: `/settings` process-rule strings
   inject as **soft** `<system-reminder>` text on nested spawn (same family as
   `write_paths`). Spawn still succeeds. A third implementor L2 still spawns.
@@ -256,21 +257,61 @@ identifier that has no matching `fn`.
 - [x] **OpenRouter**: separate model option (`openrouter-grok-4.5`);
   login/logout; secret store; optional Zed credential probe (read-only).
   Neighbor (not class 1): `referer_is_surmount_*`, `title_is_grok_oss`.
-- [x] **SuperGrok session secrets use the existing grok-build secret store**:
-  This is not the OpenRouter key. A new or refreshed OIDC or web-login
-  session secret (`key` and `refresh_token`) is stored in `CredentialsStore`.
-  The OS service label stays `grok-build`. `auth.json` stays a parseable
-  `AuthStore`. Account id, user id, auth mode, and the other non-secret
-  fields stay, and the field names stay, so Grok Build can parse the file.
-  A Grok Build file that still has `key` or `refresh_token` still loads.
-  After the store write succeeds, those secret strings are omitted from
-  the file, and a later read restores them from the store. A failed store
-  write leaves the file bytes unchanged, secret included. `write_auth_json`
-  returns Ok after a successful store write. It does not return an error
-  solely because a secret was present. Tests:
+- [x] **SuperGrok session secrets use Secret Service only**:
+  This is not the OpenRouter key. grok-oss uses Secret Service (service
+  `grok-build`). Items: `supergrok-session:{account}`,
+  `supergrok-session:{account}#refresh_token`, `supergrok-pool:{user_id}`,
+  `supergrok-pool:{user_id}#refresh_token`. A leftover file secret moves
+  to Secret Service, is read back, then the leftover file secret is
+  dropped. grok-oss does not keep SuperGrok `key` or `refresh_token` in
+  the `auth.json` blob. grok-oss does not use a file mirror of
+  `CredentialsStore`. grok-oss does not keep a kernel keyring fallback.
+  Grok Build still reads `xai::api_key` from `auth.json`. `auth.json`
+  stays a parseable `AuthStore`. Account id, user id, auth mode, and the
+  other non-secret fields stay, and the field names stay, so Grok Build
+  can parse the file. A Grok Build file that still has `key` or
+  `refresh_token` still loads. After the store write succeeds, those
+  secret strings are omitted from the file, and a later read restores
+  them from Secret Service. A failed store write leaves the file bytes
+  unchanged, secret included. `write_auth_json` returns Ok after a
+  successful store write. It does not return an error solely because a
+  secret was present. Crate: `xai-grok-login` `credentials_store.rs`.
+  Tests: `secret_service_round_trip_session_key`,
+  `secret_service_round_trip_refresh_token`,
+  `secret_service_down_fails_loudly`,
+  `one_time_file_secret_moves_to_secret_service_then_file_is_gone`,
+  `empty_provider_credentials_json_still_loads`,
+  `kernel_keyring_fallback_is_gone`,
+  `grok_build_still_reads_console_api_key_from_auth_json`, plus
   `supergrok_session_secret_is_not_written_to_auth_json` in
   `xai-grok-login` and in the duplicate writer
   `xai-grok-shell` `src/auth/storage.rs` (not a re-export).
+- [x] **SuperGrok login pool and refused emails**: SuperGrok is paid.
+  `xai-grok-login` `pool.rs`, `model.rs` `email_is_refused`, `flow.rs`
+  refused slice. Pool details live in `$GROK_HOME/supergrok_pool.json`.
+  Secrets live in Secret Service, not in `auth.json`. No cap on
+  accounts (#326). pager-bin / pager CLI `Login { pool }`: `grok-oss login
+  --pool` writes the pool file and Secret Service items; `grok-oss
+  login` without `--pool` is the personal slot; `grok-oss login
+  --api-key` is the console key. Listed emails are refused and skipped
+  for grok-oss use; those store items are not deleted. Empty list
+  refuses nothing. grok-oss does not put `{base}::pool::` keys in
+  `auth.json`. pager test:
+  `refused_list_reaches_login_through_caller_without_login_depending_on_shell`.
+  Pool tests: `pool_stores_four_accounts_and_refuses_a_fifth`,
+  `pool_and_login_refuse_listed_email`,
+  `refused_email_list_comes_from_config_and_empty_list_refuses_nothing`,
+  `refused_email_skip_leaves_auth_json_entry_untouched`,
+  `pool_load_skips_listed_email`, `pool_rotates_on_rate_limit`,
+  `pool_skips_limited_account_until_reset`,
+  `pool_all_accounts_limited_names_earliest_reset`,
+  `pool_reads_old_auth_json_without_changes`,
+  `pool_refresh_does_not_overwrite_another_account`,
+  `pool_is_not_in_auth_json`, `email_is_refused_trims_and_ignores_case`.
+  Bus parse:
+  `refused_sign_in_emails_missing_or_empty_parses_as_empty_vec`.
+  `accounts_tab.rs` fixture is `user@example.com` (named test
+  `accounts_tab_lists_every_stored_oauth_identity_and_the_console_api_key`).
 - [x] **Multi-key OpenRouter**: comma lists / failover keys for credit +
   rate-limit rotation. FORK claims; not a land class.
 - [x] **Dual-auth hop after included SuperGrok period limits are full**:
@@ -354,7 +395,7 @@ identifier that has no matching `fn`.
   `combined_included_remaining_does_not_collapse_matching_percent_and_reset_into_one_pool`.
   Compact remaining / Active driver:
   `matching_percent_and_reset_does_not_collapse_combined_remaining_into_one_pool`.
-- [x] **One-process SuperGrok billing flock**: one `grok-oss` process fetches
+- [x] **One-process SuperGrok billing file lock**: one `grok-oss` process fetches
   SuperGrok billing; others read `$GROK_HOME/limits_snapshot.json`. Automatic
   limits and credits fetch is at most once an hour per machine through that
   snapshot hub. ForceRefresh still fetches (explicit `/limits` and
@@ -645,12 +686,20 @@ identifier that has no matching `fn`.
 - [x] **Shared rate limits**: crate `grok-rate-limit` (Surmount name, not
   `xai-`); cooldowns under `~/.grok/rate_limits/`; optional
   `GROK_DISABLE_SHARED_RATE_LIMIT=1`. Path-restored (`FORK_PATHS`).
-  Before a sample, the sampler reads that flock store and waits if a peer's
+  Before a sample, the sampler reads that file lock store and waits if a peer's
   HTTP 429 cooldown is live. This is one machine, many processes (C1), not a
   daemon. Test:
   `peer_process_does_not_sample_during_shared_rate_limit_cooldown`
   (`xai-grok-sampler` `--test peer_process_rate_limit`). Do not fold this
   into the exhausted-credit hop. Matching `nextReset` is not a shared pool.
+- [x] **Rate-limit hop: pool, then console, then return to session**:
+  Distinct from included SuperGrok period limits hop and from crate
+  `grok-rate-limit` peer cooldown. SuperGrok is paid. `xai-grok-shell`
+  `limits_pins.rs` `failover_api_keys` is pool then console; skip listed
+  emails. Sampler `prefer_live_primary.rs` / `actor/request_task.rs`
+  rotate-to-end returns to the session credential. Tests:
+  `rate_limit_hop_then_console_400_returns_to_session`,
+  `rate_limit_hop_then_both_rejected_fails_with_clear_message`.
 - [x] **Updates**: no xAI auto-update channel by default (wrong product).
   `grok-oss update --check` compares to Surmount `main` using **git object
   ids** (40-hex SHA-1 on today's repos, or a future git SHA-256 object id).
@@ -1265,6 +1314,7 @@ is quiet secondary, not neon green and not magenta. Default theme is **DOGE**.
 External role map:
 [0001_DOGE.md](https://github.com/SurmountSystems/specs/blob/main/0001_DOGE.md).
 User-guide [`06-theming`](crates/codegen/xai-grok-pager/docs/user-guide/06-theming.md).
+Header workspace-path click opens the session folder (`open_path`); header `tasks N/N` click opens the Subagents list; Goal, token, limits, and plan chrome must not cover those hits (`header_workspace_path_click_fires_the_path_action`, `header_tasks_chip_click_opens_the_tasks_list`, `header_mouse_hit_map_keeps_path_and_tasks_live_under_goal_chrome`).
 
 - [x] **Unset theme is DOGE**: `xai-grok-pager-render` `theme/cache.rs`,
   `theme/system_appearance.rs`. Tests: `default_theme_is_doge`,
@@ -1550,7 +1600,7 @@ User-guide [`06-theming`](crates/codegen/xai-grok-pager/docs/user-guide/06-themi
 - [x] **Live Subagents list is still-running only; already_exited drops the paused Implementer overlay**: the live Subagents list, header `:: N`, Subagents N, and footer N subagents share one running-only filter (`listed_live_subagents`). Host exit sets `finished = true` the same turn and the timer stops. Kill `already_exited` / `AlreadyFinished` still dismisses the paused Implementer overlay (`finalize_killed_subagent` idles leftover chrome and calls `dismiss_nested_overlay`). Paused closeout is not live. `/rebuild` occupancy restore (`restore_nested_occupancy_from_disk`) must not un-finish or revive a dead host from a snapshot that always has `finished: false`; Occupied rows stay as-is; vacant insert is still-running resume (`retain_still_running_nested_occupancy`). Grok OSS: SpaceXAI list paint does not encode this already_exited overlay closeout. Tests: `kill_already_exited_dismisses_paused_implementer_overlay`, `restore_nested_occupancy_does_not_unfinish_or_revive_dead_host`, `running_count_matches_listed_live_l2_not_l3`, `kill_already_completed_drops_live_list_responding_and_still_running_cue`.
 - [x] **Compacting Subagents row `[↗]` still opens**: Operator `[↗]` must open the L2 window while that row is Compacting, on any painted row including the top and the last. Compact chrome must not swallow the open hit target. `[X]` on a Compacting row still kills. AutoCompactStarted still clears `active_subagent` so compact does not auto-steal the L1 TUI. Operator `[↗]` may set `visible_nested_overlay_sid` while AutoCompacting. Keywords: `open_subagent_fullscreen` versus AutoCompactStarted auto-steal. Grok OSS: SpaceXAI auto-compact steal is not this Operator open path. Tests: `click_tasks_open_on_compacting_row_opens_subagent`, `click_tasks_open_on_last_painted_row_opens_subagent`, `click_tasks_kill_on_compacting_row_emits_kill`, `open_subagent_fullscreen_sets_active_while_child_is_auto_compacting`. KEEP `nested_compact_chrome_does_not_steal_parent_fullscreen_overlay`. `nested_compact_chrome_must_not_steal_parent_tui_scroll` is the AutoCompactStarted path (`active_subagent` None).
 - [x] **L2 implement coordinator strips grep/read/edit (GitHub #141)**: an L2 coordinator for implement work (`apply_child_tool_policy`) must spawn L3 for greps, reads, and product edits. L2 does not fill 200k implementing. Compact on that L2 is a product miss when the cause is L2-solo implement tools. `CHILD_TASK_DESCRIPTION` must contain those Operator strings and must not teach "Easy work can stay on L2", "Including implement loops", or "Spawn L3 only if the problem is actually hard" for greps, reads, or product edits. `SubagentCapabilityMode::All` is the existing upstream/full-tool escape. Do not invent a second permission system. Ordinary L2 still AUTO compact at 95% of nested 200k. Do not fold implement L2 into never_auto_compact. A specialist must not compact itself. Grok OSS vs SpaceXAI: SpaceXAI nested L2 keeps grep/read/edit. Surmount implement coordinator strips those and keeps spawn. Tests: `l2_implement_coordinator_capability_none_strips_search_replace`, `l2_implement_coordinator_capability_none_strips_grep_and_read_file`, `l2_implement_coordinator_still_keeps_spawn_subagent`, `l3_at_max_depth_keeps_search_replace_and_grep_without_task`, `l2_capability_mode_all_keeps_edit_grep_read`, `child_task_description_is_concise`. KEEP `l2_auto_compact_still_fires_at_95_percent_of_200k` and the four #140 tests `click_tasks_open_on_compacting_row_opens_subagent`, `click_tasks_open_on_last_painted_row_opens_subagent`, `click_tasks_kill_on_compacting_row_emits_kill`, `open_subagent_fullscreen_sets_active_while_child_is_auto_compacting`.
-- [x] **Ctrl+C two-stage**: first Ctrl+C with a non-empty draft (text or image chips) clears. Isolated Preview stays. Second Ctrl+C when already empty then Isolated Preview Exit / abandon / cancel. Isolated Preview calls the same `CancelTurn` path as the mill composer (`handle_prompt_key` skip-promote when draft, overlay `try_plan_overlay_agent_action` returns None when draft). Leftover Isolated Preview first-Ctrl+C-to-Exit arm is deleted. Grok OSS: SpaceXAI mill two-stage is the mill composer only; Isolated Preview used to Exit on first Ctrl+C. Tests: `isolated_preview_handle_input_ctrl_c_with_text_clears_and_stays`, `isolated_preview_handle_input_second_empty_ctrl_c_exits`, `isolated_preview_handle_input_running_turn_draft_ctrl_c_does_not_cancel_turn`, `leftover_isolated_preview_handle_input_ctrl_c_clears_then_exits`. KEEP mill `ctrl_c_idle_prompt_with_text_clears_text`, `ctrl_c_idle_prompt_with_image_chips_only_clears_chips`, `ctrl_c_running_prompt_with_text_clears_text_and_preserves_turn`, `ctrl_c_running_prompt_with_image_chips_only_clears_chips_and_preserves_turn`, `plan_approval_ctrl_c_clears_draft_then_second_abandons`, `line_viewer_ctrl_c_clears_draft_then_second_abandons`.
+- [x] **Ctrl+C two-stage**: first Ctrl+C with a non-empty draft (text or image chips) clears. Isolated Preview stays. Second Ctrl+C when already empty then Isolated Preview Exit / abandon / cancel. Isolated Preview calls the same `CancelTurn` path as the mill composer (`handle_prompt_key` skip-promote when draft, overlay `try_plan_overlay_agent_action` returns None when draft). Leftover Isolated Preview first-Ctrl+C-to-Exit arm is deleted. GitHub #300: Ctrl+C and Ctrl+Shift+C are the same cancel-then-quit chord. First press may cancel work or clear a draft and does not set idle pending-quit. A second Ctrl+C or Ctrl+Shift+C inside the confirm window always quits, including when nested Structured Hierarchical Subagents keep TurnRunning or a watchdog restart puts TurnRunning back. Grok OSS: SpaceXAI mill two-stage is the mill composer only; Isolated Preview used to Exit on first Ctrl+C. Tests: `isolated_preview_handle_input_ctrl_c_with_text_clears_and_stays`, `isolated_preview_handle_input_second_empty_ctrl_c_exits`, `isolated_preview_handle_input_running_turn_draft_ctrl_c_does_not_cancel_turn`, `leftover_isolated_preview_handle_input_ctrl_c_clears_then_exits`, `ctrl_c_double_press_quits_while_children_are_running`, `ctrl_c_double_press_quits_while_a_watchdog_nudge_restarts_the_turn`, `ctrl_shift_c_is_treated_as_ctrl_c_for_quit`, `ctrl_shift_c_double_press_quits_while_children_are_running`. KEEP mill `ctrl_c_idle_prompt_with_text_clears_text`, `ctrl_c_idle_prompt_with_image_chips_only_clears_chips`, `ctrl_c_running_prompt_with_text_clears_text_and_preserves_turn`, `ctrl_c_running_prompt_with_image_chips_only_clears_chips_and_preserves_turn`, `plan_approval_ctrl_c_clears_draft_then_second_abandons`, `line_viewer_ctrl_c_clears_draft_then_second_abandons`.
 - [x] **`/model` last Tab**: when slash dropdown is `/model` or `/m` and exactly one model row is highlighted, Tab and Enter apply `SwitchModel` now (reuse `ModelCommand::action_for_args`; `SetDefaultModel` becomes `SwitchModel { effort: None }`). Composer clears. No Operator `/model` chat. More than one row still completes. Unique trailing-space reasoning row still switches now. Complete typed `Grok 4.6 xhigh` switches with effort even when the effort dropdown still lists every level. Command-phase unique `/model` still completes `/model `. Isolated Preview slash Tab intercepts before RowWalk. Ctrl+M picker unchanged. Grok OSS: SpaceXAI Tab is text-only accept; Enter accepted then sent as a prompt. Tests: `unique_model_slash_tab_switches_now_empty_composer_no_send`, `unique_model_slash_enter_switches_now_no_operator_model_chat`, `unique_m_slash_tab_switches_now`, `complete_typed_model_xhigh_tab_switches_now_with_effort`, `command_phase_unique_model_tab_still_completes`, `multi_row_model_tab_stays_complete_not_switch`, `isolated_preview_unique_model_tab_switches_now_does_not_rowwalk`.
 - [x] **Plan search**: Isolated Preview title-bar magnifying glass (`⌕` / ASCII `s`) immediately left of copy, which stays immediately left of `[↗]`. Glass click opens `LineViewerState` / `:search` (`open_search`). Case-insensitive (`plan` matches `Plan` and `PLAN`). After Enter accepts, `n`/`N` jump hits, not typing into the Operator box. Isolated Preview composer `/` stays slash. Grok OSS: SpaceXAI Isolated Preview has copy and enlarge, not this glass. Tests: `plan_preview_title_bar_search_glass_immediately_left_of_copy`, `isolated_preview_search_query_plan_matches_plan_and_plan`, `isolated_preview_search_glass_clickable_next_to_copy_and_expand`, `isolated_preview_composer_slash_stays_slash_not_line_search`, `isolated_preview_handle_input_n_jumps_hits_after_search`. KEEP `assert_title_bar_copy_left_of_enlarge`.
 - [x] **Isolated Preview screenshot paste**: clipboard image paste is an image chip. Isolated Preview must not dump paste into line-viewer search. Search open plus GNOME All Markup / clipboard image must not fill the search bar (`isolated_preview_search_open_paste_does_not_fill_search`). GNOME All Markup Copy is an image, not the dialog title (`insert_or_defer_bracketed_prompt_paste` uses `BracketedDeferred` when the probe gate is Some). Same helper for mill `Event::Paste`. Distinct from shipped empty Isolated Preview probe tests. Do not regress paste-chip Enter send (#114). Grok OSS: SpaceXAI bracketed paste inserts the title first then probes. Tests: `isolated_preview_gnome_all_markup_copy_title_with_raster_is_image_chip`, `isolated_preview_search_open_paste_does_not_fill_search`, `mill_event_paste_gnome_all_markup_copy_title_with_raster_does_not_insert_title`, `gnome_all_markup_copy_title_still_probes`. KEEP `isolated_preview_event_paste_must_not_swallow_screenshot_still_cant_paste`, `user_guide_paste_chip_enter_sends_not_only_expands`.
@@ -2060,13 +2110,17 @@ composer named Human box.
 
 ### File lock
 
-Operator-facing language for the Unix lock on the login auth file is
-**file lock**. Do not say bare flock in chat, board titles, spawn
-descriptions, reports, residual, plans, user-guide, or comments humans
-read. Nextest names the Operator pastes must say file_lock / file lock.
-libc `flock(2)` wrapper identifiers may stay when they name the syscall,
-with a short comment that this is the file lock. Dual-pin:
-[`AGENTS.md`](AGENTS.md) and host `~/.grok/AGENTS.md` same headings.
+Operator-facing language for any exclusive Unix lock (login auth file,
+named-test wait at `/tmp/grok-oss-builder.lock`, and the same class) is
+**file lock**. Do not say **builder lock**. Example title: "Wait for the
+file lock, then run the pager hierarchy tests". Never write the bare
+word flock in titles, spawn descriptions, reports, residual, plans,
+user-guide, comments humans read, or the PR description. Put this in
+every L2 and L3 spawn instruction. Nextest names the Operator pastes
+must say file_lock / file lock. The flock command and libc `flock(2)`
+identifiers may stay in shell commands and code, with a short comment
+that this is the file lock. Dual-pin: [`AGENTS.md`](AGENTS.md) and host
+`~/.grok/AGENTS.md` same headings.
 
 ### A direct instruction is work
 
@@ -3066,6 +3120,200 @@ A named home `.agents/plans/` path is writable in plan mode. Named test: `named_
 
 A repo `.agents/reports/` path stays refused in plan mode. Named test: `repo_agents_reports_path_stays_refused_in_plan_mode`.
 
+**SuperGrok login pool, refused emails, Secret Service, and rate-limit hop (this wave).** These sentences say what those checks must do. Do not reshape the asserts to match the code. SuperGrok is paid. Fixtures use example.com only.
+
+Session bus ingest queues under `$GROK_HOME/bus-ingest/` (directory). `outbox.jsonl` lives there.
+
+Pager caller passes the bus refused list into login without `xai-grok-login` depending on `xai-grok-shell`. `login --pool` parses. Named test: `refused_list_reaches_login_through_caller_without_login_depending_on_shell`.
+
+After a rate-limit hop, HTTP 400 on the new key is not a rate limit: return to the session credential. The session credential stays in rotation and is not dropped from stores. Named test: `rate_limit_hop_then_console_400_returns_to_session`.
+
+After a rate-limit hop, if the console key and then the session credential are both rejected, fail with a message that names both labels. The session credential is not dropped from stores. Named test: `rate_limit_hop_then_both_rejected_fails_with_clear_message`.
+
+The pool has no cap (#326, Dec 17, 2026). A fifth account is stored like the first four. Named test: `pool_stores_a_fifth_account_like_the_first_four`.
+
+### Auth and pool contracts
+
+Tests are contracts. Each line names the test that holds it (crate in brackets).
+
+- **Write-back (#325).** A session that holds a valid login whose stored entry or keyring item is missing writes it back after one grace check, under the auth file lock. A deliberate logout in any session wins. The proactive wake is capped while a login is held. Tests: `in_memory_login_is_written_back_when_stored_entry_is_missing`, `in_memory_login_is_written_back_when_keyring_item_is_missing`, `write_back_waits_one_grace_check_so_a_logout_event_wins`, `deliberate_logout_in_another_session_is_never_written_back`, `proactive_wake_interval_is_capped_while_a_login_is_held` [login].
+- **Adoption (#332).** A session without a login adopts one a sibling writes, within one stored-login check. The config reloader reads keyring secrets fresh, not from the process cache. A check_subscription answer with `meta: null` reads as not signed in. Tests: `session_without_a_login_adopts_one_a_sibling_writes_to_storage`, `fresh_read_sees_a_login_another_process_wrote_to_the_keyring` [login], `check_subscription_null_meta_reads_as_not_signed_in_not_a_parse_failure` [pager].
+- **No pool cap (#326).** Tests: `pool_stores_a_fifth_account_like_the_first_four`, `pool_has_no_slot_cap` [login].
+- **Same email replaces (#327).** Email is compared trimmed and case-insensitive. The new slot is written before the old one is removed; a leftover duplicate collapses to the newest on load. Tests: `adding_same_email_replaces_old_pool_slot`, `replace_writes_new_slot_before_removing_old_so_a_crash_leaves_one_login`, `leftover_duplicate_after_crash_is_collapsed_to_newest_on_load` [login].
+- **Proactive refresh (#328).** Every slot refreshes at about 80% of its lifetime, with jitter. A failure backs off with a warning; only invalid_grant marks a slot dead. Tests: `refresh_is_due_at_about_80_percent_of_lifetime_with_jitter`, `failed_refresh_backs_off_and_keeps_slot_until_expiry`, `rejected_refresh_token_marks_only_that_slot_dead` [login].
+- **Rotation (#322).** Each new turn starts on the next healthy slot; rebuilds inside a turn stay on it. Tests: `turns_rotate_across_pool_slots_instead_of_starting_on_slot_one`, `each_new_turn_starts_on_the_next_slot_and_rebuilds_inside_a_turn_stay_on_it` [login].
+- **Test keyring.** Tests use the keyring service `grok-build-test-<pid>`, never the production one. Test: `tests_never_touch_the_production_keyring_service` [login]. Login tests never write the real unified.jsonl: `login_tests_never_write_the_real_unified_log`.
+- **Login and pool stay separate.** Test: `login_and_pool_stay_separate` [login].
+- **Pairing (#329).** Environment and email pairing is checked on every pool read and write. Test: `pairing_of_env_and_email_is_checked_on_every_read_and_write` [login].
+- **Leader only (#330).** Every refresh-token exchange comes from the leader: the auth leader for logins (`auth_leader-<scope tag>.lock`), the pool leader for pool slots (`pool_leader.lock`). Followers ask the leader over its socket, even after a 401, and adopt the stored result. One refresh per token. A handover never doubles a refresh. Tests: `only_the_leader_calls_the_auth_server`, `n_sessions_cause_one_refresh_per_token_not_n`, `follower_on_401_asks_leader_instead_of_refreshing`, `leader_handover_does_not_stampede_auth_server`, `concurrent_expiry_across_sessions_makes_one_request`, `new_leader_takes_over_within_one_refresh_window_without_double_refresh`, `only_the_pool_leader_calls_the_auth_server_for_a_slot`, `concurrent_401s_on_one_slot_make_one_refresh`, `pool_leader_handover_does_not_stampede_auth_server` [login].
+- **Retry-After (#330).** A Retry-After of 10 s or less is waited out inside the call; a longer one ends the call and is passed back. Test: `retry_after_is_honored` [login].
+- **Rotated refresh token (#330).** A refresh returns its login only after the rotated refresh token is stored. If the store fails, the call fails, the session keeps the rotated token in memory, and the spent token is never sent or adopted again. Test: `rotated_refresh_token_is_persisted_before_use_and_old_one_never_reused` [login].
+- **Leader verdict (#330).** When the leader gets invalid_grant, its reply says Rejected, and the follower treats the login or pool slot as dead the same way the leader does (it adopts a newer stored token if there is one, otherwise it clears the login). Other permanent failures reach the follower as themselves; temporary ones stay temporary. Only invalid_grant marks a pool slot dead; invalid_client and other terminal errors are Failed. Tests: `follower_gets_rejected_when_the_leader_gets_invalid_grant`, `pool_follower_gets_rejected_when_the_leader_gets_invalid_grant`, `only_invalid_grant_reaches_a_follower_as_rejected` [login], `only_invalid_grant_marks_a_pool_slot_rejected` [shell].
+- **Pool kept token (#330).** If storing a pool slot fails after the auth server rotated its token, the pool leader keeps the new token in memory and retries the store every 30 s and before any new exchange for that slot. It never sends the spent token again. Test: `pool_slot_rotated_token_whose_store_fails_is_kept_and_stored_later` [login].
+- **Test isolation.** A test that needs a grok home, a unified log or the file credentials backend sets it for its own thread (`set_thread_grok_home_for_tests`, `redirect_this_thread_for_tests`, `force_file_backend_on_this_thread_for_tests`), not through the process-wide GROK_HOME or GROK_CREDENTIALS_FORCE_FILE that tests running in parallel share. Production never sets them. Tests: `a_thread_grok_home_applies_to_this_thread_only_and_ends_with_its_guard` [xai-dirs], `a_thread_log_holds_only_lines_from_its_own_thread` [telemetry], `a_pooled_session_turn_that_fails_over_writes_one_failover_line_to_unified_jsonl` [shell]. A shell child runs on its own worker thread (`run_shell_child`), so it inherits its spawner's per-thread test grok home there; otherwise a child's worktree landed under whichever home another test had set in GROK_HOME and vanished when that test's temp directory was deleted. Tests: `ordinary_spawn_disposes_worktree_when_only_remote_settings_enable_snapshot` and `ordinary_spawn_with_failed_metadata_write_persists_output_and_disposes_worktree` [shell] assert the worktree is under the test's own home.
+
+Pool add and ordinary login refuse a listed email. Persist leaves the map empty. Empty refused list stores the same email. Named test: `pool_and_login_refuse_listed_email`.
+
+Device-code sign-in calls `refuse_completed_login` before any `auth.json`, Secret Service, or pool persist. A listed example.com address is refused. Named test: `device_flow_refuses_listed_email_before_persist`.
+
+Empty refused slice refuses nothing. Listed addresses match after trim and case fold. Named test: `refused_email_list_comes_from_config_and_empty_list_refuses_nothing`.
+
+Skip of a listed email does not delete, rewrite, or move the `auth.json` entry. Named test: `refused_email_skip_leaves_auth_json_entry_untouched`.
+
+Pool load skips a listed email for grok-oss use and does not delete the stored pool row or Secret Service items. Named test: `pool_load_skips_listed_email`.
+
+Cached `ensure_authenticated_with_override` skips a listed email for grok-oss use and leaves `auth.json` and Secret Service items untouched. Named test: `cached_auth_skips_listed_email`.
+
+`try_ensure_fresh_auth` and refresh must not bring a listed email back into grok-oss use. Named test: `fresh_auth_skips_listed_email`.
+
+On rate limit, pool pick moves to the next usable account. Named test: `pool_rotates_on_rate_limit`.
+
+A limited account is skipped until reset, then eligible again. Named test: `pool_skips_limited_account_until_reset`.
+
+When every pool account is limited, the error names the earliest reset. Named test: `pool_all_accounts_limited_names_earliest_reset`.
+
+Pool load does not rewrite an old `auth.json` that has no `{base}::pool::` keys. Named test: `pool_reads_old_auth_json_without_changes`.
+
+Refresh of one pool account does not overwrite another. Named test: `pool_refresh_does_not_overwrite_another_account`.
+
+Pool details live in `supergrok_pool.json`. Secrets live under `supergrok-pool:{user_id}` and `supergrok-pool:{user_id}#refresh_token`. `auth.json` does not grow `{base}::pool::` keys. Named test: `pool_is_not_in_auth_json`.
+
+Missing or empty `refused_sign_in_emails` parses as an empty vec. Named test: `refused_sign_in_emails_missing_or_empty_parses_as_empty_vec`.
+
+`email_is_refused` trims and ignores case. A blank list entry refuses nothing. Named test: `email_is_refused_trims_and_ignores_case`.
+
+Secret Service round-trip for session key `supergrok-session:user@example.com`. Service label `grok-build`. Named test: `secret_service_round_trip_session_key`.
+
+Secret Service round-trip for refresh token `supergrok-session:user@example.com#refresh_token`. Named test: `secret_service_round_trip_refresh_token`.
+
+Secret Service down fails loudly on read and write. The secret does not land on disk. Named test: `secret_service_down_fails_loudly`.
+
+A leftover file secret moves to Secret Service, is read back, then the leftover file is gone. Named test: `one_time_file_secret_moves_to_secret_service_then_file_is_gone`.
+
+Empty `provider_credentials.json` still loads. Named test: `empty_provider_credentials_json_still_loads`.
+
+Kernel keyring fallback is gone. Named test: `kernel_keyring_fallback_is_gone`.
+
+Grok Build still reads the console API key from the `xai::api_key` `auth.json` scope. Named test: `grok_build_still_reads_console_api_key_from_auth_json`.
+
+`just test-remote` drops `--workspace` when the filter names a package (`-p`, `--package`, or `--package=`). A filter that names no package still passes `--workspace`. Named test: `test-test-remote-package-filter-narrows-run`.
+
+Accounts tab fixture is `user@example.com`. Named test: `accounts_tab_lists_every_stored_oauth_identity_and_the_console_api_key`.
+
+**Pooled SuperGrok, session bus, and full TUI control (this wave).**
+These names are contracts. Do not reshape asserts to match the code.
+SuperGrok is paid. This wave says **included SuperGrok period limits**.
+Never call SuperGrok free. grok-oss limits output is a client printout,
+not xAI billing truth. Older pins above stay. Dual-pin: user-guide
+[`25-limits.md`](crates/codegen/xai-grok-pager/docs/user-guide/25-limits.md),
+[`28-session-bus.md`](crates/codegen/xai-grok-pager/docs/user-guide/28-session-bus.md),
+[`02-authentication.md`](crates/codegen/xai-grok-pager/docs/user-guide/02-authentication.md).
+
+Gate 0:
+
+- `new_build_reads_current_auth_json_pool_file_and_snapshot`
+- `old_reader_still_parses_files_written_by_new_build`
+- `migration_runs_once_and_keeps_single_login_usable`
+- `migration_never_deletes_a_secret_service_item`
+
+Stream A:
+
+- `pooled_mode_is_on_when_pool_has_a_usable_account`
+- `pooled_mode_has_no_primary_account`
+- `single_login_mode_unchanged_without_pool`
+- `single_login_kept_on_disk_in_pooled_mode`
+- `switching_back_to_single_login_loses_nothing`
+- `login_pool_writes_only_pool_file_and_pool_secrets`
+- `login_pool_of_current_login_account_leaves_auth_json_unchanged`
+- `pool_add_current_login_copies_without_touching_auth_json`
+- `use_personal_in_pooled_mode_changes_nothing`
+
+Stream B:
+
+- `pool_pace_is_used_share_minus_elapsed_share`
+- `pool_total_averages_each_accounts_own_window_when_resets_differ`
+- `pool_account_without_reading_is_unknown_and_left_out_of_total`
+- `pool_hundred_percent_reading_does_not_mark_used_up_or_hop`
+- `pool_unified_billing_counts_once_in_total`
+- `only_the_limits_leader_calls_xai_with_many_sessions_open`
+- `limits_leader_polls_every_pool_account_once_per_hour`
+- `next_process_becomes_limits_leader_when_leader_exits`
+- `dead_limits_socket_file_is_replaced_by_new_leader`
+- `limits_socket_is_mode_0600`
+- `old_binary_document_read_still_works_on_limits_socket`
+- `leader_keeps_limits_snapshot_json_fresh_for_old_binaries`
+- `concurrent_refresh_requests_share_one_poll`
+- `other_sessions_read_pool_usage_without_calling_xai`
+- `force_refresh_polls_every_pool_account_once_even_with_many_sessions`
+- `pool_429_backs_off_only_that_account`
+- `agent_leader_serves_pool_usage_over_control_command`
+- `pool_usage_works_without_the_agent_leader`
+- `limits_pool_json_and_toon_use_the_same_field_names`
+- `limits_pool_without_refresh_makes_no_network_call`
+- `bus_limits_is_a_read_method_without_allow_act`
+- `look_shows_pool_limits_line_from_shared_snapshot`
+- `limits_json_schema_version_1_is_unchanged`
+
+Stream C:
+
+- `pooled_failover_walks_all_four_accounts_then_console_key`
+- `pooled_account_limited_by_a_429_is_skipped_on_the_next_request`
+- `pooled_account_is_used_again_after_its_reset`
+- `all_pool_accounts_limited_names_earliest_reset_and_uses_console`
+- `real_402_on_a_pool_account_hops_like_the_single_login`
+- `client_printout_100_percent_does_not_skip_a_pool_account`
+
+Stream D:
+
+- `leftover_file_entry_already_in_secret_service_is_dropped_at_startup`
+- `leftover_file_is_deleted_when_last_entry_is_swept`
+- `secret_service_down_keeps_leftover_file_and_does_not_read_it`
+- `no_production_write_creates_provider_credentials_json`
+- `no_grok_home_file_holds_a_credential_value`
+
+Stream E:
+
+- `bus_cancel_kills_named_child_through_l1_socket`
+- `bus_cancel_without_child_cancels_l1_turn`
+- `bus_cancel_needs_allow_act`
+- `subagents_rows_show_state_secs_and_secs_since_tool_call`
+- `bus_transcript_child_reads_a_nested_agent`
+- `bus_key_reply_reports_effect_after_tui_applies_it`
+- `bus_single_escape_reports_cancel_needs_second_press`
+- `bus_unknown_key_name_is_refused`
+- `named_act_reply_effects_use_the_spec_labels`
+- `bus_interject_while_children_running_reports_its_effect`
+- `bus_queue_on_idle_l1_starts_a_turn`
+- `bus_queue_while_turn_running_waits_for_turn_end`
+- `look_shows_state_secs_and_secs_since_tool_call`
+- `long_thinking_event_after_threshold_without_tool_call`
+- `long_thinking_never_cancels`
+- `look_works_while_a_plan_is_shown`
+- `look_shows_pool_limits_line_from_shared_snapshot`
+- `bus_limits_is_a_read_method_without_allow_act`
+
+Stream F:
+
+CLI `queue-list`, `controls`, and `press` call the live F1 helpers when AppView is bound. Live press `effect` is `control_applied` or `none`. Empty live effects report `applied: false`. Queue acts, `pause`, and `soft-stop` use the same live AppView path when it is bound. Live queue acts report `applied` plus `n_effects`. When AppView is not bound, `queue-list` and `controls` still print a reply from the empty live view. `limits` stays a snapshot read and does not need AppView. Frozen look `--depth 1` TOON descendant keys stay `{id,layer,parent,state,tool,elapsed}`. Extra Stream E fields stay in JSON and look prose. That dispatch is not a green claim. Older names stay.
+
+- `bus_queue_list_shows_local_and_shared_rows_in_display_order`
+- `look_shows_queue_rows_and_count`
+- `bus_queue_cancel_removes_the_row_like_the_cancel_button`
+- `bus_queue_edit_replaces_text_like_the_edit_button`
+- `bus_queue_send_now_interjects_like_the_send_now_button`
+- `bus_queue_move_reorders_rows`
+- `bus_queue_clear_empties_the_queue`
+- `bus_queue_act_refuses_a_stale_index`
+- `bus_queue_acts_need_allow_act`
+- `bus_pause_on_twice_changes_nothing_the_second_time`
+- `bus_soft_stop_sets_state_and_look_shows_it`
+- `every_visible_control_has_a_bus_control_id`
+- `bus_press_dispatches_the_same_action_as_a_click`
+- `bus_press_plan_approve_needs_allow_plan_approve`
+- `bus_press_tool_permission_needs_allow_approve`
+- `mcp_serve_bus_lists_queue_list_and_controls_read_tools`
+- `operator_keystroke_still_preempts_press`
+
 **Rules (not product class numbers):**
 
 - **`FORK_PATHS` restore is docs and scripts only.** Product seams inside
@@ -3149,7 +3397,7 @@ cargo `fn`):
    `preferred_method = "api_key"` still pins console. Also: any stored
    SuperGrok login with included remaining before SuperGrok dollar credits,
    sibling included before SuperGrok dollar credits, and the one-process
-   hourly limits flock (HonorTtl at most once an hour per machine;
+   hourly limits file lock (HonorTtl at most once an hour per machine;
    ForceRefresh still fetches). Do not flatten remaining to zero from usage
    percent 100 plus missing SuperGrok Heavy. Never invent used-up included
    SuperGrok period limits. Fail-open: a client 100% / remaining 0 /
@@ -3245,10 +3493,11 @@ Actions (supply-chain boundary). Humans package from a trusted tree when ready.
 |---------|------|
 | **`just check`** or **`just ci`** | Full Nix local gate (flake-meta + prep + fmt/clippy/tests): **run before push**. Uses Nix on this machine or configured builders. This is not host cargo. The remote gate is `just check-remote`. |
 | **`just check-local`** | Host cargo gate when the VPS is down. Runs `cargo fmt --all -- --check`, then workspace `cargo clippy --all-targets --locked` with `-D warnings`, then `cargo nextest run --workspace --locked`, then `cargo test --doc --workspace --locked`. Nextest compile and link, and doctest `--jobs`, cap at 4 (`CARGO_LINK_JOBS`). The recipe body does not run flake-meta, nix build, or the remote recipes. `just check` / `just ci` still use Nix. Remote remains `just check-remote`. Named test: grok-nix-helper `justfile_contracts` `just_check_local_is_cargo_only_and_does_not_nix`. |
-| **`just check-remote`** | Optional. Rsyncs a filtered source snapshot to `/home/nixbuilder/grok-oss-src` (`rsync -a --delete --exclude target`; changed files only; never a cargo `target` directory) and runs flake metadata there. Then runs the same full cargo gate as `just check` / `just test` on that machine: `cargo fmt --all -- --check`, then workspace clippy as `cargo check --workspace --all-targets --locked` with `RUSTC_WORKSPACE_WRAPPER=clippy-driver` and warnings denied, then `cargo nextest run --workspace --locked`, then `cargo test --workspace --doc --locked`. Incremental cargo output stays at `/home/nixbuilder/grok-oss-target` on the builder (`CARGO_TARGET_DIR`, `CARGO_INCREMENTAL=1`), outside the synced tree so rsync `--delete` does not ingest it. This recipe does not zstd or upload `target`, and it does not `nix build` `#workspace-cargo-quality` (that derivation discards the compile when the source hash changes). `nix develop` of `path:/home/nixbuilder/grok-oss-src` supplies cargo, rustc, clippy, nextest, bubblewrap, and util-linux. The CI shell does not include python3. The cargo steps re-exec under bubblewrap with a private `/tmp` and a regular `/etc/hosts`. They bind the host `/etc/passwd` over the overlay copy, because that copy is owned by the builder user. They keep only `/nix/store` entries on `PATH`, which is where `unshare` has to be found. Built-in devbox re-execs bubblewrap even when `/data` is absent, so Landlock still applies inside that sandbox. They unset `SSH_CONNECTION`, `SSH_TTY`, `SSH_CLIENT`, and `ET_VERSION` so the batch is not treated as a remote terminal. The dev shell linker is the Nix wrapper. That wrapper finds Scrt1.o and reports `collect2: impure path used in link` when `NIX_ENFORCE_PURITY` is 1 and the link output is outside a Nix build directory. Those cargo steps keep the wrapper and set `NIX_ENFORCE_PURITY=0`. An unwrapped gcc cannot open Scrt1.o. The receipt is `/home/nixbuilder/grok-oss-target/quality-summary.txt` (fmt, clippy, the nextest `Summary [` line, doctests). A missing summary line exits 2. rustc requires that builder's `surmount-remote` feature and must not run on the caller. This laptop never auto-detects `surmount-remote`; the host machines file must advertise it. The preflight still requires that feature and will not fall back to rustc on this laptop. Compile jobs are 64. Link jobs are 32. Raising nix-daemon MemoryMax is operator-owned. `--jobs` is after the subcommand (`cargo check --jobs`). cargo 1.97 has no global `cargo --jobs`. Quality does **not** run `cargo clippy` (external dispatcher; a 1-token jobserver then ignores `--jobs`). Workspace lint is `cargo check` with `RUSTC_WORKSPACE_WRAPPER=clippy-driver` under GNU make `-j$CARGO_BUILD_JOBS` (after dropping `MAKEFLAGS` / `CARGO_MAKEFLAGS` / `MFLAGS`). One clippy-driver is still one typeck thread; independent crates share that jobserver. The cargo profile is **dev**, the same profile as local `just test-clippy`, not a release check. Force-remote exports `NIX_SSHOPTS` with this account's known_hosts (host-key checks stay on) and copies that host key into the builders line so nix-daemon SSH can verify the builder. Missing builders, a missing known_hosts entry for the machines-file host, or SSH to Host surmount-1 exits 2 with no local cargo fallback. User SSH to Host surmount-1 alone is not enough. GitHub Actions must not use this recipe. Agents may run this recipe (pinned 2026-09-02; one live run at a time; do not restart at five minutes). |
-| **`just test-remote`** / **`just cargo-remote`** | Named cargo on that same remote builder. `just test-remote <filter>` does not locate a local grok-nix-helper binary. An empty filter and `--no-run` exit 2 on this laptop before any remote work. A named filter rsyncs source the same way as `just check-remote`, then runs `cargo nextest run --workspace --locked` inside `nix develop` on the builder with the filter appended. It does not run fmt, clippy, doctests, or the unfiltered quality suite, and it does not realize `.#workspace-cargo-named-test`. `just cargo-remote` still takes kind `test`, `nextest`, `clippy`, `build`, or `check`, then the filter, through `grok-nix-helper remote-named-cargo` and `.#workspace-cargo-named-test` (reuses `workspaceCargoArtifacts`). Tests execute; not compile-only `--no-run`. Do not raise Nix max-jobs. GitHub Actions must not use these recipes. Agents must not run `cargo test` / `cargo clippy` / `cargo build` / rustc on this laptop for grok-oss. Agents must not run `just test-remote` / `just cargo-remote` unless the operator whitelist those in the same words. Agents may run `just check-remote` (pinned 2026-09-02; one live run at a time; do not restart at five minutes). The operator owns the VPS builder (pinned 2026-08-25). When a session is explicitly told to run one of those recipes as proof, it must start them as a background job with a long wait (timeout 0 or at least twenty minutes). A five-minute foreground wait that SIGKILLs a still-running VPS compile, then starts the same recipe again, is a failed wait policy (pinned 2026-08-28). Nested grok-oss agents inherit production bash wait policy (auto-background at the wait cap, ten-hour foreground ceiling). |
+| **`just check-remote`** | Optional. Rsyncs a filtered source snapshot to `/home/nixbuilder/grok-oss-src` (`rsync -a --delete --exclude target`; changed files only; never a cargo `target` directory) and runs flake metadata there. Then runs the same full cargo gate as `just check` / `just test` on that machine: `cargo fmt --all -- --check`, then workspace clippy as `cargo check --workspace --all-targets --locked` with `RUSTC_WORKSPACE_WRAPPER=clippy-driver` and warnings denied, then `cargo nextest run --workspace --locked`, then `cargo test --workspace --doc --locked`. Incremental cargo output stays at `/home/nixbuilder/grok-oss-target` on the builder (`CARGO_TARGET_DIR`, `CARGO_INCREMENTAL=1`), outside the synced tree so rsync `--delete` does not ingest it. This recipe does not zstd or upload `target`, and it does not `nix build` `#workspace-cargo-quality` (that derivation discards the compile when the source hash changes). `nix develop` of `path:/home/nixbuilder/grok-oss-src` supplies cargo, rustc, clippy, nextest, bubblewrap, and util-linux. The CI shell does not include python3. The cargo steps re-exec under bubblewrap with a private `/tmp` and a regular `/etc/hosts`. They bind the host `/etc/passwd` over the overlay copy, because that copy is owned by the builder user. They keep only `/nix/store` entries on `PATH`, which is where `unshare` has to be found. Built-in devbox re-execs bubblewrap even when `/data` is absent, so Landlock still applies inside that sandbox. They unset `SSH_CONNECTION`, `SSH_TTY`, `SSH_CLIENT`, and `ET_VERSION` so the batch is not treated as a remote terminal. The dev shell linker is the Nix wrapper. That wrapper finds Scrt1.o and reports `collect2: impure path used in link` when `NIX_ENFORCE_PURITY` is 1 and the link output is outside a Nix build directory. Those cargo steps keep the wrapper and set `NIX_ENFORCE_PURITY=0`. An unwrapped gcc cannot open Scrt1.o. The receipt is `/home/nixbuilder/grok-oss-target/quality-summary.txt` (fmt, clippy, the nextest `Summary [` line, doctests). A missing summary line exits 2. rustc requires that builder's `surmount-remote` feature and must not run on the caller. This laptop never auto-detects `surmount-remote`; the host machines file must advertise it. The preflight still requires that feature and will not fall back to rustc on this laptop. Compile jobs are 64. Link jobs are 32. Raising nix-daemon MemoryMax is operator-owned. `--jobs` is after the subcommand (`cargo check --jobs`). cargo 1.97 has no global `cargo --jobs`. Quality does **not** run `cargo clippy` (external dispatcher; a 1-token jobserver then ignores `--jobs`). Workspace lint is `cargo check` with `RUSTC_WORKSPACE_WRAPPER=clippy-driver` under GNU make `-j$CARGO_BUILD_JOBS` (after dropping `MAKEFLAGS` / `CARGO_MAKEFLAGS` / `MFLAGS`). One clippy-driver is still one typeck thread; independent crates share that jobserver. The cargo profile is **dev**, the same profile as local `just test-clippy`, not a release check. Force-remote exports `NIX_SSHOPTS` with this account's known_hosts (host-key checks stay on) and copies that host key into the builders line so nix-daemon SSH can verify the builder. Missing builders, a missing known_hosts entry for the machines-file host, or SSH to Host surmount-1 exits 2 with no local cargo fallback. User SSH to Host surmount-1 alone is not enough. GitHub Actions must not use this recipe. Agents may run this recipe (pinned 2026-09-02; one live run at a time; wait for the file lock; do not restart at five minutes). |
+| **`just test-remote`** / **`just cargo-remote`** | Named cargo on that same remote builder. `just test-remote <filter>` does not locate a local grok-nix-helper binary. An empty filter and `--no-run` exit 2 on this laptop before any remote work. A named filter rsyncs source the same way as `just check-remote`, then runs `cargo nextest run --locked` inside `nix develop` on the builder with the filter appended. `--workspace` is dropped when the filter names a package (`-p`, `--package`, or `--package=`). A filter that names no package still passes `--workspace`. Named test: `test-test-remote-package-filter-narrows-run`. It does not run fmt, clippy, doctests, or the unfiltered quality suite, and it does not realize `.#workspace-cargo-named-test`. `just cargo-remote` still takes kind `test`, `nextest`, `clippy`, `build`, or `check`, then the filter, through `grok-nix-helper remote-named-cargo` and `.#workspace-cargo-named-test` (reuses `workspaceCargoArtifacts`). Tests execute; not compile-only `--no-run`. Do not raise Nix max-jobs. GitHub Actions must not use these recipes. Agents must not run `cargo test` / `cargo clippy` / `cargo build` / rustc on this laptop for grok-oss. Agents must not run `just test-remote` / `just cargo-remote` unless the operator whitelist those in the same words. Agents may run `just check-remote` (pinned 2026-09-02; one live run at a time; do not restart at five minutes). The operator owns the VPS builder (pinned 2026-08-25). When a session is explicitly told to run one of those recipes as proof, it must start them as a background job with a long wait (timeout 0 or at least twenty minutes). A five-minute foreground wait that SIGKILLs a still-running VPS compile, then starts the same recipe again, is a failed wait policy (pinned 2026-08-28). Nested grok-oss agents inherit production bash wait policy (auto-background at the wait cap, ten-hour foreground ceiling). |
 | **`just test`** | Quality suite without re-running full flake prep |
 | **`just build` / install** | Optional release-style package (not CI) |
+| **`just install-gated`** | Install after quality (#331). Holds the suite file lock, then runs `cargo fmt --all -- --check`, workspace `cargo clippy --all-targets --locked` with `-D warnings`, `cargo nextest run --workspace --locked`, and `cargo test --doc --workspace --locked`, each under `nice -n 19` with 4 jobs. The recipe runs under `set -euo pipefail`, so the first non-zero step stops it before the release build and the install. Only when every step exits 0 does it run `just install`. `just install` copies the current `${CARGO_HOME:-~/.cargo}/bin/grok-oss` to `grok-oss.prev` (`cp -p`, permissions kept) before it installs the new binary. Quality runs install with `just install-gated`, never with a script that keeps going after a failed step. Contract: `just test-install-gate`. |
 
 GHA quality job: flake-meta → ci-prep → `just test` (see `.github/workflows/ci.yml`).
 There is **no** `ci-quick` or `ci-host` recipe.
@@ -3372,14 +3621,30 @@ Concurrent `grok-oss` processes share cooldowns under `~/.grok/rate_limits/`
 (`grok-rate-limit`). On HTTP 429-style limits, the strictest wait wins across
 processes. Before a sample, the sampler consults that store and waits if a
 cooldown is live, so many windows on one machine do not stampede one SuperGrok
-identity. Flock JSON is enough for that C1 case; do not add a daemon unless
-flock is proven racy. Filenames fingerprint the bearer (never the raw token).
+identity. File lock JSON is enough for that C1 case; do not add a daemon unless
+the file lock is proven racy. Filenames fingerprint the bearer (never the raw token).
 This path is not the exhausted-credit memo, not included SuperGrok period
 limits, not SuperGrok dollar credits, and not console team prepaid. A 100%
 client printout must not mark SuperGrok used up. Matching `nextReset` is not
 proof of a shared pool. Named test:
 `peer_process_does_not_sample_during_shared_rate_limit_cooldown`.
 Disable shared coordination with `GROK_DISABLE_SHARED_RATE_LIMIT=1`.
+
+**Pool then console then session.** After a SuperGrok HTTP 429, grok-oss
+tries the next usable pool account, then the console API key, then
+returns to the session credential (rotate-to-end). Skip listed emails
+and currently limited accounts. Remember limited until reset. If every
+pool account is limited, name the earliest reset. Console HTTP 400 after
+that hop is not a rate limit: return to session and skip remaining
+failovers. If the session credential is also rejected, fail with a clear
+message. The session credential stays in rotation and is not dropped from
+`auth.json` or Secret Service. This is not the included SuperGrok period
+limits hop, not leftover SuperGrok HTTP 402 credit hop, and not the
+`grok-rate-limit` peer-process file lock cooldown. Named tests:
+`rate_limit_hop_then_console_400_returns_to_session`,
+`rate_limit_hop_then_both_rejected_fails_with_clear_message`,
+`pool_rotates_on_rate_limit`, `pool_skips_limited_account_until_reset`,
+`pool_all_accounts_limited_names_earliest_reset`.
 
 Product HTTP paths that wait before send and observe on 429 (403 only when a
 retry hint such as `Retry-After` is present):
@@ -3404,6 +3669,27 @@ hardcoded tier tables. Public docs (accessed 2026-08-03):
   `Retry-After` / `X-RateLimit-*` on 429)
 - [GitHub REST rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)
   (primary + secondary; `Retry-After` / `x-ratelimit-reset`)
+
+## Secrets
+
+grok-oss uses Secret Service (service `grok-build`). Items:
+`supergrok-session:{account}`, `supergrok-session:{account}#refresh_token`,
+`supergrok-pool:{user_id}`, `supergrok-pool:{user_id}#refresh_token`.
+A leftover file secret moves to Secret Service, is read back, then the
+leftover file secret is dropped.
+
+grok-oss does not keep SuperGrok `key` or `refresh_token` in the
+`auth.json` blob. Grok Build still reads `xai::api_key` from `auth.json`.
+grok-oss does not use a file mirror of `CredentialsStore`. grok-oss does
+not keep a kernel keyring fallback.
+
+`grok-oss login --pool` writes the pool file and Secret Service items.
+`grok-oss login` without `--pool` is the personal slot.
+`grok-oss login --api-key` is the console key.
+
+grok-oss refuses listed emails and skips them for grok-oss use; it does
+not delete those store items. grok-oss does not put `{base}::pool::` keys
+in `auth.json`.
 
 ## Canonical repo
 

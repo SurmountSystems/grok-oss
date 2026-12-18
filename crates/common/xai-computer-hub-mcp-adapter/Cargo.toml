@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "Bridge between MCP servers and the xAI Computer Hub, registering MCP-discovered tools as native hub tools."
 
+[lib]
+doctest = false
+
 [features]
 metrics = ["dep:prometheus"]
 

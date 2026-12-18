@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "Lightweight request/response types for cli-chat-proxy API"
 
+[lib]
+doctest = false
+
 [features]
 default-bazel = []
 

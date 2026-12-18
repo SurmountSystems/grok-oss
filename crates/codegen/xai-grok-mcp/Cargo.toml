@@ -6,6 +6,9 @@ edition.workspace = true
 description = "MCP integration crate. Quarantines rmcp + reqwest 0.13 (rmcp 3.x requires reqwest >= 0.13.2 while the rest of the workspace uses reqwest 0.12) and owns the MCP credential store and OAuth flow orchestrator."
 authors = ["xAI"]
 
+[lib]
+doctest = false
+
 [dependencies]
 rmcp = { version = "3.12", features = [
     "auth",

@@ -71,21 +71,23 @@ pub(super) fn sampler_surfaces_429() -> xai_grok_sampler::RetryPolicy {
     }
 }
 
-fn sampler_retries_429() -> xai_grok_sampler::RetryPolicy {
-    xai_grok_sampler::RetryPolicy {
-        max_retries: 5,
-        rate_limit_retry_threshold: xai_grok_sampler::RATE_LIMIT_RETRY_THRESHOLD,
-        ..Default::default()
-    }
-}
-
 pub(super) async fn actor_under_test(
     server: &MockInferenceServer,
     session: SessionKind,
     retry_policy: xai_grok_sampler::RetryPolicy,
     transient_retry_enabled: bool,
 ) -> (Arc<SessionActor>, CapturedRetries) {
+    // process_default() SharedRateLimitStore waits SystemTime; paused
+    // tests auto-advance the tokio timeout without completing that wait.
+    unsafe { std::env::set_var("GROK_DISABLE_SHARED_RATE_LIMIT", "1") };
     let sampler_max_retries = retry_policy.max_retries;
+    static FIXTURE_HOME_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = FIXTURE_HOME_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let rate_limit_home = std::env::temp_dir()
+        .join("grok-rate-limit-backoff-tests")
+        .join(std::process::id().to_string())
+        .join(seq.to_string());
+    let _ = std::fs::create_dir_all(&rate_limit_home);
     let sampling_cfg = xai_grok_sampler::SamplerConfig {
         base_url: server.url(),
         model: "test".to_string(),
@@ -93,6 +95,7 @@ pub(super) async fn actor_under_test(
         context_window: 256_000,
         max_retries: Some(sampler_max_retries),
         idle_timeout_secs: Some(30),
+        rate_limit_home: Some(rate_limit_home),
         ..Default::default()
     };
     let (sampler_event_tx, sampler_event_rx) =
@@ -406,7 +409,8 @@ async fn main_session_429_is_owned_by_the_sampler_never_the_pacer() {
                 }
 
                 let (actor, _retries) =
-                    actor_under_test(&server, SessionKind::Main, sampler_retries_429(), true).await;
+                    actor_under_test(&server, SessionKind::Main, sampler_surfaces_429(), true)
+                        .await;
                 let request = conversation_request(&actor).await;
                 let requests_before = server.request_count();
                 let mut budget = actor.rate_limit_wait_budget(None);

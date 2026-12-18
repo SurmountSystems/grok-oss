@@ -3367,6 +3367,7 @@ mod interject_live_session_tests;
 mod list_running_heal_tests;
 #[cfg(unix)]
 mod process_scope_reclaim;
+mod restamp_tests;
 mod session_rename_tests;
 mod session_resume_close_tests;
 mod subagent_spawn_context_tests;

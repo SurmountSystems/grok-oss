@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "Runtime hook system for Grok — file-based discovery, command execution, and policy enforcement"
 
+[lib]
+doctest = false
+
 [dependencies]
 fastrand = { workspace = true }
 regex = { workspace = true }

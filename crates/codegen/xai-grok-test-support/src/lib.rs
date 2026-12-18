@@ -77,6 +77,7 @@ mod loopback;
 #[cfg(test)]
 mod loopback_client;
 mod managed_gateway_endpoint;
+pub mod mock_api;
 mod mock_otel_server;
 pub mod mock_server;
 mod mock_server_tls;

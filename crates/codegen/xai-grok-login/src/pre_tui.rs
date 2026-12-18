@@ -38,6 +38,7 @@ pub async fn maybe_run_pre_tui_external_login(
     proxy_base_url: String,
     force_login: bool,
     stdin_is_tty: bool,
+    refused: &[String],
 ) -> anyhow::Result<PreTuiLoginOutcome> {
     let Some(cmd) = grok_com_config.auth_provider_command.as_deref() else {
         return Ok(PreTuiLoginOutcome::Skipped);
@@ -46,7 +47,7 @@ pub async fn maybe_run_pre_tui_external_login(
         return Ok(PreTuiLoginOutcome::Skipped);
     }
     if !force_login
-        && try_ensure_fresh_auth(grok_com_config, proxy_base_url.clone())
+        && try_ensure_fresh_auth(grok_com_config, proxy_base_url.clone(), refused)
             .await
             .is_some()
     {
@@ -71,7 +72,7 @@ pub async fn run_pre_tui_external_login_with(
 ) -> anyhow::Result<PreTuiLoginOutcome> {
     let over_stale_credential = force_login || auth_manager.is_expired();
     let (auth, _) =
-        run_external_auth_provider(command, auth_manager, over_stale_credential, None).await?;
+        run_external_auth_provider(command, auth_manager, over_stale_credential, None, &[]).await?;
     report_signed_in(&auth);
     Ok(PreTuiLoginOutcome::SignedIn(Box::new(auth)))
 }
@@ -110,14 +111,16 @@ mod tests {
     #[tokio::test]
     async fn maybe_run_skips_without_provider_or_tty() {
         let cfg = GrokComConfig::default();
-        let skipped = maybe_run_pre_tui_external_login(&cfg, dead_proxy_url(), false, true).await;
+        let skipped =
+            maybe_run_pre_tui_external_login(&cfg, dead_proxy_url(), false, true, &[]).await;
         assert!(matches!(skipped, Ok(PreTuiLoginOutcome::Skipped)));
 
         let cfg = GrokComConfig {
             auth_provider_command: Some("printf '%s' token".into()),
             ..GrokComConfig::default()
         };
-        let skipped = maybe_run_pre_tui_external_login(&cfg, dead_proxy_url(), false, false).await;
+        let skipped =
+            maybe_run_pre_tui_external_login(&cfg, dead_proxy_url(), false, false, &[]).await;
         assert!(matches!(skipped, Ok(PreTuiLoginOutcome::Skipped)));
     }
 

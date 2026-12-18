@@ -33,7 +33,9 @@ use crate::stream::responses::stream_responses_tracked;
 use crate::stream::{stream_chat_completions, stream_messages};
 use crate::types::RequestId;
 
-use grok_rate_limit::{ProviderKey, SharedRateLimitStore, fingerprint_secret};
+use grok_rate_limit::{
+    DEFAULT_RATE_LIMIT_WAIT, ProviderKey, RateLimitMeta, SharedRateLimitStore, fingerprint_secret,
+};
 
 fn provider_key_for_config(config: &SamplerConfig) -> ProviderKey {
     match config.api_key.as_deref() {
@@ -71,8 +73,51 @@ async fn wait_shared_or_cancel(
 ///
 /// Returns `false` if cancelled during the wait.
 async fn wait_before_attempt(config: &SamplerConfig, cancel_token: &CancellationToken) -> bool {
-    let store = SharedRateLimitStore::process_default();
+    let store = crate::limits::store_for_config(config);
     wait_shared_or_cancel(&store, &provider_key_for_config(config), cancel_token).await
+}
+
+/// Write HTTP 429 onto [`SharedRateLimitStore`] for this identity, then the
+/// sampler seam (`SharedPoolLimitedWaitObserver` → SuperGrokPool::observe_limited_wait).
+/// SuperGrok is a paid product. This is not a credit memo.
+fn record_http_429_shared_limit(config: &SamplerConfig, err: &SamplingError) {
+    let wait = err
+        .retry_after()
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_RATE_LIMIT_WAIT);
+    let secret = config.api_key.as_deref().unwrap_or("");
+    let store = crate::limits::store_for_config(config);
+    let key = crate::limits::provider_key_for_secret(config, secret);
+    if let Err(e) = store.observe(
+        &key,
+        wait,
+        RateLimitMeta {
+            status: Some(429),
+            reason: Some("HTTP 429".into()),
+        },
+    ) {
+        tracing::debug!(error = %e, provider = key.as_str(), "shared rate limit observe failed");
+    }
+    let active = secret.trim();
+    let user_id = config
+        .auth_pool
+        .iter()
+        .find(|entry| entry.api_key.trim() == active)
+        .map(|entry| {
+            if entry.user_id.is_empty() {
+                entry.email.clone()
+            } else {
+                entry.user_id.clone()
+            }
+        })
+        .or_else(|| config.user_id.clone())
+        .unwrap_or_default();
+    if !user_id.is_empty()
+        && let Some(observe) = &config.pool_limited_wait_observer
+    {
+        observe(&user_id, wait);
+    }
 }
 
 /// Default per-chunk idle timeout when neither config nor caller supplies one.
@@ -200,8 +245,10 @@ pub(crate) async fn run_request_task(
             return request_id;
         }
 
-        // Cross-process rate-limit coordination: wait until peers say the provider is open.
-        if !wait_before_attempt(&config, &cancel_token).await {
+        // Peers wait here on first attempt. Same-request HTTP 429 retries already
+        // slept Retry-After or jittered backoff in apply_retry_decision; this
+        // request's own observe of DEFAULT_RATE_LIMIT_WAIT must not sleep again.
+        if retry_count == 0 && !wait_before_attempt(&config, &cancel_token).await {
             handle_cancellation(&event_tx, &request_id, &mut completion);
             return request_id;
         }
@@ -506,6 +553,46 @@ async fn apply_retry_decision(
     completion: &mut CompletionState,
     parent: &tracing::Span,
 ) -> bool {
+    // Pooled mode: every pool slot is a peer. A 429, a credential rejection
+    // or an exhausted limit on a pool slot refreshes that slot once or moves
+    // to the next healthy pool slot, never to a console key. Single-login
+    // mode is NotPooled and falls through unchanged.
+    let pooled_slot_failed = crate::pool_failover::active_key_is_pool_slot(config);
+    if pooled_slot_failed && err.is_rate_limited() {
+        record_http_429_shared_limit(config, err);
+    }
+    match crate::pool_failover::handle_pooled_failure(config, err).await {
+        crate::pool_failover::PooledStep::NotPooled => {}
+        crate::pool_failover::PooledStep::Retry { reason } => {
+            match SamplingClient::new(config.clone()) {
+                Ok(fresh) => *client = fresh,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "failed to rebuild sampling client after pool failover"
+                    );
+                }
+            }
+            *retry_count += 1;
+            emit_retrying_with_reason(
+                event_tx,
+                request_id,
+                *retry_count,
+                max_retries,
+                err,
+                config,
+                reason,
+            );
+            return true;
+        }
+        crate::pool_failover::PooledStep::AllSlotsOut { message } => {
+            let out_err = SamplingError::auth_unknown(message);
+            let terminal_event_queued = emit_failed(event_tx, request_id, &out_err);
+            send_completion(completion, Err(out_err), terminal_event_queued);
+            return false;
+        }
+    }
+
     // Credit exhaustion is fatal for one account but not for the request when
     // another key remains. Rotate before classify. Console team prepaid while
     // SuperGrok is live stays on the session and does not mark SuperGrok used up.
@@ -547,24 +634,79 @@ async fn apply_retry_decision(
 
     // Plain HTTP 429 with another identity hops now. Same-key backoff stays
     // for a single key. RateLimited does not write the credit memo.
-    if err.is_rate_limited()
-        && let Some(hop_reason) = try_rotate_to_failover_key(
+    if err.is_rate_limited() {
+        if !pooled_slot_failed {
+            record_http_429_shared_limit(config, err);
+        }
+        if let Some(hop_reason) = try_rotate_to_failover_key(
             config,
             client,
             crate::exhausted_identity::HopCause::RateLimited,
+        ) {
+            *retry_count += 1;
+            emit_retrying_with_reason(
+                event_tx,
+                request_id,
+                *retry_count,
+                max_retries,
+                err,
+                config,
+                hop_reason,
+            );
+            return true;
+        }
+    }
+
+    // HTTP 400 invalid API key is an auth error; classify_error would
+    // EmitToSession. Rotate first so a remaining identity can finish the turn.
+    // Console 400 is not a rate limit: after a rate-limit hop, return to the
+    // session credential (the key that was live before the hop) and wait on
+    // that ProviderKey. Stop at the first non-rate-limit outcome.
+    if err.is_auth_error()
+        && matches!(
+            err,
+            SamplingError::Api {
+                status: reqwest::StatusCode::BAD_REQUEST,
+                ..
+            }
         )
     {
-        *retry_count += 1;
-        emit_retrying_with_reason(
-            event_tx,
-            request_id,
-            *retry_count,
-            max_retries,
-            err,
+        crate::prefer_live_primary::prefer_session_return_after_non_rate_limit(config);
+        if let Some(hop_reason) = try_rotate_to_failover_key(
             config,
-            hop_reason,
-        );
-        return true;
+            client,
+            crate::exhausted_identity::HopCause::CredentialRejected,
+        ) {
+            *retry_count += 1;
+            emit_retrying_with_reason(
+                event_tx,
+                request_id,
+                *retry_count,
+                max_retries,
+                err,
+                config,
+                hop_reason,
+            );
+            let hopped_to_session = crate::prefer_live_primary::is_session_identity(
+                config,
+                config.api_key.as_deref().unwrap_or(""),
+            );
+            if hopped_to_session && !wait_before_attempt(config, cancel_token).await {
+                handle_cancellation(event_tx, request_id, completion);
+                return false;
+            }
+            return true;
+        }
+        crate::prefer_live_primary::mark_active_credential_rejected(config);
+        let active = config.api_key.as_deref().unwrap_or("").trim();
+        if crate::prefer_live_primary::is_session_identity(config, active) {
+            let both_err = SamplingError::auth_unknown(
+                crate::prefer_live_primary::both_identities_rejected_user_message(),
+            );
+            let terminal_event_queued = emit_failed(event_tx, request_id, &both_err);
+            send_completion(completion, Err(both_err), terminal_event_queued);
+            return false;
+        }
     }
 
     let rate_limit_threshold = config
@@ -2824,6 +2966,77 @@ mod tests {
         });
     }
 
+    /// HTTP 400 Incorrect API key on the console key hops back to the SuperGrok
+    /// session primary before classify_error. Do not abort the turn.
+    #[test]
+    fn bad_console_key_400_rotates_to_primary_session() {
+        crate::exhausted_identity::with_memo_lock(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime");
+            rt.block_on(async {
+                let session = "bad-console-400-session-jwt";
+                let console = "bad-console-400-console-key";
+                let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+                let (completion_tx, _completion_rx) = oneshot::channel();
+                let mut completion = CompletionState::new(Some(completion_tx));
+                let mut retry_count = 0;
+                let mut request = ConversationRequest::default();
+                let mut config = SamplerConfig {
+                    api_key: Some(console.into()),
+                    failover_api_keys: vec![session.into()],
+                    base_url: "https://api.x.ai/v1".into(),
+                    model: "grok-4".into(),
+                    session_identity_key: Some(session.into()),
+                    failover_base_url: Some("https://api.x.ai/v1".into()),
+                    session_base_url: Some("https://cli-chat-proxy.grok.com/v1".into()),
+                    ..Default::default()
+                };
+                let mut client = SamplingClient::new(config.clone()).expect("client");
+                let error = SamplingError::Api {
+                    status: reqwest::StatusCode::BAD_REQUEST,
+                    message: "invalid-argument: Incorrect API key provided".into(),
+                    model_metadata: None,
+                    retry_after_secs: None,
+                    should_retry: None,
+                    error_code: Some(ApiErrorCode::Other("invalid_api_key".into())),
+                };
+
+                let should_continue = apply_retry_decision(
+                    &error,
+                    &mut retry_count,
+                    2,
+                    &RetryPolicy::default(),
+                    &event_tx,
+                    &RequestId::from("bad-console-400"),
+                    &mut request,
+                    &mut client,
+                    &mut config,
+                    &CancellationToken::new(),
+                    &mut completion,
+                    &tracing::Span::none(),
+                )
+                .await;
+
+                assert!(
+                    should_continue,
+                    "HTTP 400 Incorrect API key must rotate to the session, not abort the turn"
+                );
+                assert_eq!(config.api_key.as_deref(), Some(session));
+                assert!(
+                    config.base_url.contains("cli-chat-proxy"),
+                    "400 invalid console key must hop back to SuperGrok host: {}",
+                    config.base_url
+                );
+                assert!(matches!(
+                    event_rx.recv().await,
+                    Some(SamplingEvent::Retrying { .. })
+                ));
+            });
+        });
+    }
+
     /// Named contract: leftover SuperGrok HTTP 402 hops the next request to
     /// console. Once already on the live console key, a second hop is a no-op.
     #[test]
@@ -2970,6 +3183,14 @@ mod tests {
             .expect("rate-limit hop");
             assert_eq!(config.api_key.as_deref(), Some("backup-key"));
             assert!(
+                config
+                    .failover_api_keys
+                    .iter()
+                    .any(|k| k.trim() == "throttled-key"),
+                "rate-limit hop must keep the left credential as return-to: {:?}",
+                config.failover_api_keys
+            );
+            assert!(
                 reason.contains("rate limited"),
                 "distinct hop reason: {reason}"
             );
@@ -2991,6 +3212,306 @@ mod tests {
                 "no credit memo → no preemptive skip"
             );
             assert_eq!(config.api_key.as_deref(), Some("throttled-key"));
+        });
+    }
+
+    fn rate_limit_429() -> SamplingError {
+        SamplingError::Api {
+            status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+            message: "Rate limit exceeded".into(),
+            model_metadata: None,
+            retry_after_secs: Some(1),
+            should_retry: None,
+            error_code: None,
+        }
+    }
+
+    fn incorrect_api_key_400() -> SamplingError {
+        SamplingError::Api {
+            status: reqwest::StatusCode::BAD_REQUEST,
+            message: "invalid-argument: Incorrect API key provided".into(),
+            model_metadata: None,
+            retry_after_secs: None,
+            should_retry: None,
+            error_code: Some(ApiErrorCode::Other("invalid_api_key".into())),
+        }
+    }
+
+    /// After a rate-limit hop, HTTP 400 on the new key is not a rate limit:
+    /// return to the session credential (skip remaining failovers). The session
+    /// credential stays in rotation and is not dropped from stores.
+    #[test]
+    fn rate_limit_hop_then_console_400_returns_to_session() {
+        crate::exhausted_identity::with_memo_lock(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime");
+            rt.block_on(async {
+                let session = "rl-400-return-session-jwt";
+                let console = "rl-400-return-console-key";
+                let extra = "rl-400-return-extra-key";
+                let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+                let (completion_tx, _completion_rx) = oneshot::channel();
+                let mut completion = CompletionState::new(Some(completion_tx));
+                let mut retry_count = 0;
+                let mut request = ConversationRequest::default();
+                let mut config = SamplerConfig {
+                    api_key: Some(session.into()),
+                    failover_api_keys: vec![console.into(), extra.into()],
+                    base_url: "https://cli-chat-proxy.grok.com/v1".into(),
+                    model: "grok-4".into(),
+                    session_identity_key: Some(session.into()),
+                    failover_base_url: Some("https://api.x.ai/v1".into()),
+                    session_base_url: Some("https://cli-chat-proxy.grok.com/v1".into()),
+                    ..Default::default()
+                };
+                let mut client = SamplingClient::new(config.clone()).expect("client");
+                let limited = rate_limit_429();
+                assert!(limited.is_rate_limited());
+                let bad_key = incorrect_api_key_400();
+                assert!(
+                    bad_key.is_auth_error(),
+                    "console 400 is credentials rejected"
+                );
+                assert!(
+                    !bad_key.is_rate_limited(),
+                    "console 400 is not a rate limit"
+                );
+
+                let after_429 = apply_retry_decision(
+                    &limited,
+                    &mut retry_count,
+                    4,
+                    &RetryPolicy::default(),
+                    &event_tx,
+                    &RequestId::from("rl-400-return"),
+                    &mut request,
+                    &mut client,
+                    &mut config,
+                    &CancellationToken::new(),
+                    &mut completion,
+                    &tracing::Span::none(),
+                )
+                .await;
+                assert!(after_429, "HTTP 429 must hop to the next failover key");
+                assert_eq!(config.api_key.as_deref(), Some(console));
+                assert!(
+                    config.failover_api_keys.iter().any(|k| k.trim() == session),
+                    "session credential must stay in rotation as return-to: {:?}",
+                    config.failover_api_keys
+                );
+                assert_eq!(
+                    config.session_identity_key.as_deref(),
+                    Some(session),
+                    "rate-limit hop must not drop the session credential"
+                );
+                assert!(
+                    !crate::exhausted_identity::is_credential_exhausted(session),
+                    "rate-limit hop must not memoize the session as used up"
+                );
+
+                let after_400 = apply_retry_decision(
+                    &bad_key,
+                    &mut retry_count,
+                    4,
+                    &RetryPolicy::default(),
+                    &event_tx,
+                    &RequestId::from("rl-400-return"),
+                    &mut request,
+                    &mut client,
+                    &mut config,
+                    &CancellationToken::new(),
+                    &mut completion,
+                    &tracing::Span::none(),
+                )
+                .await;
+                assert!(
+                    after_400,
+                    "console 400 must return to the session, not abort the turn"
+                );
+                assert_eq!(
+                    config.api_key.as_deref(),
+                    Some(session),
+                    "console 400 must return to the session credential, not remaining failovers"
+                );
+                assert_ne!(
+                    config.api_key.as_deref(),
+                    Some(extra),
+                    "first non-rate-limit outcome must skip remaining failover keys"
+                );
+                assert!(
+                    config.base_url.contains("cli-chat-proxy"),
+                    "return-to-session must restore SuperGrok host: {}",
+                    config.base_url
+                );
+                assert_eq!(
+                    config.session_identity_key.as_deref(),
+                    Some(session),
+                    "console 400 must not drop the session credential from config"
+                );
+                assert!(
+                    crate::exhausted_identity::is_credential_exhausted(console),
+                    "rejected console key may be memoized used-up"
+                );
+                assert!(
+                    !crate::exhausted_identity::is_credential_exhausted(session),
+                    "returning to session must not mark it used-up"
+                );
+                assert_eq!(retry_count, 2, "each hop increments retry_count");
+                assert!(matches!(
+                    event_rx.recv().await,
+                    Some(SamplingEvent::Retrying { .. })
+                ));
+                assert!(matches!(
+                    event_rx.recv().await,
+                    Some(SamplingEvent::Retrying { .. })
+                ));
+            });
+        });
+    }
+
+    /// After a rate-limit hop, if the console key and then the session
+    /// credential are both rejected, fail with a message that names both
+    /// labels. The session credential is not dropped from stores.
+    #[test]
+    fn rate_limit_hop_then_both_rejected_fails_with_clear_message() {
+        crate::exhausted_identity::with_memo_lock(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime");
+            rt.block_on(async {
+                let session = "rl-both-reject-session-jwt";
+                let console = "rl-both-reject-console-key";
+                let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+                let (completion_tx, completion_rx) = oneshot::channel();
+                let mut completion = CompletionState::new(Some(completion_tx));
+                let mut retry_count = 0;
+                let mut request = ConversationRequest::default();
+                let mut config = SamplerConfig {
+                    api_key: Some(session.into()),
+                    failover_api_keys: vec![console.into()],
+                    base_url: "https://cli-chat-proxy.grok.com/v1".into(),
+                    model: "grok-4".into(),
+                    session_identity_key: Some(session.into()),
+                    failover_base_url: Some("https://api.x.ai/v1".into()),
+                    session_base_url: Some("https://cli-chat-proxy.grok.com/v1".into()),
+                    ..Default::default()
+                };
+                let mut client = SamplingClient::new(config.clone()).expect("client");
+                let limited = rate_limit_429();
+                let bad_key = incorrect_api_key_400();
+                assert!(
+                    !bad_key.is_rate_limited(),
+                    "console 400 is not a rate limit"
+                );
+
+                let after_429 = apply_retry_decision(
+                    &limited,
+                    &mut retry_count,
+                    4,
+                    &RetryPolicy::default(),
+                    &event_tx,
+                    &RequestId::from("rl-both-reject"),
+                    &mut request,
+                    &mut client,
+                    &mut config,
+                    &CancellationToken::new(),
+                    &mut completion,
+                    &tracing::Span::none(),
+                )
+                .await;
+                assert!(after_429);
+                assert_eq!(config.api_key.as_deref(), Some(console));
+
+                let after_console_400 = apply_retry_decision(
+                    &bad_key,
+                    &mut retry_count,
+                    4,
+                    &RetryPolicy::default(),
+                    &event_tx,
+                    &RequestId::from("rl-both-reject"),
+                    &mut request,
+                    &mut client,
+                    &mut config,
+                    &CancellationToken::new(),
+                    &mut completion,
+                    &tracing::Span::none(),
+                )
+                .await;
+                assert!(
+                    after_console_400,
+                    "console 400 must return to the session before both-rejected"
+                );
+                assert_eq!(config.api_key.as_deref(), Some(session));
+
+                let after_session_400 = apply_retry_decision(
+                    &bad_key,
+                    &mut retry_count,
+                    4,
+                    &RetryPolicy::default(),
+                    &event_tx,
+                    &RequestId::from("rl-both-reject"),
+                    &mut request,
+                    &mut client,
+                    &mut config,
+                    &CancellationToken::new(),
+                    &mut completion,
+                    &tracing::Span::none(),
+                )
+                .await;
+                assert!(
+                    !after_session_400,
+                    "session 400 after console 400 must finish the request"
+                );
+                assert_eq!(
+                    config.session_identity_key.as_deref(),
+                    Some(session),
+                    "both-rejected must not drop the session credential from config"
+                );
+                let expected = crate::prefer_live_primary::both_identities_rejected_user_message();
+                assert!(
+                    expected.contains("SuperGrok session") && expected.contains("console key"),
+                    "clear message must name both labels: {expected}"
+                );
+                loop {
+                    match event_rx.recv().await {
+                        Some(SamplingEvent::Retrying { .. }) => {}
+                        Some(SamplingEvent::Failed { error, .. }) => {
+                            assert!(
+                                error.message.contains("SuperGrok session"),
+                                "failed chrome must name SuperGrok session: {}",
+                                error.message
+                            );
+                            assert!(
+                                error.message.contains("console key"),
+                                "failed chrome must name console key: {}",
+                                error.message
+                            );
+                            assert!(
+                                error.message.contains("rejected"),
+                                "failed chrome must say rejected: {}",
+                                error.message
+                            );
+                            assert_eq!(error.message, expected);
+                            break;
+                        }
+                        other => panic!("expected Failed after both rejected, got {other:?}"),
+                    }
+                }
+                let collected = completion_rx.await.expect("completion sent");
+                let err = collected.result.expect_err("both rejected must fail");
+                assert_eq!(err.to_string(), expected);
+                assert!(
+                    crate::exhausted_identity::is_credential_exhausted(session),
+                    "rejected session is memoized used-up in-process"
+                );
+                assert!(
+                    crate::exhausted_identity::is_credential_exhausted(console),
+                    "rejected console is memoized used-up in-process"
+                );
+            });
         });
     }
 }

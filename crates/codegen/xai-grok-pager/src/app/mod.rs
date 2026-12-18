@@ -16,6 +16,14 @@ pub mod agent_view;
 pub mod app_view;
 pub mod auto_implement;
 pub mod bundle;
+pub(crate) mod bus_adapter;
+pub(crate) mod bus_arm;
+pub mod bus_cmd;
+pub(crate) mod bus_controls;
+#[cfg(unix)]
+pub(crate) mod bus_listen;
+pub(crate) mod bus_origin;
+pub(crate) mod bus_pulse_paint;
 pub(crate) mod cancel_latency;
 pub mod cli;
 pub(crate) mod command_catalog;
@@ -24,6 +32,7 @@ pub(crate) mod deferred_subagent_finishes;
 pub mod eyes;
 pub(crate) mod global_work_pause;
 pub(crate) mod l0_enqueue;
+pub mod pool_cmd;
 pub(crate) mod soft_stop;
 pub use crate::link_opener;
 use xai_grok_telemetry::region;
@@ -84,6 +93,12 @@ mod terminal_restore;
 use terminal_restore::{emit_terminal_teardown_sequences, restore_terminal, set_panic_hook};
 #[cfg(test)]
 pub(crate) mod agent_test_fixtures;
+#[cfg(all(test, unix))]
+mod bus_control_tests;
+#[cfg(test)]
+mod bus_origin_tests;
+#[cfg(test)]
+mod bus_visible_control_tests;
 mod turn_completion;
 pub(crate) mod workspace_layout;
 pub(crate) mod workspace_membership;
@@ -735,12 +750,15 @@ pub async fn run(
                 )
             }
         };
+    let refused =
+        crate::app::cli::refused_sign_in_emails_from_bus(&crate::app::cli::grok_home_for_login());
     if let xai_grok_login::PreTuiLoginOutcome::SignedIn(auth) =
         xai_grok_login::maybe_run_pre_tui_external_login(
             &grok_com_config,
             proxy_base_url.clone(),
             args.force_login,
             io::stdin().is_terminal(),
+            &refused,
         )
         .await?
     {
@@ -750,7 +768,7 @@ pub async fn run(
     xai_tty_utils::redirect_native_stderr();
     let refreshed_auth = tokio::time::timeout(
         xai_grok_shell::http::STARTUP_AUTH_REFRESH_TIMEOUT,
-        xai_grok_login::try_ensure_fresh_auth(&grok_com_config, proxy_base_url),
+        xai_grok_login::try_ensure_fresh_auth(&grok_com_config, proxy_base_url, &refused),
     )
     .await
     .unwrap_or(None);
@@ -2457,12 +2475,12 @@ mod tests {
         let args = try_parse_pager(&["grok-pager", "completions", "zsh"]).unwrap();
         assert!(matches!(
             args.command,
-            Some(Command::Completions { shell: Shell::Zsh })
+            Some(Command::Completions(args)) if args.shell == Shell::Zsh
         ));
         let args = try_parse_pager(&["grok-pager", "completions", "bash"]).unwrap();
         assert!(matches!(
             args.command,
-            Some(Command::Completions { shell: Shell::Bash })
+            Some(Command::Completions(args)) if args.shell == Shell::Bash
         ));
     }
     /// Always fails writes with EIO (os error 5), like a closed-pane stderr.

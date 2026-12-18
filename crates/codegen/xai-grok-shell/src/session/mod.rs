@@ -4,6 +4,7 @@ pub mod auto_mode;
 pub mod batch_dream;
 pub mod commands;
 pub(crate) mod compaction_config;
+pub(crate) mod compaction_regrowth_gap;
 pub(crate) mod doom_loop_telemetry;
 pub(crate) mod fork_status;
 pub mod handle;
@@ -585,7 +586,7 @@ pub(crate) mod telemetry;
 #[cfg(feature = "test-support")]
 pub use telemetry::{complete_projected_call, grep_output, tool_execution_span};
 pub mod prompt_wal_recorded;
-#[cfg(feature = "test-support")]
+/// Always exported so implicit `tests/*.rs` can use synth without `test-support`.
 pub mod testkit;
 pub mod tool_definitions_artifact;
 pub mod tool_index;

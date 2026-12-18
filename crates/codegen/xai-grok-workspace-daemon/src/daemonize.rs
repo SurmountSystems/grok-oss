@@ -25,7 +25,7 @@ use prometheus::{IntCounterVec, register_int_counter_vec};
 use std::os::unix::io::{AsRawFd, RawFd};
 
 /// True if `e` reports that an advisory `flock` is held by another process: `WouldBlock` on Unix, `ERROR_LOCK_VIOLATION` (OS error 33) on Windows.
-/// Private flock-contention check; the bounded replacement lives in `xai-grok-file-lock` and this site migrates to it later.
+/// Private file-lock-contention check; the bounded replacement lives in `xai-grok-file-lock` and this site migrates to it later.
 fn is_lock_contended(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::WouldBlock
         || (e.raw_os_error().is_some()
@@ -48,7 +48,7 @@ pub const DEFAULT_PIDFILE_PATH: &str = "C:\\Windows\\Temp\\workspace-server.pid"
 /// Far below the server's SIGTERM drain budget on purpose: the predecessor is already stale, so a bounded replacement matters more than a full drain.
 pub const TAKEOVER_GRACE: Duration = Duration::from_secs(2);
 
-/// How long a takeover waits for the lock after the forceful kill (process death releases the flock) before declining.
+/// How long a takeover waits for the lock after the forceful kill (process death releases the file lock) before declining.
 const TAKEOVER_KILL_GRACE: Duration = Duration::from_secs(1);
 
 /// How often the takeover retries the lock while waiting for the predecessor to release it.
@@ -286,7 +286,7 @@ impl PidFile {
             Err(e) => return Err(e),
         }
 
-        // The recorded PID is advisory, for diagnostics; the flock provides the exclusion
+        // The recorded PID is advisory, for diagnostics; the file lock provides the exclusion
         // `set_len(0)` clears any stale (possibly longer) value first.
         file.set_len(0)?;
         file.write_all(process::id().to_string().as_bytes())?;
@@ -296,7 +296,7 @@ impl PidFile {
     }
 
     /// Re-record the current PID. A launcher that takes the lock before detaching keeps it across the
-    /// fork (the flock travels with the open file description), but the PID [`Self::acquire`] wrote is
+    /// fork (the file lock travels with the open file description), but the PID [`Self::acquire`] wrote is
     /// then the launcher's; the detached child calls this so the file names the process that holds it.
     pub fn record_current_pid(&mut self) -> io::Result<()> {
         self.file.set_len(0)?;
@@ -305,7 +305,7 @@ impl PidFile {
         self.file.flush()
     }
 
-    /// Acquire the lock, taking over from a live predecessor: graceful terminate, wait `grace`, then forceful kill. The flock is never bypassed.
+    /// Acquire the lock, taking over from a live predecessor: graceful terminate, wait `grace`, then forceful kill. The file lock is never bypassed.
     /// `Ok(None)` means exit quietly: the holder is not an identifiable workspace-server, or a concurrent newer spawn won the lock.
     pub fn acquire_or_take_over(path: &Path, grace: Duration) -> io::Result<Option<Self>> {
         Self::acquire_or_take_over_matching(path, grace, WORKSPACE_SERVER_NAME_FRAGMENT)
@@ -593,13 +593,13 @@ mod tests {
         let first = PidFile::acquire(&path).unwrap();
         assert!(first.is_some(), "first acquire should win the lock");
 
-        // A second open of the same path conflicts on the advisory flock, even within the same process (flock is per open file description)
+        // A second open of the same path conflicts on the advisory file lock, even within the same process (the file lock is per open file description)
         let second = PidFile::acquire(&path).unwrap();
         assert!(second.is_none(), "contended acquire must report None");
 
         drop(first);
 
-        // Dropping the guard releases the flock, but a concurrent fork can briefly duplicate the `O_CLOEXEC` fd until the child execs
+        // Dropping the guard releases the file lock, but a concurrent fork can briefly duplicate the `O_CLOEXEC` fd until the child execs
         // A short bounded retry makes the release deterministic without weakening the contended-acquire assertion
         let deadline = Instant::now() + Duration::from_secs(2);
         let third = loop {
@@ -941,7 +941,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("ws.pid");
 
-        // The flock is held in-process for the whole test
+        // The file lock is held in-process for the whole test
         // After the child named in the pidfile is dead, the lock is still owned by "someone else" (a concurrent-spawn stand-in)
         // The takeover must decline rather than run without single-instance protection
         let _holder = PidFile::acquire(&path).unwrap().unwrap();
@@ -999,7 +999,7 @@ mod tests {
         }
         wait_until_process_name_matches(child.id(), "bash");
 
-        // Stand in for the stuck predecessor's flock: released only after the graceful grace has expired, inside the post-kill window
+        // Stand in for the stuck predecessor's file lock: released only after the graceful grace has expired, inside the post-kill window
         let holder = PidFile::acquire(&path).unwrap().unwrap();
         fs::write(&path, child.id().to_string()).unwrap();
         let release = thread::spawn(move || {

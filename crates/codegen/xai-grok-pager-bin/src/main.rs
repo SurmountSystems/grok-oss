@@ -50,39 +50,44 @@ use xai_grok_telemetry::process_info::{
     Entrypoint, Interactivity, ProcessIdentity, ReleaseChannel, set_identity, set_release_channel,
 };
 mod agent_command;
+mod pool_cmd;
+mod startup_binary_identity;
+
 fn process_identity(command: Option<&Command>, is_interactive: bool) -> Option<ProcessIdentity> {
     use xai_grok_telemetry::process_info::LeaderMode::Standalone;
     let (entrypoint, interactivity) = match command {
         Some(Command::Agent(_)) => return None,
         Some(Command::Dashboard) => return None,
-        Some(Command::Login { .. }) => (Entrypoint::Cli, Interactivity::Interactive),
+        Some(Command::Login(_) | Command::Pool(_)) => (Entrypoint::Cli, Interactivity::Interactive),
         Some(
-            Command::Inspect { .. }
+            Command::Inspect(_)
             | Command::Doctor(_)
             | Command::Limits(_)
-            | Command::Running { .. }
-            | Command::Gui { .. }
-            | Command::Rebuild { .. }
+            | Command::Running(_)
+            | Command::Gui(_)
+            | Command::Rebuild(_)
             | Command::Leader(_)
-            | Command::Logout { .. }
+            | Command::Logout(_)
             | Command::Mcp(_)
             | Command::Plugin(_)
             | Command::Memory(_)
             | Command::Models
             | Command::Sessions(_)
             | Command::Usage(_)
-            | Command::Setup { .. }
+            | Command::Setup(_)
             | Command::Share(_)
             | Command::Wrap(_)
             | Command::Export(_)
             | Command::Trace(_)
-            | Command::Update { .. }
-            | Command::Version { .. }
-            | Command::Completions { .. }
+            | Command::Update(_)
+            | Command::Version(_)
+            | Command::Completions(_)
             | Command::Worktree(_)
             | Command::DiskUsage(_)
             | Command::Workspace(_)
-            | Command::Eyes(_),
+            | Command::Eyes(_)
+            | Command::Bus(_)
+            | Command::McpServe(_),
         ) => (Entrypoint::Cli, Interactivity::Unattended),
         None if is_interactive => return None,
         None => (Entrypoint::Headless, Interactivity::Unattended),
@@ -102,31 +107,34 @@ fn command_needs_pre_sandbox_policy_heal(command: Option<&Command>) -> bool {
         | Some(Command::Models)
         | Some(Command::Worktree(_)) => true,
         Some(
-            Command::Inspect { .. }
+            Command::Inspect(_)
             | Command::Doctor(_)
             | Command::Limits(_)
-            | Command::Running { .. }
-            | Command::Gui { .. }
-            | Command::Rebuild { .. }
+            | Command::Running(_)
+            | Command::Gui(_)
+            | Command::Rebuild(_)
             | Command::Leader(_)
-            | Command::Logout { .. }
-            | Command::Login { .. }
+            | Command::Logout(_)
+            | Command::Login(_)
+            | Command::Pool(_)
             | Command::Mcp(_)
             | Command::Plugin(_)
             | Command::Memory(_)
             | Command::Sessions(_)
             | Command::Usage(_)
-            | Command::Setup { .. }
+            | Command::Setup(_)
             | Command::Share(_)
             | Command::Wrap(_)
             | Command::Export(_)
             | Command::Trace(_)
-            | Command::Update { .. }
-            | Command::Version { .. }
-            | Command::Completions { .. }
+            | Command::Update(_)
+            | Command::Version(_)
+            | Command::Completions(_)
             | Command::DiskUsage(_)
             | Command::Workspace(_)
-            | Command::Eyes(_),
+            | Command::Eyes(_)
+            | Command::Bus(_)
+            | Command::McpServe(_),
         ) => false,
     }
 }
@@ -721,12 +729,15 @@ async fn spawn_and_connect_leader(
             door.leader_mode_reason
         );
     }
+    let grok_home = xai_grok_pager::app::cli::grok_home_for_login();
+    let refused = xai_grok_pager::app::cli::refused_sign_in_emails_from_bus(&grok_home);
     ensure_authenticated(
         &agent_config.grok_com_config,
         agent_config.login_device_flow,
         agent_config.endpoints.proxy_url(),
         false,
         Some("No cached credentials found. Run `grok login` first."),
+        &refused,
     )
     .await?;
     let env_urls = LeaderEnvUrls::from(&agent_config.grok_com_config);
@@ -2073,12 +2084,36 @@ fn dispatch_eyes_if_requested(args: &PagerArgs) -> bool {
     }
     true
 }
+/// `grok-oss bus` before sandbox, tokio, or the TUI.
+fn dispatch_bus_if_requested(args: &PagerArgs) -> bool {
+    let Some(Command::Bus(bus)) = &args.command else {
+        return false;
+    };
+    if let Err(error) = xai_grok_pager::app::bus_cmd::run(bus) {
+        if !xai_grok_pager::app::bus_cmd::toon_already_on_stdout(&error) {
+            eprintln!("bus: {error}");
+        }
+        std::process::exit(1);
+    }
+    true
+}
+/// `grok-oss mcp-serve bus` before sandbox, tokio, or the TUI. Stdio only.
+fn dispatch_mcp_serve_if_requested(args: &PagerArgs) -> bool {
+    let Some(Command::McpServe(mcp)) = &args.command else {
+        return false;
+    };
+    if let Err(error) = xai_grok_pager::app::bus_cmd::run_mcp_serve(mcp) {
+        eprintln!("mcp-serve: {error}");
+        std::process::exit(1);
+    }
+    true
+}
 /// `grok-oss doctor` before sandbox, tokio, or the TUI.
 fn dispatch_doctor_if_requested(args: &PagerArgs) -> bool {
     let Some(Command::Doctor(doctor_args)) = &args.command else {
         return false;
     };
-    if let Err(error) = xai_grok_pager::doctor_cmd::run(doctor_args.clone()) {
+    if let Err(error) = xai_grok_pager::doctor_cmd::run(doctor_args.as_ref().clone()) {
         eprintln!("Error: {error:#}");
         std::process::exit(1);
     }
@@ -2086,6 +2121,10 @@ fn dispatch_doctor_if_requested(args: &PagerArgs) -> bool {
 }
 fn main() {
     xai_grok_version::set_full_version(env!("VERSION_WITH_COMMIT"));
+    xai_grok_shell::session_bus::listen::set_process_binary_identity(
+        startup_binary_identity::binary_version(),
+        startup_binary_identity::binary_built_at(),
+    );
     xai_grok_telemetry::startup::mark_process_start();
     if let Some(code) = xai_grok_pager::app::mermaid_worker::maybe_run_render_subprocess() {
         std::process::exit(code);
@@ -2100,6 +2139,8 @@ fn main() {
     if dispatch_version_if_requested(&args)
         || dispatch_doctor_if_requested(&args)
         || dispatch_eyes_if_requested(&args)
+        || dispatch_bus_if_requested(&args)
+        || dispatch_mcp_serve_if_requested(&args)
     {
         return;
     }
@@ -2139,7 +2180,10 @@ fn main() {
         release: env!("VERSION_WITH_COMMIT"),
         disabled: xai_grok_shell::agent::config::is_error_reporting_disabled_sync(),
     });
-    xai_grok_pager::docs::extract_user_guide_docs(&xai_grok_shell::util::grok_home::grok_home());
+    xai_grok_pager::docs::extract_user_guide_docs_for_command(
+        &xai_grok_shell::util::grok_home::grok_home(),
+        args.command.as_ref(),
+    );
     xai_crash_handler::install_terminal_restore_only();
     if xai_grok_shell::util::config::load_crash_handler_enabled_sync() {
         let crash_dir = crash_dir_for(&args);
@@ -2186,8 +2230,8 @@ fn main() {
 #[tracing::instrument(level = "debug", skip_all)]
 async fn async_main(mut args: PagerArgs) -> Result<()> {
     xai_grok_extra_ca::ensure_default_crypto_provider();
-    if let Some(Command::Completions { shell }) = &args.command {
-        xai_grok_pager::completions_cmd::run(*shell);
+    if let Some(Command::Completions(args)) = &args.command {
+        xai_grok_pager::completions_cmd::run(args.shell);
         return Ok(());
     }
     if let Some(Command::Wrap(ref wrap_args)) = args.command {
@@ -2264,8 +2308,8 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
     let update_config = build_update_config();
     if let Some(command) = args.command.take() {
         match command {
-            Command::Version { json } => {
-                print_cli_version(json)?;
+            Command::Version(args) => {
+                print_cli_version(args.json)?;
                 return Ok(());
             }
             Command::Agent(agent_args) => {
@@ -2297,34 +2341,40 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
             Command::Eyes(_) => {
                 unreachable!("eyes was consumed before runtime startup")
             }
+            Command::Bus(_) => {
+                unreachable!("bus was consumed before runtime startup")
+            }
+            Command::McpServe(_) => {
+                unreachable!("mcp-serve was consumed before runtime startup")
+            }
             Command::DiskUsage(du_args) => {
                 init_tracing_simple("cli");
                 let _otel_guard = xai_grok_telemetry::otel_layer::otel_guard();
-                return xai_grok_pager::disk_usage_cmd::run(du_args);
+                return xai_grok_pager::disk_usage_cmd::run(*du_args);
             }
             Command::Limits(limits_args) => {
                 init_tracing_simple("cli");
-                return xai_grok_pager::limits_cmd::run(limits_args).await;
+                return xai_grok_pager::limits_cmd::run(*limits_args).await;
             }
-            Command::Inspect { json } => {
+            Command::Inspect(args) => {
                 let cwd = std::env::current_dir().unwrap_or_default();
-                xai_grok_shell::inspect::inspect(&cwd, json).await?;
+                xai_grok_shell::inspect::inspect(&cwd, args.json).await?;
                 return Ok(());
             }
-            Command::Setup { json } => {
+            Command::Setup(args) => {
                 init_tracing_simple("cli");
                 let _otel_guard = xai_grok_telemetry::otel_layer::otel_guard();
-                run_setup_command(json).await;
+                run_setup_command(args.json).await;
                 return Ok(());
             }
             Command::Mcp(mcp_args) => {
                 init_tracing_simple("cli");
-                return xai_grok_pager::mcp_cmd::run(mcp_args).await;
+                return xai_grok_pager::mcp_cmd::run(*mcp_args).await;
             }
             Command::Plugin(plugin_args) => {
                 init_tracing_simple("cli");
                 let _otel_guard = xai_grok_telemetry::otel_layer::otel_guard();
-                return xai_grok_pager::plugin_cmd::run(plugin_args).await;
+                return xai_grok_pager::plugin_cmd::run(*plugin_args).await;
             }
             Command::Models => {
                 init_tracing_simple("cli");
@@ -2336,28 +2386,32 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
             Command::Leader(leader_args) => {
                 init_tracing_simple("cli");
                 let _otel_guard = xai_grok_telemetry::otel_layer::otel_guard();
-                return run_leader_mgmt(leader_args).await;
+                return run_leader_mgmt(*leader_args).await;
             }
             Command::Worktree(worktree_args) => {
                 init_tracing_simple("cli");
                 let _otel_guard = xai_grok_telemetry::otel_layer::otel_guard();
                 let agent_config = xai_grok_shell::config::load_agent_config_disk_only()
                     .map_err(|e| anyhow::anyhow!("Failed to create agent config: {e}"))?;
-                let result = xai_grok_pager::worktree_cmd::run(worktree_args, &agent_config).await;
+                let result = xai_grok_pager::worktree_cmd::run(*worktree_args, &agent_config).await;
                 return result;
             }
             Command::Workspace(workspace_args) => {
                 init_tracing_simple("cli");
                 let _otel_guard = xai_grok_telemetry::otel_layer::otel_guard();
-                return run_workspace_mgmt(workspace_args).await;
+                return run_workspace_mgmt(*workspace_args).await;
             }
-            Command::Running { json } => {
+            Command::Running(args) => {
                 init_tracing_simple("cli");
-                return xai_grok_pager::running_sessions::run_cli(json);
+                return xai_grok_pager::running_sessions::run_cli(args.json);
             }
-            Command::Gui { host, ssh, session } => {
+            Command::Gui(gui) => {
                 init_tracing_simple("cli");
-                return match xai_grok_pager::app::cli::gui_enqueue_dispatch(host, ssh, session) {
+                return match xai_grok_pager::app::cli::gui_enqueue_dispatch(
+                    gui.host,
+                    gui.ssh,
+                    gui.session,
+                ) {
                     Ok(xai_grok_pager::app::cli::GuiEnqueueDispatch::List { host, ssh }) => {
                         xai_grok_pager::running_sessions::run_gui_cli(
                             host.as_deref(),
@@ -2381,12 +2435,12 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                 let _otel_guard = xai_grok_telemetry::otel_layer::otel_guard();
                 let agent_config = xai_grok_shell::config::load_agent_config_disk_only()
                     .map_err(|e| anyhow::anyhow!("Failed to create agent config: {e}"))?;
-                return xai_grok_pager::sessions_cmd::run(sessions_args, &agent_config).await;
+                return xai_grok_pager::sessions_cmd::run(*sessions_args, &agent_config).await;
             }
             Command::Usage(usage_args) => {
                 init_tracing_simple("cli");
                 let _otel_guard = xai_grok_telemetry::otel_layer::otel_guard();
-                return xai_grok_pager::usage_cmd::run(usage_args);
+                return xai_grok_pager::usage_cmd::run(*usage_args);
             }
             Command::Share(ref share_args) => {
                 init_tracing_simple("cli");
@@ -2397,7 +2451,7 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
             }
             Command::Export(export_args) => {
                 init_tracing_simple("cli");
-                return xai_grok_pager::export_cmd::run(export_args);
+                return xai_grok_pager::export_cmd::run(*export_args);
             }
             Command::Trace(trace_args) => {
                 init_tracing_simple("cli");
@@ -2408,7 +2462,7 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                     agent_config.remote_settings =
                         fetch_remote_settings(&agent_config.grok_com_config).await;
                 }
-                return xai_grok_pager::trace_cmd::run(trace_args, &agent_config).await;
+                return xai_grok_pager::trace_cmd::run(*trace_args, &agent_config).await;
             }
             Command::Memory(memory_args) => {
                 let grok_com_config = load_grok_com_config_for_settings();
@@ -2424,34 +2478,24 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                     remote_settings.as_ref(),
                 )
                 .mode;
-                return xai_grok_pager::memory_cmd::run(memory_args, mode);
+                return xai_grok_pager::memory_cmd::run(*memory_args, mode);
             }
-            Command::Rebuild { source } => {
+            Command::Rebuild(args) => {
                 init_tracing_simple("cli");
                 let _otel_guard = xai_grok_telemetry::otel_layer::otel_guard();
-                return run_rebuild_command(source).await;
+                return run_rebuild_command(args.source).await;
             }
-            Command::Update {
-                check,
-                json,
-                force_reinstall,
-                version,
-                alpha,
-                stable,
-                enterprise,
-                trigger,
-                auto,
-            } => {
+            Command::Update(u) => {
                 init_tracing_simple("cli");
-                let channel_switch = get_channel_switch(alpha, stable, enterprise);
+                let channel_switch = get_channel_switch(u.alpha, u.stable, u.enterprise);
                 {
                     let _otel_guard = xai_grok_telemetry::otel_layer::otel_guard();
-                    let trigger = resolve_update_trigger(trigger.as_deref(), auto);
+                    let trigger = resolve_update_trigger(u.trigger.as_deref(), u.auto);
                     return run_update_command(
-                        check,
-                        json,
-                        force_reinstall,
-                        version,
+                        u.check,
+                        u.json,
+                        u.force_reinstall,
+                        u.version,
                         channel_switch,
                         trigger,
                         &update_config,
@@ -2459,21 +2503,14 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                     .await;
                 }
             }
-            Command::Login {
-                legacy: _,
-                oauth,
-                device_auth,
-                openrouter,
-                api_key,
-                devbox,
-            } => {
+            Command::Login(login) => {
                 init_tracing_simple("cli");
                 let _otel_guard = xai_grok_telemetry::otel_layer::otel_guard();
-                if openrouter {
+                if login.openrouter {
                     let grok_home = xai_grok_shell::util::grok_home::grok_home();
                     xai_grok_shell::auth::openrouter::run_openrouter_login(
                         &grok_home,
-                        api_key.as_deref(),
+                        login.api_key.as_deref(),
                     )
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                     println!();
@@ -2481,25 +2518,43 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                 }
                 let config = xai_grok_shell::config::load_agent_config_disk_only()
                     .map_err(|e| anyhow::anyhow!("Failed to create agent config: {e}"))?;
+                let grok_home = xai_grok_pager::app::cli::grok_home_for_login();
+                let refused = xai_grok_pager::app::cli::refused_sign_in_emails_from_bus(&grok_home);
                 let authenticated = xai_grok_login::run_cli_login(
                     config.grok_com_config.clone(),
                     config.login_device_flow,
                     config.endpoints.proxy_url(),
-                    oauth,
-                    device_auth,
-                    devbox,
+                    login.oauth,
+                    login.device_auth,
+                    login.devbox,
                     |auth_manager| {
                         xai_grok_shell::agent::init::update_telemetry_config(&config, auth_manager)
                     },
+                    &refused,
+                    login.pool,
                 )
                 .await?;
+                if login.pool {
+                    xai_grok_pager::app::cli::store_pool_login(
+                        &grok_home,
+                        &authenticated,
+                        &refused,
+                    )
+                    .map_err(|err| anyhow::anyhow!("{err}"))?;
+                    println!();
+                    xai_grok_shell::instrumentation::finalize_and_exit(0);
+                }
                 xai_grok_shell::agent::init::apply_post_login_config(authenticated).await?;
                 println!();
                 xai_grok_shell::instrumentation::finalize_and_exit(0);
             }
-            Command::Logout { openrouter } => {
+            Command::Pool(pool_args) => {
                 init_tracing_simple("cli");
-                if openrouter {
+                return pool_cmd::run(*pool_args);
+            }
+            Command::Logout(logout) => {
+                init_tracing_simple("cli");
+                if logout.openrouter {
                     let grok_home = xai_grok_shell::util::grok_home::grok_home();
                     xai_grok_shell::auth::openrouter::run_openrouter_logout(&grok_home)
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -2513,8 +2568,8 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
             Command::Wrap(ref wrap_args) => {
                 return xai_grok_pager::wrap_cmd::run(wrap_args);
             }
-            Command::Completions { shell } => {
-                xai_grok_pager::completions_cmd::run(shell);
+            Command::Completions(args) => {
+                xai_grok_pager::completions_cmd::run(args.shell);
                 return Ok(());
             }
             Command::Dashboard => {
@@ -2623,6 +2678,8 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
         } else {
             None
         };
+    let _ =
+        xai_grok_login::run_startup_migration_once(&xai_grok_shell::util::grok_home::grok_home());
     let result = xai_grok_pager::app::run(args, bg_update_rx).await;
     xai_grok_sandbox::flush();
     match result {
@@ -2991,6 +3048,39 @@ async fn signal_leaders_to_relaunch(installed_version: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("../version_stamp.rs");
+
+    /// Dirty tree: `VERSION_WITH_COMMIT` contains `-dirty`.
+    /// Clean tree keeps `{version} ({sha})`.
+    #[test]
+    fn version_with_commit_marks_dirty_when_git_tree_is_dirty() {
+        let build_rs = include_str!("../build.rs");
+        assert!(
+            build_rs.contains("include!(\"version_stamp.rs\")"),
+            "build.rs must use the shared version stamp helper"
+        );
+        assert!(
+            build_rs.contains("\"status\", \"--porcelain\"")
+                || build_rs.contains("status --porcelain"),
+            "build.rs must consult git status --porcelain"
+        );
+
+        let dirty = version_with_commit("1.0.45", "c37ac0b8c46b", " M src/main.rs\n");
+        assert!(
+            dirty.contains("-dirty"),
+            "VERSION_WITH_COMMIT must contain -dirty when git status --porcelain is non-empty: {dirty}"
+        );
+        assert_eq!(
+            version_with_commit("1.0.45", "c37ac0b8c46b", ""),
+            "1.0.45 (c37ac0b8c46b)",
+            "clean tree keeps {{version}} ({{sha}})"
+        );
+        assert_eq!(
+            version_with_commit("1.0.45", "abcdefabcdef", "\n  \n"),
+            "1.0.45 (abcdefabcdef)",
+            "whitespace-only porcelain is a clean tree"
+        );
+    }
 
     /// `grok-oss version --json` is compact JSON, not pretty and not TOON.
     #[test]

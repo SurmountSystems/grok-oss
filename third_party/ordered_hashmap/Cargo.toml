@@ -36,7 +36,6 @@ publish = false
 [lib]
 name = "ordered_hashmap"
 path = "src/lib.rs"
-doctest = false
 
 [dependencies]
 

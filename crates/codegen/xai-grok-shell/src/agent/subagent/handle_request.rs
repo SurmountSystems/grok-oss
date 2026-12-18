@@ -472,10 +472,17 @@ pub(crate) async fn run_shell_child(
     // stack. This task only awaits the oneshot, so the test runtime can poll.
     const SHELL_CHILD_STACK: usize = 16 * 1024 * 1024;
     let (tx, rx) = tokio::sync::oneshot::channel();
+    // A test's per-thread grok home must follow the child onto its worker thread, or the
+    // child resolves the process-wide GROK_HOME that other tests repoint and delete. It is
+    // always None in production.
+    let test_grok_home = xai_dirs::thread_grok_home_for_tests();
     let spawned = std::thread::Builder::new()
         .name("shell-child-run".into())
         .stack_size(SHELL_CHILD_STACK)
         .spawn(move || {
+            let _test_grok_home = test_grok_home
+                .as_deref()
+                .map(xai_dirs::set_thread_grok_home_for_tests);
             let runtime = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -948,6 +955,8 @@ async fn run_shell_child_body(
         child_depth,
         ctx.subagents_max_depth,
     );
+    // 0016 4.5: L2 coordinators, including general-purpose, drop grep/read/edit/write
+    // unless capability_mode is All. L3 (allow_nested_subagents false) keeps implement tools.
     xai_grok_subagent_resolution::apply_child_tool_policy(
         &mut definition,
         effective_runtime.capability_mode,
@@ -1231,7 +1240,7 @@ async fn run_shell_child_body(
         subagent_id: subagent_id.clone(),
         attempt_id: attempt_id.clone(),
         child_session_id: child_session_id.0.to_string(),
-        parent_session_id: ctx.parent_session_id.clone(),
+        parent_session_id: spawned_update_parent_session_id(&ctx.parent_session_id, &request),
         parent_prompt_id: request.parent_prompt_id.clone(),
         subagent_type: request.subagent_type.clone(),
         description: request.description.clone(),
@@ -1507,6 +1516,11 @@ async fn run_shell_child_body(
     );
     let model_has_own_creds = model_entry.is_some_and(|entry| entry.has_own_credentials());
     let inherited_auth_type = subagent_auth_type(model_entry, &ctx.auth_method_id, ctx.spawn_live_session());
+    bind_nested_session_to_live_auth_manager(
+        &mut effective_sampling_config,
+        &ctx.auth_manager,
+        inherited_auth_type == xai_chat_state::AuthType::SessionToken,
+    );
     let credentials = xai_chat_state::Credentials {
         api_key: effective_sampling_config.api_key.clone(),
         auth_type: inherited_auth_type,
@@ -1526,12 +1540,12 @@ async fn run_shell_child_body(
             "effective_model": effective_model_id.0.as_ref(),
             "effective_model_raw": &effective_sampling_config.model,
             "base_url": &effective_sampling_config.base_url,
-            "key_prefix": key_prefix(&effective_sampling_config.api_key),
+            "key_suffix": key_suffix(&effective_sampling_config.api_key),
             "auth_type": format!("{:?}", inherited_auth_type),
             "model_has_own_creds": model_has_own_creds,
             "auth_method_id": ctx.auth_method_id.0.as_ref(),
             "parent_model": ctx.model_id.0.as_ref(),
-            "parent_key_prefix": key_prefix(&ctx.sampling_config.api_key),
+            "parent_key_suffix": key_suffix(&ctx.sampling_config.api_key),
             "context_window": effective_sampling_config.context_window,
         })),
     );
@@ -2938,6 +2952,46 @@ pub(crate) async fn dispose_worktree_after_completion(
     }
 }
 
+/// Nested session-token spawn must not freeze `SamplerConfig.api_key` into chat credentials
+/// or the inherit-resolver fallback. Nested POSTs stamp the shared `AuthManager`; a nested 401
+/// must not paint Authentication required / Run /login.
+fn bind_nested_session_to_live_auth_manager(
+    sampling: &mut xai_grok_sampler::SamplerConfig,
+    auth_manager: &std::sync::Arc<xai_grok_login::AuthManager>,
+    session_token: bool,
+) {
+    if !session_token {
+        return;
+    }
+    sampling.bearer_resolver = Some(
+        xai_grok_login::credential_provider::InheritedSessionBearerResolver::shared(
+            auth_manager.clone(),
+            None,
+        ),
+    );
+    sampling.api_key = None;
+}
+
 #[cfg(test)]
 #[path = "handle_request_l2_session_tests.rs"]
 mod handle_request_l2_session_tests;
+#[cfg(test)]
+#[path = "handle_request_nested_auth_refresh.rs"]
+mod handle_request_nested_auth_refresh;
+
+/// Parent named in `SubagentSpawned`: the session that spawned the child.
+///
+/// An L2's child (an L3 under Structured Hierarchical Subagents) carries its
+/// L2 in `immediate_parent_session_id`; every other spawn names the root
+/// session. The notification envelope and the child's meta.json still belong
+/// to the root session (GitHub issue 308).
+fn spawned_update_parent_session_id(root_session_id: &str, request: &SubagentRequest) -> String {
+    request
+        .runtime_overrides
+        .immediate_parent_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|spawner| !spawner.is_empty())
+        .unwrap_or(root_session_id)
+        .to_owned()
+}

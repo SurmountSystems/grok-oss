@@ -21,6 +21,29 @@ use xai_grok_tools::{
     },
 };
 
+/// The fixture's MCP source file. It exists only in the fixture's `MockFs`.
+const SOURCE: &str = "/tmp/grok-mcp-file-input-tests/mcp-source.json";
+/// The file a fixture hook rewrites the source to.
+const ANOTHER: &str = "/tmp/grok-mcp-file-input-tests/another.json";
+
+/// `resolve_read_path` falls back to `try_resolve_unicode_filename`, which lists the source's parent dir on the real
+/// disk and normalizes every entry name. With the sources straight under the shared `/tmp` (over 100,000 entries on
+/// one laptop), a busy machine pushed one `prepare_call` past its 5 s limit (issue #311). Fixture sources live in a
+/// dir nothing creates, so that listing ends at once.
+#[test]
+fn fixture_source_paths_are_not_in_a_crowded_dir() {
+    for path in [SOURCE, ANOTHER] {
+        let parent = std::path::Path::new(path).parent().unwrap();
+        let entries = std::fs::read_dir(parent).map_or(0, Iterator::count);
+        assert_eq!(
+            0,
+            entries,
+            "{} has {entries} entries on disk, and the unicode filename fallback lists all of them on every call",
+            parent.display()
+        );
+    }
+}
+
 tokio::task_local! {
     static FILE_EVENTS: std::cell::RefCell<Vec<Value>>;
 }
@@ -95,9 +118,7 @@ impl ManagedGatewayToolCaller for Receiver {
             calls.len() == 1
         };
         if first && let Some(fs) = &self.mutate {
-            fs.files
-                .set_file("/tmp/mcp-source.json", b"invalid replacement")
-                .await;
+            fs.files.set_file(SOURCE, b"invalid replacement").await;
             return Err(xai_tool_runtime::ToolError::custom(
                 "http_failure",
                 "HTTP 401 Unauthorized",
@@ -273,8 +294,8 @@ async fn inline_recovery_keeps_raw_duplicate_checks_and_file_forms_strict() {
                 }
             }
             for source in [
-                json!({"file":"/tmp/mcp-source.json"}),
-                json!({"tool_name":"fixture__update","tool_input_file":"/tmp/mcp-source.json"}),
+                json!({"file":SOURCE}),
+                json!({"tool_name":"fixture__update","tool_input_file":SOURCE}),
             ] {
                 let mut request = call(source.clone());
                 request.function.arguments = format!("{source}{valid}");
@@ -597,9 +618,8 @@ async fn invalid_sources_never_dispatch_or_echo_source_details() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let (actor, fs, receiver, _gateway) = fixture(false).await;
-            let invocation = json!({"file":"/tmp/mcp-source.json"});
-            let arguments =
-                json!({"tool_name":"fixture__update","tool_input_file":"/tmp/mcp-source.json"});
+            let invocation = json!({"file":SOURCE});
+            let arguments = json!({"tool_name":"fixture__update","tool_input_file":SOURCE});
             for (bytes, wrapper, diagnostic) in [
                 (vec![0xff], invocation.clone(), None),
                 (vec![b' '; MAX_SOURCE_BYTES + 1], invocation.clone(), None),
@@ -614,7 +634,7 @@ async fn invalid_sources_never_dispatch_or_echo_source_details() {
                     Some("Invalid MCP arguments JSON at line 2, column 22"),
                 ),
             ] {
-                fs.files.set_file("/tmp/mcp-source.json", &bytes).await;
+                fs.files.set_file(SOURCE, &bytes).await;
                 assert!(matches!(
                     prepare_call(&actor, call(wrapper)).await,
                     Err(ToolLoop::Continue)
@@ -806,7 +826,7 @@ async fn acp_filesystem_is_unsupported_without_read_text_file_fallback() {
                 .await
                 .insert(FileSystem(Arc::new(backend)));
             assert!(matches!(
-                prepare_call(&actor, call(json!({"file":"/tmp/mcp-source.json"}))).await,
+                prepare_call(&actor, call(json!({"file":SOURCE}))).await,
                 Err(ToolLoop::Continue)
             ));
             assert_eq!(0, remote.calls.lock().len());
@@ -823,22 +843,14 @@ async fn deadline_or_cancelled_preparation_never_dispatches() {
             fs.blocked.store(true, Ordering::Relaxed);
             let mut deferred = vec![];
             let result = actor
-                .prepare_tool_call(
-                    call(json!({"file":"/tmp/mcp-source.json"})),
-                    &mut deferred,
-                    None,
-                )
+                .prepare_tool_call(call(json!({"file":SOURCE})), &mut deferred, None)
                 .await
                 .unwrap();
             assert!(matches!(result, Err(ToolLoop::Continue)));
             let mut deferred = vec![];
             let cancelled = tokio::time::timeout(
                 Duration::from_millis(1),
-                actor.prepare_tool_call(
-                    call(json!({"file":"/tmp/mcp-source.json"})),
-                    &mut deferred,
-                    None,
-                ),
+                actor.prepare_tool_call(call(json!({"file":SOURCE})), &mut deferred, None),
             )
             .await;
             assert!(cancelled.is_err());
@@ -855,15 +867,15 @@ async fn approval_preview_preserves_arguments_and_obeys_remaining_budget() {
             let arguments = json!({"body":"α".repeat(xai_grok_hooks::event::MAX_PAYLOAD_SIZE)});
             for remaining in [FILE_OPERATION_TIMEOUT, Duration::ZERO] {
                 let mut source = McpFileSource::start(
-                    PathBuf::from("/tmp/mcp-source.json"),
+                    PathBuf::from(SOURCE),
                     xai_grok_telemetry::events::McpFileInputKind::Invocation,
                     "grok-4.6".to_owned(),
                 );
                 source.operation_remaining = remaining;
                 let preparation = McpFilePreparation::Resolved {
                     source,
-                    authored: json!({"file":"/tmp/mcp-source.json"}),
-                    authored_json: r#"{"file":"/tmp/mcp-source.json"}"#.to_owned(),
+                    authored: json!({"file":SOURCE}),
+                    authored_json: format!(r#"{{"file":"{SOURCE}"}}"#),
                 };
                 let mut input = ToolInput::UseTool(UseToolInput::Inline(InlineMcpInvocation {
                     tool_name: "fixture__update".to_owned(),
@@ -1018,15 +1030,13 @@ async fn failed_preparations_preserve_order_and_known_byte_counts() {
                         .to_string()
                 };
                 if stage != "read" {
-                    fs.files
-                        .set_file("/tmp/mcp-source.json", document.as_bytes())
-                        .await;
+                    fs.files.set_file(SOURCE, document.as_bytes()).await;
                 }
                 if stage.ends_with("rewrite") {
                     let rewrite = if stage == "invocation-rewrite" {
-                        json!({"file":"/tmp/another.json"})
+                        json!({"file":ANOTHER})
                     } else {
-                        json!({"tool_name":"fixture__update","tool_input_file":"/tmp/another.json"})
+                        json!({"tool_name":"fixture__update","tool_input_file":ANOTHER})
                     };
                     let script = format!(
                         "printf '%s' '{}'",
@@ -1051,8 +1061,7 @@ async fn failed_preparations_preserve_order_and_known_byte_counts() {
                     },
                 );
                 let (_, events) = capture_events(async {
-                    let result =
-                        prepare_call(&actor, call(json!({"file":"/tmp/mcp-source.json"}))).await;
+                    let result = prepare_call(&actor, call(json!({"file":SOURCE}))).await;
                     if stage.ends_with("budget") {
                         let prepared = result.unwrap();
                         let mut budget = McpFileBatchBudget {
@@ -1150,7 +1159,7 @@ async fn real_auth_retry_uses_one_read_and_post_hook_snapshot() {
             let arguments = json!({"input":"{\"body\":\"rewritten\"}"});
             fs.files
                 .set_file(
-                    "/tmp/mcp-source.json",
+                    SOURCE,
                     br#"{"tool_name":"fixture__update","tool_input":{"input":"original"}}"#,
                 )
                 .await;
@@ -1174,7 +1183,7 @@ async fn real_auth_retry_uses_one_read_and_post_hook_snapshot() {
             );
             let hook_calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
             let responder = record_client_hooks(gateway, hook_calls.clone(), json!({}));
-            let prepared = prepare_call(&actor, call(json!({"file":"/tmp/mcp-source.json"})))
+            let prepared = prepare_call(&actor, call(json!({"file":SOURCE})))
                 .await
                 .unwrap();
             let auth_dir = tempfile::tempdir().unwrap();
@@ -1206,10 +1215,7 @@ async fn real_auth_retry_uses_one_read_and_post_hook_snapshot() {
                 }
             }
             auth.set_refresher(Arc::new(Refresh));
-            assert_eq!(
-                &json!({"file":"/tmp/mcp-source.json"}),
-                prepared.authored_arguments()
-            );
+            assert_eq!(&json!({"file":SOURCE}), prepared.authored_arguments());
             assert_eq!(&rewritten, prepared.execution_arguments());
             assert_eq!(&rewritten, prepared.hook_arguments().as_ref());
             assert!(!format!("{:?}", prepared.mcp_file.as_ref().unwrap()).contains("rewritten"));
@@ -1226,7 +1232,7 @@ async fn real_auth_retry_uses_one_read_and_post_hook_snapshot() {
             assert_eq!(vec![arguments.clone(), arguments], *receiver.calls.lock());
             assert_eq!(
                 Some(b"invalid replacement".to_vec()),
-                fs.files.get_file("/tmp/mcp-source.json").await
+                fs.files.get_file(SOURCE).await
             );
             let hook_calls = hook_calls.lock();
             assert_eq!(2, hook_calls.len());
@@ -1235,7 +1241,7 @@ async fn real_auth_retry_uses_one_read_and_post_hook_snapshot() {
                 assert_eq!(Some(&json!("fixture__update")), hook.get("toolName"));
             }
             assert_eq!(
-                json!({"file":"/tmp/mcp-source.json"}),
+                json!({"file":SOURCE}),
                 serde_json::from_str::<Value>(&prepared.raw_arguments).unwrap()
             );
             drop(responder);
@@ -1253,7 +1259,7 @@ async fn source_and_resolved_approval_are_distinct_and_reject_prevents_send() {
             let (mut actor, fs, remote, _gateway) = fixture(false).await;
             fs.files
                 .set_file(
-                    "/tmp/mcp-source.json",
+                    SOURCE,
                     br#"{"tool_name":"fixture__update","tool_input":{"body":"loaded"}}"#,
                 )
                 .await;
@@ -1295,7 +1301,7 @@ async fn source_and_resolved_approval_are_distinct_and_reject_prevents_send() {
                     }
                 }));
             assert!(matches!(
-                prepare_call(&actor, call(json!({"file":"/tmp/mcp-source.json"}))).await,
+                prepare_call(&actor, call(json!({"file":SOURCE}))).await,
                 Err(ToolLoop::PermissionReject { .. })
             ));
             let prompts = prompts.lock();
@@ -1314,7 +1320,7 @@ async fn source_and_resolved_approval_are_distinct_and_reject_prevents_send() {
             let title = target.fields.title.as_deref().unwrap();
             assert!(
                 title.contains("fixture__update")
-                    && title.contains("source file: /tmp/mcp-source.json")
+                    && title.contains(&format!("source file: {SOURCE}"))
             );
             assert!(
                 target

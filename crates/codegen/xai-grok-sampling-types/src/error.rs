@@ -343,16 +343,17 @@ impl SamplingError {
         // ZDR, remote settings) and must not trigger OIDC refresh or
         // auth_required teardown. Exception: some gateways return 403 with a
         // credentials-rejected body (`unauthenticated:bad-credentials`,
-        // "OAuth2 access token could not be validated"). That is the same
-        // class as 401 and must refresh / re-auth, not Internal error.
-        // Credit-exhausted 403 wording is not auth (failover / plain credits).
+        // "OAuth2 access token could not be validated"). Console `api.x.ai`
+        // can return HTTP 400 Incorrect API key / invalid_api_key — same class
+        // as 401. Credit-exhausted 403 wording is not auth (failover / plain
+        // credits). Bare 400 is not auth.
         match self {
             SamplingError::Auth { .. } => true,
             SamplingError::Api {
                 status, message, ..
             } => {
                 *status == StatusCode::UNAUTHORIZED
-                    || (*status == StatusCode::FORBIDDEN
+                    || ((*status == StatusCode::FORBIDDEN || *status == StatusCode::BAD_REQUEST)
                         && is_credentials_rejected_message(message)
                         && !is_credit_exhausted_message(message))
             }
@@ -914,8 +915,10 @@ pub fn is_token_generation_internal_error(message: &str) -> bool {
 ///
 /// xAI / cli-chat-proxy sometimes returns this on **HTTP 403** (not only 401),
 /// e.g. `unauthenticated:bad-credentials: The OAuth2 access token could not be
-/// validated.` Bare "403 Forbidden" and content-safety / ZDR bodies must not
-/// match. Prefer this over status alone so policy 403s stay non-auth.
+/// validated.` Console `api.x.ai` can return **HTTP 400** `Incorrect API key
+/// provided` / `invalid_api_key`. Bare "403 Forbidden", bare 400, and
+/// content-safety / ZDR bodies must not match. Prefer this over status alone
+/// so policy 403s stay non-auth.
 pub fn is_credentials_rejected_message(message: &str) -> bool {
     let m = message.to_ascii_lowercase();
     m.contains("bad-credentials")
@@ -924,6 +927,8 @@ pub fn is_credentials_rejected_message(message: &str) -> bool {
         || m.contains("access token could not be validated")
         || m.contains("unauthenticated:bad-credentials")
         || m.contains("unauthenticated: bad-credentials")
+        || m.contains("incorrect api key provided")
+        || m.contains("invalid_api_key")
 }
 
 /// Credit / spending-limit wording shared by xAI Build, OpenRouter, SuperGrok
@@ -1856,6 +1861,65 @@ mod tests {
             error_code: None,
         };
         assert!(!policy.is_auth_error());
+    }
+
+    /// HTTP 400 Incorrect API key / invalid_api_key is rejected credentials.
+    /// Bare 403 policy and credit-exhausted 403 stay non-auth.
+    #[test]
+    fn incorrect_api_key_400_is_auth_error() {
+        let incorrect = "invalid-argument: Incorrect API key provided";
+        assert!(
+            is_credentials_rejected_message(incorrect),
+            "Incorrect API key provided is rejected credentials"
+        );
+        assert!(
+            is_credentials_rejected_message("invalid_api_key"),
+            "invalid_api_key is rejected credentials"
+        );
+
+        let err = SamplingError::Api {
+            status: StatusCode::BAD_REQUEST,
+            message: incorrect.into(),
+            model_metadata: None,
+            retry_after_secs: None,
+            should_retry: None,
+            error_code: Some(ApiErrorCode::Other("invalid_api_key".into())),
+        };
+        assert!(
+            err.is_auth_error(),
+            "HTTP 400 Incorrect API key / invalid_api_key must be an auth error"
+        );
+        assert!(
+            !err.is_credit_exhausted(),
+            "400 Incorrect API key is not credit-exhausted"
+        );
+
+        let policy = SamplingError::Api {
+            status: StatusCode::FORBIDDEN,
+            message: "Content violates usage guidelines.".into(),
+            model_metadata: None,
+            retry_after_secs: None,
+            should_retry: None,
+            error_code: None,
+        };
+        assert!(
+            !policy.is_auth_error(),
+            "bare 403 policy is not the 400-key case"
+        );
+
+        let credits = SamplingError::Api {
+            status: StatusCode::FORBIDDEN,
+            message: "status 403: run out of credits".into(),
+            model_metadata: None,
+            retry_after_secs: None,
+            should_retry: None,
+            error_code: None,
+        };
+        assert!(credits.is_credit_exhausted());
+        assert!(
+            !credits.is_auth_error(),
+            "credit-exhausted 403 is not the 400-key case"
+        );
     }
 
     #[test]

@@ -63,7 +63,7 @@ mod tests {
                 key: "personal-token-do-not-print".into(),
                 auth_mode: AuthMode::Oidc,
                 user_id: "536d3388-0735-4e09-bf46-a33da0ed54aa".into(),
-                email: Some("cryptoquick@gmail.com".into()),
+                email: Some("user@example.com".into()),
                 team_id: Some("58c5f686-4270-4d6d-9c3b-df44559f8457".into()),
                 principal_type: Some("User".into()),
                 ..GrokAuth::default()
@@ -101,7 +101,7 @@ mod tests {
             "the Accounts tab title is on the card:\n{tab}"
         );
         assert!(
-            tab.contains("cryptoquick@gmail.com - personal"),
+            tab.contains("user@example.com - personal"),
             "a business pin still lists the personal login:\n{tab}"
         );
         assert!(
@@ -109,7 +109,7 @@ mod tests {
             "the next request uses the business login:\n{tab}"
         );
         assert!(
-            !tab.contains("cryptoquick@gmail.com - personal (current)"),
+            !tab.contains("user@example.com - personal (current)"),
             "the personal login stays listed and is not the next request:\n{tab}"
         );
         assert!(

@@ -6,6 +6,9 @@ license = "Apache-2.0"
 description = "Cross-process shared API rate-limit cooldowns for Grok OSS (Surmount fork)"
 authors = ["Surmount"]
 
+[lib]
+doctest = false
+
 [dependencies]
 fs2 = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

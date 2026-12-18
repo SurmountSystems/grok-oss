@@ -5,6 +5,9 @@ edition.workspace = true
 name = "xai-proto-build"
 version = "0.0.0"
 
+[lib]
+doctest = false
+
 [lints]
 workspace = true
 

@@ -196,38 +196,33 @@ mod tests {
             .iter()
             .map(|(session_id, _, _)| session_id.clone())
             .collect();
-        assert!(
-            ids.iter().any(|id| id == COORDINATOR_ID),
-            "a live host task produces no Subagents row: {ids:?}"
+        // #295: L1 lists L2 coordinators only. A running host task is not a
+        // Subagents row. The depth-2 implementer stays off L1.
+        assert_eq!(
+            ids,
+            vec![COORDINATOR_ID.to_string()],
+            "L1 Subagents list is the L2 coordinator only: {ids:?}"
         );
         assert!(
-            ids.iter().any(|id| id == IMPLEMENTER_ID),
-            "a live host task produces no Subagents row: {ids:?}"
+            !ids.iter().any(|id| id == IMPLEMENTER_ID),
+            "L1 must not paint the L3 implementer as a Subagents row: {ids:?}"
         );
         assert!(
             !ids.iter().any(|id| id == COMPLETED_ID),
             "a completed id is not a running row: {ids:?}"
         );
-        assert!(
-            dock_ids.iter().any(|id| id == COORDINATOR_ID),
-            "dock hides the coordinator: {dock_ids:?}"
+        assert_eq!(
+            dock_ids,
+            vec![COORDINATOR_ID.to_string()],
+            "L1 dock is the L2 coordinator only (#295): {dock_ids:?}"
         );
         assert!(
-            dock_ids.iter().any(|id| id == IMPLEMENTER_ID),
-            "a depth-1 coordinator must not hide the depth-2 implementer: {dock_ids:?}"
+            !dock_ids.iter().any(|id| id == IMPLEMENTER_ID),
+            "L1 must not paint a host-task or L3 dock row: {dock_ids:?}"
         );
         assert!(
             !dock_ids.iter().any(|id| id == COMPLETED_ID),
             "a completed id is not a running dock row: {dock_ids:?}"
-        );
-        let implementer_dock = dock_rows
-            .iter()
-            .find(|(session_id, _, _)| session_id == IMPLEMENTER_ID)
-            .expect("implementer dock row");
-        assert!(
-            implementer_dock.2.description.contains(IMPLEMENTER_ID),
-            "dock line must show the implementer id: {}",
-            implementer_dock.2.description
         );
         let sentence = agent.tasks.session_context_agents_running();
         assert!(

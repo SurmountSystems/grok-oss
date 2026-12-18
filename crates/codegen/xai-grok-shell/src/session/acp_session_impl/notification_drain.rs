@@ -1066,6 +1066,7 @@ mod live_orphan_hook_tests {
                 started_at_epoch_ms: 0,
                 duration_ms: 50,
                 persona: None,
+                retry_state: None,
             },
             parent_session_id: String::new(),
             child_session_id: format!("child-{id}"),

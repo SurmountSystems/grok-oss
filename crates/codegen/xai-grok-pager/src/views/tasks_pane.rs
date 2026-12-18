@@ -14,8 +14,8 @@ use crate::app::agent_view::l2_token_tracking::{
     spawned_with_no_sample_yet, subagent_overlay_status_cell, sum_shown_counts_once,
 };
 use crate::app::subagent::{
-    SubagentInfo, format_context_badge, format_live_l3_count, format_subagent_label,
-    is_l2_list_row, l3_rows_for_l2, live_l3_count, subagent_list_row_usage,
+    SubagentInfo, format_context_badge, format_live_l3_count, format_subagent_hierarchy_label,
+    format_subagent_label, is_l2_list_row, l3_rows_for_l2, live_l3_count, subagent_list_row_usage,
 };
 use crate::appearance::LayoutConfig;
 use crate::scrollback::layout::HorizontalLayout;
@@ -23,8 +23,7 @@ use crate::syntax::get_syntect;
 use crate::theme::{Theme, ThemeKind};
 use crate::util::format_duration;
 use crate::views::subagents_list_host_tasks::{
-    HostTask, SubagentsListRow, running_host_tasks, session_context_agents_running_sentence,
-    subagents_list_rows,
+    HostTask, running_host_tasks, session_context_agents_running_sentence,
 };
 use crossterm::event::{KeyEvent, MouseEventKind};
 use jiff::Timestamp;
@@ -422,7 +421,7 @@ impl TaskEntry {
         all: &[&SubagentInfo],
     ) -> Self {
         let theme = Theme::current();
-        let (type_label, description) = format_subagent_label(info);
+        let (type_label, description) = format_subagent_hierarchy_label(info);
         let model_suffix = info
             .attempt
             .model
@@ -566,28 +565,6 @@ impl TaskEntry {
             running: info.is_running(),
             started_at: info.attempt.started_at,
             type_label,
-        }
-    }
-    fn from_listed_host_task(row: &SubagentsListRow) -> Self {
-        let theme = Theme::current();
-        let style = Style::default().fg(theme.text_primary);
-        let styled = Line::from(Span::styled(row.label.clone(), style));
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        "host-task:".hash(&mut hasher);
-        row.id.hash(&mut hasher);
-        let id = hasher.finish();
-        let started_at = Instant::now()
-            .checked_sub(row.elapsed)
-            .unwrap_or_else(Instant::now);
-        TaskEntry::Agent {
-            id,
-            subagent_id: row.id.clone(),
-            child_session_id: row.id.clone(),
-            label: row.label.clone(),
-            styled,
-            running: true,
-            started_at,
-            type_label: "Subagent".to_string(),
         }
     }
     fn from_workflow_run(run: &crate::views::workflows::WorkflowRunSnapshot) -> Self {
@@ -1053,10 +1030,10 @@ impl TasksPane {
         self.overlay_l2_session_id.as_deref()
     }
 
-    /// Store this session's live host tasks. On L1, `sync` paints one
-    /// Subagents row per running task in addition to any L2 Agent row.
-    /// A running coordinator does not drop those rows. A completed task
-    /// is not a running row. This does not start or resume a host job.
+    /// Store this session's live host tasks. On L1, `sync` does not paint
+    /// those ids as Subagents rows. `is_running_host_task` still uses this
+    /// set. A completed task is not a running row. This does not start or
+    /// resume a host job.
     pub(crate) fn set_host_tasks(&mut self, tasks: Vec<HostTask>) {
         self.host_tasks = tasks;
     }
@@ -1103,10 +1080,9 @@ impl TasksPane {
             .iter()
             .map(|info| info.child_session_id.as_ref())
             .collect();
-        // L1 (`overlay_l2_session_id` none): L2 Agent rows only in this
-        // loop. A depth-2 implementer is not an L2 row. Running host tasks
-        // paint that id later. An L2 overlay lists only `l3_rows_for_l2`
-        // for this view's session id.
+        // L1 (`overlay_l2_session_id` none): L2 Agent rows only. A depth-2
+        // implementer and a running host task are not Subagents rows. An
+        // L2 overlay lists only `l3_rows_for_l2` for this view's session id.
         let list_rows: Vec<&SubagentInfo> =
             if let Some(l2_sid) = self.overlay_l2_session_id.as_deref() {
                 l3_rows_for_l2(listed.iter().copied(), l2_sid)
@@ -1145,44 +1121,20 @@ impl TasksPane {
                 ));
             }
         }
-        // A header is not a row. Paint each running host task in addition
-        // to any L2 Agent row. A depth-1 coordinator must not clear the
-        // depth-2 implementer. Skip an id that is already an Agent row so
-        // the coordinator is not listed twice. A completed id stays off
-        // this list. An L2 overlay does not take this path.
+        // L1 does not add running host tasks as Subagents rows. The
+        // painted set still feeds session-context and is_running_host_task.
         if self.overlay_l2_session_id.is_none() {
-            let rows = subagents_list_rows(&self.host_tasks);
             let hidden_leftover = |id: &str| {
                 self.cleared_completed_ids.contains(id)
                     && subagents
                         .get(id)
                         .is_some_and(|info| info.should_hide_on_dock_clear())
             };
-            // Session `/clear` and dock `[clear]` hide occupancy-dead
-            // stale-running rows. They stay in the registry. Do not paint
-            // them again as running host tasks.
             self.painted_running_host_tasks = running_host_tasks(&self.host_tasks)
                 .into_iter()
                 .filter(|task| !hidden_leftover(&task.id))
                 .cloned()
                 .collect();
-            for row in &rows {
-                if hidden_leftover(&row.id) {
-                    continue;
-                }
-                let already_listed = self.items.iter().any(|entry| {
-                    matches!(
-                        entry,
-                        TaskEntry::Agent {
-                            child_session_id, ..
-                        } if child_session_id == &row.id
-                    )
-                });
-                if already_listed {
-                    continue;
-                }
-                self.items.push(TaskEntry::from_listed_host_task(row));
-            }
         } else {
             self.painted_running_host_tasks.clear();
         }
@@ -1431,6 +1383,19 @@ impl TasksPane {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Painted Subagents `type_label` for a listed Agent row (`L2 ...` / `L3 ...`).
+    #[cfg(test)]
+    pub(crate) fn listed_agent_type_label(&self, child_session_id: &str) -> Option<&str> {
+        self.items.iter().find_map(|entry| match entry {
+            TaskEntry::Agent {
+                child_session_id: sid,
+                type_label,
+                ..
+            } if sid == child_session_id => Some(type_label.as_str()),
+            _ => None,
+        })
     }
     pub fn hide_completed_subagent(&mut self, child_session_id: &str) {
         self.cleared_completed_ids
@@ -3304,7 +3269,8 @@ mod tests {
                 _ => panic!("expected Agent"),
             })
             .collect();
-        assert_eq!(types, vec!["Subagent", "Subagent"]);
+        // #295: nameless explore/plan rows paint as L2 Subagent.
+        assert_eq!(types, vec!["L2 Subagent", "L2 Subagent"]);
     }
     #[test]
     fn display_label_sort_orders_reviewer_before_subagent() {
@@ -3334,7 +3300,8 @@ mod tests {
                 _ => panic!("expected Agent"),
             })
             .collect();
-        assert_eq!(vec!["Reviewer", "Subagent"], types);
+        // #295: painted type includes the L2 layer.
+        assert_eq!(vec!["L2 Reviewer", "L2 Subagent"], types);
     }
     #[test]
     fn entry_label_includes_type_badge() {
@@ -3345,8 +3312,8 @@ mod tests {
             _ => panic!("expected Agent variant"),
         };
         assert!(
-            label.starts_with("Subagent "),
-            "label should start with capitalized display label: {label}",
+            label.starts_with("L2 Subagent "),
+            "label should start with L2 Subagent (#295): {label}",
         );
     }
     #[test]
@@ -3376,7 +3343,8 @@ mod tests {
             TaskEntry::Agent { label, .. } => label.as_str(),
             _ => panic!("expected Agent variant"),
         };
-        assert_eq!(label, "Subagent Find API endpoints");
+        // #295: L1 Subagents rows are L2 coordinators.
+        assert_eq!(label, "L2 Subagent Find API endpoints");
     }
     #[test]
     fn l2_row_shows_live_l3_count_not_specialist_names() {
@@ -4912,10 +4880,7 @@ mod tests {
         let ids = pane.listed_agent_session_ids();
         assert_eq!(
             ids,
-            vec![
-                "01a2165b-8168-7629-88d8-2c9f585c0eb6".to_string(),
-                "01a21664-fa98-750b-b5c5-03519147d2b7".to_string(),
-            ],
+            Vec::<String>::new(),
             "a live host task produces no Subagents row: {ids:?}"
         );
         assert!(
@@ -4936,31 +4901,28 @@ mod tests {
             })
             .collect();
         assert!(
-            labels.iter().any(|label| {
-                label.contains("01a2165b-8168-7629-88d8-2c9f585c0eb6")
-                    && label.contains("fontforge")
-                    && label.contains("14m51s")
-            }),
-            "coordinator row needs id, description, and elapsed: {labels:?}"
-        );
-        assert!(
-            labels.iter().any(|label| {
-                label.contains("01a21664-fa98-750b-b5c5-03519147d2b7")
-                    && label.contains("grub hook")
-                    && label.contains("4m41s")
-            }),
-            "implementer row needs id, description, and elapsed: {labels:?}"
+            labels.is_empty(),
+            "a live host task produces no Subagents row: {labels:?}"
         );
         assert!(
             pane.entries
                 .iter()
-                .any(|entry| matches!(entry, TaskEntry::Agent { .. })),
-            "header is not a substitute for rows"
+                .all(|entry| !matches!(entry, TaskEntry::Agent { .. })),
+            "header is not a substitute for rows; listed Agent ids stay empty"
         );
         assert!(
             pane.entries
                 .iter()
                 .all(|entry| entry.search_text() != "Two newer IDs exist beyond the L2")
+        );
+        assert!(
+            pane.is_running_host_task("01a2165b-8168-7629-88d8-2c9f585c0eb6")
+                && pane.is_running_host_task("01a21664-fa98-750b-b5c5-03519147d2b7"),
+            "is_running_host_task still names the live host tasks"
+        );
+        assert!(
+            !pane.is_running_host_task("completed-grub-not-a-running-row"),
+            "a completed id is not a running host task"
         );
         let sentence = pane.session_context_agents_running();
         assert_eq!(sentence, session_context_agents_running_sentence(&tasks));

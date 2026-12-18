@@ -35,7 +35,12 @@ pub(super) enum OidcError {
     #[error("OIDC token exchange failed: HTTP {status} — {body}")]
     TokenExchangeHttp { status: u16, body: String },
     #[error("OIDC token refresh failed: HTTP {status} — {body}")]
-    TokenRefreshHttp { status: u16, body: String },
+    TokenRefreshHttp {
+        status: u16,
+        body: String,
+        /// The endpoint's Retry-After in seconds, when it sent one (#330).
+        retry_after: Option<StdDuration>,
+    },
     #[error("OIDC authentication failed: state mismatch")]
     StateMismatch,
     #[error("OIDC id_token uses unsupported algorithm: {0}")]
@@ -415,7 +420,8 @@ pub(super) async fn exchange_code(
 /// Defers to `classify_terminal` (the single source of truth): only a recognized terminal code (`invalid_grant`, `invalid_client`) stops retries.
 /// Everything else (5xx, 429, bare 4xx, or an unrecognized/RFC-transient code) is retried.
 fn is_transient_refresh_error(err: &anyhow::Error) -> bool {
-    let Some(OidcError::TokenRefreshHttp { status, body }) = err.downcast_ref::<OidcError>() else {
+    let Some(OidcError::TokenRefreshHttp { status, body, .. }) = err.downcast_ref::<OidcError>()
+    else {
         return true;
     };
     if *status >= 500 || *status == 429 {
@@ -468,6 +474,13 @@ pub(super) async fn refresh_tokens(
         )
     })
     .retry(refresh_retry_policy())
+    .adjust(
+        |err: &anyhow::Error, backoff| match refresh_retry_after(err) {
+            Some(wait) if wait <= MAX_IN_CALL_RETRY_AFTER => Some(wait),
+            Some(_) => None,
+            None => backoff,
+        },
+    )
     .when(move |err: &anyhow::Error| {
         if !is_transient_refresh_error(err) {
             return false;
@@ -487,6 +500,16 @@ pub(super) async fn refresh_tokens(
     })
     .await
 }
+/// The Retry-After a failed refresh carried, when the token endpoint sent one (#330).
+pub(crate) fn refresh_retry_after(err: &anyhow::Error) -> Option<StdDuration> {
+    match err.downcast_ref::<OidcError>() {
+        Some(OidcError::TokenRefreshHttp { retry_after, .. }) => *retry_after,
+        _ => None,
+    }
+}
+/// The longest Retry-After waited out inside one refresh call. A longer one ends the call and
+/// is handed to the caller's backoff, so nothing retries before the server allows (#330).
+const MAX_IN_CALL_RETRY_AFTER: StdDuration = StdDuration::from_secs(10);
 /// One unretried POST to `token_endpoint`.
 /// Errors carry the typed `OidcError::TokenRefreshHttp` so the retry classifier can read the status code and OAuth2 `error` field without re-parsing.
 async fn refresh_tokens_once(
@@ -518,6 +541,13 @@ async fn refresh_tokens_once(
     .await?;
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
+        // Delta-seconds only; an HTTP-date Retry-After is not parsed (unverified that the IdP sends one).
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map(StdDuration::from_secs);
         let body = resp.text().await.unwrap_or_default();
         let error_code = serde_json::from_str::<serde_json::Value>(&body)
             .ok()
@@ -533,6 +563,7 @@ async fn refresh_tokens_once(
         return Err(anyhow::Error::new(OidcError::TokenRefreshHttp {
             status,
             body,
+            retry_after,
         }));
     }
     Ok(resp.json().await?)
@@ -1289,5 +1320,85 @@ mod tests {
             !msg.contains("300s"),
             "should not mention raw seconds, got: {msg}"
         );
+    }
+}
+
+/// Contract (#330): the token endpoint's Retry-After is honored. A short wait is waited out
+/// before the next in-call attempt; a wait longer than the in-call bound stops in-call retries
+/// and is handed to the caller, so nothing hits the endpoint again before the server allows.
+#[cfg(test)]
+mod retry_after_contract_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    async fn serve_429_then_ok(
+        retry_after_secs: u64,
+    ) -> (
+        String,
+        std::sync::Arc<AtomicU32>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let hits = std::sync::Arc::new(AtomicU32::new(0));
+        let hits_for_handler = hits.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().route(
+            "/token",
+            axum::routing::post(move || {
+                let counter = hits_for_handler.clone();
+                async move {
+                    let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        axum::response::IntoResponse::into_response((
+                            axum::http::StatusCode::TOO_MANY_REQUESTS,
+                            [(
+                                axum::http::header::RETRY_AFTER,
+                                retry_after_secs.to_string(),
+                            )],
+                            r#"{"error":"slow_down"}"#.to_string(),
+                        ))
+                    } else {
+                        axum::response::IntoResponse::into_response((
+                            axum::http::StatusCode::OK,
+                            r#"{"access_token":"after-wait-at","expires_in":3600}"#.to_string(),
+                        ))
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://127.0.0.1:{port}/token"), hits, server)
+    }
+
+    #[tokio::test]
+    async fn retry_after_is_honored() {
+        let probe = crate::auth::oidc::refresh::SuspendProbe::start(
+            crate::auth::oidc::refresh::ProbeScope::Exchange,
+        );
+        let (endpoint, hits, server) = serve_429_then_ok(3).await;
+        let started = std::time::Instant::now();
+        let resp = refresh_tokens(&endpoint, "rt", "client", None, None, &probe)
+            .await
+            .expect("a short Retry-After is waited out, then the refresh succeeds");
+        assert_eq!(resp.access_token, "after-wait-at");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(
+            started.elapsed() >= StdDuration::from_millis(2900),
+            "the second attempt waits the server's 3 s, waited {:?}",
+            started.elapsed()
+        );
+        server.abort();
+
+        let (endpoint, hits, server) = serve_429_then_ok(120).await;
+        let err = refresh_tokens(&endpoint, "rt", "client", None, None, &probe)
+            .await
+            .expect_err("a long Retry-After is not waited out inside the call");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "no in-call retry before the server allows"
+        );
+        assert_eq!(refresh_retry_after(&err), Some(StdDuration::from_secs(120)));
+        server.abort();
     }
 }

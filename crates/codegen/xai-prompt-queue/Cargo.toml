@@ -5,6 +5,9 @@ name = "xai-prompt-queue"
 version = "0.1.0"
 description = "Shared prompt-queue wire types for xai-grok-shell and xai-grok-pager"
 
+[lib]
+doctest = false
+
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

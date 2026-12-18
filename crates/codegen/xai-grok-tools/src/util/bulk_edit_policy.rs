@@ -170,7 +170,7 @@ fn record_and_count_paths(
         .truncate(false)
         .open(state_file)?;
 
-    // Best-effort exclusive flock (host parity). `_lock_ok` is `bool`, not a
+    // Best-effort exclusive file lock (host parity). `_lock_ok` is `bool`, not a
     // RAII guard — `FileExt::lock_exclusive` returns `Result<()>`.
     use fs2::FileExt;
     let lock_ok = file.lock_exclusive().is_ok();

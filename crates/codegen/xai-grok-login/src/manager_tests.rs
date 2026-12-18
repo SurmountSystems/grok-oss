@@ -1508,6 +1508,61 @@ async fn auth_concurrent_refresh_deduplicates() {
         "refresher must be called exactly once despite 4 concurrent callers"
     );
 }
+/// Concurrent 401 reauth on one manager shares a single refresh and must not deadlock.
+/// Callers serialize on `refresh_lock`; the leader records the rotated bearer before releasing, so `RefreshStep::Recheck` short-circuits every follower on `ServerRejected`.
+/// The join bound is well below the auth.json file lock waits (`AUTH_LOCK_TIMEOUT`, `REFRESH_LOCK_TIMEOUT`) so a hang is an in-process deadlock, not a slow file lock.
+#[tokio::test]
+async fn concurrent_reauth_shares_one_refresh_without_deadlock() {
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = Arc::new(AuthManager::new(dir.path(), GrokComConfig::default()));
+    let expired = GrokAuth {
+        key: "expired-key".into(),
+        auth_mode: AuthMode::Oidc,
+        refresh_token: Some("rt-old".into()),
+        expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
+        create_time: Timestamp::now() - SignedDuration::from_hours(2),
+        ..GrokAuth::test_default()
+    };
+    mgr.hot_swap(expired);
+    let call_count = Arc::new(AtomicU32::new(0));
+    // The delay lets every caller pass the pre-lock Recheck and queue on `refresh_lock` before the leader records the rotated bearer.
+    mgr.set_refresher(Arc::new(CountingRefresher {
+        call_count: call_count.clone(),
+        delay: StdDuration::from_millis(100),
+    }));
+    let rejected = mgr.current_or_expired();
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let m = mgr.clone();
+        let rejected = rejected.clone();
+        handles.push(tokio::spawn(async move {
+            m.unauthorized_recovery(rejected, crate::recovery::RecoverySource::Turn)
+                .next()
+                .await
+        }));
+    }
+    let results = tokio::time::timeout(StdDuration::from_secs(5), async {
+        let mut results = Vec::new();
+        for h in handles {
+            results.push(h.await.unwrap());
+        }
+        results
+    })
+    .await
+    .expect("concurrent reauth must finish without deadlock");
+    for r in &results {
+        assert_eq!(
+            r.as_ref().unwrap().key,
+            "fresh-token",
+            "all reauth callers must get the fresh token"
+        );
+    }
+    assert_eq!(
+        call_count.load(Ordering::SeqCst),
+        1,
+        "concurrent reauth must share one refresh despite 4 callers"
+    );
+}
 #[tokio::test]
 async fn auth_permanent_failure_stops_retries() {
     let dir = tempfile::tempdir().unwrap();
@@ -5385,4 +5440,800 @@ impl Subscriber {
         assert!(!self.changes.has_changed(), "{label}: subscriber wake");
         assert_eq!(self.last, self.changes.snapshot(), "{label}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// #325: a session that holds a valid login writes it back when storage loses it.
+// Contracts (tests are contracts; do not weaken):
+// - A held, wire-valid, refreshable login whose stored entry (auth.json scope entry or its
+//   keyring item) is missing is written back on the second consecutive check, under the
+//   auth file lock, to both the credential store and auth.json.
+// - The first miss is a grace check: nothing is written, so a deliberate logout's
+//   AuthCleared (which drops the in-memory login) always wins.
+// - A deliberate logout recorded by another session is never written back; the holder
+//   drops its in-memory login instead.
+// - A sibling login that appears in storage is adopted, never overwritten.
+// - Expired, refresh-token-less and permanently failed logins are never written back.
+// - The proactive loop wakes at least every STORED_LOGIN_CHECK_INTERVAL while a login is held.
+// All of these run on a temp grok home with the file credential store (#315 isolation):
+// never the OS keyring, never ~/.grok.
+// ---------------------------------------------------------------------------
+
+fn write_back_held_session(key: &str, refresh: &str) -> GrokAuth {
+    GrokAuth {
+        key: key.into(),
+        auth_mode: AuthMode::Oidc,
+        refresh_token: Some(refresh.into()),
+        user_id: "write-back-user".into(),
+        email: Some("write-back@example.com".into()),
+        expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
+        create_time: Timestamp::now(),
+        ..GrokAuth::test_default()
+    }
+}
+
+/// A manager on a temp grok home whose login is stored and held, with a refresher attached.
+async fn write_back_fixture(
+    key: &str,
+    refresh: &str,
+) -> (
+    tempfile::TempDir,
+    Arc<AuthManager>,
+    String,
+    std::path::PathBuf,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = GrokComConfig::default();
+    let scope = cfg.auth_scope();
+    let mgr = Arc::new(AuthManager::new(dir.path(), cfg));
+    mgr.set_refresher(Arc::new(CountingRefresher {
+        call_count: Arc::new(AtomicU32::new(0)),
+        delay: StdDuration::from_millis(0),
+    }));
+    mgr.save_without_enrichment(write_back_held_session(key, refresh))
+        .await
+        .unwrap();
+    let auth_path = dir.path().join("auth.json");
+    assert_session_persisted_and_omitted_from_file(&auth_path, &scope, key, Some(refresh));
+    (dir, mgr, scope, auth_path)
+}
+
+/// What another session's clear does to disk: the base scope entry goes, other entries stay.
+fn remove_stored_entry(auth_path: &std::path::Path, scope: &str) {
+    let mut map = read_auth_json(auth_path).unwrap();
+    assert!(map.remove(scope).is_some(), "fixture entry must exist");
+    assert!(!map.is_empty(), "other entries keep auth.json readable");
+    write_auth_json(auth_path, &map).unwrap();
+}
+
+fn test_session_store(auth_path: &std::path::Path) -> crate::credentials_store::CredentialsStore {
+    crate::credentials_store::CredentialsStore::at_path(
+        auth_path.with_file_name("provider_credentials.json"),
+    )
+}
+
+/// Contract (#325): an auth.json scope entry removed under a running session that still holds
+/// a valid login is written back on the second check, to auth.json and the credential store,
+/// with the same key and refresh token.
+#[tokio::test]
+async fn in_memory_login_is_written_back_when_stored_entry_is_missing() {
+    let (_dir, mgr, scope, auth_path) = write_back_fixture("held-key", "held-rt").await;
+    remove_stored_entry(&auth_path, &scope);
+    assert_eq!(
+        mgr.write_back_if_stored_login_missing().await,
+        StoredLoginCheck::MissingGrace,
+        "the first miss is only a grace check"
+    );
+    assert!(
+        lookup_auth(&read_auth_json(&auth_path).unwrap(), &scope).is_none(),
+        "nothing is written during the grace check"
+    );
+    assert_eq!(
+        mgr.write_back_if_stored_login_missing().await,
+        StoredLoginCheck::WrittenBack,
+        "the second consecutive miss writes the held login back"
+    );
+    assert_session_persisted_and_omitted_from_file(&auth_path, &scope, "held-key", Some("held-rt"));
+    assert_eq!(mgr.current().map(|a| a.key), Some("held-key".to_string()));
+    assert_eq!(
+        mgr.write_back_if_stored_login_missing().await,
+        StoredLoginCheck::Present,
+        "once written back the login reads as stored"
+    );
+}
+
+/// Contract (#325): the auth.json entry is still there but its credential-store (keyring)
+/// items are gone. The held login's key and refresh token are stored again.
+#[tokio::test]
+async fn in_memory_login_is_written_back_when_keyring_item_is_missing() {
+    let (_dir, mgr, scope, auth_path) = write_back_fixture("held-key", "held-rt").await;
+    let store = test_session_store(&auth_path);
+    store.delete(&format!("supergrok-session:{scope}")).unwrap();
+    store
+        .delete(&format!("supergrok-session:{scope}#refresh_token"))
+        .unwrap();
+    assert!(
+        read_auth_json(&auth_path).unwrap().contains_key(&scope),
+        "only the keyring items are missing"
+    );
+    assert_eq!(
+        mgr.write_back_if_stored_login_missing().await,
+        StoredLoginCheck::MissingGrace
+    );
+    assert_eq!(
+        mgr.write_back_if_stored_login_missing().await,
+        StoredLoginCheck::WrittenBack
+    );
+    assert_session_persisted_and_omitted_from_file(&auth_path, &scope, "held-key", Some("held-rt"));
+}
+
+/// Contract (#325): the first miss writes nothing, so an AuthCleared that lands between two
+/// checks (the config watcher's reaction to a deliberate logout) drops the in-memory login and
+/// no write-back ever happens.
+#[tokio::test]
+async fn write_back_waits_one_grace_check_so_a_logout_event_wins() {
+    let (_dir, mgr, scope, auth_path) = write_back_fixture("held-key", "held-rt").await;
+    remove_stored_entry(&auth_path, &scope);
+    assert_eq!(
+        mgr.write_back_if_stored_login_missing().await,
+        StoredLoginCheck::MissingGrace
+    );
+    // What the agent does on ConfigUpdate::AuthCleared.
+    mgr.clear_in_memory();
+    for _ in 0..3 {
+        assert_eq!(
+            mgr.write_back_if_stored_login_missing().await,
+            StoredLoginCheck::NoLogin
+        );
+    }
+    assert!(lookup_auth(&read_auth_json(&auth_path).unwrap(), &scope).is_none());
+    assert!(mgr.current_or_expired().is_none());
+}
+
+/// Contract (#325): a deliberate logout run in another session (perform_logout records it
+/// before removing the entry) is never undone by a session that still holds the login. That
+/// session drops its in-memory login instead, even if no AuthCleared ever reached it.
+#[tokio::test]
+async fn deliberate_logout_in_another_session_is_never_written_back() {
+    let (dir, holder, scope, auth_path) = write_back_fixture("held-key", "held-rt").await;
+    assert_eq!(
+        holder.write_back_if_stored_login_missing().await,
+        StoredLoginCheck::Present
+    );
+    let other = Arc::new(AuthManager::new(dir.path(), GrokComConfig::default()));
+    assert!(
+        other.current().is_some(),
+        "the other session loads the same login"
+    );
+    crate::flow::perform_logout(&other, None, || {}).unwrap();
+    assert!(lookup_auth(&read_auth_json(&auth_path).unwrap(), &scope).is_none());
+    for _ in 0..3 {
+        let outcome = holder.write_back_if_stored_login_missing().await;
+        assert!(
+            matches!(
+                outcome,
+                StoredLoginCheck::LoggedOut | StoredLoginCheck::NoLogin
+            ),
+            "a recorded logout must win, got {outcome:?}"
+        );
+    }
+    assert!(lookup_auth(&read_auth_json(&auth_path).unwrap(), &scope).is_none());
+    assert!(
+        holder.current_or_expired().is_none(),
+        "the holder follows the deliberate logout"
+    );
+}
+
+/// Contract (#325): a fresh login after a recorded logout is a normal stored login again, and
+/// losing it later is written back as usual.
+#[tokio::test]
+async fn login_after_a_recorded_logout_is_written_back_again() {
+    let (dir, holder, scope, auth_path) = write_back_fixture("held-key", "held-rt").await;
+    let other = Arc::new(AuthManager::new(dir.path(), GrokComConfig::default()));
+    crate::flow::perform_logout(&other, None, || {}).unwrap();
+    holder.clear_in_memory();
+    tokio::time::sleep(StdDuration::from_millis(1100)).await;
+    holder
+        .save_without_enrichment(write_back_held_session("relogin-key", "relogin-rt"))
+        .await
+        .unwrap();
+    assert_eq!(
+        holder.write_back_if_stored_login_missing().await,
+        StoredLoginCheck::Present
+    );
+    remove_stored_entry(&auth_path, &scope);
+    assert_eq!(
+        holder.write_back_if_stored_login_missing().await,
+        StoredLoginCheck::MissingGrace
+    );
+    assert_eq!(
+        holder.write_back_if_stored_login_missing().await,
+        StoredLoginCheck::WrittenBack
+    );
+    assert_session_persisted_and_omitted_from_file(
+        &auth_path,
+        &scope,
+        "relogin-key",
+        Some("relogin-rt"),
+    );
+}
+
+/// Contract (#325): a sibling session's login that appears in storage between the checks is
+/// adopted. It is never overwritten by the older held login.
+#[tokio::test]
+async fn write_back_adopts_a_sibling_login_that_appears_under_the_file_lock() {
+    let (dir, mgr, scope, auth_path) = write_back_fixture("held-key", "held-rt").await;
+    remove_stored_entry(&auth_path, &scope);
+    assert_eq!(
+        mgr.write_back_if_stored_login_missing().await,
+        StoredLoginCheck::MissingGrace
+    );
+    let sibling = Arc::new(AuthManager::new(dir.path(), GrokComConfig::default()));
+    sibling
+        .save_without_enrichment(write_back_held_session("sibling-key", "sibling-rt"))
+        .await
+        .unwrap();
+    assert_eq!(
+        mgr.write_back_if_stored_login_missing().await,
+        StoredLoginCheck::AdoptedSibling
+    );
+    assert_session_persisted_and_omitted_from_file(
+        &auth_path,
+        &scope,
+        "sibling-key",
+        Some("sibling-rt"),
+    );
+    assert_eq!(
+        mgr.current().map(|a| a.key),
+        Some("sibling-key".to_string())
+    );
+}
+
+/// Contract (#325): only a login worth keeping is written back. Expired, refresh-token-less
+/// and permanently failed logins never are.
+#[tokio::test]
+async fn write_back_skips_expired_and_permanently_failed_logins() {
+    let (_dir, mgr, scope, auth_path) = write_back_fixture("held-key", "held-rt").await;
+    remove_stored_entry(&auth_path, &scope);
+    let expired = GrokAuth {
+        expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
+        ..write_back_held_session("expired-key", "expired-rt")
+    };
+    let no_refresh = GrokAuth {
+        refresh_token: None,
+        ..write_back_held_session("no-rt-key", "unused")
+    };
+    for held in [expired, no_refresh] {
+        mgr.hot_swap(held);
+        for _ in 0..3 {
+            assert_eq!(
+                mgr.write_back_if_stored_login_missing().await,
+                StoredLoginCheck::NoLogin
+            );
+        }
+    }
+    mgr.hot_swap(write_back_held_session("held-key", "held-rt"));
+    record_permanent_failure(
+        &mgr,
+        crate::error::RefreshTokenFailedReason::RefreshTokenRejected,
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            mgr.write_back_if_stored_login_missing().await,
+            StoredLoginCheck::NoLogin
+        );
+    }
+    assert!(lookup_auth(&read_auth_json(&auth_path).unwrap(), &scope).is_none());
+}
+
+/// Contract (#325): while a login is held the proactive loop wakes at least every
+/// STORED_LOGIN_CHECK_INTERVAL (300 s) to check storage, instead of sleeping until the next
+/// refresh (up to about 6 hours). The refresh schedule itself (compute_proactive_sleep) is unchanged.
+#[test]
+fn proactive_wake_interval_is_capped_while_a_login_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = Arc::new(AuthManager::new(dir.path(), GrokComConfig::default()));
+    mgr.set_refresher(Arc::new(CountingRefresher {
+        call_count: Arc::new(AtomicU32::new(0)),
+        delay: StdDuration::from_millis(0),
+    }));
+    mgr.hot_swap(GrokAuth {
+        expires_at: Some(Timestamp::now() + SignedDuration::from_hours(6)),
+        ..write_back_held_session("held-key", "held-rt")
+    });
+    let due = compute_proactive_sleep(&mgr);
+    assert!(
+        due > STORED_LOGIN_CHECK_INTERVAL,
+        "refresh is hours away: {due:?}"
+    );
+    assert_eq!(STORED_LOGIN_CHECK_INTERVAL, StdDuration::from_secs(300));
+    assert_eq!(
+        proactive_wake_interval(&mgr, due),
+        STORED_LOGIN_CHECK_INTERVAL
+    );
+    let soon = StdDuration::from_secs(10);
+    assert_eq!(
+        proactive_wake_interval(&mgr, soon),
+        soon,
+        "an earlier refresh still wins"
+    );
+    mgr.clear_in_memory();
+    assert_eq!(
+        proactive_wake_interval(&mgr, due),
+        due,
+        "with no login held there is nothing to check"
+    );
+}
+
+/// Contract (#325), end to end through the real proactive loop: an entry removed while the
+/// loop sleeps toward a refresh hours away is back within two check intervals.
+#[tokio::test(start_paused = true)]
+async fn proactive_loop_writes_back_a_missing_entry_within_two_checks() {
+    let (_dir, mgr, scope, auth_path) = write_back_fixture("held-key", "held-rt").await;
+    mgr.hot_swap(GrokAuth {
+        expires_at: Some(Timestamp::now() + SignedDuration::from_hours(6)),
+        ..write_back_held_session("held-key", "held-rt")
+    });
+    let cancel = CancellationToken::new();
+    mgr.start_proactive_refresh(cancel.clone());
+    tokio::task::yield_now().await;
+    remove_stored_entry(&auth_path, &scope);
+    let mut written_back = false;
+    for _ in 0..(2 * 300 + 30) {
+        tokio::time::sleep(StdDuration::from_secs(1)).await;
+        if lookup_auth(&read_auth_json(&auth_path).unwrap(), &scope).is_some() {
+            written_back = true;
+            break;
+        }
+    }
+    cancel.cancel();
+    assert!(
+        written_back,
+        "the loop must write the held login back within two checks"
+    );
+    assert_session_persisted_and_omitted_from_file(&auth_path, &scope, "held-key", Some("held-rt"));
+}
+
+/// Contract (Dec 17, 2026: L1 started with no login for its scope and never picked up the
+/// login a sibling session wrote at 8:57 AM): a session holding no login adopts one a sibling
+/// writes to storage, through its own proactive loop, within one check interval. It does not
+/// wait for a config-watcher event or a user turn.
+#[tokio::test(start_paused = true)]
+async fn session_without_a_login_adopts_one_a_sibling_writes_to_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = GrokComConfig::default();
+    let mgr = Arc::new(AuthManager::new(dir.path(), cfg.clone()));
+    mgr.set_refresher(Arc::new(CountingRefresher {
+        call_count: Arc::new(AtomicU32::new(0)),
+        delay: StdDuration::from_millis(0),
+    }));
+    assert!(
+        mgr.current_or_expired().is_none(),
+        "the session starts with no login"
+    );
+    let cancel = CancellationToken::new();
+    mgr.start_proactive_refresh(cancel.clone());
+    tokio::task::yield_now().await;
+    let sibling = Arc::new(AuthManager::new(dir.path(), cfg));
+    sibling
+        .save_without_enrichment(GrokAuth {
+            expires_at: Some(Timestamp::now() + SignedDuration::from_hours(6)),
+            ..write_back_held_session("sibling-key", "sibling-rt")
+        })
+        .await
+        .unwrap();
+    let mut adopted = false;
+    for _ in 0..(crate::manager::STORED_LOGIN_CHECK_INTERVAL.as_secs() + 60) {
+        tokio::time::sleep(StdDuration::from_secs(1)).await;
+        if mgr.current().is_some_and(|auth| auth.key == "sibling-key") {
+            adopted = true;
+            break;
+        }
+    }
+    cancel.cancel();
+    assert!(
+        adopted,
+        "a session with no login must adopt the sibling's stored login"
+    );
+    assert_eq!(
+        mgr.current().and_then(|auth| auth.refresh_token).as_deref(),
+        Some("sibling-rt")
+    );
+}
+
+// ---- #330: every auth server call goes through the auth leader ----
+
+/// One session and the counter for auth-server calls that session would make.
+type LeaderSession = (Arc<AuthManager>, Arc<AtomicU32>);
+
+/// One temp home, one stored login, and N sessions on it, each with its own counting refresher.
+/// Each refresher counts the calls that would reach the auth server from that session.
+fn leader_fixture(n: usize, expired: bool) -> (tempfile::TempDir, Vec<LeaderSession>) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = GrokComConfig::default();
+    let expires_at = if expired {
+        Timestamp::now() - SignedDuration::from_mins(5)
+    } else {
+        Timestamp::now() + SignedDuration::from_hours(1)
+    };
+    let mut store = AuthStore::new();
+    store.insert(
+        cfg.auth_scope(),
+        GrokAuth {
+            key: "old-key".into(),
+            auth_mode: AuthMode::Oidc,
+            refresh_token: Some("rt-1".into()),
+            expires_at: Some(expires_at),
+            ..GrokAuth::test_default()
+        },
+    );
+    write_auth_json(&dir.path().join("auth.json"), &store).unwrap();
+    let sessions = (0..n)
+        .map(|_| {
+            let mgr = Arc::new(AuthManager::new(dir.path(), cfg.clone()));
+            let calls = Arc::new(AtomicU32::new(0));
+            mgr.set_refresher(Arc::new(CountingRefresher {
+                call_count: calls.clone(),
+                delay: StdDuration::from_millis(50),
+            }));
+            (mgr, calls)
+        })
+        .collect();
+    (dir, sessions)
+}
+
+fn total_calls(sessions: &[LeaderSession]) -> u32 {
+    sessions.iter().map(|(_, c)| c.load(Ordering::SeqCst)).sum()
+}
+
+fn leader_count(sessions: &[LeaderSession]) -> usize {
+    sessions.iter().filter(|(m, _)| m.is_auth_leader()).count()
+}
+
+async fn refresh_all(
+    sessions: &[LeaderSession],
+    reason: RefreshReason,
+) -> Vec<Result<GrokAuth, AuthError>> {
+    let handles: Vec<_> = sessions
+        .iter()
+        .map(|(m, _)| {
+            let m = m.clone();
+            tokio::spawn(async move {
+                m.refresh_chain(TokenType::OidcSession, reason, RefreshUrgency::UserFacing)
+                    .await
+            })
+        })
+        .collect();
+    let mut results = Vec::new();
+    for handle in handles {
+        results.push(handle.await.expect("refresh task"));
+    }
+    results
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_leader_calls_the_auth_server() {
+    let (_dir, sessions) = leader_fixture(3, true);
+    assert!(sessions[0].0.try_become_auth_leader());
+    assert!(
+        !sessions[1].0.try_become_auth_leader(),
+        "one leader per login"
+    );
+    let auth = sessions[1]
+        .0
+        .refresh_chain(
+            TokenType::OidcSession,
+            RefreshReason::PreRequest,
+            RefreshUrgency::UserFacing,
+        )
+        .await
+        .expect("the follower gets the leader's refreshed login");
+    assert_eq!(auth.key, "fresh-token");
+    assert_eq!(
+        sessions[0].1.load(Ordering::SeqCst),
+        1,
+        "the leader refreshed"
+    );
+    assert_eq!(
+        sessions[1].1.load(Ordering::SeqCst),
+        0,
+        "a follower never calls the auth server"
+    );
+    assert_eq!(sessions[2].1.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn n_sessions_cause_one_refresh_per_token_not_n() {
+    let (_dir, sessions) = leader_fixture(5, false);
+    assert!(sessions[0].0.try_become_auth_leader());
+    for r in refresh_all(&sessions[1..], RefreshReason::ServerRejected).await {
+        assert_eq!(r.expect("every follower gets a login").key, "fresh-token");
+    }
+    assert_eq!(total_calls(&sessions), 1, "one refresh for one token");
+    assert_eq!(
+        sessions[0].1.load(Ordering::SeqCst),
+        1,
+        "and the leader made it"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn follower_on_401_asks_leader_instead_of_refreshing() {
+    let (_dir, sessions) = leader_fixture(2, false);
+    assert!(sessions[0].0.try_become_auth_leader());
+    // The follower's request got a 401 on the shared key.
+    let auth = sessions[1]
+        .0
+        .refresh_chain(
+            TokenType::OidcSession,
+            RefreshReason::ServerRejected,
+            RefreshUrgency::UserFacing,
+        )
+        .await
+        .expect("the follower gets a new login from the leader");
+    assert_eq!(auth.key, "fresh-token");
+    assert_eq!(
+        sessions[1].1.load(Ordering::SeqCst),
+        0,
+        "no refresh from the follower"
+    );
+    assert_eq!(sessions[0].1.load(Ordering::SeqCst), 1);
+    // Asking again with the new login does not refresh it again.
+    let late = sessions[1]
+        .0
+        .refresh_chain(
+            TokenType::OidcSession,
+            RefreshReason::PreRequest,
+            RefreshUrgency::UserFacing,
+        )
+        .await
+        .unwrap();
+    assert_eq!(late.key, "fresh-token");
+    assert_eq!(total_calls(&sessions), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leader_handover_does_not_stampede_auth_server() {
+    let (_dir, mut sessions) = leader_fixture(5, false);
+    assert!(sessions[0].0.try_become_auth_leader());
+    // The leader session ends.
+    let (old_leader, old_calls) = sessions.remove(0);
+    // Process exit releases the leader file lock; a dropped Arc alone may outlive the session in spawned tasks.
+    old_leader.resign_auth_leader();
+    drop(old_leader);
+    for r in refresh_all(&sessions, RefreshReason::ServerRejected).await {
+        assert_eq!(r.expect("every session gets a login").key, "fresh-token");
+    }
+    assert_eq!(old_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(total_calls(&sessions), 1, "one refresh after the handover");
+    assert_eq!(leader_count(&sessions), 1, "exactly one new leader");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_expiry_across_sessions_makes_one_request() {
+    let (_dir, sessions) = leader_fixture(5, true);
+    for r in refresh_all(&sessions, RefreshReason::PreRequest).await {
+        assert_eq!(r.expect("every session gets a login").key, "fresh-token");
+    }
+    assert_eq!(total_calls(&sessions), 1, "one request for one expiry");
+    assert_eq!(
+        leader_count(&sessions),
+        1,
+        "the one request came from the leader"
+    );
+    let leader = sessions.iter().find(|(m, _)| m.is_auth_leader()).unwrap();
+    assert_eq!(leader.1.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_leader_takes_over_within_one_refresh_window_without_double_refresh() {
+    let (_dir, mut sessions) = leader_fixture(4, true);
+    assert!(sessions[0].0.try_become_auth_leader());
+    sessions[0]
+        .0
+        .refresh_chain(
+            TokenType::OidcSession,
+            RefreshReason::PreRequest,
+            RefreshUrgency::UserFacing,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sessions[0].1.load(Ordering::SeqCst), 1);
+    let (old_leader, _) = sessions.remove(0);
+    old_leader.resign_auth_leader();
+    drop(old_leader);
+    for (m, calls) in &sessions {
+        m.pick_up_sibling_token();
+        assert_eq!(m.current().unwrap().key, "fresh-token");
+        m.set_refresher(Arc::new(KeyedRefresher {
+            call_count: calls.clone(),
+            key: "second-token",
+        }));
+    }
+    // The next refresh, a 401 on the new key, is answered in the same call: one session takes over and refreshes once.
+    let started = std::time::Instant::now();
+    let results = refresh_all(&sessions, RefreshReason::ServerRejected).await;
+    assert!(
+        started.elapsed() < StdDuration::from_secs(10),
+        "takeover is prompt"
+    );
+    for r in results {
+        assert_eq!(
+            r.expect("no session is left without a login").key,
+            "second-token"
+        );
+    }
+    assert_eq!(total_calls(&sessions), 1, "no double refresh on takeover");
+    assert_eq!(leader_count(&sessions), 1);
+}
+
+/// A counting refresher that mints a login with the given key.
+struct KeyedRefresher {
+    call_count: Arc<AtomicU32>,
+    key: &'static str,
+}
+#[async_trait::async_trait]
+impl TokenRefresher for KeyedRefresher {
+    async fn refresh(&self, _reason: RefreshReason) -> crate::refresh::RefreshOutcome {
+        self.call_count.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(StdDuration::from_millis(50)).await;
+        crate::refresh::RefreshOutcome::Success(Box::new(GrokAuth {
+            key: self.key.into(),
+            auth_mode: AuthMode::Oidc,
+            refresh_token: Some(format!("rt-{}", self.key)),
+            expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
+            ..GrokAuth::test_default()
+        }))
+    }
+}
+
+/// A refresher that rotates the refresh token on every call and records the refresh token it would send.
+/// It reads the token the way the real refresher does: from the session's held login.
+struct RotatingRefresher {
+    mgr: std::sync::Weak<AuthManager>,
+    sent: Arc<parking_lot::Mutex<Vec<String>>>,
+}
+#[async_trait::async_trait]
+impl TokenRefresher for RotatingRefresher {
+    async fn refresh(&self, _reason: RefreshReason) -> crate::refresh::RefreshOutcome {
+        let mgr = self.mgr.upgrade().unwrap();
+        let rt = mgr
+            .current_or_expired()
+            .and_then(|a| a.refresh_token)
+            .unwrap_or_default();
+        let n = {
+            let mut sent = self.sent.lock();
+            sent.push(rt);
+            sent.len() + 1
+        };
+        crate::refresh::RefreshOutcome::Success(Box::new(GrokAuth {
+            key: format!("key-{n}"),
+            auth_mode: AuthMode::Oidc,
+            refresh_token: Some(format!("rt-{n}")),
+            expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
+            ..GrokAuth::test_default()
+        }))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rotated_refresh_token_is_persisted_before_use_and_old_one_never_reused() {
+    let (dir, sessions) = leader_fixture(1, true);
+    let (mgr, _) = &sessions[0];
+    let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    mgr.set_refresher(Arc::new(RotatingRefresher {
+        mgr: Arc::downgrade(mgr),
+        sent: sent.clone(),
+    }));
+    let auth_path = dir.path().join("auth.json");
+    let scope = GrokComConfig::default().auth_scope();
+    let stored_rt = || {
+        crate::storage::read_auth_json_fresh(&auth_path)
+            .ok()
+            .and_then(|m| lookup_auth(&m, &scope))
+            .and_then(|a| a.refresh_token)
+    };
+    let first = mgr
+        .refresh_chain(
+            TokenType::OidcSession,
+            RefreshReason::PreRequest,
+            RefreshUrgency::UserFacing,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.key, "key-2");
+    assert_eq!(
+        stored_rt().as_deref(),
+        Some("rt-2"),
+        "the rotated token is stored before the login is used"
+    );
+
+    // The store breaks: the refresh that minted a login it could not store fails instead of handing it out,
+    // the session keeps the rotated login in memory (existing contract: a disk hiccup does not strand it),
+    // and the spent token is never sent again, even though the stale store still holds it.
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unstored = mgr
+        .refresh_chain(
+            TokenType::OidcSession,
+            RefreshReason::ServerRejected,
+            RefreshUrgency::UserFacing,
+        )
+        .await;
+    std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        unstored.is_err(),
+        "a login whose rotated token was not stored is not handed out"
+    );
+    assert_eq!(
+        mgr.current_or_expired()
+            .and_then(|a| a.refresh_token)
+            .as_deref(),
+        Some("rt-3"),
+        "the rotated refresh token replaces the spent one in memory"
+    );
+    assert_eq!(
+        stored_rt().as_deref(),
+        Some("rt-2"),
+        "the store still holds the spent token"
+    );
+    // The next 401 must not adopt the stored login with its spent token; it refreshes with the rotated one.
+    let next = mgr
+        .refresh_chain(
+            TokenType::OidcSession,
+            RefreshReason::ServerRejected,
+            RefreshUrgency::UserFacing,
+        )
+        .await
+        .unwrap();
+    assert_eq!(next.key, "key-4");
+    let sent = sent.lock().clone();
+    assert_eq!(
+        sent,
+        vec!["rt-1".to_string(), "rt-2".into(), "rt-3".into()],
+        "each refresh token is sent once"
+    );
+    assert_eq!(stored_rt().as_deref(), Some("rt-4"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn follower_gets_rejected_when_the_leader_gets_invalid_grant() {
+    let (_dir, sessions) = leader_fixture(2, false);
+    for (m, calls) in &sessions {
+        m.set_refresher(Arc::new(FailingRefresher {
+            call_count: calls.clone(),
+        }));
+    }
+    assert!(sessions[0].0.try_become_auth_leader());
+    let err = sessions[1]
+        .0
+        .refresh_chain(
+            TokenType::OidcSession,
+            RefreshReason::ServerRejected,
+            RefreshUrgency::UserFacing,
+        )
+        .await
+        .expect_err("a dead refresh token gives no login");
+    assert!(
+        matches!(
+            &err,
+            AuthError::Refresh(RefreshTokenError::Permanent(e))
+                if e.reason == crate::error::RefreshTokenFailedReason::RefreshTokenRejected
+        ),
+        "the follower sees the leader's invalid_grant, got {err:?}"
+    );
+    assert_eq!(
+        sessions[0].1.load(Ordering::SeqCst),
+        1,
+        "the leader asked once"
+    );
+    assert_eq!(
+        sessions[1].1.load(Ordering::SeqCst),
+        0,
+        "the follower never asked"
+    );
+    assert!(
+        sessions[1].0.current_or_expired().is_none(),
+        "the follower drops the dead login the same way the leader does"
+    );
 }

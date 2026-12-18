@@ -1131,7 +1131,7 @@ impl AuthManager {
                 Some(lock) => self.clear_consumed_sentinel("credential_persisted", lock),
                 // Standalone persist (login, enrichment merge, settings
                 // re-save): proves nothing about the suspect; clear only
-                // when superseded. Best-effort lock — flock doesn't nest, so
+                // when superseded. Best-effort lock — the file lock doesn't nest, so
                 // a busy lock skips the clear and the gate's rotated-past
                 // clear catches up.
                 None => {
@@ -2166,7 +2166,7 @@ impl AuthManager {
     /// Step 3b: re-validate that we still hold the *live* lock before the
     /// irreversible IdP call. A system suspend can freeze us long enough
     /// (> the stale-lock timeout) for a sibling to break our lock as "stuck"
-    /// (unlink + fresh inode); our flock would then live on a now-deleted inode,
+    /// (unlink + fresh inode); our file lock would then live on a now-deleted inode,
     /// and sending the refresh token would let two processes spend the same RT,
     /// the double-spend that trips IdP rotation reuse detection. If the lock was
     /// lost, re-acquire on the live inode (transient on timeout) and adopt a
@@ -2370,7 +2370,7 @@ impl AuthManager {
             } => {
                 // A straddled failed exchange is poison: re-read disk first
                 // (a sibling may have rotated past the suspect while our
-                // flock was broken as "stuck" across the suspend), else
+                // the file lock was broken as "stuck" across the suspend), else
                 // persist the sentinel and stop — no in-process retry.
                 let mut transient_reason = TransientReason::Other;
                 if let Some(suspect) = suspect_consumed_rt {

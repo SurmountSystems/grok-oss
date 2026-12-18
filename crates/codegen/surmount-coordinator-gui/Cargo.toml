@@ -6,6 +6,9 @@ edition.workspace = true
 description = "Laptop L0 coordinator: safe /running JSON and set-remote-host-console-api-key (never prints the key)"
 publish = false
 
+[lib]
+doctest = false
+
 [[bin]]
 name = "surmount-coordinator-gui"
 path = "src/main.rs"

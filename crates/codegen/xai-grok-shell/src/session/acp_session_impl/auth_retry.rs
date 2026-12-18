@@ -104,6 +104,11 @@ pub(crate) struct AuthRetrySchedule {
     uncharged_delays: ExponentialBackoff,
     /// Suspend-triggered resets since the last successful response.
     suspend_resets: u32,
+    /// Nested exhausted live-JWT resumes granted this charged incident.
+    nested_exhausted_resumes: u32,
+    /// First nested exhausted-resume consideration; survives incident resets
+    /// so the 5-minute deadline cannot be deferred forever.
+    nested_exhausted_resume_started: Option<DualClock>,
 }
 
 impl AuthRetrySchedule {
@@ -120,6 +125,12 @@ impl AuthRetrySchedule {
     /// Wall-vs-monotonic drift beyond which the machine must have slept:
     /// well below a real sleep cycle (minutes), well above NTP step jitter.
     const SUSPEND_DRIFT_MIN: std::time::Duration = std::time::Duration::from_secs(30);
+    /// Nested same-key Exhausted overrides granted per charged incident.
+    /// The turn.rs live-JWT arm must not map Exhausted to Backoff{attempt:1} forever.
+    pub(crate) const MAX_NESTED_EXHAUSTED_RESUMES: u32 = 3;
+    /// Nested exhausted-resume reauth/retry must fail the turn within this window.
+    pub(crate) const MODEL_RETRY_REAUTH_DEADLINE: std::time::Duration =
+        std::time::Duration::from_secs(5 * 60);
 
     pub(crate) fn new() -> Self {
         Self {
@@ -136,6 +147,8 @@ impl AuthRetrySchedule {
                 .factor(500)
                 .max_delay(Self::UNCHARGED_PACE_CAP),
             suspend_resets: 0,
+            nested_exhausted_resumes: 0,
+            nested_exhausted_resume_started: None,
         }
     }
 
@@ -220,10 +233,58 @@ impl AuthRetrySchedule {
     pub(crate) fn reset_incident_keeping_park(&mut self) {
         let (uncharged, resets) = (self.uncharged_resubmits, self.suspend_resets);
         let delays = self.uncharged_delays.clone();
+        let nested_started = self.nested_exhausted_resume_started;
         *self = Self::new();
         self.uncharged_resubmits = uncharged;
         self.uncharged_delays = delays;
         self.suspend_resets = resets;
+        self.nested_exhausted_resume_started = nested_started;
+    }
+
+    /// Nested same-key live-JWT override after charged Exhausted.
+    /// Grants Backoff{attempt:1, 1s} only while under the resume cap and the 5-minute deadline.
+    /// Does not rebuild `delays`; the next 401 is Exhausted again until this grant is allowed.
+    pub(crate) fn maybe_nested_exhausted_live_jwt_resume(
+        &mut self,
+        decision: AuthRetryDecision,
+        is_subagent: bool,
+        live_jwt_present: bool,
+    ) -> AuthRetryDecision {
+        self.maybe_nested_exhausted_live_jwt_resume_at(
+            decision,
+            is_subagent,
+            live_jwt_present,
+            DualClock::now(),
+        )
+    }
+
+    /// Clock-injected twin of [`Self::maybe_nested_exhausted_live_jwt_resume`] for tests.
+    fn maybe_nested_exhausted_live_jwt_resume_at(
+        &mut self,
+        decision: AuthRetryDecision,
+        is_subagent: bool,
+        live_jwt_present: bool,
+        now: DualClock,
+    ) -> AuthRetryDecision {
+        if !matches!(decision, AuthRetryDecision::Exhausted) {
+            return decision;
+        }
+        if !is_subagent || !live_jwt_present {
+            return decision;
+        }
+        let started = *self.nested_exhausted_resume_started.get_or_insert(now);
+        let (_awake, wall) = started.elapsed_between(now);
+        if wall >= Self::MODEL_RETRY_REAUTH_DEADLINE {
+            return AuthRetryDecision::Exhausted;
+        }
+        if self.nested_exhausted_resumes >= Self::MAX_NESTED_EXHAUSTED_RESUMES {
+            return AuthRetryDecision::Exhausted;
+        }
+        self.nested_exhausted_resumes += 1;
+        AuthRetryDecision::Backoff {
+            attempt: 1,
+            delay: std::time::Duration::from_secs(1),
+        }
     }
 
     /// A successful model response ends every open incident.

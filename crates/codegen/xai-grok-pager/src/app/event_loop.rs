@@ -550,6 +550,8 @@ struct Presenter {
     blocked_reported: bool,
     last_draw_at: Instant,
     draw_scheduled_at: Option<Instant>,
+    /// Pulse the modem-light without a full draw that snaps follow-bottom.
+    chip_pulse: bool,
 }
 impl Presenter {
     fn new() -> Self {
@@ -562,6 +564,7 @@ impl Presenter {
             blocked_reported: false,
             last_draw_at: Instant::now(),
             draw_scheduled_at: None,
+            chip_pulse: false,
         }
     }
     /// Clears the in-flight gate once `sequence` covers the target.
@@ -640,6 +643,10 @@ impl Presenter {
         self.dirty = true;
         self.force_full_repaint |= force_full_repaint;
     }
+
+    fn request_chip_pulse(&mut self) {
+        self.chip_pulse = true;
+    }
     /// Request now when cadence permits; otherwise schedule the earliest draw.
     fn request_throttled(&mut self, now: Instant, min_draw_interval: Duration) -> bool {
         if now.duration_since(self.last_draw_at) < min_draw_interval {
@@ -658,24 +665,40 @@ impl Presenter {
     fn present_if_dirty(&mut self, app: &mut AppView, terminal: &mut PagerTerminal) {
         let sync = terminal.backend_mut().writer_mut().writer_sync().clone();
         let queued_before = sync.queued();
-        let drew = self.try_present(
-            sync.written(),
-            queued_before,
-            |force| {
-                if force {
-                    let _ = terminal.clear();
-                    crate::terminal::overlay::reset_owner();
-                    for agent in app.agents.values_mut() {
-                        agent.forget_transmitted_inline_media();
+        if self.dirty {
+            let drew = self.try_present(
+                sync.written(),
+                queued_before,
+                |force| {
+                    if force {
+                        let _ = terminal.clear();
+                        crate::terminal::overlay::reset_owner();
+                        for agent in app.agents.values_mut() {
+                            agent.forget_transmitted_inline_media();
+                        }
                     }
-                }
-                app.draw(terminal);
-            },
-            || sync.queued(),
-        );
-        if drew {
-            self.mark_drawn(Instant::now());
+                    app.draw(terminal);
+                },
+                || sync.queued(),
+            );
+            if drew {
+                self.mark_drawn(Instant::now());
+                self.chip_pulse = false;
+            }
+            return;
         }
+        if !self.chip_pulse {
+            return;
+        }
+        if self.in_flight_target.is_some() {
+            return;
+        }
+        self.chip_pulse = false;
+        if !bus_chip_pulse_screen_is_static(app) {
+            return;
+        }
+        // Cell rewrite only. Do not set in_flight_target or last_draw_at.
+        super::bus_pulse_paint::paint(app, terminal);
     }
     fn request_presentation(
         &mut self,
@@ -2337,15 +2360,32 @@ pub(crate) async fn run(
                 let reconciled = dispatch::reconcile_overdue_turn_ends(&mut app);
                 // The reconcile queues image notices without dispatching an action
                 let notice_shown = app.flush_image_notices_if_root();
+                #[cfg(unix)]
+                crate::app::bus_listen::publish_live_sessions(&app);
+                let bus_changed = crate::app::bus_adapter::poll(&mut app);
+                // Bus Enter parks SendPrompt on pending_effects. Terminal Enter
+                // runs process_effects in the same arm. Run those live-submit
+                // effects here so handle_prompt is not delayed until loop tail.
+                if !app.pending_effects.is_empty() {
+                    let effs = std::mem::take(&mut app.pending_effects);
+                    if process_effects(effs, &mut tasks, &mut app, &progress_tx) {
+                        break;
+                    }
+                }
                 if let Some(effs) = reconciled {
                     if process_effects(effs, &mut tasks, &mut app, &progress_tx) {
                         break;
                     }
                     presenter.request(false);
                 } else {
-                    let ticked = app.tick();
+                    // AppView::tick already ORs bus chip pulses into ticked.
+                    // request_chip_pulse is the fallback.
+                    let ticked = app.tick() || bus_changed;
+                    let pulse = super::bus_pulse_paint::take_any_pulse_paint(&mut app);
                     if ticked || notice_shown {
                         presenter.request(false);
+                    } else if pulse && bus_chip_pulse_screen_is_static(&app) {
+                        presenter.request_chip_pulse();
                     }
                 }
 
@@ -3232,6 +3272,13 @@ fn connecting_splash_wakeup(app: &AppView, started: &mut Option<Instant>) -> Opt
     }
 }
 
+/// Idle screen: pulse the modem-light without a follow-bottom draw.
+fn bus_chip_pulse_screen_is_static(app: &AppView) -> bool {
+    app.agents
+        .values()
+        .all(|agent| agent.session.state.is_idle())
+}
+
 /// Schedule the next animation tick when demanded and none is pending.
 pub(crate) fn schedule_tick(tick_at: &mut Option<Instant>, app: &AppView, interval: Duration) {
     if tick_at.is_none() {
@@ -3277,6 +3324,8 @@ fn finish_run_with_stall_flush(
 /// Summaries are fullscreen-only and always read the root agent.
 fn finish_run(app: &mut AppView) -> RunResult {
     app.abandon_startup();
+    #[cfg(unix)]
+    crate::app::bus_listen::emit_ingest_session_ends(app);
     let exit_info = app.active_agent().and_then(|agent| {
         let sid = agent.session.session_id.as_ref()?;
         let summary = if app.screen_mode.is_fullscreen() {
@@ -3527,6 +3576,7 @@ async fn drain_and_process(
             ev,
             routed.arrived_at,
             routed.paste_provenance,
+            crate::app::bus_origin::InputOrigin::Terminal,
         ) {
             InputOutcome::Action(action) => {
                 let effs = dispatch::dispatch(action, app);
@@ -4116,9 +4166,12 @@ pub(crate) fn dispatch_then_forward(
         }
         return effects;
     }
-    if let InputOutcome::Action(follow_up) =
-        app.handle_input_at_with_paste_provenance(event, arrived_at, paste_provenance)
-    {
+    if let InputOutcome::Action(follow_up) = app.handle_input_at_with_paste_provenance(
+        event,
+        arrived_at,
+        paste_provenance,
+        crate::app::bus_origin::InputOrigin::Terminal,
+    ) {
         effects.extend(dispatch::dispatch(follow_up, app));
     }
     effects
@@ -4176,6 +4229,24 @@ fn process_effects(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn finish_run_wires_session_end_ingest() {
+        let src = include_str!("event_loop.rs");
+        let idx = src.find("fn finish_run").expect("finish_run");
+        let body = &src[idx..idx.saturating_add(1500)];
+        assert!(
+            body.contains("emit_ingest_session_ends"),
+            "finish_run must emit session_end ingest"
+        );
+        assert!(
+            include_str!("bus_listen.rs").contains("emit_session_end("),
+            "session_end ingest must call emit_session_end"
+        );
+        assert!(
+            include_str!("bus_listen.rs").contains("maybe_flush_outbox("),
+            "session_end ingest must flush the outbox"
+        );
+    }
     fn nth<T>(xs: &[T], i: usize) -> &T {
         let Some(x) = xs.get(i) else {
             panic!("expected index {i}, len {}", xs.len());
@@ -5674,6 +5745,7 @@ mod tests {
                 &routed.event,
                 routed.arrived_at,
                 routed.paste_provenance,
+                crate::app::bus_origin::InputOrigin::Terminal,
             );
         }
         let spaced = app
@@ -5691,6 +5763,7 @@ mod tests {
             &routed.event,
             routed.arrived_at,
             routed.paste_provenance,
+            crate::app::bus_origin::InputOrigin::Terminal,
         );
         let snapshot = app
             .scroll_state

@@ -58,6 +58,43 @@ fn resolve_grok_home_from(
     os_home.map(|home| (grok_home_in(home), GrokHomeSource::HomeDefault))
 }
 
+thread_local! {
+    /// Test isolation: a grok home for this thread only. See [set_thread_grok_home_for_tests].
+    static THREAD_GROK_HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Restores the previous per-thread grok home on drop.
+#[must_use = "the per-thread grok home ends when the guard drops"]
+pub struct ThreadGrokHomeGuard {
+    prev: Option<PathBuf>,
+}
+
+impl Drop for ThreadGrokHomeGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        let _ = THREAD_GROK_HOME.try_with(|cell| *cell.borrow_mut() = prev);
+    }
+}
+
+/// Tests: resolve the grok home to this path on this thread only, so a test does not share
+/// the process-wide GROK_HOME variable with tests running in parallel. A current-thread tokio
+/// test runs its spawned tasks on this thread too. Production never sets it.
+pub fn set_thread_grok_home_for_tests(home: &Path) -> ThreadGrokHomeGuard {
+    let prev = THREAD_GROK_HOME
+        .try_with(|cell| cell.borrow_mut().replace(home.to_path_buf()))
+        .ok()
+        .flatten();
+    ThreadGrokHomeGuard { prev }
+}
+
+/// The per-thread test grok home, if a test set one on this thread.
+pub fn thread_grok_home_for_tests() -> Option<PathBuf> {
+    THREAD_GROK_HOME
+        .try_with(|cell| cell.borrow().clone())
+        .ok()
+        .flatten()
+}
+
 /// Resolve the grok home from the environment (fresh, no cache); `None` if neither resolves.
 pub fn resolve_grok_home() -> Option<PathBuf> {
     resolve_grok_home_with_source().map(|(home, _)| home)
@@ -65,6 +102,9 @@ pub fn resolve_grok_home() -> Option<PathBuf> {
 
 /// [`resolve_grok_home`] plus the [`GrokHomeSource`] the path came from.
 pub fn resolve_grok_home_with_source() -> Option<(PathBuf, GrokHomeSource)> {
+    if let Some(home) = thread_grok_home_for_tests() {
+        return Some((home, GrokHomeSource::EnvOverride));
+    }
     resolve_grok_home_from(
         std::env::var_os("GROK_HOME").as_deref(),
         home_dir().as_deref(),
@@ -79,6 +119,9 @@ pub fn default_grok_home() -> PathBuf {
 /// The grok home, created if missing and cached for the process; falls back to
 /// [`default_grok_home`] when neither `$GROK_HOME` nor a home resolves.
 pub fn grok_home() -> PathBuf {
+    if let Some(home) = thread_grok_home_for_tests() {
+        return home;
+    }
     static GROK_HOME: OnceLock<PathBuf> = OnceLock::new();
     GROK_HOME
         .get_or_init(|| {
@@ -153,5 +196,24 @@ mod tests {
             resolve_grok_home_from(/* grok_home_env */ None, /* os_home */ None),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod thread_grok_home_contract_tests {
+    use super::*;
+
+    #[test]
+    fn a_thread_grok_home_applies_to_this_thread_only_and_ends_with_its_guard() {
+        let home = std::env::temp_dir().join("thread-grok-home-contract");
+        let before_other = std::thread::spawn(resolve_grok_home).join().unwrap();
+        {
+            let _guard = set_thread_grok_home_for_tests(&home);
+            assert_eq!(resolve_grok_home(), Some(home.clone()));
+            assert_eq!(grok_home(), home);
+            let other = std::thread::spawn(resolve_grok_home).join().unwrap();
+            assert_eq!(other, before_other, "another thread keeps its own home");
+        }
+        assert_ne!(thread_grok_home_for_tests(), Some(home));
     }
 }

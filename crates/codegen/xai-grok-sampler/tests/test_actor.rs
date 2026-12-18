@@ -4,6 +4,7 @@
 //! Happy-path SSE payloads come from `xai_grok_test_support::sse`.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -66,6 +67,26 @@ impl MockServer {
 // Config + request helpers
 // ---------------------------------------------------------------------------
 
+/// The exhausted-credential memo and `GROK_HOME` are process-global. Tests that
+/// clear the memo or swap `GROK_HOME` hold this gate for their whole body, so no
+/// other such test can wipe the memo or flip the home between its `mark` and
+/// its `assert` (the old parallel-only flake in
+/// `console_team_credit_403_hops_to_supergrok_recovery`).
+fn memo_gate() -> &'static tokio::sync::Mutex<()> {
+    static GATE: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn isolated_rate_limit_home() -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    std::env::temp_dir().join(format!(
+        "xai-grok-sampler-test-actor-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
 fn test_config(base_url: String, model: &str) -> SamplerConfig {
     SamplerConfig {
         api_key: Some("test-key".into()),
@@ -77,10 +98,12 @@ fn test_config(base_url: String, model: &str) -> SamplerConfig {
         // Keep retries minimal so tests don't take forever.
         max_retries: Some(2),
         idle_timeout_secs: Some(30),
+        // Unique home so wait_before_attempt does not open real $GROK_HOME
+        // and does not share 127.0.0.1+test-key with a sibling 429 test.
+        rate_limit_home: Some(isolated_rate_limit_home()),
         ..Default::default()
     }
 }
-
 fn user_request(text: &str) -> ConversationRequest {
     ConversationRequest {
         items: vec![ConversationItem::User(UserItem {
@@ -1311,6 +1334,7 @@ async fn plain_429_with_failover_hops_to_next_identity() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn credit_exhausted_with_failover_still_hops() {
+    let _memo_gate = memo_gate().lock().await;
     // Sticky credit memo is unit-tested under with_memo_lock; here assert mid-request
     // hop chrome. Isolate $GROK_HOME so a prior run's durable memo for "credit-dead"
     // cannot silent-skip primary (prefer_live) and erase Retrying chrome.
@@ -1394,6 +1418,7 @@ async fn credit_exhausted_with_failover_still_hops() {
 /// memoized out of allowance under free-period-first ExhaustedAll.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn console_team_credit_403_hops_to_supergrok_recovery() {
+    let _memo_gate = memo_gate().lock().await;
     let _memo_home = {
         let dir = tempfile::TempDir::new().expect("temp GROK_HOME for console recovery hop");
         let guard = EnvGuard::set("GROK_HOME", dir.path());
@@ -1491,6 +1516,7 @@ async fn console_team_credit_403_hops_to_supergrok_recovery() {
 /// recovery), console team credit 403 is fatal (no false hop).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn console_team_credit_403_no_hop_when_supergrok_also_dead() {
+    let _memo_gate = memo_gate().lock().await;
     let _memo_home = {
         let dir = tempfile::TempDir::new().expect("temp GROK_HOME for no-hop");
         let guard = EnvGuard::set("GROK_HOME", dir.path());
@@ -1566,6 +1592,7 @@ async fn console_team_credit_403_no_hop_when_supergrok_also_dead() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn console_team_credit_403_on_supergrok_session_does_not_mark_or_hop_to_console_when_included_has_room()
  {
+    let _memo_gate = memo_gate().lock().await;
     let _memo_home = {
         let dir = tempfile::TempDir::new().expect("temp GROK_HOME for SuperGrok stay");
         let guard = EnvGuard::set("GROK_HOME", dir.path());
@@ -1667,6 +1694,7 @@ async fn console_team_credit_403_on_supergrok_session_does_not_mark_or_hop_to_co
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn console_team_credit_403_must_not_exhaust_supergrok_when_recovery_jwt_also_gets_the_same_team_body()
  {
+    let _memo_gate = memo_gate().lock().await;
     let _memo_home = {
         let dir = tempfile::TempDir::new().expect("temp GROK_HOME for recovery stay");
         let guard = EnvGuard::set("GROK_HOME", dir.path());

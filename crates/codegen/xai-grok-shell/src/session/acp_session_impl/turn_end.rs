@@ -10,7 +10,9 @@ pub(super) enum GoalInfraTurnErrAction {
     /// Queue the same goal turn. Do not pause. Do not advertise `/goal resume`.
     AutoRetry,
     /// Nested Unauthorized 401 with bearer, CLI Token-Auth, and `reason=no auth context`.
-    /// Do not infra-pause. Do not store that sentence as the pause message.
+    /// Also the later class: auth recovery succeeded but authenticated inference
+    /// requests were still rejected. Do not infra-pause. Do not store that
+    /// sentence as the pause message.
     SkipNestedNoAuthContext,
     /// Pause as today and print `slash_output` (includes `/goal resume`).
     Pause { slash_output: String },
@@ -709,7 +711,11 @@ impl SessionActor {
             && retries_used < GOAL_REPEAT_STOP_AUTO_RETRY_CAP
         {
             GoalInfraTurnErrAction::AutoRetry
-        } else if Self::is_nested_bearer_cli_no_auth_context_401(slash_detail) {
+        } else if Self::is_nested_bearer_cli_no_auth_context_401(slash_detail)
+            || crate::session::goal_planner::research_role_auth_recovery_still_rejected(
+                slash_detail,
+            )
+        {
             GoalInfraTurnErrAction::SkipNestedNoAuthContext
         } else {
             GoalInfraTurnErrAction::Pause {
@@ -957,6 +963,31 @@ mod goal_repeat_stop_action_tests {
     }
 
     #[test]
+    fn auth_recovery_still_rejected_401_does_not_infra_pause() {
+        let slash_detail = "Auth recovery succeeded but 4 authenticated inference requests were still rejected (401); giving up after 3 retries. Turn ran 8s wall-clock.";
+        assert_eq!(
+            SessionActor::goal_infra_turn_err_action(slash_detail, 0),
+            GoalInfraTurnErrAction::SkipNestedNoAuthContext,
+            "Auth recovery succeeded but 4 authenticated inference requests were still rejected (401); giving up after 3 retries. Turn ran 8s wall-clock. must not InfraPause"
+        );
+    }
+
+    #[test]
+    fn other_post_recovery_401_sentences_still_pause() {
+        let runaway = "4 requests were rejected (401) before a credential could be sent, with no successful response in between; stopping as a runaway guard. Turn ran 8s wall-clock.";
+        let mixed = "Auth retry budget exhausted after 4 post-recovery 401s (2 provably carried a credential). Turn ran 8s wall-clock.";
+        for detail in [runaway, mixed] {
+            assert!(
+                matches!(
+                    SessionActor::goal_infra_turn_err_action(detail, 0),
+                    GoalInfraTurnErrAction::Pause { .. }
+                ),
+                "unrelated post-recovery 401 sentences must still infra-pause, got {detail}"
+            );
+        }
+    }
+
+    #[test]
     fn other_unauthorized_401s_still_pause() {
         let bare = "Unauthorized (401) from https://cli-chat-proxy.grok.com/v1/responses: Invalid or expired credentials";
         let other_kind = "Unauthorized (401) from https://cli-chat-proxy.grok.com/v1/responses: Invalid or expired credentials (auth_kind=other, x_xai_token_auth=xai-grok-cli, upstream=Unauthenticated, reason=no auth context)";
@@ -967,7 +998,7 @@ mod goal_repeat_stop_action_tests {
                     SessionActor::goal_infra_turn_err_action(detail, 0),
                     GoalInfraTurnErrAction::Pause { .. }
                 ),
-                "only the nested bearer CLI no-auth-context 401 skips infra pause, got {detail}"
+                "this 401 must still infra-pause, got {detail}"
             );
         }
     }

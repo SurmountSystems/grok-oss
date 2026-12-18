@@ -223,6 +223,7 @@ fn dispatch_load_session_ungated(
             in_flight_prompt: None,
             compact_held_prompt: None,
             current_prompt_id: None,
+            last_prompt_id: None,
             created_via_new: false,
             session_notes: crate::app::agent::SessionNotes::default(),
         },
@@ -1176,6 +1177,7 @@ pub(in crate::app::dispatch) fn dispatch_load_session_with_restore(
             in_flight_prompt: None,
             compact_held_prompt: None,
             current_prompt_id: None,
+            last_prompt_id: None,
             created_via_new: false,
             session_notes: crate::app::agent::SessionNotes::default(),
         },
@@ -1349,7 +1351,11 @@ pub(in crate::app::dispatch) fn handle_session_loaded(
         // The rewrite is consumed again after Approve is bound.
         let consumed_isolated_preview =
             crate::slash::commands::plan::take_isolated_preview_open(&marker_cwd, &marker_sid);
-        if consumed_isolated_preview {
+        // Issue #313: an already approved plan must not dock the plan review
+        // screen again on resume.
+        if consumed_isolated_preview
+            && !crate::slash::commands::plan::load_plan_approved_implement(&marker_cwd, &marker_sid)
+        {
             agent.view_plan_requested = true;
         }
         agent.scrollback.end_batch();

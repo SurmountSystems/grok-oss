@@ -2636,7 +2636,7 @@ mod tests {
     }
 
     /// Named contract: Management prepaid 429 publishes multi-process shared
-    /// cooldown (flock store). Two logical store handles share the wait; kill
+    /// cooldown (file lock store). Two logical store handles share the wait; kill
     /// switch is covered in `shared_http_rate_limit` unit tests.
     #[tokio::test]
     #[serial]

@@ -1166,6 +1166,9 @@ pub(crate) fn note_peek_page_flip(
 }
 
 /// Drain the next queued prompt and, when that page-flips under a lease, note it.
+///
+/// Bus queue on idle L1 calls this after enqueue so a follow-up can start a turn.
+/// Global work pause and soft stop still block drain.
 pub(crate) fn maybe_drain_queue_and_note_peek(app: &mut AppView, agent_id: AgentId) -> Vec<Effect> {
     maybe_drain_queue_and_note_peek_protecting(app, agent_id, None)
 }

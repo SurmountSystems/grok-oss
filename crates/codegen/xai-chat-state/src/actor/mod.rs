@@ -4,12 +4,22 @@
 //! - `state`: Internal state types (ChatState)
 //! - `mutations`: State mutation handlers (push_user_message, replace_conversation, etc.)
 //! - `queries`: Read-only query handlers (get_conversation, snapshot, etc.)
+//! - `prune`: Request-copy tool-result age, hard-clear, and soft-trim
+//! - `prune_elide`: Elide superseded plan-write arguments and old reasoning
 
 mod mutations;
+pub(crate) mod prune;
+pub(crate) mod prune_elide;
 mod queries;
+
+pub use prune_elide::{
+    SUPERSEDED_PLAN_WRITE_PLACEHOLDER, contains_superseded_plan_placeholder, is_session_plan_file,
+};
 pub(crate) mod request_builder;
 pub mod state;
 
+#[cfg(test)]
+mod plan_mode_revise_loop_acceptance;
 #[cfg(test)]
 mod tests;
 

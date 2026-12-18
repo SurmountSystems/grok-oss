@@ -170,6 +170,7 @@ impl AcpAgent for MvpAgent {
             "startup.acp_initialize.handler",
         );
         self.start_subagent_coordinator();
+        self.start_coordinator_refresh_restamp_watcher();
         if self.cfg.borrow().remote_settings.is_none() {
             self.spawn_settings_reapply();
         }
@@ -935,6 +936,10 @@ impl AcpAgent for MvpAgent {
                 );
                 let login_override = auth_meta.login_override();
                 let config_device_flow = self.cfg.borrow().login_device_flow;
+                let refused = crate::session_bus::config::load_bus_config(
+                    &crate::util::grok_home::grok_home(),
+                )
+                .refused_sign_in_emails;
                 let mut cancelled = false;
                 let client_seq = auth_meta.request_seq;
                 let auth_result = if !auth_meta.headless {
@@ -968,6 +973,7 @@ impl AcpAgent for MvpAgent {
                             auth_meta.reauth,
                             auth_meta.force_interactive,
                             login_override,
+                            &refused,
                         ) => r,
                     }
                 } else {
@@ -987,6 +993,7 @@ impl AcpAgent for MvpAgent {
                             None,
                             None,
                             login_override,
+                            &refused,
                         ) => r,
                     }
                 };

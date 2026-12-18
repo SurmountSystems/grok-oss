@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "Pre-stop lifecycle broker for the workspace server: trigger endpoint, handler registry, and exec runner"
 
+[lib]
+doctest = false
+
 [dependencies]
 # Routes the diagnostics server serves next to its own.
 axum = { workspace = true }

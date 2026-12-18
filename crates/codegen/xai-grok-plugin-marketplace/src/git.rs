@@ -117,7 +117,7 @@ fn sync_cache_locked(
     }
 }
 
-/// The one flock helper shared by every plugin lock site (source cache here, the install registry
+/// The one file lock helper shared by every plugin lock site (source cache here, the install registry
 /// in the shell and agent); lives in the agent crate at the bottom of the dependency graph.
 pub use xai_grok_agent::plugins::install_registry::acquire_file_lock;
 

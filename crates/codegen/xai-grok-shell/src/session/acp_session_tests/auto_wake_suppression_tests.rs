@@ -98,6 +98,7 @@ fn task_output_result(task_id: &str, status: &str) -> TaskOutputResult {
         truncated: false,
         truncation_hint: String::new(),
         raw_output_bytes: 4,
+        ..Default::default()
     }
 }
 fn bash_completed_notification(task_id: &str) -> PendingNotification {
@@ -746,9 +747,8 @@ async fn task_output_completed_drops_matching_pending_input() {
                     .push_back(task_completed_input("bg-other"));
                 state.pending_inputs.push_back(user_input("user-real"));
             }
-            let output = ToolOutput::TaskOutput(TaskOutputOutput::Result(task_output_result(
-                "bg-target",
-                "completed",
+            let output = ToolOutput::TaskOutput(TaskOutputOutput::Result(Box::new(
+                task_output_result("bg-target", "completed"),
             )));
             let consumed = consumed_completion_ids(&output);
             assert_eq!(consumed, vec!["bg-target"]);
@@ -826,9 +826,8 @@ async fn interrupted_wait_placeholder_keeps_pending_input() {
                 .await
                 .pending_inputs
                 .push_back(task_completed_input("bg-still-running"));
-            let output = ToolOutput::TaskOutput(TaskOutputOutput::Result(task_output_result(
-                "bg-still-running",
-                "cancelled",
+            let output = ToolOutput::TaskOutput(TaskOutputOutput::Result(Box::new(
+                task_output_result("bg-still-running", "cancelled"),
             )));
             let consumed = consumed_completion_ids(&output);
             assert!(consumed.is_empty());
@@ -1139,9 +1138,8 @@ async fn task_output_running_does_not_drop_pending_input() {
                     .pending_inputs
                     .push_back(task_completed_input("bg-running"));
             }
-            let output = ToolOutput::TaskOutput(TaskOutputOutput::Result(task_output_result(
-                "bg-running",
-                "running",
+            let output = ToolOutput::TaskOutput(TaskOutputOutput::Result(Box::new(
+                task_output_result("bg-running", "running"),
             )));
             let consumed = consumed_completion_ids(&output);
             assert!(
@@ -1304,9 +1302,8 @@ async fn handle_bridge_tool_success_runs_consumed_completion_sweep() {
                     .pending_inputs
                     .push_back(task_completed_input("bg-other"));
             }
-            let output = ToolOutput::TaskOutput(TaskOutputOutput::Result(task_output_result(
-                "bg-foo",
-                "completed",
+            let output = ToolOutput::TaskOutput(TaskOutputOutput::Result(Box::new(
+                task_output_result("bg-foo", "completed"),
             )));
             let result = ToolRunResult {
                 output,

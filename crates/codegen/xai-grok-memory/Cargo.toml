@@ -4,6 +4,9 @@ name = "xai-grok-memory"
 version = "0.1.0"
 edition.workspace = true
 
+[lib]
+doctest = false
+
 [features]
 # Exposes `#[cfg(test)]`-only helpers (`MemoryStorage::with_paths`,
 # `MockEmbeddingProvider`) to downstream crates' test targets.

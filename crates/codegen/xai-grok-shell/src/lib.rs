@@ -48,10 +48,14 @@ pub mod auth {
     pub mod free_period_debit_unproven_guard;
     #[path = "included_poll_history.rs"]
     pub mod included_poll_history;
+    #[path = "limits_leader.rs"]
+    pub mod limits_leader;
     #[path = "limits_pins.rs"]
     pub mod limits_pins;
     #[path = "limits_snapshot_hub.rs"]
     pub mod limits_snapshot_hub;
+    #[path = "pool_usage.rs"]
+    pub mod pool_usage;
     #[path = "supergrok_identity_rank.rs"]
     pub mod supergrok_identity_rank;
     #[path = "xai_management.rs"]
@@ -98,6 +102,7 @@ pub mod auth {
         included_debit_unproven, included_poll_history_for, record_included_poll_now,
         record_included_poll_sample,
     };
+    pub use limits_leader::{limits_leader_report, pool_usage_snapshot_report};
     pub use limits_snapshot_hub::{
         LimitsSnapshotDocument, LimitsSnapshotIdentity, LimitsSnapshotManagement,
         LimitsSnapshotMode, LimitsSnapshotRole, POLL_OUTCOME_AUTH, POLL_OUTCOME_NETWORK,
@@ -107,6 +112,10 @@ pub mod auth {
         fetch_management_into_snapshot, read_limits_snapshot_file, select_team_prepaid_meter,
         shared_limits_snapshot_disabled, should_also_call_management_prepaid_balance,
         snapshot_is_stale, snapshot_json_contains_secrets, write_limits_snapshot_file,
+    };
+    pub use pool_usage::{
+        PoolAccountUsage, PoolTotalUsage, PoolUsageLeader, PoolUsageReport,
+        build_pool_usage_report, pool_usage_look_line, refresh_pool_usage,
     };
     pub use supergrok_identity_rank::{
         AutoCredentialOrder, AutoSupergrokOrder, CombinedIncludedRemaining, IncludedBillingFields,
@@ -200,6 +209,8 @@ pub mod relay;
 pub mod remote;
 pub mod sampling;
 pub mod session;
+/// Session bus name matchers. Socket and CLI wiring land in other files.
+pub mod session_bus;
 pub use xai_grok_shell_terminal as terminal;
 #[cfg(test)]
 pub(crate) mod test_support;

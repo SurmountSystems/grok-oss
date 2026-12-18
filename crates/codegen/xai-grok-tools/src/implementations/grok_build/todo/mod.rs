@@ -1,7 +1,7 @@
 //! TodoWrite — new-architecture implementation.
 //!
 //! Reuses the core logic (`validate_no_duplicate_ids`, `apply_replace`,
-//! `apply_merge`, `summarize_todo_state`) from the old `implementations::todo`
+//! `apply_merge`) from the old `implementations::todo`
 //! module. State is stored as `State<TodoState>` in Resources instead of
 //! `ToolState.todo_state`.
 
@@ -660,12 +660,35 @@ pub(crate) fn apply_merge(state: &mut TodoState, updates: &[TodoUpdate]) -> Resu
     Ok(())
 }
 
-pub(crate) fn summarize_todo_state(state: &TodoState) -> String {
-    if state.is_empty() {
-        "No tasks currently tracked.".into()
+/// Active-board items that are new or whose fields changed versus `before`.
+fn changed_todo_items<'a>(
+    before: &IndexMap<TodoId, TodoItem>,
+    after: &'a TodoState,
+) -> Vec<(&'a TodoId, &'a TodoItem)> {
+    after
+        .todo_items_with_ids()
+        .filter(|(id, item)| match before.get(*id) {
+            None => true,
+            Some(old) => old != *item,
+        })
+        .collect()
+}
+
+/// Model-facing tool text: changed items plus full-board progress.
+/// Empty board keeps the historical "No tasks" line.
+fn summarize_todo_delta(
+    after_empty: bool,
+    changed: &[(&TodoId, &TodoItem)],
+    progress: &TodoProgress,
+) -> String {
+    if after_empty {
+        return "No tasks currently tracked.".into();
+    }
+    let mut out = String::new();
+    if changed.is_empty() {
+        out.push_str("No todo items changed.\n");
     } else {
-        let mut out = String::new();
-        for (id, t) in state.todo_items_with_ids() {
+        for (id, t) in changed {
             let size_tag = t.size.map(|s| format!(" size={s}")).unwrap_or_default();
             writeln!(
                 &mut out,
@@ -675,12 +698,11 @@ pub(crate) fn summarize_todo_state(state: &TodoState) -> String {
             )
             .ok();
         }
-        let progress = compute_leaf_progress(state);
-        if progress.total > 0 {
-            writeln!(&mut out, "{}", progress.summary_line()).ok();
-        }
-        out
     }
+    if progress.total > 0 {
+        writeln!(&mut out, "{}", progress.summary_line()).ok();
+    }
+    out
 }
 
 pub type TodoId = String;
@@ -715,7 +737,7 @@ impl TodoStatus {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TodoItem {
     pub content: String,
@@ -1182,6 +1204,7 @@ impl xai_tool_runtime::Tool for TodoWriteTool {
             let mut res = resources.lock().await;
             let todo_state = res.get_or_default::<State<TodoState>>();
 
+            let before = todo_state.0.todos.clone();
             let mut archived = 0usize;
             if effective_merge {
                 apply_merge(&mut todo_state.0, &input.todos)?;
@@ -1191,8 +1214,12 @@ impl xai_tool_runtime::Tool for TodoWriteTool {
             // Parent sizes cleared inside apply_merge / apply_replace.
 
             progress = compute_leaf_progress(&todo_state.0);
-            summary_for_prompt = summarize_todo_state(&todo_state.0);
-            todos = todo_state.0.todo_items().cloned().collect::<Vec<_>>();
+            let changed = changed_todo_items(&before, &todo_state.0);
+            summary_for_prompt = summarize_todo_delta(todo_state.0.is_empty(), &changed, &progress);
+            todos = changed
+                .into_iter()
+                .map(|(_, item)| item.clone())
+                .collect::<Vec<_>>();
             state_snapshot = todo_state.0.clone();
             warning = if !effective_merge && archived > 0 {
                 Some(format!(
@@ -1381,7 +1408,17 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        assert_eq!(output.todos.len(), 3);
+        assert_eq!(
+            output.todos.len(),
+            2,
+            "merge result todos are the delta (updated + new), not the full board"
+        );
+        assert_eq!(output.state.todo_items().count(), 3);
+        assert!(
+            !output.summary_for_prompt.contains("Run tests"),
+            "unchanged item must not echo in summary: {}",
+            output.summary_for_prompt
+        );
 
         // Item 1 content preserved, status updated
         let item1 = output
@@ -1390,6 +1427,126 @@ mod tests {
             .find(|t| t.content == "Build project")
             .unwrap();
         assert_eq!(item1.status, TodoStatus::Completed);
+    }
+
+    /// Model-facing tool result is the merge-upsert delta plus board progress.
+    /// Persistence (`state` and Resources) stays the complete list.
+    #[tokio::test]
+    async fn todo_write_result_returns_changed_items_and_progress_not_full_list() {
+        let tool = TodoWriteTool;
+        let resources = Resources::new();
+        let shared = resources.into_shared();
+
+        let seed = TodoWriteInput {
+            merge: false,
+            todos: vec![
+                make_update("keep-a", Some("Unchanged A"), Some(TodoStatus::Pending)),
+                make_update("keep-b", Some("Unchanged B"), Some(TodoStatus::Pending)),
+                make_update("flip", Some("Flip me"), Some(TodoStatus::InProgress)),
+                make_update("keep-c", Some("Unchanged C"), Some(TodoStatus::Pending)),
+            ],
+        };
+        xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), seed)
+            .await
+            .unwrap();
+
+        let merge = TodoWriteInput {
+            merge: true,
+            todos: vec![
+                make_update("flip", None, Some(TodoStatus::Completed)),
+                make_update("new", Some("New item"), Some(TodoStatus::Pending)),
+            ],
+        };
+        let output = expect_success(
+            xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), merge)
+                .await
+                .unwrap(),
+        );
+
+        assert_eq!(
+            output.todos.len(),
+            2,
+            "model-facing todos must be the delta, not the full board: {:?}",
+            output.todos
+        );
+        let contents: Vec<&str> = output.todos.iter().map(|t| t.content.as_str()).collect();
+        assert!(
+            contents.contains(&"Flip me"),
+            "changed item missing from delta: {contents:?}"
+        );
+        assert!(
+            contents.contains(&"New item"),
+            "new item missing from delta: {contents:?}"
+        );
+        assert!(
+            !contents.iter().any(|c| c.starts_with("Unchanged")),
+            "unchanged items must not re-enter the conversation: {contents:?}"
+        );
+
+        let flip = output
+            .todos
+            .iter()
+            .find(|t| t.content == "Flip me")
+            .expect("flip in delta");
+        assert_eq!(flip.status, TodoStatus::Completed);
+
+        assert!(
+            output.summary_for_prompt.contains("Flip me"),
+            "delta summary missing changed item: {}",
+            output.summary_for_prompt
+        );
+        assert!(
+            output.summary_for_prompt.contains("New item"),
+            "delta summary missing new item: {}",
+            output.summary_for_prompt
+        );
+        assert!(
+            output.summary_for_prompt.contains("Progress:"),
+            "delta summary must include board progress: {}",
+            output.summary_for_prompt
+        );
+        assert!(
+            !output.summary_for_prompt.contains("Unchanged A"),
+            "full-list echo in summary_for_prompt: {}",
+            output.summary_for_prompt
+        );
+        assert!(
+            !output.summary_for_prompt.contains("Unchanged B"),
+            "full-list echo in summary_for_prompt: {}",
+            output.summary_for_prompt
+        );
+        assert!(
+            !output.summary_for_prompt.contains("Unchanged C"),
+            "full-list echo in summary_for_prompt: {}",
+            output.summary_for_prompt
+        );
+
+        assert_eq!(
+            output.progress.completed, 1,
+            "progress is the full board, not the delta size"
+        );
+        assert_eq!(output.progress.total, 5);
+        assert!(!output.progress.points_mode);
+
+        assert_eq!(
+            output.state.todo_items().count(),
+            5,
+            "persistence snapshot must stay the complete list"
+        );
+        assert!(output.state.has_id("keep-a"));
+        assert!(output.state.has_id("keep-b"));
+        assert!(output.state.has_id("keep-c"));
+        assert!(output.state.has_id("flip"));
+        assert!(output.state.has_id("new"));
+
+        let res = shared.lock().await;
+        let persisted = res.get::<State<TodoState>>().unwrap();
+        assert_eq!(persisted.0.todo_items().count(), 5);
+        assert!(persisted.0.has_id("keep-a"));
+        assert_eq!(
+            persisted.0.todos.get("flip").map(|t| t.status),
+            Some(TodoStatus::Completed)
+        );
     }
 
     #[tokio::test]
@@ -2659,8 +2816,10 @@ mod tests {
             "archive holds the drop; active iterators do not"
         );
 
-        // Prompt summary + tool output shape use active only.
-        let summary = summarize_todo_state(&state);
+        // Prompt summary uses the live delta summarizer on the active board.
+        let progress = compute_leaf_progress(&state);
+        let active: Vec<_> = state.todo_items_with_ids().collect();
+        let summary = summarize_todo_delta(state.is_empty(), &active, &progress);
         assert!(summary.contains("Stay"));
         assert!(!summary.contains("Archive me"));
         assert!(!summary.contains("drop-me"));
@@ -2697,17 +2856,13 @@ mod tests {
                 .unwrap(),
         );
 
-        // Live list in tool output: active only (impl + preserved plan).
-        assert_eq!(output.todos.len(), 2);
-        assert!(
-            output
-                .todos
-                .iter()
-                .all(|t| t.content == "Do work" || t.content == "Plan"),
-            "cleared scratch must not appear in output.todos: {:?}",
-            output.todos
-        );
+        // Model-facing todos are the delta (new impl). Cleared scratch stays off the list.
+        assert_eq!(output.todos.len(), 1);
+        assert_eq!(output.todos[0].content, "Do work");
         assert!(!output.summary_for_prompt.contains("Ephemeral"));
+        assert_eq!(output.state.todo_items().count(), 2);
+        assert!(output.state.has_id("impl:1"));
+        assert!(output.state.has_id("plan:1"));
         assert!(output.state.cleared_len() >= 1);
         assert!(
             output

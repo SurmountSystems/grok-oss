@@ -713,12 +713,15 @@ pub(crate) enum UploadGate {
 /// method resolution. An opted-out account still uploads to a configured `trace_upload_bucket`; a ZDR team never does.
 pub(crate) async fn resolve_upload_gate(agent_config: &AgentConfig) -> UploadGate {
     // On login failure, fall back to ambient creds rather than erroring.
+    let grok_home = xai_grok_shell::util::grok_home::grok_home();
+    let refused = crate::app::cli::refused_sign_in_emails_from_bus(&grok_home);
     let auth = xai_grok_login::ensure_authenticated_or_noninteractive(
         &agent_config.grok_com_config,
         agent_config.login_device_flow,
         agent_config.endpoints.proxy_url(),
         agent_config.endpoints.has_noninteractive_upload_auth(),
         Some("Authentication required for trace upload."),
+        &refused,
     )
     .await
     .inspect_err(

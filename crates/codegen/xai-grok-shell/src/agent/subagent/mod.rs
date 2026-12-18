@@ -783,12 +783,12 @@ async fn resolve_effective_model_config(
     }
     resolve_subagent_sampling_config(subagent_type, definition_model, ctx).await
 }
-/// Truncate an API key to a safe prefix for logging.
-/// Counts characters, not bytes: a configured key with a multi-byte character would panic a byte slice, and this only ever runs to build a log line.
-fn key_prefix(key: &Option<String>) -> String {
+/// Last 12 chars of a bearer for logs, or a placeholder. JWTs share a header prefix.
+fn key_suffix(key: &Option<String>) -> String {
     match key {
-        Some(k) => k.chars().take(8).collect(),
         None => "<none>".to_string(),
+        Some(k) if k.is_empty() => String::new(),
+        Some(k) => xai_grok_auth::bearer_suffix(k).to_owned(),
     }
 }
 /// Emit a unified log entry recording which model and credentials a subagent resolved to, and how they compare to the parent's.
@@ -799,8 +799,8 @@ fn log_subagent_model_resolution(
     resolved_id: &acp::SessionModeId,
     parent: &xai_grok_sampler::SamplerConfig,
 ) {
-    let child_key = key_prefix(&resolved.api_key);
-    let parent_key = key_prefix(&parent.api_key);
+    let child_key = key_suffix(&resolved.api_key);
+    let parent_key = key_suffix(&parent.api_key);
     let keys_match = resolved.api_key == parent.api_key;
     xai_grok_telemetry::unified_log::debug(
         "subagent model resolved",
@@ -810,10 +810,10 @@ fn log_subagent_model_resolution(
             "priority": priority,
             "child_model": resolved_id.0.as_ref(),
             "child_base_url": &resolved.base_url,
-            "child_key_prefix": child_key,
+            "child_key_suffix": child_key,
             "parent_model": &parent.model,
             "parent_base_url": &parent.base_url,
-            "parent_key_prefix": parent_key,
+            "parent_key_suffix": parent_key,
             "keys_match": keys_match,
         })),
     );
@@ -990,6 +990,14 @@ async fn read_parent_sampling_config(
                 session_identity_key: ctx.sampling_config.session_identity_key.clone(),
                 stashed_bearer_resolver: ctx.sampling_config.stashed_bearer_resolver.clone(),
                 session_bearer_resolver: ctx.sampling_config.session_bearer_resolver.clone(),
+                auth_pool: ctx.sampling_config.auth_pool.clone(),
+                console_api_key: ctx.sampling_config.console_api_key.clone(),
+                rate_limit_home: ctx.sampling_config.rate_limit_home.clone(),
+                pool_limited_wait_observer: ctx.sampling_config.pool_limited_wait_observer.clone(),
+                pool_token_refresher: ctx.sampling_config.pool_token_refresher.clone(),
+                pool_event_observer: ctx.sampling_config.pool_event_observer.clone(),
+                pool_health_probe: ctx.sampling_config.pool_health_probe.clone(),
+                pool_headroom_order: ctx.sampling_config.pool_headroom_order.clone(),
             };
             let model_id = ctx.model_id.clone();
             let global_model_id = ctx.models_manager.current_model_id();
@@ -999,7 +1007,7 @@ async fn read_parent_sampling_config(
                 Some(serde_json::json!({
                     "parent_model": &inherited.model,
                     "parent_base_url": &inherited.base_url,
-                    "parent_key_prefix": key_prefix(&inherited.api_key),
+                    "parent_key_suffix": key_suffix(&inherited.api_key),
                     "session_model_id": model_id.0.as_ref(),
                     "global_model_id": global_model_id.0.as_ref(),
                     "source": "chat_state",
@@ -1018,7 +1026,7 @@ async fn read_parent_sampling_config(
         Some(serde_json::json!({
             "parent_model": &ctx.sampling_config.model,
             "parent_base_url": &ctx.sampling_config.base_url,
-            "parent_key_prefix": key_prefix(&ctx.sampling_config.api_key),
+            "parent_key_suffix": key_suffix(&ctx.sampling_config.api_key),
             "source": "spawn_context_baseline",
             "has_chat_state": ctx.parent_chat_state.is_some(),
         })),
@@ -1209,7 +1217,7 @@ async fn resolve_model_override_to_config(
             "canonical_model": canonical_model_id.0.as_ref(),
             "resolved_model_raw": &config.model,
             "base_url": &config.base_url,
-            "key_prefix": key_prefix(&config.api_key),
+            "key_suffix": key_suffix(&config.api_key),
             "has_own_credentials": entry.has_own_credentials(),
             "has_session_key": has_session_key,
             "auth_type": format!("{:?}", resolved_auth_type),

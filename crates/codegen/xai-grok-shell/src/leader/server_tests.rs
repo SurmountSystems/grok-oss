@@ -523,14 +523,18 @@ async fn control_requests_bypass_acp_routing() {
         response,
         ServerMessage::ControlResult {
             request_id,
-            result: Ok(ControlPayload::CpuProfileStatus {
-                active: false,
-                stopping: false,
-                started_at: None,
-                svg_path: None,
-                frequency_hz: None,
-            }),
+            result,
         } if request_id == "status-1"
+            && matches!(
+                *result,
+                Ok(ControlPayload::CpuProfileStatus {
+                    active: false,
+                    stopping: false,
+                    started_at: None,
+                    svg_path: None,
+                    frequency_hz: None,
+                })
+            )
     ));
 
     assert!(
@@ -664,6 +668,69 @@ async fn runtime_profile_reports_unsupported_build_end_to_end() {
         stop_err.code,
         crate::cpu_profile::ControlErrorCode::ProfileNotActive
     );
+
+    client.cancel();
+    handle.cancel.cancel();
+}
+
+/// Agent leader answers `GetPoolUsage` on the control channel with `PoolUsage`.
+/// Temp `$GROK_HOME` plus the mock marker; this does not call xAI.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // SNAPSHOT_TEST_ENV_LOCK serializes GROK_HOME.
+#[serial_test::serial]
+async fn agent_leader_serves_pool_usage_over_control_command() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let sock_path = temp.path().join("agent-leader.sock");
+    let _env = crate::auth::limits_snapshot_hub::SharedSnapshotEnvGuard::acquire(&home);
+    let rows: Vec<serde_json::Value> = (1u8..=4)
+        .map(|order| {
+            serde_json::json!({
+                "email": format!("user{order}@example.com"),
+                "user_id": format!("user-{order}"),
+                "order": order,
+            })
+        })
+        .collect();
+    std::fs::write(
+        home.join("supergrok_pool.json"),
+        serde_json::json!({ "slots": rows }).to_string(),
+    )
+    .expect("pool file");
+    std::fs::write(home.join(".limits_leader_mock"), b"1").expect("mock marker");
+
+    let handle = spawn_leader_server(sock_path.clone()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let client = super::super::client::LeaderClient::connect(
+        sock_path,
+        "client",
+        ClientMode::Stdio,
+        ClientCapabilities::default(),
+    )
+    .await
+    .unwrap();
+
+    let payload = client
+        .send_control(ControlCommand::GetPoolUsage { refresh: false })
+        .await
+        .unwrap()
+        .unwrap();
+    match payload {
+        ControlPayload::PoolUsage(report) => {
+            assert_eq!(report.schema_version, "1");
+            assert_eq!(report.kind, "supergrok_pool_usage");
+            assert_eq!(report.mode, "pooled");
+            assert!(report.printout_not_billing_truth);
+            let accounts = report
+                .accounts
+                .as_array()
+                .expect("pool usage accounts are an array");
+            assert_eq!(accounts.len(), 4);
+        }
+        other => panic!("expected PoolUsage, got {other:?}"),
+    }
 
     client.cancel();
     handle.cancel.cancel();

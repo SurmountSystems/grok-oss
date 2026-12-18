@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "Track file hunks (diffs) with agent/external attribution"
 
+[lib]
+doctest = false
+
 [dependencies]
 # External
 jiff = { workspace = true, features = ["serde"] }

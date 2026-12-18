@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "Wire-protocol types for the xAI Computer Hub"
 
+[lib]
+doctest = false
+
 [dependencies]
 xai-tool-types = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

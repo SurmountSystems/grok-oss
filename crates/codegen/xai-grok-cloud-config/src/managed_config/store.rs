@@ -1,4 +1,4 @@
-//! Every managed-config file read and write, and every flock acquisition site. Synchronous only.
+//! Every managed-config file read and write, and every file lock acquisition site. Synchronous only.
 
 use xai_grok_login::GrokAuth;
 
@@ -355,7 +355,7 @@ pub(super) fn apply_fetched(
         tracing::info!("credential gone since fetch started; skipping apply");
         return Ok(ApplyOutcome::Skipped);
     }
-    // A parked refresh's authoritative freshness check, under the same flock as the apply.
+    // A parked refresh's authoritative freshness check, under the same file lock as the apply.
     if let Some(parked_at) = parked_at
         && parked_at < xai_grok_config::managed_config_synced_at(&home).unwrap_or(0)
     {
@@ -437,7 +437,7 @@ struct StagedRefresh {
     principal: Option<String>,
     key_fingerprint: Option<String>,
     response: ManagedConfigResponse,
-    /// Park time under the apply flock (the marker's clock); 0 = legacy, never applied.
+    /// Park time under the apply file lock (the marker's clock); 0 = legacy, never applied.
     #[serde(default)]
     parked_at: u64,
 }
@@ -492,7 +492,7 @@ pub(super) fn apply_staged_managed_config() {
     if staged.parked_at == 0
         || staged.parked_at < xai_grok_config::managed_config_synced_at(&home).unwrap_or(0)
     {
-        // Early-out only; the authoritative freshness refusal runs under the apply flock.
+        // Early-out only; the authoritative freshness refusal runs under the apply file lock.
         let _ = std::fs::remove_file(&path);
         return;
     }

@@ -963,6 +963,9 @@ pub struct AgentSession {
     /// The agent echoes it back on every `SessionNotification` and `PromptResponse` it produces for that prompt.
     /// Any update whose `meta.promptId` is set and doesn't match this id is silently dropped. `None` between turns.
     pub current_prompt_id: Option<String>,
+    /// Last finished prompt id. Set in [`Self::finish_turn`] before `current_prompt_id` is cleared.
+    /// Ingest `turn_id` after a turn ends; JSON null only when this session has never had a turn.
+    pub last_prompt_id: Option<String>,
     /// Whether this session was created via the `/new` slash command.
     /// Checked in the `SessionCreated` handler to decide whether to show the `/dashboard` discoverability tip.
     /// `false` for sessions created by `/resume`, welcome-screen picker, `/fork`, or worktree flows.
@@ -1078,7 +1081,17 @@ impl AgentSession {
         self.free_usage_blocked = false;
         self.in_flight_prompt = None;
         self.compact_held_prompt = None;
-        self.current_prompt_id = None;
+        if let Some(id) = self.current_prompt_id.take() {
+            self.last_prompt_id = Some(id);
+        }
+    }
+    /// Ingest `turn_id`: in-flight prompt, else last finished, else none.
+    #[must_use]
+    pub fn ingest_turn_id(&self) -> Option<&str> {
+        self.current_prompt_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .or_else(|| self.last_prompt_id.as_deref().filter(|id| !id.is_empty()))
     }
     /// Whether any background task is still running (not completed or failed).
     /// Used to defer the automatic away-recap: a running task can wake the agent (auto-wake on completion).
@@ -1118,6 +1131,22 @@ impl AgentSession {
     ) {
         self.tracker
             .defer_compaction(tokens_before, estimate_after, elapsed_ms, saved_too_little);
+    }
+    pub fn complete_compaction(
+        &mut self,
+        scrollback: &mut ScrollbackState,
+        tokens_before: Option<u64>,
+        estimate_after: u64,
+        elapsed_ms: Option<i64>,
+        saved_too_little: bool,
+    ) {
+        self.tracker.complete_compaction(
+            scrollback,
+            tokens_before,
+            estimate_after,
+            elapsed_ms,
+            saved_too_little,
+        );
     }
     pub fn note_context_used(&mut self, used: u64) {
         self.tracker.note_context_used(used);
@@ -1358,6 +1387,7 @@ mod tests {
             in_flight_prompt: None,
             compact_held_prompt: None,
             current_prompt_id: None,
+            last_prompt_id: None,
             created_via_new: false,
             session_notes: SessionNotes::default(),
         }

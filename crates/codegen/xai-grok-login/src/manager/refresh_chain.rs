@@ -115,8 +115,14 @@ impl AuthManager {
                         None => RefreshStep::AcquireLock,
                     }
                 }
-                RefreshStep::AcquireLock => {
-                    match self.acquire_refresh_lock_or_adopt(reason).await {
+                // #330: only the auth leader exchanges; a follower asks the leader and adopts its stored login.
+                RefreshStep::AcquireLock => match self.auth_leader_gate(reason, urgency).await {
+                    super::auth_leader::LeaderGate::Adopted(auth) => RefreshStep::Refreshed(auth),
+                    super::auth_leader::LeaderGate::Failed(err) => RefreshStep::Failed(err),
+                    super::auth_leader::LeaderGate::Lead => match self
+                        .acquire_refresh_lock_or_adopt(reason)
+                        .await
+                    {
                         Ok(LockOutcome::Adopted(auth)) => RefreshStep::Refreshed(auth),
                         Ok(LockOutcome::Held(file_lock)) => match self.refresher.read().clone() {
                             Some(refresher) => RefreshStep::DeferForPowerState(ActiveRefresh {
@@ -130,8 +136,8 @@ impl AuthManager {
                             }
                         },
                         Err(err) => RefreshStep::Failed(err),
-                    }
-                }
+                    },
+                },
                 RefreshStep::DeferForPowerState(active) => {
                     match self.defer_refresh_for_power_state(reason, urgency) {
                         Ok(()) => RefreshStep::RevalidateLock(active),

@@ -408,6 +408,7 @@ async fn create_test_actor_inner(
             prefire: crate::session::compaction_config::PrefireState::default(),
             prefix_released: std::sync::atomic::AtomicBool::new(false),
             cancel: Default::default(),
+            regrowth_gap: Default::default(),
         },
         long_reasoning_reminder: crate::session::long_reasoning_reminder::LongReasoningReminder {
             enabled: false,
@@ -1062,6 +1063,7 @@ pub(crate) fn subagent_summary(id: &str) -> SubagentCompletionSummary {
             started_at_epoch_ms: 0,
             duration_ms: 1000,
             persona: None,
+            retry_state: None,
         },
         loop_task_id: None,
         tool_calls: 3,
@@ -1334,5 +1336,6 @@ pub(crate) fn test_compaction_config(
         prefire: crate::session::compaction_config::PrefireState::default(),
         prefix_released: std::sync::atomic::AtomicBool::new(false),
         cancel: Default::default(),
+        regrowth_gap: Default::default(),
     }
 }

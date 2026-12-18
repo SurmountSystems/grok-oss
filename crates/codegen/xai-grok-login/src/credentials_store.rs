@@ -1,4 +1,5 @@
-//! URL-keyed secret storage for third-party provider API keys (**Grok-owned**).
+//! URL-keyed secret storage for third-party provider API keys and SuperGrok
+//! session secrets (**Grok-owned**).
 //!
 //! Conceptually matches Zed's API-key model (lookup by API base URL, username
 //! `"Bearer"`, secret = raw key bytes) without depending on GPUI. **Storage
@@ -6,54 +7,48 @@
 //! attributes), so reading Zed-saved keys is handled separately in
 //! [`crate::auth::harness_secrets`].
 //!
-//! 1. **OS keyring** (service label [`SERVICE_NAME`] = `grok-build`) — real store
-//!    for interactive credential login (`grok login --api-key`, OpenRouter login)
-//! 2. **File mirror** `$GROK_HOME/provider_credentials.json` (mode 0600 on Unix)
-//!    written only **after** a successful keyring write (logout/read resilience)
+//! **Secret Service only.** Service label [`SERVICE_NAME`] = `grok-build`.
+//! Linux uses Secret Service. There is no kernel keyring fallback. SuperGrok
+//! session items are `supergrok-session:{account}` and
+//! `supergrok-session:{account}#refresh_token`. Pool items stay
+//! `supergrok-pool:{user_id}` and `supergrok-pool:{user_id}#refresh_token`.
 //!
-//! Interactive login writes **require** a secure keyring backend (never a silent
-//! plaintext file dump). Backend order:
-//! 1. **Primary** — platform default (`keyring` v1: Secret Service on Linux,
-//!    Keychain / Credential Manager elsewhere), time-boxed
-//! 2. **Fallback (Linux)** — kernel keyutils (no D-Bus; works when Secret
-//!    Service is locked or hung). Automatic on primary timeout/error.
+//! There is **no live file mirror** of this store. `$GROK_HOME/provider_credentials.json`
+//! is leftover only. On a Secret Service miss, a leftover file secret is moved
+//! once: write Secret Service, read it back, then delete that file secret (and
+//! the leftover file when it is empty). If Secret Service is down, the store
+//! fails loudly. It does not keep using leftover file secrets as a live store.
 //!
-//! If **all** secure backends fail, the store fails loudly and does **not**
-//! write the secret to the file. [`FORCE_FILE_ENV`] / [`CredentialsStore::at_path`]
-//! use the file backend only (tests and headless CI) — not a user recovery path.
+//! [`FORCE_FILE_ENV`] / [`CredentialsStore::at_path`] still use a file backend
+//! for tests and headless CI. That is not a user recovery path.
 //!
 //! All OS keyring get/set/delete calls are **time-boxed** ([`KEYRING_OP_TIMEOUT`])
 //! so a blocked Secret Service / D-Bus cannot hang `grok login` forever.
 //!
-//! **Read vs RMW:** [`CredentialsStore::read`] fail-opens to the file mirror when
-//! keyring is unavailable (agent resolve). [`CredentialsStore::read_for_update`]
-//! fail-closes on keyring error/timeout so multi-add RMW cannot invent an empty
-//! key list and clobber keyring state on a later successful write.
+//! **Read vs RMW:** [`CredentialsStore::read`] and
+//! [`CredentialsStore::read_for_update`] both fail closed when Secret Service
+//! errors or times out. Leftover file secrets are not a live fallback.
 //!
-//! **Success cache:** a completed keyring probe (present or confirmed miss) is
-//! kept in process memory, keyed by credential URL. Later
+//! **Success cache:** a completed Secret Service probe (present or confirmed miss)
+//! is kept in process memory, keyed by credential URL. Later
 //! [`CredentialsStore::read`] calls for that URL do not SearchItems / GetSecret
 //! again. SuperGrok session secrets are omitted from `auth.json`, so restore
 //! may call `read` on every load; the cache is what stops idle Secret Service
 //! hammering. Writes are write-through. Deletes invalidate. A token refresh
-//! re-reads the keyring once (bypass cache) before SetSecret so another
-//! process that already refreshed is not overwritten. Confirmed misses still
-//! consult the file mirror so a sibling process's post-write mirror is visible
-//! without D-Bus.
+//! re-reads Secret Service once (bypass cache) before SetSecret so another
+//! process that already refreshed is not overwritten.
 //!
-//! **Circuit breaker (resolve only):** after a keyring timeout/error, resolve
-//! [`CredentialsStore::read`] skips further keyring probes for a short TTL.
-//! RMW [`CredentialsStore::read_for_update`] and writes always probe so
-//! interactive multi-add login can recover when Secret Service is healthy again.
+//! **Circuit breaker (resolve only):** after a Secret Service timeout/error,
+//! resolve [`CredentialsStore::read`] skips further probes for a short TTL and
+//! fails loudly. RMW [`CredentialsStore::read_for_update`] and writes always
+//! probe so interactive multi-add login can recover when Secret Service is
+//! healthy again.
 //!
 //! **Write-after-timeout race:** on timeout the parent returns
-//! [`CredentialsStoreError::KeyringTimeout`] and stops waiting. The same
-//! helper thread stays in flight (one per backend). If Secret Service was only
-//! slow, that helper may still `set_password` later — login reported failure
-//! and skipped the file mirror, but the secret can land in keyring
-//! asynchronously (“failed but stored”). Inherent to abandon-the-wait without
-//! D-Bus cancellation. The in-flight helper retains the secret in thread
-//! memory until the blocking call finishes. A later op does **not** spawn
+//! [`CredentialsStoreError::KeyringTimeout`] and stops waiting. The helper
+//! thread stays in flight. If Secret Service was only slow, that helper may
+//! still `set_password` later. Login reported failure. Inherent to
+//! abandon-the-wait without D-Bus cancellation. A later op does **not** spawn
 //! another sleeper while that helper is still blocked.
 //!
 //! Environment variables for specific providers (e.g. `OPENROUTER_API_KEY`) are
@@ -78,7 +73,9 @@ pub const SERVICE_NAME: &str = "grok-build";
 /// Username role stored with Bearer API keys (matches Zed's `ApiKeyState`).
 pub const BEARER_USERNAME: &str = "Bearer";
 
-const FILE_NAME: &str = "provider_credentials.json";
+/// Leftover file under `$GROK_HOME`. Not a live store.
+pub const LEFTOVER_CREDENTIALS_FILE: &str = "provider_credentials.json";
+const FILE_NAME: &str = LEFTOVER_CREDENTIALS_FILE;
 
 /// Set to `1`/`true` to skip the OS keyring and use the file store only
 /// (tests, headless CI without a Secret Service). **Not** interactive recovery
@@ -91,14 +88,14 @@ pub const FORCE_FILE_ENV: &str = "GROK_CREDENTIALS_FORCE_FILE";
 /// stuck; interactive login must fail loudly instead of hanging after paste.
 pub const KEYRING_OP_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Hard cap on live `grok-keyring-op` helper threads: one for the platform
-/// Secret Service (primary) and one for the secure fallback (Linux keyutils).
-/// A timeout must not spawn another sleeper.
-const MAX_KEYRING_HELPERS: usize = 2;
+/// Hard cap on live `grok-keyring-op` helper threads: one for Secret Service.
+/// A timeout must not spawn another sleeper. There is no kernel keyring helper.
+const MAX_KEYRING_HELPERS: usize = 1;
 
-/// After a keyring timeout/error, skip further **resolve** keyring probes for
-/// this long (fail-open file fallthrough). Does **not** apply to RMW
-/// [`CredentialsStore::read_for_update`] or writes — those always probe.
+/// After a Secret Service timeout/error, skip further **resolve** probes for
+/// this long (loud fail, leftover file is not a live store). Does **not**
+/// apply to RMW [`CredentialsStore::read_for_update`] or writes — those
+/// always probe.
 const KEYRING_CIRCUIT_TTL: Duration = Duration::from_secs(15);
 
 /// One completed keyring probe, cached so idle restore / render ticks do not
@@ -134,10 +131,9 @@ pub struct KeyringBackendOpCounts {
 pub enum KeyringRefreshLook {
     /// Cache already matched the keyring, or this store does not use the keyring.
     Unchanged,
-    /// Keyring (or the file mirror after a keyring miss) held a different secret.
-    /// The process cache now has that secret.
+    /// Secret Service held a different secret. The process cache now has it.
     Adopted,
-    /// Keyring has no secret for this url, and the file mirror does not either.
+    /// Secret Service has no secret for this url, and leftover file had none.
     Missing,
 }
 
@@ -279,6 +275,17 @@ impl CredentialsStore {
         }
     }
 
+    /// Leftover file under `grok_home`. Secret Service is the live store.
+    ///
+    /// Startup leftover sweep uses this so `GROK_CREDENTIALS_FORCE_FILE` cannot
+    /// skip dropping leftover URLs that Secret Service already holds.
+    pub fn leftover_at_grok_home(grok_home: &Path) -> Self {
+        Self {
+            file_path: grok_home.join(FILE_NAME),
+            force_file: false,
+        }
+    }
+
     /// Explicit path, **file backend only** (tests).
     pub fn at_path(file_path: PathBuf) -> Self {
         Self {
@@ -303,13 +310,54 @@ impl CredentialsStore {
         &self.file_path
     }
 
+    /// True when this store is the file-only backend (tests / `GROK_CREDENTIALS_FORCE_FILE`).
+    pub(crate) fn uses_file_backend(&self) -> bool {
+        self.force_file
+    }
+
+    /// Leftover file URLs. Does not treat leftover as a live store.
+    pub(crate) fn leftover_file_urls(&self) -> Result<Vec<String>, CredentialsStoreError> {
+        let store = self.load_file()?;
+        Ok(store.credentials.keys().cloned().collect())
+    }
+
+    /// Probe Secret Service without reading leftover as a live store.
+    ///
+    /// Always probes. Leftover sweep must not treat `GROK_CREDENTIALS_FORCE_FILE`
+    /// as Secret Service being up.
+    pub(crate) fn probe_secret_service(&self) -> Result<(), CredentialsStoreError> {
+        keyring_read("grok-build:startup-migration-probe").map(|_| ())
+    }
+
+    /// Sweep leftover URLs into Secret Service. Never deletes a Secret Service item.
+    ///
+    /// Always talks to Secret Service. A file-only store still has leftover JSON
+    /// that must drop URLs already in Secret Service.
+    pub(crate) fn sweep_leftover_file(&self) -> Result<(), CredentialsStoreError> {
+        let urls = self.leftover_file_urls()?;
+        for url in urls {
+            match keyring_read(&url) {
+                Ok(Some(_)) => self.delete_leftover_file_secret(&url)?,
+                Ok(None) => {
+                    self.migrate_leftover_file_secret(&url)?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let leftover = self.load_file()?;
+        if leftover.credentials.is_empty() && self.file_path.exists() {
+            fs::remove_file(&self.file_path)?;
+        }
+        Ok(())
+    }
+
     /// Read `(username, secret)` for `url`, if present.
     ///
-    /// Prefer OS keyring (time-boxed); on miss / keyring unavailable, fall back
-    /// to the file mirror so dual-written secrets remain readable (agent
-    /// **resolve**). Honors the resolve-only keyring circuit breaker (skips
-    /// keyring while open). A successful probe is cached in process memory so
-    /// later resolve reads (idle restore, render ticks) do not hit Secret
+    /// Secret Service only (time-boxed). A leftover file secret is moved once
+    /// on miss (write Secret Service, read back, delete the leftover). Secret
+    /// Service errors fail loudly. Honors the resolve-only circuit breaker
+    /// (skips Secret Service while open and fails loudly). A successful probe
+    /// is cached in process memory so later resolve reads do not hit Secret
     /// Service again. For multi-add RMW, use [`Self::read_for_update`].
     pub fn read(&self, url: &str) -> Result<Option<(String, String)>, CredentialsStoreError> {
         if url.is_empty() {
@@ -323,61 +371,37 @@ impl CredentialsStore {
                 return Ok(Some((username, secret)));
             }
             Some(CachedCredential::Absent) => {
-                // Confirmed keyring miss: skip D-Bus. Still see a sibling
-                // process's file mirror without SearchItems.
-                if let Ok(Some(file_cred)) = self.read_file_only(url) {
-                    cache_put_present(url, file_cred.0.clone(), file_cred.1.clone());
-                    return Ok(Some(file_cred));
-                }
-                return Ok(None);
+                return self.migrate_leftover_file_secret(url);
             }
             None => {}
         }
-        // Circuit applies to resolve only — silent skip to file (no fake
-        // "timed out after 3s" without a real wait). Do not cache a miss
-        // observed while the circuit is open: that is not a confirmed probe.
         if keyring_circuit_open() {
-            tracing::debug!("keyring circuit open; resolve read using file store");
-            return self.read_file_only(url);
+            tracing::debug!("keyring circuit open; resolve read fails loudly");
+            return Err(CredentialsStoreError::Keyring(
+                "keyring circuit open; Secret Service is down".into(),
+            ));
         }
         match keyring_read(url) {
             Ok(Some(cred)) => {
-                let cred = self.overlay_username_from_file(url, cred);
+                let cred = self.overlay_username_from_leftover(url, cred);
                 cache_put_present(url, cred.0.clone(), cred.1.clone());
-                return Ok(Some(cred));
+                let _ = self.delete_leftover_file_secret(url);
+                Ok(Some(cred))
             }
-            Ok(None) => {}
-            Err(e) => {
-                tracing::debug!(
-                    error = %e,
-                    "keyring read failed or timed out; trying file store"
-                );
-                return self.read_file_only(url);
-            }
+            Ok(None) => self.migrate_leftover_file_secret(url),
+            Err(e) => Err(e),
         }
-        let file = self.read_file_only(url)?;
-        cache_put(
-            url,
-            match &file {
-                Some((username, secret)) => CachedCredential::Present {
-                    username: username.clone(),
-                    secret: secret.clone(),
-                },
-                None => CachedCredential::Absent,
-            },
-        );
-        Ok(file)
     }
 
     /// Read for read-modify-write (console multi-add).
     ///
-    /// When not using the file-only backend, keyring errors and timeouts
-    /// **propagate** — callers must not invent an empty key list from a
-    /// missing/stale file mirror and then rewrite the keyring blob.
+    /// When not using the file-only backend, Secret Service errors and timeouts
+    /// **propagate**. Callers must not invent an empty key list from leftover
+    /// file secrets and then rewrite Secret Service.
     ///
-    /// Always probes the keyring (ignores the resolve-only circuit breaker) so
-    /// interactive multi-add login can recover after a transient resolve
-    /// timeout. On keyring miss (`Ok(None)`), falls through to the file mirror.
+    /// Always probes Secret Service (ignores the resolve-only circuit breaker)
+    /// so interactive multi-add login can recover after a transient resolve
+    /// timeout. On miss (`Ok(None)`), a leftover file secret is moved once.
     pub fn read_for_update(
         &self,
         url: &str,
@@ -390,31 +414,23 @@ impl CredentialsStore {
         }
         match keyring_read(url)? {
             Some(cred) => {
-                let cred = self.overlay_username_from_file(url, cred);
+                let cred = self.overlay_username_from_leftover(url, cred);
                 cache_put_present(url, cred.0.clone(), cred.1.clone());
+                let _ = self.delete_leftover_file_secret(url);
                 Ok(Some(cred))
             }
-            None => {
-                let file = self.read_file_only(url)?;
-                cache_put(
-                    url,
-                    match &file {
-                        Some((username, secret)) => CachedCredential::Present {
-                            username: username.clone(),
-                            secret: secret.clone(),
-                        },
-                        None => CachedCredential::Absent,
-                    },
-                );
-                Ok(file)
-            }
+            None => self.migrate_leftover_file_secret(url),
         }
     }
 
-    /// Keyring stores only the secret; the file mirror keeps the caller
-    /// username (`key` / `refresh_token` for SuperGrok sessions). Overlay so
-    /// restore can match those usernames after a Secret Service read.
-    fn overlay_username_from_file(&self, url: &str, cred: (String, String)) -> (String, String) {
+    /// Secret Service stores only the secret. Leftover file may still have
+    /// username `key` / `refresh_token`. Overlay once, then the leftover is
+    /// deleted after a successful Secret Service hit or migrate.
+    fn overlay_username_from_leftover(
+        &self,
+        url: &str,
+        cred: (String, String),
+    ) -> (String, String) {
         match self.read_file_only(url) {
             Ok(Some((file_user, _))) if !file_user.is_empty() => (file_user, cred.1),
             _ => cred,
@@ -429,6 +445,48 @@ impl CredentialsStore {
             .map(|c| (c.username.clone(), c.secret.clone())))
     }
 
+    /// One-time leftover: write Secret Service, read back, then drop the file
+    /// secret. Secret Service down is an error, not a live file store.
+    fn migrate_leftover_file_secret(
+        &self,
+        url: &str,
+    ) -> Result<Option<(String, String)>, CredentialsStoreError> {
+        let leftover = self.read_file_only(url)?;
+        let Some((username, secret)) = leftover else {
+            cache_put(url, CachedCredential::Absent);
+            return Ok(None);
+        };
+        keyring_write(url, &username, &secret)?;
+        let cred = match keyring_read(url)? {
+            Some((ss_user, ss_secret)) => {
+                let user = if username.is_empty() {
+                    ss_user
+                } else {
+                    username
+                };
+                (user, ss_secret)
+            }
+            None => (username, secret),
+        };
+        cache_put_present(url, cred.0.clone(), cred.1.clone());
+        self.delete_leftover_file_secret(url)?;
+        Ok(Some(cred))
+    }
+
+    fn delete_leftover_file_secret(&self, url: &str) -> Result<(), CredentialsStoreError> {
+        let mut store = self.load_file()?;
+        if store.credentials.remove(url).is_none() {
+            return Ok(());
+        }
+        if store.credentials.is_empty() {
+            if self.file_path.exists() {
+                fs::remove_file(&self.file_path)?;
+            }
+            return Ok(());
+        }
+        self.save_file(&store)
+    }
+
     /// Write a Bearer API key for `url`.
     pub fn write_bearer(&self, url: &str, secret: &str) -> Result<(), CredentialsStoreError> {
         self.write(url, BEARER_USERNAME, secret)
@@ -436,15 +494,13 @@ impl CredentialsStore {
 
     /// Write credentials for `url`.
     ///
-    /// When not using the file-only backend, a **secure** keyring backend is
-    /// required: primary platform store first, then (on Linux) automatic
-    /// keyutils fallback if primary times out or errors. Only if **all** secure
-    /// backends fail does this error — the secret is **not** written to the
-    /// file store as recovery (avoids silent disk dump). After a successful
-    /// secure write, the file is best-effort mirrored.
+    /// When not using the file-only backend, Secret Service is required.
+    /// Failure is loud: the secret is not written to leftover JSON as recovery.
+    /// After a successful Secret Service write, any leftover file secret for
+    /// this URL is deleted (no live file mirror).
     ///
-    /// On primary timeout the wait is abandoned; a slow Secret Service may
-    /// still complete `set_password` later on the same helper (module docs).
+    /// On timeout the wait is abandoned; a slow Secret Service may still
+    /// complete `set_password` later on the same helper (module docs).
     /// The secret remains in that helper's memory until the call finishes.
     pub fn write(
         &self,
@@ -466,7 +522,7 @@ impl CredentialsStore {
         match keyring_read(url) {
             Ok(Some((_existing_user, existing_secret))) if existing_secret == secret => {
                 cache_put_present(url, username.to_owned(), secret.to_owned());
-                let _ = self.write_file(url, username, secret);
+                let _ = self.delete_leftover_file_secret(url);
                 return Ok(());
             }
             Ok(Some((existing_user, existing_secret))) => {
@@ -485,8 +541,8 @@ impl CredentialsStore {
                         } else {
                             existing_user
                         };
-                        cache_put_present(url, user.clone(), existing_secret.clone());
-                        let _ = self.write_file(url, &user, &existing_secret);
+                        cache_put_present(url, user, existing_secret);
+                        let _ = self.delete_leftover_file_secret(url);
                         return Ok(());
                     }
                 }
@@ -494,11 +550,9 @@ impl CredentialsStore {
             }
             _ => {}
         }
-        // Keyring required for interactive / default store writes.
         keyring_write(url, username, secret)?;
         cache_put_present(url, username.to_owned(), secret.to_owned());
-        // Mirror only after keyring succeeded (logout/read if keyring later down).
-        let _ = self.write_file(url, username, secret);
+        let _ = self.delete_leftover_file_secret(url);
         Ok(())
     }
 
@@ -511,11 +565,7 @@ impl CredentialsStore {
         if !self.force_file {
             let _ = keyring_delete(url);
         }
-        let mut store = self.load_file()?;
-        if store.credentials.remove(url).is_some() {
-            self.save_file(&store)?;
-        }
-        Ok(())
+        self.delete_leftover_file_secret(url)
     }
 
     /// Drop one cached probe. The next [`Self::read`] hits the backend again
@@ -550,45 +600,33 @@ impl CredentialsStore {
         let previous = cache_get(url);
         match keyring_read(url) {
             Ok(Some(cred)) => {
-                let cred = self.overlay_username_from_file(url, cred);
+                let cred = self.overlay_username_from_leftover(url, cred);
                 let changed = match &previous {
                     Some(CachedCredential::Present { secret, .. }) => secret != &cred.1,
                     _ => true,
                 };
                 cache_put_present(url, cred.0, cred.1);
+                let _ = self.delete_leftover_file_secret(url);
                 Ok(if changed {
                     KeyringRefreshLook::Adopted
                 } else {
                     KeyringRefreshLook::Unchanged
                 })
             }
-            Ok(None) => {
-                let file = self.read_file_only(url)?;
-                let changed = match (&previous, &file) {
-                    (Some(CachedCredential::Present { secret, .. }), Some((_, file_secret))) => {
-                        secret != file_secret
-                    }
-                    (Some(CachedCredential::Absent) | None, None) => false,
-                    _ => true,
-                };
-                cache_put(
-                    url,
-                    match &file {
-                        Some((username, secret)) => CachedCredential::Present {
-                            username: username.clone(),
-                            secret: secret.clone(),
-                        },
-                        None => CachedCredential::Absent,
-                    },
-                );
-                if file.is_none() {
-                    Ok(KeyringRefreshLook::Missing)
-                } else if changed {
-                    Ok(KeyringRefreshLook::Adopted)
-                } else {
-                    Ok(KeyringRefreshLook::Unchanged)
+            Ok(None) => match self.migrate_leftover_file_secret(url)? {
+                None => Ok(KeyringRefreshLook::Missing),
+                Some((_, secret)) => {
+                    let changed = match &previous {
+                        Some(CachedCredential::Present { secret: cached, .. }) => cached != &secret,
+                        _ => true,
+                    };
+                    Ok(if changed {
+                        KeyringRefreshLook::Adopted
+                    } else {
+                        KeyringRefreshLook::Unchanged
+                    })
                 }
-            }
+            },
             Err(err) => Err(err),
         }
     }
@@ -625,6 +663,12 @@ impl CredentialsStore {
     }
 
     fn save_file(&self, store: &FileStore) -> Result<(), CredentialsStoreError> {
+        if store.credentials.is_empty() {
+            if self.file_path.exists() {
+                fs::remove_file(&self.file_path)?;
+            }
+            return Ok(());
+        }
         if let Some(parent) = self.file_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -648,7 +692,40 @@ impl CredentialsStore {
     }
 }
 
+thread_local! {
+    /// Test isolation: the file backend for stores opened on this thread only.
+    static THREAD_FORCE_FILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Restores the previous per-thread backend choice on drop.
+#[must_use = "the per-thread file backend ends when the guard drops"]
+pub struct ThreadForceFileGuard {
+    prev: bool,
+}
+
+impl Drop for ThreadForceFileGuard {
+    fn drop(&mut self) {
+        let prev = self.prev;
+        let _ = THREAD_FORCE_FILE.try_with(|cell| cell.set(prev));
+    }
+}
+
+/// Tests: use the file backend for stores opened on this thread, like FORCE_FILE_ENV but without
+/// the process-wide variable that tests running in parallel share. Production never sets it.
+pub fn force_file_backend_on_this_thread_for_tests() -> ThreadForceFileGuard {
+    let prev = THREAD_FORCE_FILE
+        .try_with(|cell| cell.replace(true))
+        .unwrap_or(false);
+    ThreadForceFileGuard { prev }
+}
+
 fn force_file_backend() -> bool {
+    if THREAD_FORCE_FILE
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(false)
+    {
+        return true;
+    }
     std::env::var(FORCE_FILE_ENV)
         .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(false)
@@ -702,12 +779,10 @@ fn note_keyring_err(err: &CredentialsStoreError) {
     }
 }
 
-/// Which secure backend an op targets (primary = platform default; fallback =
-/// Linux keyutils or test mock).
+/// Secret Service helper slot. There is no kernel keyring fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyringBackend {
     Primary,
-    Fallback,
 }
 
 /// Which Secret Service method a primary attempt stands for.
@@ -722,9 +797,9 @@ enum KeyringOpKind {
 
 fn note_primary_attempt(kind: KeyringOpKind, url: &str) {
     match kind {
-        KeyringOpKind::Read => note_keyring_search_items(SERVICE_NAME, url),
-        KeyringOpKind::Write => note_keyring_set_secret(SERVICE_NAME, url),
-        KeyringOpKind::Delete => note_keyring_delete(SERVICE_NAME, url),
+        KeyringOpKind::Read => note_keyring_search_items(&keyring_service_name(), url),
+        KeyringOpKind::Write => note_keyring_set_secret(&keyring_service_name(), url),
+        KeyringOpKind::Delete => note_keyring_delete(&keyring_service_name(), url),
     }
 }
 
@@ -740,17 +815,15 @@ struct KeyringHelper {
 }
 
 static PRIMARY_HELPER: Mutex<Option<KeyringHelper>> = Mutex::new(None);
-static FALLBACK_HELPER: Mutex<Option<KeyringHelper>> = Mutex::new(None);
 
 const _: () = assert!(
-    MAX_KEYRING_HELPERS == 2,
-    "primary + fallback slots must match MAX_KEYRING_HELPERS"
+    MAX_KEYRING_HELPERS == 1,
+    "Secret Service helper slot must match MAX_KEYRING_HELPERS"
 );
 
 fn helper_slot(backend: KeyringBackend) -> &'static Mutex<Option<KeyringHelper>> {
     match backend {
         KeyringBackend::Primary => &PRIMARY_HELPER,
-        KeyringBackend::Fallback => &FALLBACK_HELPER,
     }
 }
 
@@ -778,11 +851,10 @@ fn helper_sender(
     Ok(tx)
 }
 
-/// Run a blocking keyring call on the reused helper for `backend`.
+/// Run a blocking Secret Service call on the reused helper.
 ///
-/// Does **not** update the resolve circuit breaker — callers note composite
-/// multi-backend outcomes so a healthy fallback can clear the circuit even when
-/// primary timed out.
+/// Does **not** update the resolve circuit breaker — callers note the
+/// outcome. There is no kernel keyring fallback.
 ///
 /// On timeout the helper may still be blocked in D-Bus; we abandon **waiting**
 /// so interactive login can fail loudly instead of hanging forever. The same
@@ -807,7 +879,7 @@ where
     if let Err(err) = test_hooks::maybe_inject_before_op(backend) {
         // Injection returns on this thread, before `primary_get`. Count the
         // primary attempt here so a circuit test sees one probe, then a flat
-        // second read. Fallback injection is not Secret Service SearchItems.
+        // second read.
         if backend == KeyringBackend::Primary {
             note_primary_attempt(kind, url);
         }
@@ -877,12 +949,12 @@ fn primary_get(url: &str) -> Result<Option<(String, String)>, CredentialsStoreEr
     if test_hooks::mock_primary_active() {
         return test_hooks::mock_primary_get(url);
     }
-    note_keyring_search_items(SERVICE_NAME, url);
-    let entry = keyring::Entry::new(SERVICE_NAME, url)
+    note_keyring_search_items(&keyring_service_name(), url);
+    let entry = keyring::Entry::new(&keyring_service_name(), url)
         .map_err(|e| CredentialsStoreError::Keyring(e.to_string()))?;
     match entry.get_password() {
         Ok(secret) if !secret.is_empty() => {
-            note_keyring_get_secret(SERVICE_NAME, url);
+            note_keyring_get_secret(&keyring_service_name(), url);
             Ok(Some((BEARER_USERNAME.to_owned(), secret)))
         }
         Ok(_) => Ok(None),
@@ -896,8 +968,8 @@ fn primary_set(url: &str, secret: &str) -> Result<(), CredentialsStoreError> {
     if test_hooks::mock_primary_active() {
         return test_hooks::mock_primary_set(url, secret);
     }
-    note_keyring_set_secret(SERVICE_NAME, url);
-    let entry = keyring::Entry::new(SERVICE_NAME, url)
+    note_keyring_set_secret(&keyring_service_name(), url);
+    let entry = keyring::Entry::new(&keyring_service_name(), url)
         .map_err(|e| CredentialsStoreError::Keyring(e.to_string()))?;
     entry
         .set_password(secret)
@@ -909,8 +981,8 @@ fn primary_delete(url: &str) -> Result<(), CredentialsStoreError> {
     if test_hooks::mock_primary_active() {
         return test_hooks::mock_primary_delete(url);
     }
-    note_keyring_delete(SERVICE_NAME, url);
-    let entry = keyring::Entry::new(SERVICE_NAME, url)
+    note_keyring_delete(&keyring_service_name(), url);
+    let entry = keyring::Entry::new(&keyring_service_name(), url)
         .map_err(|e| CredentialsStoreError::Keyring(e.to_string()))?;
     match entry.delete_credential() {
         Ok(()) => Ok(()),
@@ -919,241 +991,62 @@ fn primary_delete(url: &str) -> Result<(), CredentialsStoreError> {
     }
 }
 
-fn fallback_get(url: &str) -> Result<Option<(String, String)>, CredentialsStoreError> {
-    #[cfg(test)]
-    if test_hooks::mock_fallback_active() {
-        return test_hooks::mock_fallback_get(url);
-    }
-    fallback_get_os(url)
-}
-
-fn fallback_set(url: &str, secret: &str) -> Result<(), CredentialsStoreError> {
-    #[cfg(test)]
-    if test_hooks::mock_fallback_active() {
-        return test_hooks::mock_fallback_set(url, secret);
-    }
-    fallback_set_os(url, secret)
-}
-
-fn fallback_delete(url: &str) -> Result<(), CredentialsStoreError> {
-    #[cfg(test)]
-    if test_hooks::mock_fallback_active() {
-        return test_hooks::mock_fallback_delete(url);
-    }
-    fallback_delete_os(url)
-}
-
-#[cfg(target_os = "linux")]
-fn keyutils_store()
--> Result<std::sync::Arc<linux_keyutils_keyring_store::Store>, CredentialsStoreError> {
-    use std::sync::OnceLock;
-    static STORE: OnceLock<Result<std::sync::Arc<linux_keyutils_keyring_store::Store>, String>> =
-        OnceLock::new();
-    match STORE
-        .get_or_init(|| linux_keyutils_keyring_store::Store::new().map_err(|e| e.to_string()))
-    {
-        Ok(s) => Ok(std::sync::Arc::clone(s)),
-        Err(msg) => Err(CredentialsStoreError::Keyring(format!(
-            "linux keyutils store unavailable: {msg}"
-        ))),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn keyutils_entry(url: &str) -> Result<keyring_core::Entry, CredentialsStoreError> {
-    use keyring_core::api::CredentialStoreApi;
-    let store = keyutils_store()?;
-    store
-        .build(SERVICE_NAME, url, None)
-        .map_err(|e| CredentialsStoreError::Keyring(e.to_string()))
-}
-
-/// Kernel keyutils. No D-Bus, no Secret Service Unlock, and no Prompt.
-/// A locked login collection stays a credentials-store miss on the primary
-/// backend; this fallback does not ask the operator to unlock it.
-#[cfg(target_os = "linux")]
-fn fallback_get_os(url: &str) -> Result<Option<(String, String)>, CredentialsStoreError> {
-    let entry = keyutils_entry(url)?;
-    match entry.get_password() {
-        Ok(secret) if !secret.is_empty() => Ok(Some((BEARER_USERNAME.to_owned(), secret))),
-        Ok(_) => Ok(None),
-        Err(keyring_core::Error::NoEntry) => Ok(None),
-        Err(e) => Err(CredentialsStoreError::Keyring(e.to_string())),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn fallback_set_os(url: &str, secret: &str) -> Result<(), CredentialsStoreError> {
-    let entry = keyutils_entry(url)?;
-    entry
-        .set_password(secret)
-        .map_err(|e| CredentialsStoreError::Keyring(e.to_string()))
-}
-
-#[cfg(target_os = "linux")]
-fn fallback_delete_os(url: &str) -> Result<(), CredentialsStoreError> {
-    let entry = keyutils_entry(url)?;
-    match entry.delete_credential() {
-        Ok(()) => Ok(()),
-        Err(keyring_core::Error::NoEntry) => Ok(()),
-        Err(e) => Err(CredentialsStoreError::Keyring(e.to_string())),
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn fallback_get_os(_url: &str) -> Result<Option<(String, String)>, CredentialsStoreError> {
-    Err(CredentialsStoreError::Keyring(
-        "no secure keyring fallback on this platform".into(),
-    ))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn fallback_set_os(_url: &str, _secret: &str) -> Result<(), CredentialsStoreError> {
-    Err(CredentialsStoreError::Keyring(
-        "no secure keyring fallback on this platform".into(),
-    ))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn fallback_delete_os(_url: &str) -> Result<(), CredentialsStoreError> {
-    Err(CredentialsStoreError::Keyring(
-        "no secure keyring fallback on this platform".into(),
-    ))
-}
-
-/// Always probes secure backends (no resolve circuit). Circuit skipping lives
-/// only in [`CredentialsStore::read`].
-///
-/// Order: primary → secure fallback. Composite circuit: clear on any success;
-/// trip only when every secure backend fails with a keyring error/timeout.
+/// Always probes Secret Service (no resolve circuit). Circuit skipping lives
+/// only in [`CredentialsStore::read`]. Secret Service down is a loud error.
 fn keyring_read(url: &str) -> Result<Option<(String, String)>, CredentialsStoreError> {
     let url_owned = url.to_owned();
     let primary = run_keyring_op(KeyringBackend::Primary, KeyringOpKind::Read, url, {
-        let url = url_owned.clone();
+        let url = url_owned;
         move || primary_get(&url)
     });
-    let primary_miss: Result<Option<(String, String)>, CredentialsStoreError> = match primary {
+    match primary {
         Ok(Some(cred)) => {
-            clear_keyring_circuit();
-            return Ok(Some(cred));
-        }
-        Ok(None) => Ok(None),
-        Err(e) => Err(e),
-    };
-
-    #[cfg(test)]
-    if test_hooks::mock_primary_active() && !test_hooks::mock_fallback_active() {
-        // Isolated in-memory primary: do not touch OS keyutils on a mock miss.
-        return match primary_miss {
-            Ok(None) => {
-                clear_keyring_circuit();
-                Ok(None)
-            }
-            other => other,
-        };
-    }
-
-    let fallback = run_keyring_op(KeyringBackend::Fallback, KeyringOpKind::Read, url, {
-        let url = url_owned;
-        move || fallback_get(&url)
-    });
-    match (primary_miss, fallback) {
-        (_, Ok(Some(cred))) => {
             clear_keyring_circuit();
             Ok(Some(cred))
         }
-        (Ok(None), Ok(None)) => {
+        Ok(None) => {
             clear_keyring_circuit();
             Ok(None)
         }
-        (Ok(None), Err(_)) => {
-            // Primary healthy and empty; ignore broken fallback.
-            clear_keyring_circuit();
-            Ok(None)
+        Err(e) => {
+            note_keyring_err(&e);
+            Err(e)
         }
-        (Err(primary_err), Ok(None)) => {
-            // Primary unavailable, nothing in fallback — fail closed for RMW.
-            note_keyring_err(&primary_err);
-            Err(primary_err)
-        }
-        (Err(primary_err), Err(_)) => {
-            note_keyring_err(&primary_err);
-            Err(primary_err)
-        }
-        (Ok(Some(_)), _) => unreachable!("Ok(Some) returned above"),
     }
 }
 
 fn keyring_write(url: &str, _username: &str, secret: &str) -> Result<(), CredentialsStoreError> {
-    // Writes always attempt secure backends (ignore resolve circuit).
     let url_owned = url.to_owned();
     let secret_owned = secret.to_owned();
     let primary = run_keyring_op(KeyringBackend::Primary, KeyringOpKind::Write, url, {
-        let url = url_owned.clone();
-        let secret = secret_owned.clone();
-        move || primary_set(&url, &secret)
-    });
-    if primary.is_ok() {
-        clear_keyring_circuit();
-        return Ok(());
-    }
-    let primary_err = primary.expect_err("checked is_err");
-
-    #[cfg(test)]
-    if test_hooks::mock_primary_active() && !test_hooks::mock_fallback_active() {
-        note_keyring_err(&primary_err);
-        return Err(primary_err);
-    }
-
-    let fallback = run_keyring_op(KeyringBackend::Fallback, KeyringOpKind::Write, url, {
         let url = url_owned;
         let secret = secret_owned;
-        move || fallback_set(&url, &secret)
+        move || primary_set(&url, &secret)
     });
-    match fallback {
+    match primary {
         Ok(()) => {
-            tracing::info!("credential write used secure keyring fallback after primary failure");
             clear_keyring_circuit();
             Ok(())
         }
-        Err(_) => {
-            note_keyring_err(&primary_err);
-            Err(primary_err)
+        Err(e) => {
+            note_keyring_err(&e);
+            Err(e)
         }
     }
 }
 
 fn keyring_delete(url: &str) -> Result<(), CredentialsStoreError> {
-    // Deletes always attempt both backends (ignore resolve circuit); best-effort.
     let url_owned = url.to_owned();
     let primary = run_keyring_op(KeyringBackend::Primary, KeyringOpKind::Delete, url, {
-        let url = url_owned.clone();
+        let url = url_owned;
         move || primary_delete(&url)
     });
-    #[cfg(test)]
-    if test_hooks::mock_primary_active() && !test_hooks::mock_fallback_active() {
-        return match primary {
-            Ok(()) => {
-                clear_keyring_circuit();
-                Ok(())
-            }
-            Err(e) => {
-                note_keyring_err(&e);
-                Err(e)
-            }
-        };
-    }
-    let fallback = run_keyring_op(KeyringBackend::Fallback, KeyringOpKind::Delete, url, {
-        let url = url_owned;
-        move || fallback_delete(&url)
-    });
-    // Prefer reporting primary error if both failed; success if either worked.
-    match (primary, fallback) {
-        (Ok(()), _) | (_, Ok(())) => {
+    match primary {
+        Ok(()) => {
             clear_keyring_circuit();
             Ok(())
         }
-        (Err(e), Err(_)) => {
+        Err(e) => {
             note_keyring_err(&e);
             Err(e)
         }
@@ -1170,21 +1063,15 @@ pub mod test_hooks {
 
     #[derive(Default)]
     struct HookState {
-        /// Hang primary backend ops without invoking the real keyring.
+        /// Hang Secret Service ops without invoking the real keyring.
         hang_primary: bool,
-        /// Hang fallback backend ops without invoking mock/OS fallback.
-        hang_fallback: bool,
         /// Override wall-clock budget (keep tests fast).
         timeout: Option<Duration>,
-        /// Fail primary before work (hard keyring error, no OS call).
+        /// Fail Secret Service before work (hard keyring error, no OS call).
         force_err_primary: Option<String>,
-        /// Fail fallback before work.
-        force_err_fallback: Option<String>,
-        /// Use in-memory mock as the primary backend (hermetic cache tests).
+        /// Use in-memory mock as Secret Service (hermetic cache tests).
         mock_primary: bool,
-        /// Use in-memory mock as the secure fallback (hermetic dual-backend tests).
-        mock_fallback: bool,
-        /// Mock secrets: credential URL → secret (shared by primary and fallback mocks).
+        /// Mock secrets: credential URL → secret.
         mock_secrets: HashMap<String, String>,
     }
 
@@ -1207,7 +1094,7 @@ pub mod test_hooks {
         reset_keyring_op_counts();
     }
 
-    /// In-memory primary keyring. No D-Bus, no OS keyutils.
+    /// In-memory Secret Service. No D-Bus, no kernel keyring.
     ///
     /// Named contract tests for the success cache use this mock as the spy.
     pub fn simulate_in_memory_keyring() -> HookGuard {
@@ -1217,47 +1104,22 @@ pub mod test_hooks {
         HookGuard
     }
 
-    /// Simulate **all** secure backends blocked: ops return
+    /// Simulate Secret Service blocked: ops return
     /// [`CredentialsStoreError::KeyringTimeout`] after `timeout` without calling
-    /// real OS keyring or mock fallback (no pollution).
+    /// real OS keyring (no pollution).
     pub fn simulate_blocked_keyring(timeout: Duration) -> HookGuard {
         clear();
         let mut g = HOOKS.lock().expect("keyring test hooks lock");
         g.timeout = Some(timeout);
         g.hang_primary = true;
-        g.hang_fallback = true;
         HookGuard
     }
 
-    /// Primary times out; secure **mock** fallback accepts writes/reads.
-    ///
-    /// Named contract for automatic secure fallback when Secret Service hangs.
-    pub fn simulate_blocked_primary_with_mock_fallback(timeout: Duration) -> HookGuard {
-        clear();
-        let mut g = HOOKS.lock().expect("keyring test hooks lock");
-        g.timeout = Some(timeout);
-        g.hang_primary = true;
-        g.hang_fallback = false;
-        g.mock_fallback = true;
-        HookGuard
-    }
-
-    /// Force **all** secure backend ops to fail immediately with `msg` (no OS call).
+    /// Force Secret Service ops to fail immediately with `msg` (no OS call).
     pub fn simulate_keyring_error(msg: impl Into<String>) -> HookGuard {
-        clear();
-        let msg = msg.into();
-        let mut g = HOOKS.lock().expect("keyring test hooks lock");
-        g.force_err_primary = Some(msg.clone());
-        g.force_err_fallback = Some(msg);
-        HookGuard
-    }
-
-    /// Primary hard-errors; secure **mock** fallback accepts writes/reads.
-    pub fn simulate_primary_error_with_mock_fallback(msg: impl Into<String>) -> HookGuard {
         clear();
         let mut g = HOOKS.lock().expect("keyring test hooks lock");
         g.force_err_primary = Some(msg.into());
-        g.mock_fallback = true;
         HookGuard
     }
 
@@ -1269,12 +1131,7 @@ pub mod test_hooks {
         let g = HOOKS.lock().expect("keyring test hooks lock");
         match backend {
             KeyringBackend::Primary => g.hang_primary,
-            KeyringBackend::Fallback => g.hang_fallback,
         }
-    }
-
-    pub(super) fn mock_fallback_active() -> bool {
-        HOOKS.lock().expect("keyring test hooks lock").mock_fallback
     }
 
     pub(super) fn mock_primary_active() -> bool {
@@ -1284,14 +1141,14 @@ pub mod test_hooks {
     pub(super) fn mock_primary_get(
         url: &str,
     ) -> Result<Option<(String, String)>, CredentialsStoreError> {
-        note_keyring_search_items(SERVICE_NAME, url);
+        note_keyring_search_items(&keyring_service_name(), url);
         let secret = {
             let g = HOOKS.lock().expect("keyring test hooks lock");
             g.mock_secrets.get(url).cloned()
         };
         match secret {
             Some(s) if !s.is_empty() => {
-                note_keyring_get_secret(SERVICE_NAME, url);
+                note_keyring_get_secret(&keyring_service_name(), url);
                 Ok(Some((BEARER_USERNAME.to_owned(), s)))
             }
             _ => Ok(None),
@@ -1299,35 +1156,14 @@ pub mod test_hooks {
     }
 
     pub(super) fn mock_primary_set(url: &str, secret: &str) -> Result<(), CredentialsStoreError> {
-        note_keyring_set_secret(SERVICE_NAME, url);
+        note_keyring_set_secret(&keyring_service_name(), url);
         let mut g = HOOKS.lock().expect("keyring test hooks lock");
         g.mock_secrets.insert(url.to_owned(), secret.to_owned());
         Ok(())
     }
 
     pub(super) fn mock_primary_delete(url: &str) -> Result<(), CredentialsStoreError> {
-        note_keyring_delete(SERVICE_NAME, url);
-        let mut g = HOOKS.lock().expect("keyring test hooks lock");
-        g.mock_secrets.remove(url);
-        Ok(())
-    }
-
-    pub(super) fn mock_fallback_get(
-        url: &str,
-    ) -> Result<Option<(String, String)>, CredentialsStoreError> {
-        let g = HOOKS.lock().expect("keyring test hooks lock");
-        Ok(g.mock_secrets
-            .get(url)
-            .map(|s| (BEARER_USERNAME.to_owned(), s.clone())))
-    }
-
-    pub(super) fn mock_fallback_set(url: &str, secret: &str) -> Result<(), CredentialsStoreError> {
-        let mut g = HOOKS.lock().expect("keyring test hooks lock");
-        g.mock_secrets.insert(url.to_owned(), secret.to_owned());
-        Ok(())
-    }
-
-    pub(super) fn mock_fallback_delete(url: &str) -> Result<(), CredentialsStoreError> {
+        note_keyring_delete(&keyring_service_name(), url);
         let mut g = HOOKS.lock().expect("keyring test hooks lock");
         g.mock_secrets.remove(url);
         Ok(())
@@ -1339,8 +1175,8 @@ pub mod test_hooks {
         g.mock_secrets.insert(url.to_owned(), secret.to_owned());
     }
 
-    /// Whether the mock fallback holds `secret` for `url` (test assertions).
-    pub fn mock_fallback_has(url: &str, secret: &str) -> bool {
+    /// Whether the mock Secret Service holds `secret` for `url` (test assertions).
+    pub fn mock_has(url: &str, secret: &str) -> bool {
         let g = HOOKS.lock().expect("keyring test hooks lock");
         g.mock_secrets.get(url).is_some_and(|s| s == secret)
     }
@@ -1352,11 +1188,9 @@ pub mod test_hooks {
             let g = HOOKS.lock().expect("keyring test hooks lock");
             match backend {
                 KeyringBackend::Primary => g.force_err_primary.clone(),
-                KeyringBackend::Fallback => g.force_err_fallback.clone(),
             }
         };
         if let Some(msg) = msg {
-            // Do not trip circuit here — composite keyring_read/write decide.
             return Err(CredentialsStoreError::Keyring(msg));
         }
         Ok(())
@@ -1467,46 +1301,6 @@ mod tests {
         );
     }
 
-    /// Named contract: primary Secret Service times out → automatic **secure**
-    /// fallback succeeds; secret is readable via secure path; file is only a
-    /// post-success mirror (not the recovery path). FORCE_FILE is not used.
-    #[test]
-    #[serial]
-    fn interactive_write_falls_back_when_primary_times_out() {
-        let _hooks =
-            test_hooks::simulate_blocked_primary_with_mock_fallback(Duration::from_millis(50));
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join(FILE_NAME);
-        let store = CredentialsStore::at_path_prefer_keyring(path.clone());
-        let secret = "secret-via-secure-fallback-timeout";
-        let url = "https://api.x.ai/v1/fallback-timeout";
-
-        store
-            .write_bearer(url, secret)
-            .expect("primary timeout must auto-fallback to secure backend");
-
-        assert!(
-            test_hooks::mock_fallback_has(url, secret),
-            "secret must live in the secure fallback store, not only as a file dump"
-        );
-
-        // RMW read probes secure backends (primary hangs, fallback hits).
-        let got = store
-            .read_for_update(url)
-            .expect("RMW read must succeed via fallback")
-            .expect("credential present after fallback write");
-        assert_eq!(got.0, BEARER_USERNAME);
-        assert_eq!(got.1, secret);
-
-        // File mirror after successful secure write is allowed; must not be the
-        // only place the secret exists (asserted via mock_fallback_has above).
-        if path.exists() {
-            let body = std::fs::read_to_string(&path).unwrap_or_default();
-            // Mirror may contain secret — that is dual-write after success.
-            let _ = body;
-        }
-    }
-
     /// Named contract: all secure backends hard-error → fail loud, no file dump.
     #[test]
     #[serial]
@@ -1540,29 +1334,6 @@ mod tests {
                     .contains(secret),
             "secret must not be written to file store when all secure backends fail"
         );
-    }
-
-    /// Named contract: primary hard-error → secure mock fallback still writes.
-    #[test]
-    #[serial]
-    fn interactive_write_falls_back_when_primary_errors() {
-        let _hooks =
-            test_hooks::simulate_primary_error_with_mock_fallback("simulated primary down");
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join(FILE_NAME);
-        let store = CredentialsStore::at_path_prefer_keyring(path);
-        let secret = "secret-via-secure-fallback-error";
-        let url = "https://api.x.ai/v1/fallback-error";
-
-        store
-            .write_bearer(url, secret)
-            .expect("primary error must auto-fallback to secure backend");
-        assert!(test_hooks::mock_fallback_has(url, secret));
-        let got = store
-            .read_for_update(url)
-            .expect("read via fallback")
-            .expect("present");
-        assert_eq!(got.1, secret);
     }
 
     /// File-only backend still writes (FORCE_FILE / at_path / tests).
@@ -1615,8 +1386,7 @@ mod tests {
         );
     }
 
-    /// Named contract: `read_for_update` propagates keyring errors; plain `read`
-    /// may still fall through to an empty file (resolve fail-open).
+    /// Named contract: Secret Service down fails loudly on resolve and RMW.
     #[test]
     #[serial]
     fn read_for_update_fail_closed_while_read_fail_opens() {
@@ -1626,11 +1396,16 @@ mod tests {
         let store = CredentialsStore::at_path_prefer_keyring(path);
         let url = "https://api.x.ai/v1";
 
+        let read_err = store
+            .read(url)
+            .expect_err("resolve read fails loudly when Secret Service is down");
         assert!(
-            store.read(url).unwrap().is_none(),
-            "resolve read fail-opens to empty file"
+            matches!(
+                read_err,
+                CredentialsStoreError::Keyring(_) | CredentialsStoreError::KeyringTimeout { .. }
+            ),
+            "got {read_err:?}"
         );
-        // Hook still forces keyring error; RMW re-probes and fail-closes.
         let err = store
             .read_for_update(url)
             .expect_err("RMW read must not invent empty from keyring error");
@@ -1716,10 +1491,10 @@ mod tests {
     }
 
     /// Named contract: a locked or timed-out Secret Service call must not leave
-    /// an extra sleeping `grok-keyring-op` worker. At most one helper per
-    /// backend (primary + fallback = 2) may stay in flight. Repeated resolve,
-    /// RMW, and write timeouts must reuse those helpers, not abandon a new
-    /// sleeper on every attempt (that is the overnight 3,200-thread leak).
+    /// an extra sleeping `grok-keyring-op` worker. At most one Secret Service
+    /// helper may stay in flight. Repeated resolve, RMW, and write timeouts
+    /// must reuse that helper, not abandon a new sleeper on every attempt
+    /// (that is the overnight 3,200-thread leak).
     #[test]
     #[serial]
     fn timed_out_secret_service_does_not_leave_unbounded_sleeping_workers() {
@@ -2001,6 +1776,222 @@ mod tests {
         assert_eq!(after.get_secret, before.get_secret);
         assert_eq!(after.set_secret, before.set_secret);
     }
+
+    fn leftover_file_hides(path: &std::path::Path, secret: &str) {
+        assert!(
+            !path.exists()
+                || !std::fs::read_to_string(path)
+                    .unwrap_or_default()
+                    .contains(secret),
+            "leftover provider_credentials.json still holds a secret"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn secret_service_round_trip_session_key() {
+        let dir = TempDir::new().unwrap();
+        let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", dir.path());
+        let _hooks = test_hooks::simulate_in_memory_keyring();
+        let account = "user@example.com";
+        let url = format!("supergrok-session:{account}");
+        assert_eq!(url, "supergrok-session:user@example.com");
+        assert_eq!(SERVICE_NAME, "grok-build");
+        let path = dir.path().join(FILE_NAME);
+        let store = CredentialsStore::at_path_prefer_keyring(path.clone());
+        let secret = "session-key-example";
+        store.write(&url, "key", secret).unwrap();
+        let got = store.read(&url).unwrap().expect("session key present");
+        assert_eq!(got.0, "key");
+        assert_eq!(got.1, secret);
+        assert!(
+            test_hooks::mock_has(&url, secret),
+            "session key must live in Secret Service item supergrok-session:{{account}}"
+        );
+        leftover_file_hides(&path, secret);
+    }
+
+    #[test]
+    #[serial]
+    fn secret_service_round_trip_refresh_token() {
+        let dir = TempDir::new().unwrap();
+        let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", dir.path());
+        let _hooks = test_hooks::simulate_in_memory_keyring();
+        let account = "user@example.com";
+        let url = format!("supergrok-session:{account}#refresh_token");
+        assert_eq!(url, "supergrok-session:user@example.com#refresh_token");
+        assert_eq!(SERVICE_NAME, "grok-build");
+        let path = dir.path().join(FILE_NAME);
+        let store = CredentialsStore::at_path_prefer_keyring(path.clone());
+        let secret = "refresh-token-example";
+        store.write(&url, "refresh_token", secret).unwrap();
+        let got = store.read(&url).unwrap().expect("refresh token present");
+        assert_eq!(got.0, "refresh_token");
+        assert_eq!(got.1, secret);
+        assert!(
+            test_hooks::mock_has(&url, secret),
+            "refresh token must live in Secret Service item supergrok-session:{{account}}#refresh_token"
+        );
+        leftover_file_hides(&path, secret);
+    }
+
+    #[test]
+    #[serial]
+    fn secret_service_down_fails_loudly() {
+        let dir = TempDir::new().unwrap();
+        let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", dir.path());
+        let _hooks = test_hooks::simulate_keyring_error("simulated secret service down");
+        let path = dir.path().join(FILE_NAME);
+        let store = CredentialsStore::at_path_prefer_keyring(path.clone());
+        let url = "supergrok-session:user@example.com";
+        let secret = "must-not-land-on-disk-example";
+
+        let read_err = store
+            .read(url)
+            .expect_err("Secret Service down must fail loudly on read");
+        let read_msg = read_err.to_string();
+        assert!(
+            read_msg.contains("OS secret store") || read_msg.contains("Secret Service"),
+            "loud read fail must mention secret store: {read_msg}"
+        );
+        assert!(
+            !matches!(read_err, CredentialsStoreError::Io(_)),
+            "down is not a silent skip"
+        );
+
+        let write_err = store
+            .write(url, "key", secret)
+            .expect_err("Secret Service down must fail loudly on write");
+        let write_msg = write_err.to_string();
+        assert!(
+            write_msg.contains("OS secret store") || write_msg.contains("Secret Service"),
+            "loud write fail must mention secret store: {write_msg}"
+        );
+        leftover_file_hides(&path, secret);
+    }
+
+    #[test]
+    #[serial]
+    fn one_time_file_secret_moves_to_secret_service_then_file_is_gone() {
+        let dir = TempDir::new().unwrap();
+        let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", dir.path());
+        let _hooks = test_hooks::simulate_in_memory_keyring();
+        let account = "user@example.com";
+        let url = format!("supergrok-session:{account}");
+        let leftover_secret = "leftover-session-example";
+        let path = dir.path().join(FILE_NAME);
+        let leftover = format!(
+            r#"{{"credentials":{{"{url}":{{"username":"key","secret":"{leftover_secret}"}}}}}}"#
+        );
+        std::fs::write(&path, leftover).unwrap();
+        let store = CredentialsStore::at_path_prefer_keyring(path.clone());
+        let got = store
+            .read(&url)
+            .unwrap()
+            .expect("leftover file secret must move to Secret Service");
+        assert_eq!(got.0, "key");
+        assert_eq!(got.1, leftover_secret);
+        assert!(
+            test_hooks::mock_has(&url, leftover_secret),
+            "leftover must live in Secret Service after the one-time move"
+        );
+        leftover_file_hides(&path, leftover_secret);
+        let again = store
+            .read(&url)
+            .unwrap()
+            .expect("secret remains after leftover file is gone");
+        assert_eq!(again.1, leftover_secret);
+        leftover_file_hides(&path, leftover_secret);
+    }
+
+    #[test]
+    #[serial]
+    fn empty_provider_credentials_json_still_loads() {
+        let dir = TempDir::new().unwrap();
+        let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", dir.path());
+        let _hooks = test_hooks::simulate_in_memory_keyring();
+        let url = "https://example.com/v1";
+
+        let missing = CredentialsStore::at_path_prefer_keyring(dir.path().join(FILE_NAME));
+        assert!(
+            missing.read(url).unwrap().is_none(),
+            "missing leftover file still loads"
+        );
+
+        std::fs::write(dir.path().join(FILE_NAME), "").unwrap();
+        let empty = CredentialsStore::at_path_prefer_keyring(dir.path().join(FILE_NAME));
+        assert!(
+            empty.read(url).unwrap().is_none(),
+            "empty leftover file still loads"
+        );
+
+        std::fs::write(dir.path().join(FILE_NAME), "{}\n").unwrap();
+        let object = CredentialsStore::at_path_prefer_keyring(dir.path().join(FILE_NAME));
+        assert!(
+            object.read(url).unwrap().is_none(),
+            "empty leftover JSON object still loads"
+        );
+
+        let file_only_missing = CredentialsStore::at_path(dir.path().join("absent.json"));
+        assert!(
+            file_only_missing.read(url).unwrap().is_none(),
+            "missing file backend still loads"
+        );
+    }
+
+    #[test]
+    fn kernel_keyring_fallback_is_gone() {
+        let login_toml = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
+        let shell_toml = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../xai-grok-shell/Cargo.toml"
+        ));
+        let src = include_str!("credentials_store.rs");
+        let product = src.split("mod tests {").next().expect("tests module");
+        for body in [login_toml, shell_toml, product] {
+            assert!(
+                !body.contains("linux-keyutils"),
+                "login/shell Cargo.toml and credentials_store product must not keep linux-keyutils"
+            );
+            assert!(
+                !body.contains("linux_keyutils"),
+                "credentials_store product must not keep a kernel keyring crate path"
+            );
+            assert!(
+                !body.contains("keyutils_store"),
+                "credentials_store product must not keep a kernel keyring store helper"
+            );
+        }
+        assert!(
+            !product.contains("fallback_get_os"),
+            "credentials_store product must not keep kernel keyring fallback_get_os"
+        );
+        assert!(
+            product.contains("There is no kernel keyring fallback"),
+            "module docs must say kernel keyring fallback is gone"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn grok_build_still_reads_console_api_key_from_auth_json() {
+        let dir = TempDir::new().unwrap();
+        let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", dir.path());
+        let _auth_path = xai_grok_test_support::EnvGuard::unset("GROK_AUTH_PATH");
+        let console_key = "console-api-key-example";
+        crate::storage::store_api_key(dir.path(), console_key).expect("store console key");
+        let got = crate::storage::read_api_key(dir.path()).expect("console key readable");
+        assert_eq!(got, console_key);
+        let auth_json = std::fs::read_to_string(dir.path().join("auth.json")).unwrap();
+        assert!(
+            auth_json.contains("xai::api_key"),
+            "Grok Build still reads the console API key from the xai::api_key auth.json scope"
+        );
+        assert!(
+            auth_json.contains(console_key),
+            "console API key remains in auth.json"
+        );
+    }
 }
 
 /// Linux `/proc` thread-name count. Used by the leak contract test.
@@ -2014,4 +2005,104 @@ fn count_threads_named(name: &str) -> usize {
         (comm.trim() == name).then_some(())
     })
     .count()
+}
+
+/// The keyring service this process uses. Unit tests (cfg(test)), cargo test-harness
+/// binaries and GROK_KEYRING_TEST_NAMESPACE get their own per-process namespace,
+/// SERVICE_NAME-test-<pid>, so test code never reads or writes the production service even
+/// when it reaches the real Secret Service. Builds on #315, which keeps unit tests on the file
+/// store and the mock primary.
+pub(crate) fn keyring_service_name() -> std::borrow::Cow<'static, str> {
+    static NAME: LazyLock<String> = LazyLock::new(|| {
+        let test_env = cfg!(test)
+            || std::env::var_os("GROK_KEYRING_TEST_NAMESPACE").is_some()
+            || std::env::current_exe().is_ok_and(|exe| is_test_harness_exe(&exe));
+        if test_env {
+            format!("{SERVICE_NAME}-test-{}", std::process::id())
+        } else {
+            SERVICE_NAME.to_owned()
+        }
+    });
+    std::borrow::Cow::Borrowed(NAME.as_str())
+}
+/// The environment label pool slots are paired with (#329): "test" while this build resolves a
+/// test keyring namespace, else "prod".
+pub(crate) fn pool_env_label() -> &'static str {
+    if keyring_service_name() == SERVICE_NAME {
+        "prod"
+    } else {
+        "test"
+    }
+}
+/// Whether exe is a cargo test harness binary: target/<profile>/deps/<crate>-<16 hex>, or the
+/// newer build-dir layout target/<profile>/build/<crate>/<hash>/out/<crate>-<16 hex>.
+pub(crate) fn is_test_harness_exe(exe: &Path) -> bool {
+    let Some(name) = exe.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let parent = exe
+        .parent()
+        .and_then(|dir| dir.file_name())
+        .and_then(|n| n.to_str());
+    let in_harness_dir = match parent {
+        Some("deps") => true,
+        Some("out") => exe
+            .ancestors()
+            .skip(2)
+            .any(|dir| dir.file_name().is_some_and(|n| n == "build")),
+        _ => false,
+    };
+    let Some((_, hash)) = name.rsplit_once('-') else {
+        return false;
+    };
+    in_harness_dir && hash.len() == 16 && hash.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Contract: test and production keyring items are separate. Builds on #315 (unit tests use
+/// the file store and the mock primary); this pins that no test path can name the production
+/// Secret Service service, even if it reaches the real keyring.
+#[cfg(test)]
+mod keyring_namespace_contract_tests {
+    use super::*;
+
+    #[test]
+    fn tests_never_touch_the_production_keyring_service() {
+        let service = keyring_service_name();
+        assert_ne!(
+            service.as_ref(),
+            SERVICE_NAME,
+            "a test resolved the production service"
+        );
+        assert_eq!(
+            service.as_ref(),
+            format!("{SERVICE_NAME}-test-{}", std::process::id()),
+            "tests use a per-process test namespace"
+        );
+    }
+
+    #[test]
+    fn test_harness_binaries_are_detected_from_their_path() {
+        assert!(is_test_harness_exe(Path::new(
+            "/w/target/debug/deps/xai_grok_shell-0123456789abcdef"
+        )));
+        assert!(is_test_harness_exe(Path::new(
+            "/w/target/release/deps/grok_oss-fedcba9876543210"
+        )));
+        // Newer cargo build-dir layout: target/<profile>/build/<crate>/<hash>/out/<crate>-<hash>.
+        assert!(is_test_harness_exe(Path::new(
+            "/w/target/debug/build/xai-grok-shell/0123456789abcdef/out/xai_grok_shell-0123456789abcdef"
+        )));
+        assert!(!is_test_harness_exe(Path::new(
+            "/w/target/debug/build/foo/0123456789abcdef/out/build-script-build"
+        )));
+        assert!(!is_test_harness_exe(Path::new(
+            "/home/user/.cargo/bin/grok-oss"
+        )));
+        assert!(!is_test_harness_exe(Path::new(
+            "/w/target/release/grok-oss"
+        )));
+        assert!(!is_test_harness_exe(Path::new(
+            "/w/target/debug/deps/libfoo-0123456789abcdef.so"
+        )));
+    }
 }

@@ -799,7 +799,7 @@ impl ScrollbackState {
         removed
     }
 
-    /// Preferred streaming append: writes the chunk, invalidates the render cache, and marks height dirty.
+    /// Immediate markdown render of one chunk. Live ACP uses `push_chunk_to_agent_deferred`.
     /// Returns false if the entry is missing or is not an agent message.
     pub fn push_chunk_to_agent(&mut self, id: EntryId, chunk: &str) -> bool {
         if let Some(entry) = self.entries.get_mut(&id)
@@ -814,7 +814,8 @@ impl ScrollbackState {
         false
     }
 
-    /// Push a chunk to an agent message entry without rendering markdown yet.
+    /// Append a chunk without rendering markdown yet. Height is dirty until the next
+    /// `ensure_wrapped` / `finish`. Live ACP and replay both use this path.
     pub fn push_chunk_to_agent_deferred(&mut self, id: EntryId, chunk: &str) -> bool {
         if let Some(entry) = self.entries.get_mut(&id)
             && let RenderBlock::AgentMessage(ref mut msg) = entry.block

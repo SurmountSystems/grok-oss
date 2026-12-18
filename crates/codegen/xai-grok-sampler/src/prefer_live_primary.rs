@@ -71,11 +71,43 @@ pub(crate) fn switch_api_host_with_identity(config: &mut SamplerConfig, new_base
     );
 }
 
-pub(crate) fn is_session_identity(config: &SamplerConfig, token: &str) -> bool {
+/// Compact JWT shape (`header.payload.sig`). SuperGrok session and pool tokens
+/// are JWTs; console API keys are not.
+fn token_looks_like_jwt(token: &str) -> bool {
+    let t = token.trim();
+    if !t.starts_with("eyJ") {
+        return false;
+    }
+    let mut dots = 0usize;
+    for ch in t.chars() {
+        if ch == '.' {
+            dots += 1;
+            if dots > 2 {
+                return false;
+            }
+        } else if !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-' {
+            return false;
+        }
+    }
+    dots == 2
+}
+
+fn is_auth_json_session_identity(config: &SamplerConfig, token: &str) -> bool {
     config
         .session_identity_key
         .as_deref()
         .is_some_and(|s| s.trim() == token.trim())
+}
+
+/// SuperGrok identity: the `auth.json` session JWT, or a pool JWT (cli-chat-proxy
+/// + bearer). Reconstruct keeps `session_identity_key` as the `auth.json` token,
+/// so a pool JWT in failover is identified by JWT shape, not that field.
+pub(crate) fn is_session_identity(config: &SamplerConfig, token: &str) -> bool {
+    let t = token.trim();
+    if t.is_empty() {
+        return false;
+    }
+    is_auth_json_session_identity(config, t) || token_looks_like_jwt(t)
 }
 
 /// Label for hop status/toast: session JWT vs console API key (no secrets).
@@ -116,8 +148,9 @@ pub fn primary_is_memoized_credit_exhausted(config: &SamplerConfig) -> bool {
         return false;
     }
     // Session-side primary: live token may have rotated after mark.
+    // A live pool JWT is a different SuperGrok identity than `session_identity_key`.
     config.bearer_resolver.is_some()
-        || is_session_identity(config, active)
+        || is_auth_json_session_identity(config, active)
         || active.is_empty()
         || active == sess
 }
@@ -125,7 +158,12 @@ pub fn primary_is_memoized_credit_exhausted(config: &SamplerConfig) -> bool {
 /// Pop the next distinct live failover key and switch API host / bearer with it.
 /// Returns switch reason (no secrets). Does **not** rebuild a client.
 ///
-/// For [`HopCause::CreditExhausted`], marks the left identity exhausted.
+/// For [`HopCause::CreditExhausted`] and [`HopCause::CredentialRejected`],
+/// marks the left identity exhausted and does not keep it in
+/// [`SamplerConfig::failover_api_keys`] (the used-up retain would drop it).
+/// For [`HopCause::RateLimited`], appends the left credential so a later
+/// non-rate-limit outcome can return to it. Does not write auth.json or
+/// Secret Service.
 pub(crate) fn rotate_identity_config(
     config: &mut SamplerConfig,
     cause: HopCause,
@@ -152,14 +190,19 @@ pub(crate) fn rotate_identity_config(
     config.failover_api_keys.retain(|k| k.trim() != next_trim);
     let prev_fp = fingerprint_secret(&active);
     let next_fp = fingerprint_secret(&next_key);
+    let had_bearer = config.bearer_resolver.is_some();
     let next_is_session = is_session_identity(config, &next_trim);
-    let active_is_session =
-        is_session_identity(config, &active) || config.bearer_resolver.is_some();
+    let active_is_session = is_session_identity(config, &active) || had_bearer;
+    let left_pool_jwt =
+        token_looks_like_jwt(&active) && !is_auth_json_session_identity(config, &active);
     let log_msg = match cause {
         HopCause::CreditExhausted => {
             "out of allowance on active credential; switching to next identity"
         }
         HopCause::RateLimited => "rate limited on active credential; switching to next identity",
+        HopCause::CredentialRejected => {
+            "credentials rejected on active key; switching to next identity"
+        }
     };
     tracing::info!(
         target: crate::sampling_log::TARGET,
@@ -173,17 +216,28 @@ pub(crate) fn rotate_identity_config(
     config.api_key = Some(next_key);
 
     if next_is_session {
-        // Key → session: restore session host + live bearer when available.
+        // SuperGrok (auth.json session or pool JWT): cli-chat-proxy + bearer.
         if let Some(url) = config.session_base_url.clone() {
             switch_api_host_with_identity(config, &url);
         }
-        if let Some(resolver) = config.stashed_bearer_resolver.take() {
-            config.bearer_resolver = Some(resolver);
-        } else if let Some(resolver) = config.session_bearer_resolver.clone() {
-            // Live re-bind without prior stash (key-primary mid-switch / next turn).
-            config.bearer_resolver = Some(resolver);
+        if looks_like_cli_chat_proxy_url(&config.base_url) {
+            ensure_cli_chat_proxy_headers(&mut config.extra_headers);
+        }
+        if is_auth_json_session_identity(config, &next_trim) {
+            if let Some(resolver) = config.stashed_bearer_resolver.take() {
+                config.bearer_resolver = Some(resolver);
+            } else if let Some(resolver) = config.session_bearer_resolver.clone() {
+                // Live re-bind without prior stash (key-primary mid-switch / next turn).
+                config.bearer_resolver = Some(resolver);
+            } else {
+                config.bearer_resolver = None;
+            }
         } else {
-            // No live resolver available; wire the session JWT as a static key.
+            // Pool JWT: static SuperGrok bearer. Do not reinstall the auth.json
+            // resolver, which would send a different account.
+            if config.bearer_resolver.is_some() {
+                config.stashed_bearer_resolver = config.bearer_resolver.take();
+            }
             config.bearer_resolver = None;
         }
     } else {
@@ -211,14 +265,20 @@ pub(crate) fn rotate_identity_config(
     let to_label = credential_label(config, &next_trim, next_is_session);
     let hop_reason = exhausted_identity::format_hop_reason(from_label, to_label, cause);
 
-    // Credit / allowance only: 1h memo so subsequent turns stay off dead keys.
+    // Credit / allowance and rejected keys: 1h memo so later turns skip dead keys.
     // Rate-limit switches rely on shared cooldown, not this memo.
-    if matches!(cause, HopCause::CreditExhausted) {
+    if matches!(
+        cause,
+        HopCause::CreditExhausted | HopCause::CredentialRejected
+    ) {
         if !active_fp.is_empty() {
             exhausted_identity::mark_exhausted(&active_fp);
         }
-        // JWT refresh: also mark session_identity_key when leaving session.
-        if active_is_session
+        // JWT refresh: also mark session_identity_key when leaving the auth.json
+        // SuperGrok login. A pool JWT is a different identity; do not take the
+        // unused auth.json fingerprint down with it.
+        if !(left_pool_jwt && !had_bearer)
+            && active_is_session
             && let Some(sess) = config
                 .session_identity_key
                 .as_deref()
@@ -227,9 +287,80 @@ pub(crate) fn rotate_identity_config(
         {
             exhausted_identity::mark_exhausted(&fingerprint_secret(sess));
         }
+    } else if matches!(cause, HopCause::RateLimited) && !active.is_empty() {
+        // Return-to key: used-up retain would not drop this identity.
+        let already = config.failover_api_keys.iter().any(|k| k.trim() == active);
+        if !already {
+            config.failover_api_keys.push(active);
+        }
     }
 
     Some(hop_reason)
+}
+
+/// After a rate-limit hop, HTTP 400 on the new key is not a rate limit.
+/// Put the session credential first so rotate returns to it and skips any
+/// remaining failovers. No-op when the session is active, missing, or
+/// memoized used-up.
+pub(crate) fn prefer_session_return_after_non_rate_limit(config: &mut SamplerConfig) {
+    let Some(sess) = config
+        .session_identity_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    let active = config.api_key.as_deref().unwrap_or("").trim();
+    if sess == active {
+        return;
+    }
+    if exhausted_identity::is_exhausted(&fingerprint_secret(&sess)) {
+        return;
+    }
+    let Some(idx) = config
+        .failover_api_keys
+        .iter()
+        .position(|k| k.trim() == sess)
+    else {
+        return;
+    };
+    let session_key = config.failover_api_keys.remove(idx);
+    config.failover_api_keys.insert(0, session_key);
+}
+
+/// Memoize the live key as rejected when a 400 hop has no remaining identity.
+/// Does not delete the session credential from stores.
+pub(crate) fn mark_active_credential_rejected(config: &SamplerConfig) {
+    let active = config.api_key.as_deref().unwrap_or("").trim();
+    if !active.is_empty() {
+        exhausted_identity::mark_exhausted(&fingerprint_secret(active));
+    }
+    let had_bearer = config.bearer_resolver.is_some();
+    let active_is_session = is_session_identity(config, active) || had_bearer;
+    let left_pool_jwt =
+        token_looks_like_jwt(active) && !is_auth_json_session_identity(config, active);
+    if !(left_pool_jwt && !had_bearer)
+        && active_is_session
+        && let Some(sess) = config
+            .session_identity_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != active)
+    {
+        exhausted_identity::mark_exhausted(&fingerprint_secret(sess));
+    }
+}
+
+/// Operator-facing copy when the session credential and the console key both
+/// fail after a hop. Names both labels. Does not mention secrets.
+pub(crate) fn both_identities_rejected_user_message() -> String {
+    format!(
+        "credentials rejected on {} and {}; no further request this turn",
+        CredentialLabel::SuperGrokSession.as_str(),
+        CredentialLabel::ConsoleKey.as_str(),
+    )
 }
 
 /// Drop blank, active-duplicate, and memoized-out-of-allowance keys from the
@@ -966,6 +1097,166 @@ mod tests {
             assert!(
                 crate::exhausted_identity::is_credential_exhausted(session),
                 "real compact HTTP 402 may leave SuperGrok; printout must not be why"
+            );
+        });
+    }
+
+    /// Unsigned JWT-shaped SuperGrok pool tokens for user1@example.com and
+    /// user2@example.com. Reconstruct keeps `session_identity_key` as the
+    /// unused auth.json JWT (user3@example.com), so these must not match it.
+    const POOL_JWT_USER1: &str =
+        "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyMS1leGFtcGxlLWNvbSJ9.sig1";
+    const POOL_JWT_USER2: &str =
+        "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyMi1leGFtcGxlLWNvbSJ9.sig2";
+    const AUTH_JSON_JWT_USER3: &str =
+        "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyMy1leGFtcGxlLWNvbSJ9.sig3";
+    const CONSOLE_KEY_EXAMPLE_HOST: &str = "xai-console-example-host";
+
+    fn pooled_mode_sampler() -> SamplerConfig {
+        SamplerConfig {
+            api_key: Some(POOL_JWT_USER1.into()),
+            failover_api_keys: vec![POOL_JWT_USER2.into(), CONSOLE_KEY_EXAMPLE_HOST.into()],
+            base_url: "https://cli-chat-proxy.example-host/v1".into(),
+            model: "grok-4".into(),
+            session_identity_key: Some(AUTH_JSON_JWT_USER3.into()),
+            failover_base_url: Some("https://api.example-host/v1".into()),
+            session_base_url: Some("https://cli-chat-proxy.example-host/v1".into()),
+            ..Default::default()
+        }
+    }
+
+    fn has_cli_chat_proxy_bearer_headers(config: &SamplerConfig) -> bool {
+        config
+            .extra_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("X-XAI-Token-Auth"))
+            && config
+                .extra_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("x-authenticateresponse"))
+    }
+
+    /// Frozen Stream C: a pool JWT is a SuperGrok identity. A real HTTP 402 on
+    /// that JWT memoizes it the same way the single-login session JWT does, hops
+    /// to the next pool JWT as SuperGrok (cli-chat-proxy + bearer), and labels
+    /// SuperGrokSession, not ConsoleKey. Unused auth.json is not that identity.
+    #[test]
+    fn real_402_on_a_pool_account_hops_like_the_single_login() {
+        exhausted_identity::with_memo_lock(|| {
+            let mut config = pooled_mode_sampler();
+            let reason = rotate_identity_config(&mut config, HopCause::CreditExhausted)
+                .expect("real HTTP 402 on a pool JWT must hop to the next identity");
+            assert_eq!(
+                config.api_key.as_deref(),
+                Some(POOL_JWT_USER2),
+                "402 on the user1@example.com pool JWT must hop to user2@example.com"
+            );
+            assert!(
+                config.base_url.contains("cli-chat-proxy"),
+                "pool JWT hop must stay on SuperGrok cli-chat-proxy, not console: {}",
+                config.base_url
+            );
+            assert!(
+                !config.base_url.contains("api.example-host"),
+                "must not switch to the console host for a pool JWT: {}",
+                config.base_url
+            );
+            assert!(
+                has_cli_chat_proxy_bearer_headers(&config),
+                "pool JWT hop must keep cli-chat-proxy bearer headers: {:?}",
+                config.extra_headers.keys().collect::<Vec<_>>()
+            );
+            assert!(
+                config.bearer_resolver.is_none(),
+                "pool JWT is a static SuperGrok bearer; do not reinstall the auth.json resolver"
+            );
+            assert_eq!(
+                reason, "Switched to next SuperGrok session (out of allowance)",
+                "pool JWT hop must label SuperGrokSession, not ConsoleKey: {reason}"
+            );
+            assert!(exhausted_identity::is_credential_hop_reason(&reason));
+            assert!(
+                exhausted_identity::is_credential_exhausted(POOL_JWT_USER1),
+                "real HTTP 402 must memoize the pool JWT the same way the session JWT is memoized"
+            );
+            assert!(
+                !exhausted_identity::is_credential_exhausted(AUTH_JSON_JWT_USER3),
+                "402 on a pool account must not memoize the unused auth.json SuperGrok JWT"
+            );
+            assert!(
+                !exhausted_identity::is_credential_exhausted(POOL_JWT_USER2),
+                "the next pool JWT must stay live"
+            );
+            assert!(
+                config
+                    .failover_api_keys
+                    .iter()
+                    .any(|k| k.trim() == CONSOLE_KEY_EXAMPLE_HOST),
+                "console key stays last after pool peers: {:?}",
+                config.failover_api_keys
+            );
+
+            // Next request leftover memo (same reconstruct hop as single-login 402).
+            let mut next_turn = pooled_mode_sampler();
+            let leftover = prefer_live_identity_after_credit_exhaust(&mut next_turn)
+                .expect("leftover pool HTTP 402 memo must hop the next request");
+            assert_eq!(next_turn.api_key.as_deref(), Some(POOL_JWT_USER2));
+            assert!(
+                next_turn.base_url.contains("cli-chat-proxy"),
+                "leftover pool 402 hop must stay SuperGrok: {}",
+                next_turn.base_url
+            );
+            assert_eq!(
+                leftover, "Switched to next SuperGrok session (out of allowance)",
+                "leftover pool hop must label SuperGrokSession: {leftover}"
+            );
+        });
+    }
+
+    /// Frozen Stream C fail-open: a client printout of included SuperGrok period
+    /// limits at 100% (remaining 0) must not memoize or skip a pool account and
+    /// must not hop. Leave that pool JWT only after a real SuperGrok HTTP 402.
+    #[test]
+    fn client_printout_100_percent_does_not_skip_a_pool_account() {
+        exhausted_identity::with_memo_lock(|| {
+            let action = exhausted_identity::sync_allowance_exhaust_from_usage(
+                100.0,
+                Some(POOL_JWT_USER1),
+                true,
+            );
+            assert_eq!(
+                action,
+                exhausted_identity::AllowanceExhaustAction::None,
+                "client 100% printout must not mark a pool JWT; got {action:?}"
+            );
+            assert!(
+                !exhausted_identity::is_credential_exhausted(POOL_JWT_USER1),
+                "must not skip the user1@example.com pool account from a 100% printout"
+            );
+
+            let mut config = pooled_mode_sampler();
+            assert!(
+                prefer_live_identity_after_credit_exhaust(&mut config).is_none(),
+                "prefer_live must not hop a pool JWT on an unproven client 100% printout"
+            );
+            assert_eq!(
+                config.api_key.as_deref(),
+                Some(POOL_JWT_USER1),
+                "user1@example.com must stay the live pool JWT"
+            );
+            assert!(
+                config.base_url.contains("cli-chat-proxy"),
+                "must stay on SuperGrok host: {}",
+                config.base_url
+            );
+            prune_exhausted_failover_candidates(&mut config);
+            assert!(
+                config
+                    .failover_api_keys
+                    .iter()
+                    .any(|k| k.trim() == POOL_JWT_USER2),
+                "100% printout must not prune the user2@example.com pool JWT: {:?}",
+                config.failover_api_keys
             );
         });
     }

@@ -1,6 +1,6 @@
 //! Cross-process shared rate-limit cooldowns for Grok OSS.
 //!
-//! Multiple `grok-oss` processes coordinate via flock + JSON under
+//! Multiple `grok-oss` processes coordinate via file lock + JSON under
 //! `$GROK_HOME/rate_limits/` so concurrent sessions do not stampede a
 //! rate-limited API. See Surmount FORK.md.
 //!

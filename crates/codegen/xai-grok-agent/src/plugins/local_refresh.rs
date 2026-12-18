@@ -41,7 +41,7 @@ fn refresh_local_installs_in(
     trust: &TrustStore,
     force: bool,
 ) -> RefreshSummary {
-    // Registry flock across load→refresh→save like every shell writer, or an
+    // Registry file lock across load→refresh→save like every shell writer, or an
     // overlapping writer's fresh entries are lost to this stale snapshot.
     let _lock =
         match super::install_registry::lock_registry(install_dir, REFRESH_REGISTRY_LOCK_TIMEOUT) {
@@ -443,7 +443,7 @@ mod tests {
         assert!(installed.repo_path.join("agents/new.md").exists());
     }
 
-    /// While a shell writer holds the registry flock, the refresh must skip its load→mutate→save (it reruns next spawn).
+    /// While a shell writer holds the registry file lock, the refresh must skip its load→mutate→save (it reruns next spawn).
     #[test]
     #[serial(home_env)]
     fn refresh_skips_registry_writes_while_flock_held() {

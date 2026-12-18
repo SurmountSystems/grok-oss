@@ -61,7 +61,7 @@ pub enum PluginInstallError {
     Blocked {
         reason: String,
     },
-    /// The install-registry flock could not be acquired.
+    /// The install-registry file lock could not be acquired.
     RegistryLock {
         detail: String,
     },
@@ -109,7 +109,7 @@ impl std::fmt::Display for PluginInstallError {
 pub fn install_plugin(source: &str, cwd: &Path) -> Result<InstallOutcome, PluginInstallError> {
     let install_source = git_install::parse_install_source(source, cwd);
     let is_local = matches!(install_source, git_install::InstallSource::Local { .. });
-    // Release the registry lock before `post_install_plugin`'s config-init flock: holding both
+    // Release the registry lock before `post_install_plugin`'s config-init file lock: holding both
     // inverts the documented init ⊃ registry order (see `acquire::lock_install_registry`).
     let repo_key = {
         let _registry_lock = acquire::lock_install_registry()
@@ -151,7 +151,7 @@ pub enum UninstallError {
         other_plugins: Vec<String>,
         total: usize,
     },
-    /// The install-registry flock could not be acquired.
+    /// The install-registry file lock could not be acquired.
     RegistryLock {
         detail: String,
     },
@@ -287,7 +287,7 @@ pub enum UpdateError {
     NotFound {
         name: String,
     },
-    /// The install-registry flock could not be acquired.
+    /// The install-registry file lock could not be acquired.
     RegistryLock {
         detail: String,
     },
@@ -605,7 +605,7 @@ pub enum MarketplaceInstallError {
         detail: String,
     },
     Install(InstallError),
-    /// The install-registry flock could not be acquired.
+    /// The install-registry file lock could not be acquired.
     RegistryLock {
         detail: String,
     },
@@ -1135,7 +1135,7 @@ fn install_marketplace_entry(
 pub fn uninstall_marketplace_source_plugins(
     source_identity: &str,
 ) -> Result<Vec<String>, UninstallError> {
-    // Registry lock nests inside the caller's config-init flock.
+    // Registry lock nests inside the caller's config-init file lock.
     let _registry_lock = acquire::lock_install_registry()
         .map_err(|detail| UninstallError::RegistryLock { detail })?;
     let mut registry = InstallRegistry::load();
@@ -1173,7 +1173,7 @@ pub fn uninstall_marketplace_source_plugins(
 }
 
 /// The ONE add-write core (modal + CLI): appends a `[[marketplace.sources]]` entry and the official
-/// flag in one atomic write (idempotent); callers hold the config-init flock across check→write.
+/// flag in one atomic write (idempotent); callers hold the config-init file lock across check→write.
 pub fn add_marketplace_source(
     config_path: &Path,
     name: &str,
@@ -1313,7 +1313,7 @@ pub enum MarketplaceSourceRemoval {
     NotFound,
 }
 
-/// The ONE remove-write core (modal + CLI); callers hold the config-init flock across check→write.
+/// The ONE remove-write core (modal + CLI); callers hold the config-init file lock across check→write.
 /// Always leaves `official_marketplace_auto_installed` set so auto-register can't re-add the source.
 pub fn remove_marketplace_source_from_stores(
     config_path: &Path,

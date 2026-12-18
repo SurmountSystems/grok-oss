@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "Lightweight typed client for hub-proxied workspace.* RPCs (shared by xai-grok-shell proxy mode and other consumers)"
 
+[lib]
+doctest = false
+
 [dependencies]
 semver = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

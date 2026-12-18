@@ -244,12 +244,15 @@ pub fn section_running_subagents(
          Keep working; completion is a notification. \
          Use follow_up with the subagent_id to continue a still-running nested specialist. \
          A completed id uses resume_from. Do not kill or respawn. \
-         Use `{}` with the subagent_id for an optional snapshot (omit timeout or pass 0). \
-         Do not start a blocking wait on a long-running builder. \
+         Waiting on a still-running subagent is one blocking wait via `{}` that returns once, when the subagent finishes or reports. Do not poll. Snapshots do not add progress turns or progress narration to the parent. \
          Use `{}` with the subagent_id to cancel a subagent.\n{lines}",
         tools.poll, tools.cancel
     ))
 }
+
+/// After compact, keep only the latest completed nested agents in the reminder.
+/// Older ids are omitted so a long session does not dump the full history.
+pub const POST_COMPACT_COMPLETED_SUBAGENTS_CAP: usize = 3;
 
 /// `## Completed Subagents`, or `None` when empty. Compact of an L2 keeps
 /// these ids so `resume_from` still works after history is replaced.
@@ -257,11 +260,25 @@ pub fn section_completed_subagents(subagents: &[RunningSubagent<'_>]) -> Option<
     if subagents.is_empty() {
         return None;
     }
-    let lines = subagents
+    let omitted = subagents
+        .len()
+        .saturating_sub(POST_COMPACT_COMPLETED_SUBAGENTS_CAP);
+    let kept = subagents
+        .len()
+        .checked_sub(POST_COMPACT_COMPLETED_SUBAGENTS_CAP)
+        .and_then(|start| subagents.get(start..))
+        .unwrap_or(subagents);
+    let mut lines = kept
         .iter()
         .map(format_subagent_line)
         .collect::<Vec<_>>()
         .join("\n");
+    if omitted > 0 {
+        lines.push('\n');
+        lines.push_str(&format!(
+            "... and {omitted} earlier completed nested agents omitted after compact"
+        ));
+    }
     Some(format!(
         "## Completed Subagents\n\
          These nested specialists finished before this compaction. Their ids are still valid. \
@@ -596,9 +613,17 @@ mod tests {
         assert!(!out.contains("get_task_output"));
         assert!(
             out.contains("Keep working")
-                && out.contains("omit timeout or pass 0")
-                && out.contains("Do not start a blocking wait"),
-            "compact reminder must be fire-and-return, not a blocking wait: {out}"
+                && out.contains("one blocking")
+                && out.contains("returns once")
+                && out.contains("Do not poll"),
+            "compact reminder: waiting is one blocking call that returns once: {out}"
+        );
+        let lower = out.to_ascii_lowercase();
+        assert!(
+            !lower.contains("omit timeout or pass 0")
+                && !lower.contains("do not start a blocking wait")
+                && !lower.contains("optional snapshot"),
+            "compact reminder must not teach a poll loop: {out}"
         );
         assert!(
             out.contains("Use follow_up with the subagent_id")
@@ -835,3 +860,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "reminder_wait_parent_turns.rs"]
+mod reminder_wait_parent_turns;

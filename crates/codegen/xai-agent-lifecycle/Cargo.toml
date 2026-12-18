@@ -4,6 +4,9 @@ edition.workspace = true
 name = "xai-agent-lifecycle"
 version = "0.1.0"
 
+[lib]
+doctest = false
+
 [dependencies]
 async-trait = { workspace = true }
 tracing = { workspace = true }

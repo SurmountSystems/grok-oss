@@ -419,7 +419,7 @@ async fn register(
                         }
                         Ok(ServerMessage::ControlResult { request_id, result }) => {
                             if let Some(tx) = pending_control_read.lock().await.remove(&request_id) {
-                                let _ = tx.send(result);
+                                let _ = tx.send(*result);
                             }
                         }
                         Ok(ServerMessage::Pong) => {

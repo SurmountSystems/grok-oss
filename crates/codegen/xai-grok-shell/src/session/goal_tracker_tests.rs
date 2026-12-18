@@ -16,6 +16,38 @@ fn empty_steering_does_not_cancel_planner() {
     assert!(tracker.take_planner_run().unwrap().steering.is_empty());
 }
 
+#[test]
+fn complete_cancels_goal_role_token() {
+    let mut tracker = make_tracker();
+    activate_tracker(&mut tracker);
+    let token = tracker.goal_role_cancel_token();
+    assert!(
+        !token.is_cancelled(),
+        "an Active goal must hold a live host cancel token for skeptic and summarizer children"
+    );
+    assert!(tracker.complete());
+    assert!(
+        token.is_cancelled(),
+        "Goal Complete must cancel the host token live goal achievement skeptic and goal summarizer children hold"
+    );
+}
+
+#[test]
+fn create_goal_replaces_cancelled_goal_role_token() {
+    let mut tracker = make_tracker();
+    activate_tracker(&mut tracker);
+    let first = tracker.goal_role_cancel_token();
+    assert!(tracker.complete());
+    assert!(first.is_cancelled());
+    activate_tracker(&mut tracker);
+    let second = tracker.goal_role_cancel_token();
+    assert!(
+        !second.is_cancelled(),
+        "a new goal must not inherit the cancelled host token from the prior Complete goal"
+    );
+    assert!(first.is_cancelled());
+}
+
 fn activate_tracker(t: &mut GoalTracker) {
     t.create_goal(
         "goal-1".into(),

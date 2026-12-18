@@ -31,12 +31,17 @@ use xai_grok_shell::session::storage::{
 };
 
 mod lifecycle;
+pub(crate) mod reasoning_stall;
+mod reserved_occupancy;
 
 #[cfg(test)]
 pub(crate) use lifecycle::SUBAGENT_ATTEMPT_HISTORY_LIMIT;
 pub(crate) use lifecycle::{
     AcceptedSubagentLifecycle, SubagentAttemptKey, SubagentLifecycleEffect,
     SubagentLifecycleReduction, SubagentLifecycleState, SubagentLifecycleTransition,
+};
+pub(crate) use reserved_occupancy::{
+    nested_occupancy_row_should_persist, reserved_description_occupancy_is_completed,
 };
 
 #[derive(Debug, Clone)]
@@ -575,7 +580,8 @@ pub(crate) fn mark_finished_from_meta_if_host_exited(
     apply_host_exit(info, meta.status.trim(), meta.duration_ms);
 }
 
-fn apply_host_exit(info: &mut SubagentInfo, status: &str, duration_ms: Option<u64>) {
+/// Host-exit stop used by occupancy restore and by Goal Done leftover rows.
+pub(crate) fn apply_host_exit(info: &mut SubagentInfo, status: &str, duration_ms: Option<u64>) {
     info.finished = true;
     info.status = Some(Arc::from(status));
     info.attempt.status = Some(Arc::from(status));
@@ -738,7 +744,8 @@ pub(crate) mod test_support {
     }
 
     /// Baseline [`super::SubagentInfo`] fixture: a running, foreground, non-resumed "explore" child.
-    /// It is shared by the `#[path]`-included test modules (`subagent_tests`, `subagent_format_tests`).
+    /// Shared by the `#[path]`-included test modules (`subagent_tests`,
+    /// `subagent_format_tests`, `subagent_hierarchy_tests`).
     pub(crate) fn make_info() -> super::SubagentInfo {
         let now = std::time::Instant::now();
         super::SubagentInfo {
@@ -1298,6 +1305,14 @@ pub(crate) fn format_subagent_label(info: &SubagentInfo) -> (String, String) {
     (label, clean_desc.to_string())
 }
 
+/// Operator-facing dock kind, tasks type_label, and overlay title.
+/// Layer (`L2` / `L3`) plus persona, role, or tag. Never a session id.
+pub(crate) fn format_subagent_hierarchy_label(info: &SubagentInfo) -> (String, String) {
+    let (kind, desc) = format_subagent_label(info);
+    let layer = xai_grok_shell::session_bus::descendant_layer(info.attempt.depth);
+    (format!("{layer} {kind}"), desc)
+}
+
 /// Subagents list description using the full registry. The current label has
 /// no compact-count suffix, so the registry does not change the pair.
 pub(crate) fn format_subagent_label_among(
@@ -1389,22 +1404,131 @@ pub(crate) fn overlay_child_is_l2_coordinator(
     is_l2_list_row(info, &child_ids)
 }
 
+/// Live L2 child session id when this registry has exactly one running L2.
+pub(crate) fn unique_live_l2_session_id<'a, I>(infos: I) -> Option<&'a str>
+where
+    I: IntoIterator<Item = &'a SubagentInfo>,
+{
+    let all: Vec<&'a SubagentInfo> = infos.into_iter().collect();
+    let child_ids: std::collections::HashSet<&str> = all
+        .iter()
+        .map(|info| info.child_session_id.as_ref())
+        .collect();
+    let mut live = all.into_iter().filter(|info| {
+        info.is_running()
+            && info.attempt.workflow_run_id.is_none()
+            && is_l2_list_row(info, &child_ids)
+    });
+    let first = live.next()?;
+    if live.next().is_some() {
+        return None;
+    }
+    Some(first.child_session_id.as_ref())
+}
+
+/// Depth and stored parent for a spawn notification.
+///
+/// A parent already in this registry is nested: that row's depth plus one.
+/// An open L2 overlay whose wire parent is L1 still stores L3 depth and
+/// that L2 as parent. Overlay closed, wire parent not in the registry:
+/// a unique L1-parented child stays an L2 so its lifecycle event lands on
+/// L1 scrollback. Already-depth-2 rows still adopt the unique live L2 via
+/// [`adopt_l1_named_l3_parent`].
+pub(crate) fn spawn_depth_and_parent(
+    sessions: &HashMap<String, SubagentInfo>,
+    wire_parent: &str,
+    overlay_l2: Option<&str>,
+) -> (Option<u32>, String) {
+    if let Some(parent) = sessions.get(wire_parent) {
+        return (
+            Some(parent.attempt.depth.unwrap_or(1).saturating_add(1)),
+            wire_parent.to_string(),
+        );
+    }
+    if let Some(l2_sid) = overlay_l2 {
+        let nested = sessions
+            .get(l2_sid)
+            .and_then(|parent| parent.attempt.depth)
+            .unwrap_or(1)
+            .saturating_add(1);
+        return (Some(nested), l2_sid.to_string());
+    }
+    (Some(1), wire_parent.to_string())
+}
+
+/// Rewrite an L3 whose wire parent is L1 onto the unique live L2.
+///
+/// Depth 2 stays. Parent becomes that L2. Missing unique L2 leaves the
+/// row unchanged.
+pub(crate) fn adopt_l1_named_l3_parent(
+    info: &mut SubagentInfo,
+    sessions: &HashMap<String, SubagentInfo>,
+) {
+    if !info.attempt.depth.is_some_and(|d| d >= 2) {
+        return;
+    }
+    let parent = info.attempt.parent_session_id.as_deref();
+    if parent.is_some_and(|p| {
+        sessions
+            .values()
+            .any(|row| row.child_session_id.as_ref() == p)
+    }) {
+        return;
+    }
+    let Some(l2_sid) = unique_live_l2_session_id(sessions.values()) else {
+        return;
+    };
+    info.attempt.parent_session_id = Some(Arc::from(l2_sid));
+}
+
+/// True when this running specialist lists under `l2_child_session_id`.
+///
+/// Direct parent match, or depth 2+ with a parent that is not a listed
+/// child (wire parent L1) and this L2 is the unique live coordinator.
+pub(crate) fn l3_belongs_under_l2<'a, I>(
+    info: &SubagentInfo,
+    l2_child_session_id: &str,
+    infos: I,
+) -> bool
+where
+    I: IntoIterator<Item = &'a SubagentInfo>,
+{
+    if !info.is_running() || info.attempt.workflow_run_id.is_some() {
+        return false;
+    }
+    if info.attempt.parent_session_id.as_deref() == Some(l2_child_session_id) {
+        return true;
+    }
+    if !info.attempt.depth.is_some_and(|d| d >= 2) {
+        return false;
+    }
+    let all: Vec<&'a SubagentInfo> = infos.into_iter().collect();
+    let child_ids: std::collections::HashSet<&str> = all
+        .iter()
+        .map(|row| row.child_session_id.as_ref())
+        .collect();
+    let parent_is_listed = info
+        .attempt
+        .parent_session_id
+        .as_deref()
+        .is_some_and(|p| child_ids.contains(p));
+    !parent_is_listed && unique_live_l2_session_id(all) == Some(l2_child_session_id)
+}
+
 /// Live L3 rows whose parent is this L2.
 ///
 /// Running, non-workflow specialists spawned by `l2_child_session_id`.
-/// Overlay mirror, overlay wait count, and the L2 tasks list use this so
-/// L2-A never lists L2-B's specialists.
+/// An L3 whose parent_session_id is L1 but depth is L3 still lists under
+/// the unique live L2. Overlay mirror, overlay wait count, and the L2
+/// tasks list use this so L2-A never lists L2-B's specialists.
 pub(crate) fn l3_rows_for_l2<'a, I>(infos: I, l2_child_session_id: &str) -> Vec<&'a SubagentInfo>
 where
     I: IntoIterator<Item = &'a SubagentInfo>,
 {
-    infos
-        .into_iter()
-        .filter(|info| {
-            info.is_running()
-                && info.attempt.workflow_run_id.is_none()
-                && info.attempt.parent_session_id.as_deref() == Some(l2_child_session_id)
-        })
+    let all: Vec<&'a SubagentInfo> = infos.into_iter().collect();
+    all.iter()
+        .copied()
+        .filter(|info| l3_belongs_under_l2(info, l2_child_session_id, all.iter().copied()))
         .collect()
 }
 
@@ -1569,3 +1693,7 @@ mod tests;
 #[cfg(test)]
 #[path = "subagent_format_tests.rs"]
 mod format_tests;
+
+#[cfg(test)]
+#[path = "subagent_hierarchy_tests.rs"]
+mod subagent_hierarchy_tests;

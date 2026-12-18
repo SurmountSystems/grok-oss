@@ -50,8 +50,8 @@ const PERSISTENT_EXIT_DRAIN: Duration = Duration::from_secs(1);
 /// Bounds how long a permanently-"busy" signal (an orphaned parked interaction, a wedged turn) can pin the leader to an old binary. The cap is ~24h at the default 1h check interval.
 /// This is the periodic auto-update checker, not `/rebuild` `RelaunchForUpdate` (that drain stays up until nested ids and the parent turn are idle).
 const MAX_AUTO_UPDATE_BUSY_DEFERRALS: u32 = 24;
-/// Bounded wait for the leader flock when it is held but no socket is bound yet.
-/// Causes: a spawner mid-handoff, an old-flow client holding the flock across its ~10s spawn window, or a same-version sibling briefly holding it.
+/// Bounded wait for the leader file lock when it is held but no socket is bound yet.
+/// Causes: a spawner mid-handoff, an old-flow client holding the file lock across its ~10s spawn window, or a same-version sibling briefly holding it.
 /// Exceeds that old-flow window so a legitimately-spawning peer wins the race.
 const LEADER_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Run the auto-update checker loop. The second signal covers relay-driven (grok.com WebSocket) leaders, whose traffic bypasses the IPC server and never sets `agent_busy`.
@@ -344,6 +344,8 @@ pub async fn run_headless(
     agent_config.mode = crate::agent::config::AgentMode::Headless;
     let ctx_login = crate::agent::config::to_login_grok_com(&agent_config.grok_com_config);
     let ctx = &ctx_login;
+    let refused =
+        crate::session_bus::config::load_bus_config(&grok_home::grok_home()).refused_sign_in_emails;
     let (mut auth, did_browser_flow) = if reauthenticate {
         let auth_manager = Arc::new(AuthManager::new_with_proxy_base_url(
             &grok_home::grok_home(),
@@ -359,6 +361,7 @@ pub async fn run_headless(
             None,
             None,
             xai_grok_login::LoginTransportOverride::None,
+            &refused,
         )
         .await?
     } else {
@@ -369,9 +372,13 @@ pub async fn run_headless(
         ));
         if crate::agent::auth_method::has_xai_api_key_env()
             && ctx.auth_provider_command.is_none()
-            && xai_grok_login::try_ensure_fresh_auth(ctx, auth_manager.proxy_base_url().to_string())
-                .await
-                .is_none()
+            && xai_grok_login::try_ensure_fresh_auth(
+                ctx,
+                auth_manager.proxy_base_url().to_string(),
+                &refused,
+            )
+            .await
+            .is_none()
         {
             anyhow::bail!("{HEADLESS_NO_SESSION}");
         }
@@ -384,6 +391,7 @@ pub async fn run_headless(
             None,
             None,
             xai_grok_login::LoginTransportOverride::None,
+            &refused,
         )
         .await?
     };
@@ -702,7 +710,7 @@ pub struct LeaderRunOptions {
     /// Inert on a build without worker support.
     pub cursor_worker: Option<CursorWorkerStartArgs>,
 }
-/// Another process is wedged inside its own open+flock of the leader lock (stalled grok home). Only `tracing`
+/// Another process is wedged inside its own open+file lock of the leader lock (stalled grok home). Only `tracing`
 /// here: a socket probe, pid read, or log open under the grok home could wedge this process too. Best effort: a
 /// client-spawned leader's stderr is `$GROK_HOME/leader.log`, so even this line can park in `write(2)` there.
 fn refuse_in_flight_leader_lock(e: crate::leader::LockError) -> anyhow::Error {
@@ -870,9 +878,14 @@ pub async fn run_leader(
     let ctx_login = crate::agent::config::to_login_grok_com(&agent_config.grok_com_config);
     let ctx = &ctx_login;
     suppress_otel();
-    let auth: Option<GrokAuth> =
-        xai_grok_login::try_noninteractive_auth_no_mint(ctx, agent_config.endpoints.proxy_url())
-            .await;
+    let refused =
+        crate::session_bus::config::load_bus_config(&grok_home::grok_home()).refused_sign_in_emails;
+    let auth: Option<GrokAuth> = xai_grok_login::try_noninteractive_auth_no_mint(
+        ctx,
+        agent_config.endpoints.proxy_url(),
+        &refused,
+    )
+    .await;
     let has_session = auth.is_some()
         || agent_config
             .create_auth_manager()

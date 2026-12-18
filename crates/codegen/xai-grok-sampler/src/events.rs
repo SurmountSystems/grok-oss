@@ -11,7 +11,7 @@ use crate::types::RequestId;
 /// Which content channel a token belongs to.
 ///
 /// Extensible: adding a new channel (e.g., `Planning`) only requires a new variant here, not new [`SamplingEvent`] variants.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SamplingChannel {
     Text,
     Reasoning,

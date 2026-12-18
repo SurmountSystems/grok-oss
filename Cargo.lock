@@ -6142,26 +6142,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e57c38c1e860fd37c604281cdfb1dd2216977fd76a50f85ba2f388ef3219616"
 
 [[package]]
-name = "linux-keyutils"
-version = "0.2.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4d249d0a1e4ca042bc7e1689de82ce7b9756cbea5e75a079e5b3093932816d7"
-dependencies = [
- "bitflags 2.13.2",
- "libc",
-]
-
-[[package]]
-name = "linux-keyutils-keyring-store"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39fbed79f71dc21eb21d3d07c0e908a3c58ff9a1fdbf5cf44230fb3deb6d994b"
-dependencies = [
- "keyring-core",
- "linux-keyutils",
-]
-
-[[package]]
 name = "linux-raw-sys"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -14025,15 +14005,14 @@ dependencies = [
  "backon",
  "base64 0.23.1",
  "blake3",
+ "ctor",
  "filetime",
  "fs2",
  "indexmap 2.14.2",
  "jiff 1.1.0",
  "jsonwebtoken",
  "keyring",
- "keyring-core",
  "libc",
- "linux-keyutils-keyring-store",
  "loom",
  "obfstr",
  "parking_lot 0.13.0",
@@ -14263,6 +14242,7 @@ dependencies = [
  "core-foundation 0.10.1",
  "criterion",
  "crossterm",
+ "ctor",
  "dunce",
  "flate2",
  "gethostname",
@@ -14784,10 +14764,8 @@ dependencies = [
  "jiff 1.1.0",
  "jsonschema",
  "keyring",
- "keyring-core",
  "libc",
  "libsqlite3-sys",
- "linux-keyutils-keyring-store",
  "moka",
  "nix 0.32.0",
  "notify",
@@ -15165,6 +15143,7 @@ dependencies = [
  "wildmatch",
  "windows 0.101.0",
  "wiremock",
+ "xai-chat-state",
  "xai-computer-hub-core",
  "xai-computer-hub-sdk",
  "xai-dirs",

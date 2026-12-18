@@ -6,6 +6,9 @@ edition.workspace = true
 authors = ["xAI"]
 description = "Streaming markdown renderer for terminal UIs"
 
+[lib]
+doctest = false
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 

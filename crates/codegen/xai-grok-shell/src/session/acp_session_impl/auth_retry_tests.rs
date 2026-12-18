@@ -439,3 +439,166 @@ async fn pace_provider_store_sleeps_the_delay() {
         "provider store must sleep the delay exactly"
     );
 }
+
+fn exhaust_charged_budget(schedule: &mut AuthRetrySchedule, now: DualClock) {
+    for _ in 0..AuthRetrySchedule::MAX_RETRIES {
+        assert!(matches!(
+            schedule.on_recovered_401_at(SentCredential::Sent, now),
+            AuthRetryDecision::Backoff { .. }
+        ));
+    }
+    assert_eq!(
+        schedule.on_recovered_401_at(SentCredential::Sent, now),
+        AuthRetryDecision::Exhausted
+    );
+}
+
+fn both_clocks_ahead(base: DualClock, elapsed: Duration) -> DualClock {
+    DualClock {
+        mono: base.mono + elapsed,
+        wall: base.wall + elapsed,
+    }
+}
+
+/// Nested exhausted live-JWT resumes are bounded. Past the cap the decision stays
+/// Exhausted so the turn fails with an auth error. Attempt 1 must not repeat forever.
+#[test]
+fn nested_exhausted_resumes_are_capped_then_turn_fails_with_auth_error() {
+    let now = DualClock::now();
+    let mut pass_through = AuthRetrySchedule::new();
+    let first = pass_through.on_recovered_401_at(SentCredential::Sent, now);
+    assert_eq!(
+        pass_through.maybe_nested_exhausted_live_jwt_resume_at(first, true, true, now),
+        first,
+        "a charged Backoff must pass through; the override is Exhausted-only"
+    );
+
+    let mut schedule = AuthRetrySchedule::new();
+    for _ in 0..AuthRetrySchedule::MAX_RETRIES {
+        assert!(matches!(
+            schedule.on_recovered_401_at(SentCredential::Sent, now),
+            AuthRetryDecision::Backoff { .. }
+        ));
+    }
+
+    let mut attempt_one_resumes = 0;
+    for i in 0..(AuthRetrySchedule::MAX_NESTED_EXHAUSTED_RESUMES + 2) {
+        let decision = schedule.on_recovered_401_at(SentCredential::Sent, now);
+        assert_eq!(
+            decision,
+            AuthRetryDecision::Exhausted,
+            "delays stay spent; nested resume must not rebuild the charged iterator"
+        );
+        let next = schedule.maybe_nested_exhausted_live_jwt_resume_at(decision, true, true, now);
+        if i < AuthRetrySchedule::MAX_NESTED_EXHAUSTED_RESUMES {
+            assert_eq!(
+                next,
+                AuthRetryDecision::Backoff {
+                    attempt: 1,
+                    delay: Duration::from_secs(1)
+                },
+                "nested resume {} must paint attempt 1, not a rebuilt charged budget",
+                i + 1
+            );
+            attempt_one_resumes += 1;
+        } else {
+            assert_eq!(
+                next,
+                AuthRetryDecision::Exhausted,
+                "past the cap the turn must fail with Exhausted, not another attempt-1"
+            );
+        }
+    }
+    assert_eq!(
+        attempt_one_resumes,
+        AuthRetrySchedule::MAX_NESTED_EXHAUSTED_RESUMES
+    );
+
+    let mut parent = AuthRetrySchedule::new();
+    exhaust_charged_budget(&mut parent, now);
+    assert_eq!(
+        parent.maybe_nested_exhausted_live_jwt_resume_at(
+            AuthRetryDecision::Exhausted,
+            false,
+            true,
+            now
+        ),
+        AuthRetryDecision::Exhausted,
+        "L1 must not take the nested exhausted-resume override"
+    );
+
+    let mut no_jwt = AuthRetrySchedule::new();
+    exhaust_charged_budget(&mut no_jwt, now);
+    assert_eq!(
+        no_jwt.maybe_nested_exhausted_live_jwt_resume_at(
+            AuthRetryDecision::Exhausted,
+            true,
+            false,
+            now
+        ),
+        AuthRetryDecision::Exhausted,
+        "empty live_api_key() / current_api_key() keep give-up after MAX_RETRIES"
+    );
+}
+
+/// Nested exhausted-resume reauth is deadline-bounded. Acceptance: fail within 5 minutes
+/// with Exhausted even when the resume count still has room, including after an incident reset.
+#[test]
+fn model_retry_reauth_has_bounded_timeout() {
+    assert_eq!(
+        AuthRetrySchedule::MODEL_RETRY_REAUTH_DEADLINE,
+        Duration::from_secs(5 * 60),
+        "acceptance: fail within 5 minutes with a clear auth error"
+    );
+
+    let mut schedule = AuthRetrySchedule::new();
+    let start = DualClock::now();
+    exhaust_charged_budget(&mut schedule, start);
+
+    assert_eq!(
+        schedule.maybe_nested_exhausted_live_jwt_resume_at(
+            AuthRetryDecision::Exhausted,
+            true,
+            true,
+            start
+        ),
+        AuthRetryDecision::Backoff {
+            attempt: 1,
+            delay: Duration::from_secs(1)
+        },
+        "the first nested resume at t=0 is inside the deadline"
+    );
+
+    schedule.reset_incident_keeping_park();
+    exhaust_charged_budget(&mut schedule, start);
+
+    let just_under = both_clocks_ahead(
+        start,
+        AuthRetrySchedule::MODEL_RETRY_REAUTH_DEADLINE - Duration::from_secs(1),
+    );
+    assert_eq!(
+        schedule.maybe_nested_exhausted_live_jwt_resume_at(
+            AuthRetryDecision::Exhausted,
+            true,
+            true,
+            just_under
+        ),
+        AuthRetryDecision::Backoff {
+            attempt: 1,
+            delay: Duration::from_secs(1)
+        },
+        "one second under the deadline, with resume count reset, may still resume"
+    );
+
+    let at_deadline = both_clocks_ahead(start, AuthRetrySchedule::MODEL_RETRY_REAUTH_DEADLINE);
+    assert_eq!(
+        schedule.maybe_nested_exhausted_live_jwt_resume_at(
+            AuthRetryDecision::Exhausted,
+            true,
+            true,
+            at_deadline
+        ),
+        AuthRetryDecision::Exhausted,
+        "at 5 minutes the nested override must stop; the turn fails with an auth error"
+    );
+}

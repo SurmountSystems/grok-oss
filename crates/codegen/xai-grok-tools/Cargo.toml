@@ -8,6 +8,9 @@ description = "Grok tools library"
 # also autodiscovered as grok_oss_skill_cli.
 autobins = false
 
+[lib]
+doctest = false
+
 [[bin]]
 name = "cgroup_memory_alloc"
 path = "src/bin/cgroup_memory_alloc.rs"
@@ -126,6 +129,7 @@ jiff = { workspace = true }
 futures-util = { workspace = true }
 xai-grok-sandbox = { path = "../xai-grok-sandbox", default-features = false }
 xai-file-utils = { path = "../xai-file-utils" }
+xai-chat-state = { path = "../xai-chat-state" }
 xai-grok-otel = { workspace = true }
 dhat = { workspace = true, optional = true }
 zstd = { workspace = true }

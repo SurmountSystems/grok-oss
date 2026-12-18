@@ -1009,6 +1009,14 @@ impl AuthManagerRankAlign for std::sync::Arc<xai_grok_login::AuthManager> {
         if !crate::auth::is_supergrok_session_mode(auth.auth_mode) {
             return false;
         }
+        if let Some(email) = xai_grok_login::model::stored_account_email(&auth)
+            && xai_grok_login::email_is_refused(
+                &email,
+                &crate::session_bus::config::load_bus_config(home).refused_sign_in_emails,
+            )
+        {
+            return false;
+        }
         let scope = self.grok_com_config().auth_scope();
         crate::auth::upsert_supergrok_session(&mut map, &scope, auth.clone());
         if let Err(err) = xai_grok_login::storage::write_auth_json(path, &map) {
@@ -1539,6 +1547,28 @@ mod tests {
 
     #[test]
     fn auto_hop_after_one_supergrok_exhaust_uses_other_before_console() {
+        assert_auto_hop_after_one_supergrok_exhaust_uses_other_before_console();
+    }
+
+    /// Contract (Dec 17, 2026): the auto-hop order check reads limits pins from its own grok
+    /// home, so an identity pin in the grok home around it (another test's, in a parallel run)
+    /// cannot change the order. Before, the check was #[serial] to dodge this.
+    #[test]
+    fn auto_hop_check_ignores_an_identity_pin_in_the_surrounding_grok_home() {
+        let pinned = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            pinned.path().join("limits_pins.json"),
+            r#"{"stay_supergrok":true,"supergrok_identity":"business"}"#,
+        )
+        .expect("write identity pin");
+        let _surrounding = xai_dirs::set_thread_grok_home_for_tests(pinned.path());
+        assert_auto_hop_after_one_supergrok_exhaust_uses_other_before_console();
+    }
+
+    fn assert_auto_hop_after_one_supergrok_exhaust_uses_other_before_console() {
+        // Own empty grok home: the order reads limits_pins.json, and no pin must apply here.
+        let home = tempfile::tempdir().expect("tempdir");
+        let _home = xai_dirs::set_thread_grok_home_for_tests(home.path());
         let personal = cand(
             "personal-1",
             SupergrokAccountRole::Personal,

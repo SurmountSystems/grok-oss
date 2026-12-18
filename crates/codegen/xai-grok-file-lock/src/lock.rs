@@ -1,4 +1,4 @@
-//! The attempt loop. Each attempt takes the slot, re-opens the target, tries the flock once, and
+//! The attempt loop. Each attempt takes the slot, re-opens the target, tries the file lock once, and
 //! releases the slot before any sleep, so the slot is never held across a wait or past return.
 
 use std::fs::{File, OpenOptions, TryLockError};
@@ -20,7 +20,7 @@ const MIN_POLL_INTERVAL: Duration = Duration::from_millis(1);
 ///
 /// # Errors
 /// `Contended` (`Wait::NoWait`: held by another process), `Timeout` (`Wait::Poll`: still held when
-/// the budget ran out), `AcquireInProgress` (another process is wedged inside its own open+flock
+/// the budget ran out), `AcquireInProgress` (another process is wedged inside its own open+file lock
 /// of `path`; the path was not touched), `Open` (the lock file could not be opened), `Lock`
 /// (`flock` failed for a reason other than contention).
 pub fn lock_file(path: &Path, options: &LockOptions) -> Result<LockedFile> {

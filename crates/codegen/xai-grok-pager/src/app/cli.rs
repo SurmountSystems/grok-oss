@@ -1,5 +1,6 @@
 pub use crate::headless::OutputFormat;
 use clap::{ArgAction, Parser, Subcommand, ValueHint};
+use xai_grok_shell::session_bus::{OutputFormat as BusOutputFormat, Verbosity as BusVerbosity};
 
 /// CLI `--permission-mode` values: agent camelCase plus TUI hyphenated names.
 /// Do not add `context-only` to the agent `PermissionMode` EnumCount list.
@@ -14,111 +15,54 @@ const PERMISSION_MODE_CLI_VALUES: &[&str] = &[
     "ask",
     "context-only",
 ];
+/// Plan-panel touch labels remaining on `grok-oss eyes touch`. There is no `approve`.
+const EYES_TOUCH_LABELS: &[&str] = &["revise", "comment", "exit"];
+/// Plan-panel touch labels on `grok-oss bus touch`. Includes `approve`.
+const BUS_TOUCH_LABELS: &[&str] = &["revise", "comment", "exit", "approve"];
 use clap_complete::Shell;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 /// Top-level commands for the pager binary.
+/// Large clap Args payloads are boxed so `PagerArgs` stays small on the pager-bin test stack.
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
     /// Run Grok without the interactive UI
     Agent(Box<AgentArgs>),
     /// Show the configuration Grok discovers for this directory
-    Inspect {
-        /// Emit machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
+    Inspect(Box<InspectArgs>),
     /// Check terminal, clipboard, color, and input support without starting Grok
-    Doctor(crate::doctor_cmd::DoctorArgs),
+    Doctor(Box<crate::doctor_cmd::DoctorArgs>),
     /// Show SuperGrok included period limits, SuperGrok dollar credits, and console team meters
-    Limits(crate::limits_cmd::LimitsArgs),
+    Limits(Box<crate::limits_cmd::LimitsArgs>),
     /// Manage running leader processes
-    Leader(LeaderMgmtArgs),
+    Leader(Box<LeaderMgmtArgs>),
     /// Sign out and clear cached credentials
-    Logout {
-        /// Clear only the stored OpenRouter API key (not the xAI session).
-        #[arg(long = "openrouter")]
-        openrouter: bool,
-    },
+    Logout(Box<LogoutArgs>),
     /// Sign in to Grok
-    Login {
-        /// Ignored (kept for backwards compatibility). OAuth2 is now the only auth method.
-        #[arg(long, hide = true)]
-        legacy: bool,
-        /// Use Grok OAuth via auth.x.ai.
-        #[arg(
-            long = "oauth",
-            alias = "oidc",
-            conflicts_with_all = ["device_auth", "openrouter", "api_key"]
-        )]
-        oauth: bool,
-        /// Use device-code authentication for headless/remote environments.
-        #[arg(
-            long = "device-auth",
-            visible_alias = "device-code",
-            conflicts_with_all = ["oauth", "openrouter", "api_key"]
-        )]
-        device_auth: bool,
-        /// Store an OpenRouter API key. Does not replace xAI login.
-        #[arg(long = "openrouter", conflicts_with_all = ["oauth", "device_auth"])]
-        openrouter: bool,
-        /// OpenRouter key material. Bare flag prompts. `-` reads non-TTY stdin.
-        /// A non-empty argv value is refused by `materialize_cli_api_key`.
-        #[arg(
-            long = "api-key",
-            num_args = 0..=1,
-            default_missing_value = "",
-            value_name = "VALUE",
-            conflicts_with_all = ["oauth", "device_auth"]
-        )]
-        api_key: Option<String>,
-        /// Authenticate for remote development environments (hidden).
-        /// Field is always present so match arms stay feature-unification-safe; clap registers `--devbox` only when that feature is enabled (`arg(skip)` otherwise → always false).
-        #[arg(skip)]
-        devbox: bool,
-    },
+    Login(Box<LoginArgs>),
+    /// SuperGrok failover pool. `add-current-login` copies the single login as a peer.
+    Pool(Box<super::pool_cmd::PoolArgs>),
     /// Manage MCP server configurations
-    Mcp(crate::mcp_cmd::McpArgs),
+    Mcp(Box<crate::mcp_cmd::McpArgs>),
     /// Manage plugins and marketplace sources
-    Plugin(crate::plugin_cmd::PluginArgs),
+    Plugin(Box<crate::plugin_cmd::PluginArgs>),
     /// Manage cross-session memory
-    Memory(crate::memory_cmd::MemoryArgs),
+    Memory(Box<crate::memory_cmd::MemoryArgs>),
     /// List available models and exit
     Models,
     /// List, search, or restore sessions
-    Sessions(crate::sessions_cmd::SessionsArgs),
+    Sessions(Box<crate::sessions_cmd::SessionsArgs>),
     /// Print persisted token and cost usage for a session
-    Usage(crate::usage_cmd::UsageArgs),
+    Usage(Box<crate::usage_cmd::UsageArgs>),
     /// List running grok-oss TUI windows on this machine
-    Running {
-        /// Emit machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
+    Running(Box<RunningArgs>),
     /// Laptop L0 coordinator (not `/dashboard`, not `/running`)
-    Gui {
-        /// Tag rows as this remote host. Default is local.
-        #[arg(long)]
-        host: Option<String>,
-        /// Fetch `/running --json` from this SSH target (`grok@surmount-1`).
-        /// With `--session`, this same `user@host` string is the remote enqueue target.
-        #[arg(long)]
-        ssh: Option<String>,
-        /// Enqueue this one session on the `--ssh` host.
-        /// The prompt is read from stdin and is not printed.
-        /// Does not write the laptop `l0-enqueue/` drop.
-        #[arg(long, value_name = "SESSION_ID")]
-        session: Option<String>,
-    },
+    Gui(Box<GuiArgs>),
     /// Fetch and install managed configuration
-    Setup {
-        /// Print the fetched configuration as JSON instead of installing it; writes nothing to ~/.grok.
-        #[arg(long)]
-        json: bool,
-    },
+    Setup(Box<SetupArgs>),
     /// Share a session and print the share URL
     #[command(hide = true)]
-    Share(crate::share_cmd::ShareArgs),
+    Share(Box<crate::share_cmd::ShareArgs>),
     /// Run any command with local clipboard support (forwards OSC 52 to the system clipboard).
     #[cfg_attr(not(any(unix, windows)), command(hide = true))]
     #[command(long_about = "\
@@ -138,86 +82,622 @@ Examples:
 
 See ~/.grok/README.md for more information.
 ")]
-    Wrap(WrapArgs),
+    Wrap(Box<WrapArgs>),
     /// Export a session transcript as Markdown
-    Export(crate::export_cmd::ExportArgs),
+    Export(Box<crate::export_cmd::ExportArgs>),
     /// Export or upload session trace data
-    Trace(crate::trace_cmd::TraceArgs),
+    Trace(Box<crate::trace_cmd::TraceArgs>),
     /// Rebuild this checkout's grok-oss binary and relaunch live instances
-    Rebuild {
-        /// Source tree (`justfile` plus `crates/codegen/xai-grok-pager-bin`).
-        /// Default: current directory.
-        #[arg(long, value_hint = ValueHint::DirPath)]
-        source: Option<PathBuf>,
-    },
+    Rebuild(Box<RebuildArgs>),
     /// Check for updates or install a specific version
-    Update {
-        /// Check for updates without installing.
-        #[arg(long)]
-        check: bool,
-        /// Emit machine-readable JSON output (for --check).
-        #[arg(long)]
-        json: bool,
-        /// Force re-download and install even if already up to date.
-        #[arg(long)]
-        force_reinstall: bool,
-        /// Install a specific version (e.g. 0.1.150 or 0.1.151-alpha.2).
-        #[arg(long)]
-        version: Option<String>,
-        /// Switch to the alpha release channel (faster updates, may have bugs).
-        #[arg(long, conflicts_with_all = ["stable", "enterprise"])]
-        alpha: bool,
-        /// Switch to the stable release channel (default, weekly releases).
-        #[arg(long, conflicts_with_all = ["alpha", "enterprise"])]
-        stable: bool,
-        /// Switch to the enterprise release channel.
-        #[arg(long, conflicts_with_all = ["alpha", "stable"], hide = true)]
-        enterprise: bool,
-        /// Internal: what spawned this `grok update` (`user_command`, `auto_background`, `leader_converge`). Hidden.
-        #[arg(long, hide = true)]
-        trigger: Option<String>,
-        /// Internal compat alias for `--trigger=auto_background` (older parents still spawn children with it).
-        #[arg(long, hide = true)]
-        auto: bool,
-    },
+    Update(Box<UpdateArgs>),
     /// Print version information
     #[command(visible_alias = "v")]
-    Version {
-        /// Emit machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
+    Version(Box<VersionArgs>),
     /// Generate shell completion scripts (bash, zsh, fish, powershell, ...)
-    Completions {
-        /// Target shell
-        #[arg(value_enum)]
-        shell: Shell,
-    },
+    Completions(Box<CompletionsArgs>),
     /// Manage git worktrees
-    Worktree(crate::worktree_cmd::WorktreeArgs),
+    Worktree(Box<crate::worktree_cmd::WorktreeArgs>),
     /// Show what the grok home (~/.grok) uses on disk
     #[command(name = "du", visible_alias = "disk-usage")]
-    DiskUsage(crate::disk_usage_cmd::DiskUsageArgs),
+    DiskUsage(Box<crate::disk_usage_cmd::DiskUsageArgs>),
     /// Expose this workspace to the Computer Hub (via the leader).
     ///
     /// Disabled by default and enabled server-side per account; set `GROK_WORKSPACE_COMMAND=1` to enable it locally for testing.
     #[command(hide = true)]
-    Workspace(WorkspaceMgmtArgs),
+    Workspace(Box<WorkspaceMgmtArgs>),
     /// Print a short text view of the already-open grok-oss session when a leader is running.
     /// Later eyes verbs use that same session. A pseudoterminal starts only when no session is open.
     /// This does not call the model.
-    Eyes(EyesArgs),
+    Eyes(Box<EyesArgs>),
+    /// Session bus client: sessions, look, connect, disconnect, type, key, touch, scroll, expect, resolve, subagents, transcript, owns, score, subscribe, events-since, approve, deny, limits, cancel, queue-list, queue-cancel, queue-edit, queue-send-now, queue-move, queue-clear, pause, soft-stop, controls, press, quit.
+    ///
+    /// `bus quit` and the quit keys ctrl+c, ctrl+shift+c and ctrl+q quit the session and
+    /// reply `effect: session_exiting`. `bus type` while the plan review screen has the
+    /// plan focused replies `error: plan_review_open`; use `bus touch approve|revise|comment`.
+    Bus(Box<BusArgs>),
+    /// Stdio MCP serve over the live L1 session bus.
+    #[command(name = "mcp-serve")]
+    McpServe(Box<McpServeArgs>),
     /// Open the Agent Dashboard view at startup.
     /// The dashboard shows every session, top-level and subagents.
     /// Disabled when `[dashboard].enabled = false` in `~/.grok/config.toml` or when the `GROK_AGENT_DASHBOARD=0` env var is set.
     Dashboard,
 }
+
+/// `grok-oss inspect` flags. Boxed on `Command` so clap parse stays small.
+#[derive(Debug, clap::Args, Clone)]
+pub struct InspectArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `grok-oss logout` flags. Boxed on `Command` so clap parse stays small.
+#[derive(Debug, clap::Args, Clone)]
+pub struct LogoutArgs {
+    /// Clear only the stored OpenRouter API key (not the xAI session).
+    #[arg(long = "openrouter")]
+    pub openrouter: bool,
+}
+
+/// `grok-oss login` flags. Boxed on `Command` so clap parse stays small.
+#[derive(Debug, clap::Args, Clone)]
+pub struct LoginArgs {
+    /// Ignored (kept for backwards compatibility). OAuth2 is now the only auth method.
+    #[arg(long, hide = true)]
+    pub legacy: bool,
+    /// Use Grok OAuth via auth.x.ai.
+    #[arg(
+        long = "oauth",
+        alias = "oidc",
+        conflicts_with_all = ["device_auth", "openrouter", "api_key"]
+    )]
+    pub oauth: bool,
+    /// Use device-code authentication for headless/remote environments.
+    #[arg(
+        long = "device-auth",
+        visible_alias = "device-code",
+        conflicts_with_all = ["oauth", "openrouter", "api_key"]
+    )]
+    pub device_auth: bool,
+    /// Store an OpenRouter API key. Does not replace xAI login.
+    #[arg(long = "openrouter", conflicts_with_all = ["oauth", "device_auth"])]
+    pub openrouter: bool,
+    /// OpenRouter key material. Bare flag prompts. `-` reads non-TTY stdin.
+    /// A non-empty argv value is refused by `materialize_cli_api_key`.
+    #[arg(
+        long = "api-key",
+        num_args = 0..=1,
+        default_missing_value = "",
+        value_name = "VALUE",
+        conflicts_with_all = ["oauth", "device_auth"]
+    )]
+    pub api_key: Option<String>,
+    /// Authenticate for remote development environments (hidden).
+    /// Field is always present so match arms stay feature-unification-safe; clap registers `--devbox` only when that feature is enabled (`arg(skip)` otherwise → always false).
+    #[arg(skip)]
+    pub devbox: bool,
+    /// Store this SuperGrok account in the grok-oss failover pool.
+    #[arg(long = "pool")]
+    pub pool: bool,
+}
+
+/// `grok-oss running` flags. Boxed on `Command` so clap parse stays small.
+#[derive(Debug, clap::Args, Clone)]
+pub struct RunningArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `grok-oss gui` flags. Boxed on `Command` so clap parse stays small.
+#[derive(Debug, clap::Args, Clone)]
+pub struct GuiArgs {
+    /// Tag rows as this remote host. Default is local.
+    #[arg(long)]
+    pub host: Option<String>,
+    /// Fetch `/running --json` from this SSH target (`grok@surmount-1`).
+    /// With `--session`, this same `user@host` string is the remote enqueue target.
+    #[arg(long)]
+    pub ssh: Option<String>,
+    /// Enqueue this one session on the `--ssh` host.
+    /// The prompt is read from stdin and is not printed.
+    /// Does not write the laptop `l0-enqueue/` drop.
+    #[arg(long, value_name = "SESSION_ID")]
+    pub session: Option<String>,
+}
+
+/// `grok-oss setup` flags. Boxed on `Command` so clap parse stays small.
+#[derive(Debug, clap::Args, Clone)]
+pub struct SetupArgs {
+    /// Print the fetched configuration as JSON instead of installing it; writes nothing to ~/.grok.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `grok-oss rebuild` flags. Boxed on `Command` so clap parse stays small.
+#[derive(Debug, clap::Args, Clone)]
+pub struct RebuildArgs {
+    /// Source tree (`justfile` plus `crates/codegen/xai-grok-pager-bin`).
+    /// Default: current directory.
+    #[arg(long, value_hint = ValueHint::DirPath)]
+    pub source: Option<PathBuf>,
+}
+
+/// `grok-oss update` flags. Boxed on `Command` so clap parse stays small.
+#[derive(Debug, clap::Args, Clone)]
+pub struct UpdateArgs {
+    /// Check for updates without installing.
+    #[arg(long)]
+    pub check: bool,
+    /// Emit machine-readable JSON output (for --check).
+    #[arg(long)]
+    pub json: bool,
+    /// Force re-download and install even if already up to date.
+    #[arg(long)]
+    pub force_reinstall: bool,
+    /// Install a specific version (e.g. 0.1.150 or 0.1.151-alpha.2).
+    #[arg(long)]
+    pub version: Option<String>,
+    /// Switch to the alpha release channel (faster updates, may have bugs).
+    #[arg(long, conflicts_with_all = ["stable", "enterprise"])]
+    pub alpha: bool,
+    /// Switch to the stable release channel (default, weekly releases).
+    #[arg(long, conflicts_with_all = ["alpha", "enterprise"])]
+    pub stable: bool,
+    /// Switch to the enterprise release channel.
+    #[arg(long, conflicts_with_all = ["alpha", "stable"], hide = true)]
+    pub enterprise: bool,
+    /// Internal: what spawned this `grok update` (`user_command`, `auto_background`, `leader_converge`). Hidden.
+    #[arg(long, hide = true)]
+    pub trigger: Option<String>,
+    /// Internal compat alias for `--trigger=auto_background` (older parents still spawn children with it).
+    #[arg(long, hide = true)]
+    pub auto: bool,
+}
+
+/// `grok-oss version` flags. Boxed on `Command` so clap parse stays small.
+#[derive(Debug, clap::Args, Clone)]
+pub struct VersionArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `grok-oss completions` flags. Boxed on `Command` so clap parse stays small.
+#[derive(Debug, clap::Args, Clone)]
+pub struct CompletionsArgs {
+    /// Target shell
+    #[arg(value_enum)]
+    pub shell: Shell,
+}
+
+/// Interactive TUI (no subcommand) and Dashboard write the embedded user-guide.
+/// Other subcommands must not rewrite `~/.grok/docs/user-guide/`.
+pub fn should_extract_user_guide_docs(command: Option<&Command>) -> bool {
+    matches!(command, None | Some(Command::Dashboard))
+}
+
 /// `grok-oss eyes` verbs. They share the already-open leader session when one is running.
 #[derive(Debug, clap::Args, Clone)]
 pub struct EyesArgs {
     #[command(subcommand)]
     pub command: EyesCommand,
 }
+
+/// `grok-oss bus` subcommands. Type, key, touch, and scroll call the same `act::*` as eyes.
+/// Expect is a read: fail unless the latest look contains every string.
+#[derive(Debug, clap::Args, Clone)]
+pub struct BusArgs {
+    /// Reply encoding. Default TOON.
+    #[arg(long, value_enum, default_value_t = BusOutputFormat::Toon, global = true)]
+    pub format: BusOutputFormat,
+    /// How much of each reply to print. Default normal.
+    #[arg(long, value_enum, default_value_t = BusVerbosity::Normal, global = true)]
+    pub verbosity: BusVerbosity,
+    #[command(subcommand)]
+    pub command: BusCommand,
+}
+
+impl Command {
+    /// Unbox `Command::Bus`.
+    pub fn into_bus_args(self) -> Option<BusArgs> {
+        match self {
+            Self::Bus(args) => Some(*args),
+            _ => None,
+        }
+    }
+}
+
+/// `grok-oss mcp-serve` subcommands. Bus is stdio JSON-RPC only.
+#[derive(Debug, clap::Args, Clone)]
+pub struct McpServeArgs {
+    #[command(subcommand)]
+    pub command: McpServeCommand,
+}
+
+/// Stdio MCP serve verbs. Bus stays on stdin and stdout.
+#[derive(Debug, Subcommand, Clone)]
+pub enum McpServeCommand {
+    /// Stdio JSON-RPC over stdin and stdout. Does not bind a network port.
+    Bus,
+}
+
+/// Session-bus verbs. `bus touch approve` parses; runtime gating is config/act.
+#[derive(Debug, Subcommand, Clone)]
+pub enum BusCommand {
+    /// Print live L1 sockets: id, title, act_armed, binary_version, binary_built_at. Use resolve to pick one live id.
+    Sessions,
+    /// Print last three turns, goal, plan, pending approval, and look state.
+    Look {
+        /// Session id. Optional when exactly one L1 is live.
+        session: Option<String>,
+        /// Nested descendant and background-command tables. 0 omits them.
+        #[arg(long, default_value_t = 0)]
+        depth: u32,
+    },
+    /// Attach to a named live L1. Connect arms that session for that client. Waits for TUI TOON with act_armed true.
+    Connect {
+        /// Live L1 name or session id.
+        name: String,
+        /// Client name for this attach. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+    },
+    /// Detach a named client. Sends the disconnect frame and prints act_armed false.
+    Disconnect {
+        /// Live L1 name or session id.
+        name: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`. Optional on disconnect.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: Option<String>,
+    },
+    /// Insert text into the live composer. Does not press Enter unless `--submit`.
+    ///
+    /// While the plan review screen has the plan focused, type is refused with
+    /// `error: plan_review_open` and `--submit` does not press Enter. Use
+    /// `bus touch approve|revise|comment`. Revise and comment focus the plan text
+    /// box, and then type works.
+    Type {
+        /// Live L1 name or session id.
+        session: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+        /// Read the typed text from stdin instead of TEXT.
+        #[arg(long)]
+        stdin: bool,
+        /// Send key Enter after type.
+        #[arg(long)]
+        submit: bool,
+        /// Text to insert. `enter` is the five letters e-n-t-e-r and does not submit.
+        /// Not a trailing vararg: `--client` after the text must stay a flag.
+        #[arg(
+            num_args = 1..,
+            value_name = "TEXT",
+            required_unless_present = "stdin"
+        )]
+        text: Vec<String>,
+    },
+    /// Inject a follow-up into a live L1 or a watched L2.
+    Interject {
+        /// Live L1 name or session id.
+        session: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+        /// Follow-up text.
+        /// Not a trailing vararg: `--client` after the text must stay a flag.
+        #[arg(required = true, num_args = 1.., value_name = "TEXT")]
+        text: Vec<String>,
+    },
+    /// Queue a prompt on that session.
+    Queue {
+        /// Live L1 name or session id.
+        session: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+        /// Prompt text to queue.
+        /// Not a trailing vararg: `--client` after the text must stay a flag.
+        #[arg(required = true, num_args = 1.., value_name = "TEXT")]
+        text: Vec<String>,
+    },
+    /// Quit the live L1 gracefully, the same as the pager's own quit.
+    ///
+    /// Gated like every act: `[bus] allow_act`, `[bus] readonly`, and the connected
+    /// client. Replies `ok: quit` with `effect: session_exiting`. The session then
+    /// exits and its socket goes away.
+    Quit {
+        /// Live L1 name or session id.
+        session: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+    },
+    /// Send one named key. Enter submits.
+    ///
+    /// Quit keys: ctrl+c, ctrl+shift+c and ctrl+q quit the session like `bus quit`
+    /// and reply `effect: session_exiting`.
+    Key {
+        /// Live L1 name or session id.
+        session: String,
+        /// One key. Enter submits. Tab moves focus.
+        #[arg(value_name = "KEY")]
+        key: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+    },
+    /// Drive Isolated Preview by visible label. `approve` is a bus touch label.
+    Touch {
+        /// Live L1 name or session id.
+        session: String,
+        /// Visible label. `revise`, `comment`, `exit`, and `approve` are the plan targets.
+        #[arg(
+            value_name = "LABEL",
+            value_parser = clap::builder::PossibleValuesParser::new(BUS_TOUCH_LABELS)
+        )]
+        label: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+    },
+    /// Move the transcript and the plan body by a signed line count.
+    Scroll {
+        /// Live L1 name or session id.
+        session: String,
+        /// Positive moves toward the end.
+        #[arg(
+            allow_hyphen_values = true,
+            allow_negative_numbers = true,
+            value_name = "LINES"
+        )]
+        lines: i64,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+    },
+    /// Fail unless the latest look contains every string.
+    Expect {
+        /// Live L1 name or session id.
+        session: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`. Optional on this read.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: Option<String>,
+        /// Each string must appear. Repeated strings all have to match.
+        /// Not a trailing vararg: `--client` after the text must stay a flag.
+        #[arg(required = true, num_args = 1.., value_name = "TEXT")]
+        text: Vec<String>,
+    },
+    /// Block until the next matching event, or until look state matches `--state`.
+    Wait {
+        /// Live L1 name or session id.
+        session: String,
+        /// Look state token. Same idle rule as `bus look`.
+        #[arg(long)]
+        state: Option<String>,
+        /// Seconds to wait. Default 60.
+        #[arg(long)]
+        timeout: Option<u64>,
+    },
+    /// Print TOON ok, the canonical session plan.md path, a blank line, then the raw markdown.
+    Plan {
+        /// Live L1 name or session id.
+        session: String,
+    },
+    /// Resolve a live L1 name to one session id. Exact session id always wins.
+    Resolve {
+        /// Live L1 name or session id.
+        name: String,
+    },
+    /// List nested L2 and L3 agents for a live L1.
+    Subagents {
+        /// Live L1 name or session id.
+        session: String,
+        /// Nested descendant and background-command tables. Default 2 is L2 and L3.
+        #[arg(long, default_value_t = 2)]
+        depth: u32,
+    },
+    /// Transcript deltas after a turn id.
+    Transcript {
+        /// Live L1 name or session id.
+        session: String,
+        /// Turn id to start after.
+        #[arg(long)]
+        since: Option<String>,
+        /// Nested session id. Reads that agent's turns through the L1 socket.
+        #[arg(long)]
+        child: Option<String>,
+    },
+    /// Report which layer owns a write-set path.
+    Owns {
+        /// Live L1 name or session id.
+        session: String,
+        /// Path in the write set.
+        path: String,
+    },
+    /// Judge the latest look and change nothing.
+    Score {
+        /// Live L1 name or session id.
+        session: String,
+    },
+    /// Subscribe to session-bus events.
+    Subscribe {
+        /// Live L1 name or session id.
+        session: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`. Optional on subscribe.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: Option<String>,
+        /// Token budget per minute.
+        #[arg(long)]
+        max_tokens_per_min: Option<u32>,
+        /// Start after this sequence number.
+        #[arg(long)]
+        since_seq: Option<u64>,
+    },
+    /// Events after a sequence number.
+    #[command(name = "events-since", alias = "events_since")]
+    EventsSince {
+        /// Live L1 name or session id.
+        session: String,
+        /// Sequence number to start after.
+        since_seq: String,
+    },
+    /// Tool-permission approve over the live socket.
+    Approve {
+        /// Live L1 name or session id.
+        session: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+    },
+    /// Tool-permission deny over the live socket.
+    Deny {
+        /// Live L1 name or session id.
+        session: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+    },
+    /// SuperGrok pool printout. Read: no `[bus] allow_act`.
+    Limits {
+        /// Live L1 name or session id.
+        session: String,
+        /// Ask the limits leader to poll now. Without this flag, no network.
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Stop the L1 turn in one call, or kill a nested agent with `--child`.
+    Cancel {
+        /// Live L1 name or session id.
+        session: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+        /// Nested session id. Without this flag, cancel stops the L1 turn.
+        #[arg(long)]
+        child: Option<String>,
+    },
+    /// Print every queued row, local and shared, in display order.
+    #[command(name = "queue-list")]
+    QueueList {
+        /// Live L1 name or session id.
+        session: String,
+    },
+    /// Remove the displayed queue row, like the cancel button.
+    #[command(name = "queue-cancel")]
+    QueueCancel {
+        /// Live L1 name or session id.
+        session: String,
+        /// Displayed 1-based queue index.
+        #[arg(value_name = "INDEX")]
+        index: usize,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+    },
+    /// Replace that row's text, like the edit button.
+    #[command(name = "queue-edit")]
+    QueueEdit {
+        /// Live L1 name or session id.
+        session: String,
+        /// Displayed 1-based queue index.
+        #[arg(value_name = "INDEX")]
+        index: usize,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+        /// Replacement text.
+        /// Not a trailing vararg: `--client` after the text must stay a flag.
+        #[arg(required = true, num_args = 1.., value_name = "TEXT")]
+        text: Vec<String>,
+    },
+    /// Interject that row now, like the send-now button.
+    #[command(name = "queue-send-now")]
+    QueueSendNow {
+        /// Live L1 name or session id.
+        session: String,
+        /// Displayed 1-based queue index.
+        #[arg(value_name = "INDEX")]
+        index: usize,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+    },
+    /// Reorder rows by displayed index.
+    #[command(name = "queue-move")]
+    QueueMove {
+        /// Live L1 name or session id.
+        session: String,
+        /// Displayed 1-based source index.
+        #[arg(value_name = "FROM")]
+        from: usize,
+        /// Displayed 1-based destination index.
+        #[arg(value_name = "TO")]
+        to: usize,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+    },
+    /// Empty the queue.
+    #[command(name = "queue-clear")]
+    QueueClear {
+        /// Live L1 name or session id.
+        session: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+    },
+    /// Set pause. Does not toggle. `on` twice leaves pause on.
+    Pause {
+        /// Live L1 name or session id.
+        session: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+        /// `on` or `off`.
+        #[arg(
+            value_name = "STATE",
+            value_parser = clap::builder::PossibleValuesParser::new(["on", "off"])
+        )]
+        state: String,
+    },
+    /// Set soft-stop. Does not toggle. Look shows `off`, `on`, or `holding`.
+    #[command(name = "soft-stop")]
+    SoftStop {
+        /// Live L1 name or session id.
+        session: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+        /// `on` or `off`.
+        #[arg(
+            value_name = "STATE",
+            value_parser = clap::builder::PossibleValuesParser::new(["on", "off"])
+        )]
+        state: String,
+    },
+    /// List every control the TUI shows right now.
+    Controls {
+        /// Live L1 name or session id.
+        session: String,
+    },
+    /// Dispatch the same Action as a click on that control.
+    Press {
+        /// Live L1 name or session id.
+        session: String,
+        /// Control id from `bus controls`.
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+    },
+}
+
+/// `grok-oss eyes` subcommands. `grok-oss eyes` with no verb is `status`.
 #[derive(Debug, Subcommand, Clone)]
 pub enum EyesCommand {
     /// Print at most ten lines from the already-open session when a leader is running.
@@ -243,8 +723,11 @@ pub enum EyesCommand {
     },
     /// Activate one control by its visible label.
     Touch {
-        /// Visible label. `approve`, `comment`, `revise`, and `exit` are the plan targets.
-        #[arg(value_name = "LABEL")]
+        /// Visible label. `revise`, `comment`, and `exit` are the plan targets.
+        #[arg(
+            value_name = "LABEL",
+            value_parser = clap::builder::PossibleValuesParser::new(EYES_TOUCH_LABELS)
+        )]
         label: String,
     },
     /// Move the plan body or the transcript by a signed line count.
@@ -959,7 +1442,7 @@ impl PagerArgs {
             return Some(false);
         }
         match &self.command {
-            Some(Command::Version { json }) => Some(*json),
+            Some(Command::Version(args)) => Some(args.json),
             _ => None,
         }
     }
@@ -1311,6 +1794,25 @@ pub fn run_gui_remote_enqueue(
     Ok(crate::util::ignore_broken_pipe(written)?)
 }
 
+/// Operator grok home used by `grok-oss login` (respects `GROK_HOME`).
+pub fn grok_home_for_login() -> std::path::PathBuf {
+    xai_grok_shell::util::grok_home::grok_home()
+}
+
+/// `[bus] refused_sign_in_emails` from `$GROK_HOME/config.toml`. Missing/empty refuses nothing.
+pub fn refused_sign_in_emails_from_bus(grok_home: &std::path::Path) -> Vec<String> {
+    xai_grok_shell::session_bus::config::load_bus_config(grok_home).refused_sign_in_emails
+}
+
+/// Store a completed `grok-oss login --pool` account. Listed emails are refused.
+pub fn store_pool_login(
+    grok_home: &std::path::Path,
+    auth: &xai_grok_login::GrokAuth,
+    refused: &[String],
+) -> Result<xai_grok_login::PoolSlot, xai_grok_login::PoolError> {
+    xai_grok_login::SuperGrokPool::open(grok_home).add_account(auth, refused)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1339,7 +1841,7 @@ mod tests {
         let bare = PagerArgs::try_parse_from(["grok-oss", "rebuild"])
             .expect("grok-oss rebuild must parse");
         assert!(
-            matches!(bare.command, Some(Command::Rebuild { source: None })),
+            matches!(bare.command, Some(Command::Rebuild(ref args)) if args.source.is_none()),
             "bare rebuild must be Command::Rebuild with default source, got {:?}",
             bare.command
         );
@@ -1347,8 +1849,8 @@ mod tests {
             PagerArgs::try_parse_from(["grok-oss", "rebuild", "--source", "/tmp/grok-oss-tree"])
                 .expect("grok-oss rebuild --source must parse");
         match with_source.command {
-            Some(Command::Rebuild { source: Some(path) }) => {
-                assert_eq!(path, PathBuf::from("/tmp/grok-oss-tree"));
+            Some(Command::Rebuild(args)) => {
+                assert_eq!(args.source, Some(PathBuf::from("/tmp/grok-oss-tree")));
             }
             other => panic!("expected Rebuild with source, got {other:?}"),
         }
@@ -1380,7 +1882,7 @@ mod tests {
             PagerArgs::try_parse_from(["grok", "version"])
                 .unwrap()
                 .command,
-            Some(Command::Version { json: false })
+            Some(Command::Version(args)) if !args.json
         ));
     }
     #[test]
@@ -1388,19 +1890,13 @@ mod tests {
         let bare = PagerArgs::try_parse_from(["grok", "doctor"]).expect("bare doctor parses");
         assert!(matches!(
             bare.command,
-            Some(Command::Doctor(crate::doctor_cmd::DoctorArgs {
-                json: false,
-                command: None,
-            }))
+            Some(Command::Doctor(args)) if !args.json && args.command.is_none()
         ));
         let json =
             PagerArgs::try_parse_from(["grok", "doctor", "--json"]).expect("doctor --json parses");
         assert!(matches!(
             json.command,
-            Some(Command::Doctor(crate::doctor_cmd::DoctorArgs {
-                json: true,
-                command: None,
-            }))
+            Some(Command::Doctor(args)) if args.json && args.command.is_none()
         ));
         for id in [
             "terminal.ssh-wrap",
@@ -1412,27 +1908,34 @@ mod tests {
                 .expect("doctor fix parses");
             assert!(matches!(
                 fix.command,
-                Some(Command::Doctor(crate::doctor_cmd::DoctorArgs {
-                    json: false,
-                    command: Some(crate::doctor_cmd::DoctorCommand::Fix(
-                        crate::doctor_cmd::FixArgs { id: Some(ref parsed), yes: true }
-                    )),
-                })) if parsed == id
+                Some(Command::Doctor(args))
+                    if !args.json
+                        && matches!(
+                            &args.command,
+                            Some(crate::doctor_cmd::DoctorCommand::Fix(
+                                crate::doctor_cmd::FixArgs {
+                                    id: Some(parsed),
+                                    yes: true
+                                }
+                            )) if parsed == id
+                        )
             ));
         }
         let list = PagerArgs::try_parse_from(["grok", "doctor", "fix"])
             .expect("doctor fix without an ID lists applicable fixes");
         assert!(matches!(
             list.command,
-            Some(Command::Doctor(crate::doctor_cmd::DoctorArgs {
-                json: false,
-                command: Some(crate::doctor_cmd::DoctorCommand::Fix(
-                    crate::doctor_cmd::FixArgs {
-                        id: None,
-                        yes: false
-                    }
-                )),
-            }))
+            Some(Command::Doctor(args))
+                if !args.json
+                    && matches!(
+                        &args.command,
+                        Some(crate::doctor_cmd::DoctorCommand::Fix(
+                            crate::doctor_cmd::FixArgs {
+                                id: None,
+                                yes: false
+                            }
+                        ))
+                    )
         ));
         for unsupported in [
             vec!["grok", "doctor", "all"],
@@ -1451,10 +1954,7 @@ mod tests {
         assert!(
             matches!(
                 bare.command,
-                Some(Command::Limits(crate::limits_cmd::LimitsArgs {
-                    json: false,
-                    command: None,
-                }))
+                Some(Command::Limits(ref args)) if !args.json && args.command.is_none()
             ),
             "grok limits must be Command::Limits, got {:?}",
             bare.command
@@ -1464,10 +1964,7 @@ mod tests {
         assert!(
             matches!(
                 json.command,
-                Some(Command::Limits(crate::limits_cmd::LimitsArgs {
-                    json: true,
-                    command: None,
-                }))
+                Some(Command::Limits(ref args)) if args.json && args.command.is_none()
             ),
             "grok limits --json must be Command::Limits, got {:?}",
             json.command
@@ -1477,10 +1974,12 @@ mod tests {
         assert!(
             matches!(
                 multipoll.command,
-                Some(Command::Limits(crate::limits_cmd::LimitsArgs {
-                    json: false,
-                    command: Some(crate::limits_cmd::LimitsCommand::Multipoll(_)),
-                }))
+                Some(Command::Limits(ref args))
+                    if !args.json
+                        && matches!(
+                            &args.command,
+                            Some(crate::limits_cmd::LimitsCommand::Multipoll(_))
+                        )
             ),
             "grok limits multipoll must be Command::Limits, got {:?}",
             multipoll.command
@@ -1689,27 +2188,26 @@ mod tests {
             .expect("grok leader list --json");
         assert!(matches!(
             list.command,
-            Some(Command::Leader(LeaderMgmtArgs {
-                command: LeaderMgmtCommand::List { json: true },
-            }))
+            Some(Command::Leader(args))
+                if matches!(args.command, LeaderMgmtCommand::List { json: true })
         ));
         let info = PagerArgs::try_parse_from(["grok", "leader", "info", "--pid", "42"])
             .expect("grok leader info --pid");
         assert!(matches!(
             info.command,
-            Some(Command::Leader(LeaderMgmtArgs {
-                command: LeaderMgmtCommand::Info {
+            Some(Command::Leader(args)) if matches!(
+                args.command,
+                LeaderMgmtCommand::Info {
                     target: LeaderTargetArgs { pid: Some(42) },
                     json: false,
-                },
-            }))
+                }
+            )
         ));
         let kill = PagerArgs::try_parse_from(["grok", "leader", "kill"]).expect("grok leader kill");
         assert!(matches!(
             kill.command,
-            Some(Command::Leader(LeaderMgmtArgs {
-                command: LeaderMgmtCommand::Kill,
-            }))
+            Some(Command::Leader(args))
+                if matches!(args.command, LeaderMgmtCommand::Kill)
         ));
         assert!(PagerArgs::try_parse_from(["grok", "leader", "profile"]).is_err());
     }
@@ -1759,7 +2257,7 @@ mod tests {
         let args = PagerArgs::try_parse_from(["grok", "logout"]).expect("subcommand parses");
         assert!(matches!(
             args.command,
-            Some(Command::Logout { openrouter: false })
+            Some(Command::Logout(args)) if !args.openrouter
         ));
         assert!(args.prompt.is_none());
     }
@@ -1769,19 +2267,13 @@ mod tests {
             .expect("grok usage <session-id>");
         assert!(matches!(
             session_only.command,
-            Some(Command::Usage(crate::usage_cmd::UsageArgs {
-                ref session_id,
-                turn: None,
-            })) if session_id == "sess-1"
+            Some(Command::Usage(args)) if args.session_id == "sess-1" && args.turn.is_none()
         ));
         let with_turn = PagerArgs::try_parse_from(["grok", "usage", "sess-1", "3"])
             .expect("grok usage <session-id> <turn>");
         assert!(matches!(
             with_turn.command,
-            Some(Command::Usage(crate::usage_cmd::UsageArgs {
-                ref session_id,
-                turn: Some(3),
-            })) if session_id == "sess-1"
+            Some(Command::Usage(args)) if args.session_id == "sess-1" && args.turn == Some(3)
         ));
     }
     #[test]
@@ -1866,10 +2358,11 @@ mod tests {
             "sess-remote",
         ])
         .expect("gui --ssh --session parses");
-        let Some(Command::Gui { host, ssh, session }) = parsed.command else {
+        let Some(Command::Gui(gui)) = parsed.command else {
             panic!("expected gui");
         };
-        let dispatch = gui_enqueue_dispatch(host, ssh, session).expect("remote dispatch");
+        let dispatch =
+            gui_enqueue_dispatch(gui.host, gui.ssh, gui.session).expect("remote dispatch");
         let method = dispatch
             .enqueue_method()
             .expect("remote enqueue selects a method");
@@ -1892,10 +2385,10 @@ mod tests {
         let listed =
             PagerArgs::try_parse_from(["grok-oss", "gui", "--ssh", "nixbuilder@surmount-1"])
                 .expect("gui --ssh lists");
-        let Some(Command::Gui { host, ssh, session }) = listed.command else {
+        let Some(Command::Gui(gui)) = listed.command else {
             panic!("expected gui list");
         };
-        let list = gui_enqueue_dispatch(host, ssh, session).expect("list");
+        let list = gui_enqueue_dispatch(gui.host, gui.ssh, gui.session).expect("list");
         assert_eq!(list.enqueue_method(), None);
         assert!(
             matches!(list, GuiEnqueueDispatch::List { .. }),
@@ -1911,6 +2404,863 @@ mod tests {
         assert!(
             err.contains("does not write the laptop l0-enqueue drop"),
             "{err}"
+        );
+    }
+
+    /// `grok-oss eyes touch approve` fails. The CLI does not list approve.
+    #[test]
+    fn eyes_touch_approve_is_rejected() {
+        use clap::CommandFactory;
+
+        let error = PagerArgs::try_parse_from(["grok-oss", "eyes", "touch", "approve"])
+            .expect_err("grok-oss eyes touch approve must fail");
+        assert_ne!(
+            error.kind(),
+            clap::error::ErrorKind::DisplayHelp,
+            "touch approve must be a value reject, not help: {error}"
+        );
+
+        let comment = PagerArgs::try_parse_from(["grok-oss", "eyes", "touch", "comment"])
+            .expect("touch comment must still parse");
+        match comment.command {
+            Some(Command::Eyes(eyes)) => match eyes.command {
+                EyesCommand::Touch { label } => assert_eq!(label, "comment"),
+                other => panic!("expected Touch, got {other:?}"),
+            },
+            other => panic!("expected Eyes, got {other:?}"),
+        }
+
+        let mut cmd = PagerArgs::command();
+        let eyes = cmd.find_subcommand_mut("eyes").expect("eyes subcommand");
+        let touch = eyes.find_subcommand_mut("touch").expect("touch subcommand");
+        let mut help = Vec::new();
+        touch.write_long_help(&mut help).expect("touch help");
+        let help = String::from_utf8(help).expect("utf8 help");
+        assert!(
+            !help.contains("approve"),
+            "CLI must not list approve as a touch label: {help}"
+        );
+        for label in EYES_TOUCH_LABELS {
+            assert!(help.contains(label), "touch help must list {label}: {help}");
+        }
+    }
+
+    /// Eyes clap rejects `approve`. Bus clap accepts `approve`. Runtime
+    /// `touch("approve")` with `allow_plan_approve` false is `PlanApproveHasNoBusPath`.
+    #[test]
+    fn bus_touch_approve_is_rejected_when_allow_plan_approve_is_false() {
+        use xai_grok_shell::session_bus::act::{self, ActError, ActRequest};
+        use xai_grok_shell::session_bus::config::load_bus_config;
+        use xai_grok_shell::session_bus::listen::SessionLayer;
+
+        let eyes_error = PagerArgs::try_parse_from(["grok-oss", "eyes", "touch", "approve"])
+            .expect_err("grok-oss eyes touch approve must fail");
+        assert_ne!(
+            eyes_error.kind(),
+            clap::error::ErrorKind::DisplayHelp,
+            "eyes touch approve must be a value reject, not help: {eyes_error}"
+        );
+
+        let bus = PagerArgs::try_parse_from([
+            "grok-oss", "bus", "touch", "sess", "approve", "--client", "e2e",
+        ])
+        .expect("bus touch approve must parse");
+        match bus.command.and_then(Command::into_bus_args) {
+            Some(args) => match args.command {
+                BusCommand::Touch { label, .. } => assert_eq!(label, "approve"),
+                other => panic!("expected Bus Touch, got {other:?}"),
+            },
+            other => panic!("expected Bus, got {other:?}"),
+        }
+
+        assert!(
+            !EYES_TOUCH_LABELS.contains(&"approve"),
+            "EYES_TOUCH_LABELS must stay without approve"
+        );
+        for label in BUS_TOUCH_LABELS {
+            let parsed = PagerArgs::try_parse_from([
+                "grok-oss", "bus", "touch", "sess", label, "--client", "e2e",
+            ])
+            .unwrap_or_else(|err| panic!("bus touch {label} must parse: {err}"));
+            match parsed.command.and_then(Command::into_bus_args) {
+                Some(args) => match args.command {
+                    BusCommand::Touch { label: got, .. } => assert_eq!(&got, label),
+                    other => panic!("expected Bus Touch, got {other:?}"),
+                },
+                other => panic!("expected Bus, got {other:?}"),
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let grok_home = std::env::temp_dir().join(format!(
+            "grok-plan-approve-false-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&grok_home).expect("plan-approve-false home");
+        std::fs::write(
+            grok_home.join("config.toml"),
+            "[bus]\nallow_act = true\nallow_plan_approve = false\n",
+        )
+        .expect("plan-approve-false config");
+        assert!(
+            !load_bus_config(&grok_home).allow_plan_approve,
+            "allow_plan_approve false is the runtime gate"
+        );
+        let err = act::touch(ActRequest {
+            xdg_runtime_dir: &grok_home,
+            grok_home: &grok_home,
+            xdg_state_home: &grok_home,
+            session_id: "sess",
+            client: "e2e",
+            origin_id: "origin-plan-approve-false",
+            text: "approve",
+            target_layer: SessionLayer::L1,
+        })
+        .expect_err("touch approve with allow_plan_approve false must fail");
+        assert!(
+            matches!(err, ActError::PlanApproveHasNoBusPath),
+            "runtime touch approve with flag false must be PlanApproveHasNoBusPath, got {err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&grok_home);
+    }
+
+    fn bus_arg_matches(argv: &[&str]) -> clap::ArgMatches {
+        use clap::CommandFactory;
+        PagerArgs::command()
+            .try_get_matches_from(argv)
+            .unwrap_or_else(|err| panic!("expected clap parse of {argv:?}, got {err}"))
+    }
+
+    fn bus_verb<'a>(matches: &'a clap::ArgMatches) -> (&'a str, &'a clap::ArgMatches) {
+        matches
+            .subcommand_matches("bus")
+            .expect("bus")
+            .subcommand()
+            .expect("bus verb")
+    }
+
+    fn bus_verb_long_help(verb: &str) -> String {
+        use clap::CommandFactory;
+        let mut cmd = PagerArgs::command();
+        let bus = cmd.find_subcommand_mut("bus").expect("bus");
+        let sub = bus
+            .find_subcommand_mut(verb)
+            .unwrap_or_else(|| panic!("bus {verb} must be a clap verb"));
+        let mut help = Vec::new();
+        sub.write_long_help(&mut help)
+            .unwrap_or_else(|err| panic!("bus {verb} --help: {err}"));
+        String::from_utf8(help).expect("utf8 help")
+    }
+
+    #[test]
+    fn bus_interject_parses_session_text_and_client() {
+        let matches = bus_arg_matches(&[
+            "grok-oss",
+            "bus",
+            "interject",
+            "sess",
+            "hello",
+            "--client",
+            "e2e",
+        ]);
+        let (verb, verb_matches) = bus_verb(&matches);
+        assert_eq!(verb, "interject");
+        assert_eq!(
+            verb_matches.get_one::<String>("client").map(String::as_str),
+            Some("e2e")
+        );
+        let parsed = PagerArgs::try_parse_from([
+            "grok-oss",
+            "bus",
+            "interject",
+            "sess",
+            "hello",
+            "--client",
+            "e2e",
+        ])
+        .expect("bus interject must parse");
+        let command = match parsed.command.and_then(Command::into_bus_args) {
+            Some(args) => args.command,
+            other => panic!("expected bus interject, got {other:?}"),
+        };
+        assert!(
+            format!("{command:?}").starts_with("Interject"),
+            "expected Interject, got {command:?}"
+        );
+    }
+
+    #[test]
+    fn bus_queue_parses_session_text_and_client() {
+        let matches = bus_arg_matches(&[
+            "grok-oss", "bus", "queue", "sess", "queued", "--client", "e2e",
+        ]);
+        let (verb, verb_matches) = bus_verb(&matches);
+        assert_eq!(verb, "queue");
+        assert_eq!(
+            verb_matches.get_one::<String>("client").map(String::as_str),
+            Some("e2e")
+        );
+        let parsed = PagerArgs::try_parse_from([
+            "grok-oss", "bus", "queue", "sess", "queued", "--client", "e2e",
+        ])
+        .expect("bus queue must parse");
+        let command = match parsed.command.and_then(Command::into_bus_args) {
+            Some(args) => args.command,
+            other => panic!("expected bus queue, got {other:?}"),
+        };
+        assert!(
+            format!("{command:?}").starts_with("Queue"),
+            "expected Queue, got {command:?}"
+        );
+    }
+
+    #[test]
+    fn bus_wait_parses_session() {
+        let matches = bus_arg_matches(&["grok-oss", "bus", "wait", "sess"]);
+        let (verb, _) = bus_verb(&matches);
+        assert_eq!(verb, "wait");
+        let parsed = PagerArgs::try_parse_from(["grok-oss", "bus", "wait", "sess"])
+            .expect("bus wait must parse");
+        let command = match parsed.command.and_then(Command::into_bus_args) {
+            Some(args) => args.command,
+            other => panic!("expected bus wait, got {other:?}"),
+        };
+        assert!(
+            format!("{command:?}").starts_with("Wait"),
+            "expected Wait, got {command:?}"
+        );
+    }
+
+    #[test]
+    fn bus_look_parses_depth_flag() {
+        let parsed = PagerArgs::try_parse_from(["grok-oss", "bus", "look", "sess", "--depth", "2"])
+            .expect("bus look --depth 2 must parse");
+        match parsed.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
+                command: BusCommand::Look { session, .. },
+                ..
+            }) => {
+                assert_eq!(session.as_deref(), Some("sess"));
+            }
+            other => panic!("expected bus look, got {other:?}"),
+        }
+        let matches = bus_arg_matches(&["grok-oss", "bus", "look", "sess", "--depth", "2"]);
+        let (verb, verb_matches) = bus_verb(&matches);
+        assert_eq!(verb, "look");
+        assert_eq!(
+            verb_matches.get_one::<u32>("depth").copied(),
+            Some(2),
+            "look --depth 2 stores depth as u32 2"
+        );
+
+        let depth_one = bus_arg_matches(&["grok-oss", "bus", "look", "sess", "--depth", "1"]);
+        let (_, depth_one_matches) = bus_verb(&depth_one);
+        assert_eq!(
+            depth_one_matches.get_one::<u32>("depth").copied(),
+            Some(1),
+            "look --depth 1 stores depth as u32 1"
+        );
+
+        let default_matches = bus_arg_matches(&["grok-oss", "bus", "look", "sess"]);
+        let (_, default_verb_matches) = bus_verb(&default_matches);
+        assert_eq!(
+            default_verb_matches.get_one::<u32>("depth").copied(),
+            Some(0),
+            "look without --depth defaults to 0"
+        );
+    }
+
+    #[test]
+    fn bus_parses_format_and_verbosity_on_every_verb() {
+        let verbs: &[(&str, &[&str])] = &[
+            ("sessions", &[]),
+            ("look", &["sess"]),
+            ("connect", &["sess", "--client", "e2e"]),
+            ("disconnect", &["sess"]),
+            ("type", &["sess", "hello", "--client", "e2e"]),
+            ("interject", &["sess", "hello", "--client", "e2e"]),
+            ("queue", &["sess", "hello", "--client", "e2e"]),
+            ("key", &["sess", "Enter", "--client", "e2e"]),
+            ("touch", &["sess", "revise", "--client", "e2e"]),
+            ("scroll", &["sess", "1", "--client", "e2e"]),
+            ("expect", &["sess", "needle"]),
+            ("wait", &["sess"]),
+            ("plan", &["sess"]),
+            ("resolve", &["sess"]),
+            ("subagents", &["sess"]),
+            ("transcript", &["sess"]),
+            ("owns", &["sess", "src/lib.rs"]),
+            ("score", &["sess"]),
+            ("subscribe", &["sess"]),
+            ("events-since", &["sess", "0"]),
+            ("approve", &["sess", "--client", "e2e"]),
+            ("deny", &["sess", "--client", "e2e"]),
+            ("limits", &["sess"]),
+            ("cancel", &["sess", "--client", "e2e"]),
+            ("queue-list", &["sess"]),
+            ("queue-cancel", &["sess", "1", "--client", "e2e"]),
+            ("queue-edit", &["sess", "1", "hello", "--client", "e2e"]),
+            ("queue-send-now", &["sess", "1", "--client", "e2e"]),
+            ("queue-move", &["sess", "1", "2", "--client", "e2e"]),
+            ("queue-clear", &["sess", "--client", "e2e"]),
+            ("pause", &["sess", "on", "--client", "e2e"]),
+            ("soft-stop", &["sess", "off", "--client", "e2e"]),
+            ("controls", &["sess"]),
+            ("press", &["sess", "pause.on", "--client", "e2e"]),
+        ];
+        for (verb, rest) in verbs {
+            for flags in [
+                ["--format", "json", "--verbosity", "quiet"],
+                ["--format", "toon", "--verbosity", "full"],
+            ] {
+                let mut after_bus = vec!["grok-oss", "bus"];
+                after_bus.extend_from_slice(&flags);
+                after_bus.push(verb);
+                after_bus.extend_from_slice(rest);
+                let parsed = PagerArgs::try_parse_from(&after_bus).unwrap_or_else(|err| {
+                    panic!("bus {verb} must parse format/verbosity before the verb {after_bus:?}: {err}")
+                });
+                match parsed.command.and_then(Command::into_bus_args) {
+                    Some(BusArgs {
+                        format,
+                        verbosity,
+                        command,
+                    }) => {
+                        assert_eq!(format.to_string(), flags[1], "format before {verb}");
+                        assert_eq!(verbosity.to_string(), flags[3], "verbosity before {verb}");
+                        let debug = format!("{command:?}").to_ascii_lowercase();
+                        let token = verb.replace('-', "");
+                        assert!(
+                            debug.contains(&token),
+                            "verb {verb} parsed, got {command:?}"
+                        );
+                    }
+                    other => panic!("expected bus {verb}, got {other:?}"),
+                }
+
+                let mut after_verb = vec!["grok-oss", "bus", verb];
+                after_verb.extend_from_slice(rest);
+                after_verb.extend_from_slice(&flags);
+                let parsed = PagerArgs::try_parse_from(&after_verb).unwrap_or_else(|err| {
+                    panic!("bus {verb} must parse format/verbosity after the verb {after_verb:?}: {err}")
+                });
+                match parsed.command.and_then(Command::into_bus_args) {
+                    Some(BusArgs {
+                        format, verbosity, ..
+                    }) => {
+                        assert_eq!(format.to_string(), flags[1], "format after {verb}");
+                        assert_eq!(verbosity.to_string(), flags[3], "verbosity after {verb}");
+                    }
+                    other => panic!("expected bus {verb}, got {other:?}"),
+                }
+            }
+        }
+        let parsed =
+            PagerArgs::try_parse_from(["grok-oss", "bus", "look", "sess"]).expect("look defaults");
+        match parsed.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
+                format, verbosity, ..
+            }) => {
+                assert_eq!(format, BusOutputFormat::Toon);
+                assert_eq!(verbosity, BusVerbosity::Normal);
+            }
+            other => panic!("expected bus look, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bus_cancel_transcript_child_limits_and_stream_f_parse() {
+        let cancel = PagerArgs::try_parse_from([
+            "grok-oss", "bus", "cancel", "sess", "--client", "e2e", "--child", "l2-id",
+        ])
+        .expect("bus cancel --child must parse");
+        match cancel.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
+                command:
+                    BusCommand::Cancel {
+                        session,
+                        client,
+                        child,
+                    },
+                ..
+            }) => {
+                assert_eq!(session, "sess");
+                assert_eq!(client, "e2e");
+                assert_eq!(child.as_deref(), Some("l2-id"));
+            }
+            other => panic!("expected bus cancel --child, got {other:?}"),
+        }
+        let cancel_l1 =
+            PagerArgs::try_parse_from(["grok-oss", "bus", "cancel", "sess", "--client", "e2e"])
+                .expect("bus cancel without --child must parse");
+        match cancel_l1.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
+                command: BusCommand::Cancel { child, .. },
+                ..
+            }) => {
+                assert_eq!(child, None, "without --child, cancel stops the L1 turn");
+            }
+            other => panic!("expected bus cancel L1, got {other:?}"),
+        }
+        let transcript = PagerArgs::try_parse_from([
+            "grok-oss",
+            "bus",
+            "transcript",
+            "sess",
+            "--child",
+            "l2-id",
+        ])
+        .expect("bus transcript --child must parse");
+        match transcript.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
+                command: BusCommand::Transcript { session, child, .. },
+                ..
+            }) => {
+                assert_eq!(session, "sess");
+                assert_eq!(child.as_deref(), Some("l2-id"));
+            }
+            other => panic!("expected bus transcript --child, got {other:?}"),
+        }
+        let limits = PagerArgs::try_parse_from(["grok-oss", "bus", "limits", "sess", "--refresh"])
+            .expect("bus limits --refresh must parse");
+        match limits.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
+                command: BusCommand::Limits { session, refresh },
+                ..
+            }) => {
+                assert_eq!(session, "sess");
+                assert!(refresh);
+            }
+            other => panic!("expected bus limits, got {other:?}"),
+        }
+        let queue_list = PagerArgs::try_parse_from(["grok-oss", "bus", "queue-list", "sess"])
+            .expect("bus queue-list must parse");
+        match queue_list.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
+                command: BusCommand::QueueList { session },
+                ..
+            }) => assert_eq!(session, "sess"),
+            other => panic!("expected bus queue-list, got {other:?}"),
+        }
+        let press = PagerArgs::try_parse_from([
+            "grok-oss", "bus", "press", "sess", "pause.on", "--client", "e2e",
+        ])
+        .expect("bus press must parse");
+        match press.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
+                command:
+                    BusCommand::Press {
+                        session,
+                        id,
+                        client,
+                    },
+                ..
+            }) => {
+                assert_eq!(session, "sess");
+                assert_eq!(id, "pause.on");
+                assert_eq!(client, "e2e");
+            }
+            other => panic!("expected bus press, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bus_look_and_subagents_parse_depth() {
+        let look_default = PagerArgs::try_parse_from(["grok-oss", "bus", "look", "sess"])
+            .expect("look default depth");
+        match look_default.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
+                command: BusCommand::Look { depth, .. },
+                ..
+            }) => assert_eq!(depth, 0, "look default depth is 0"),
+            other => panic!("expected look, got {other:?}"),
+        }
+        let look_two =
+            PagerArgs::try_parse_from(["grok-oss", "bus", "look", "sess", "--depth", "2"])
+                .expect("look --depth 2");
+        match look_two.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
+                command: BusCommand::Look { depth, .. },
+                ..
+            }) => assert_eq!(depth, 2),
+            other => panic!("expected look, got {other:?}"),
+        }
+        let sub_default = PagerArgs::try_parse_from(["grok-oss", "bus", "subagents", "sess"])
+            .expect("subagents default depth");
+        match sub_default.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
+                command: BusCommand::Subagents { depth, .. },
+                ..
+            }) => assert_eq!(depth, 2, "subagents default depth is 2"),
+            other => panic!("expected subagents, got {other:?}"),
+        }
+        let sub_one =
+            PagerArgs::try_parse_from(["grok-oss", "bus", "subagents", "sess", "--depth", "1"])
+                .expect("subagents --depth 1");
+        match sub_one.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
+                command: BusCommand::Subagents { depth, .. },
+                ..
+            }) => assert_eq!(depth, 1),
+            other => panic!("expected subagents, got {other:?}"),
+        }
+        for argv in [
+            ["grok-oss", "bus", "wait", "sess", "--depth", "1"].as_slice(),
+            ["grok-oss", "bus", "score", "sess", "--depth", "1"].as_slice(),
+            [
+                "grok-oss", "bus", "expect", "sess", "needle", "--depth", "1",
+            ]
+            .as_slice(),
+        ] {
+            PagerArgs::try_parse_from(argv).expect_err(&format!("{argv:?} must reject --depth"));
+        }
+    }
+
+    #[test]
+    fn bus_wait_parses_state_and_timeout_flags() {
+        let parsed = PagerArgs::try_parse_from([
+            "grok-oss",
+            "bus",
+            "wait",
+            "sess",
+            "--state",
+            "idle",
+            "--timeout",
+            "5",
+        ])
+        .expect("bus wait --state idle --timeout 5 must parse");
+        match parsed.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
+                command: BusCommand::Wait { session, .. },
+                ..
+            }) => {
+                assert_eq!(session, "sess");
+            }
+            other => panic!("expected bus wait, got {other:?}"),
+        }
+        let matches = bus_arg_matches(&[
+            "grok-oss",
+            "bus",
+            "wait",
+            "sess",
+            "--state",
+            "idle",
+            "--timeout",
+            "5",
+        ]);
+        let (verb, verb_matches) = bus_verb(&matches);
+        assert_eq!(verb, "wait");
+        assert_eq!(
+            verb_matches.get_one::<String>("state").map(String::as_str),
+            Some("idle"),
+            "wait --state idle stores the look state token"
+        );
+        assert_eq!(
+            verb_matches.get_one::<u64>("timeout").copied(),
+            Some(5),
+            "wait --timeout 5 stores seconds as u64"
+        );
+
+        let bare = bus_arg_matches(&["grok-oss", "bus", "wait", "sess"]);
+        let (_, bare_matches) = bus_verb(&bare);
+        assert_eq!(
+            bare_matches.get_one::<String>("state"),
+            None,
+            "wait without --state has no state filter"
+        );
+        assert_eq!(
+            bare_matches.get_one::<u64>("timeout"),
+            None,
+            "wait without --timeout keeps the 60 second default in run_wait"
+        );
+    }
+
+    #[test]
+    fn bus_plan_parses_session() {
+        let matches = bus_arg_matches(&["grok-oss", "bus", "plan", "sess"]);
+        let (verb, _) = bus_verb(&matches);
+        assert_eq!(verb, "plan");
+        let parsed = PagerArgs::try_parse_from(["grok-oss", "bus", "plan", "sess"])
+            .expect("bus plan must parse");
+        let command = match parsed.command.and_then(Command::into_bus_args) {
+            Some(args) => args.command,
+            other => panic!("expected bus plan, got {other:?}"),
+        };
+        assert!(
+            format!("{command:?}").starts_with("Plan"),
+            "expected Plan, got {command:?}"
+        );
+    }
+
+    #[test]
+    fn bus_type_parses_stdin_and_submit_flags() {
+        let stdin_matches = bus_arg_matches(&[
+            "grok-oss", "bus", "type", "sess", "--stdin", "--client", "e2e",
+        ]);
+        let (stdin_verb, stdin_verb_matches) = bus_verb(&stdin_matches);
+        assert_eq!(stdin_verb, "type");
+        assert!(
+            stdin_verb_matches.get_flag("stdin"),
+            "type --stdin must set the stdin flag"
+        );
+
+        let submit_matches = bus_arg_matches(&[
+            "grok-oss", "bus", "type", "sess", "hello", "--submit", "--client", "e2e",
+        ]);
+        let (submit_verb, submit_verb_matches) = bus_verb(&submit_matches);
+        assert_eq!(submit_verb, "type");
+        assert!(
+            submit_verb_matches.get_flag("submit"),
+            "type --submit must set the submit flag"
+        );
+
+        let both_matches = bus_arg_matches(&[
+            "grok-oss", "bus", "type", "sess", "--stdin", "--submit", "--client", "e2e",
+        ]);
+        let (both_verb, both_verb_matches) = bus_verb(&both_matches);
+        assert_eq!(both_verb, "type");
+        assert!(
+            both_verb_matches.get_flag("stdin") && both_verb_matches.get_flag("submit"),
+            "type --stdin --submit must set both flags"
+        );
+
+        let parsed = PagerArgs::try_parse_from([
+            "grok-oss", "bus", "type", "sess", "--stdin", "--submit", "--client", "e2e",
+        ])
+        .expect("type --stdin --submit must parse");
+        match parsed.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
+                command:
+                    BusCommand::Type {
+                        session, client, ..
+                    },
+                ..
+            }) => {
+                assert_eq!(session, "sess");
+                assert_eq!(client, "e2e");
+            }
+            other => panic!("expected bus type, got {other:?}"),
+        }
+    }
+
+    /// #312 and #314: `bus quit` parses, and the help names the quit keys,
+    /// the session_exiting reply, and the plan_review_open refusal.
+    #[test]
+    fn bus_quit_parses_and_help_names_quit_keys_and_plan_review_open() {
+        let parsed =
+            PagerArgs::try_parse_from(["grok-oss", "bus", "quit", "sess", "--client", "e2e"])
+                .expect("bus quit must parse");
+        match parsed.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
+                command: BusCommand::Quit { session, client },
+                ..
+            }) => {
+                assert_eq!(session, "sess");
+                assert_eq!(client, "e2e");
+            }
+            other => panic!("expected bus quit, got {other:?}"),
+        }
+        let quit_help = bus_verb_long_help("quit");
+        assert!(
+            quit_help.contains("session_exiting"),
+            "bus quit --help must say the reply is session_exiting, got {quit_help}"
+        );
+        let key_help = bus_verb_long_help("key");
+        for key in ["ctrl+c", "ctrl+shift+c", "ctrl+q"] {
+            assert!(
+                key_help.contains(key),
+                "bus key --help must name the quit key {key}, got {key_help}"
+            );
+        }
+        let type_help = bus_verb_long_help("type");
+        assert!(
+            type_help.contains("plan_review_open") && type_help.contains("touch"),
+            "bus type --help must document plan_review_open and point at bus touch, got {type_help}"
+        );
+        let bus_help = {
+            use clap::CommandFactory;
+            let mut cmd = PagerArgs::command();
+            let bus = cmd.find_subcommand_mut("bus").expect("bus");
+            let mut help = Vec::new();
+            bus.write_long_help(&mut help).expect("bus --help");
+            String::from_utf8(help).expect("utf8 help")
+        };
+        assert!(
+            bus_help.contains("quit") && bus_help.contains("plan_review_open"),
+            "bus --help must list quit and document plan_review_open, got {bus_help}"
+        );
+    }
+
+    #[test]
+    fn bus_interject_queue_wait_plan_and_type_help() {
+        for verb in ["interject", "queue", "wait", "plan"] {
+            let help = bus_verb_long_help(verb);
+            assert!(
+                help.to_lowercase().contains(verb),
+                "bus {verb} --help must mention {verb}, got {help}"
+            );
+        }
+        let type_help = bus_verb_long_help("type");
+        assert!(
+            type_help.contains("--stdin"),
+            "bus type --help must document --stdin, got {type_help}"
+        );
+        assert!(
+            type_help.contains("--submit"),
+            "bus type --help must document --submit, got {type_help}"
+        );
+        let interject_help = bus_verb_long_help("interject");
+        assert!(
+            interject_help.contains("--client"),
+            "bus interject --help must document --client, got {interject_help}"
+        );
+        let queue_help = bus_verb_long_help("queue");
+        assert!(
+            queue_help.contains("--client"),
+            "bus queue --help must document --client, got {queue_help}"
+        );
+    }
+
+    #[test]
+    fn bus_connect_help_does_not_say_connecting_is_the_arm() {
+        let help = bus_verb_long_help("connect");
+        assert!(
+            !help.contains("Connecting is the arm"),
+            "bus connect --help must not say Connecting is the arm, got {help}"
+        );
+    }
+
+    #[test]
+    fn refused_list_reaches_login_through_caller_without_login_depending_on_shell() {
+        let dir = tempfile::tempdir().expect("temp grok home");
+        let grok_home = dir.path();
+        std::fs::write(
+            grok_home.join("config.toml"),
+            "[bus]\nrefused_sign_in_emails = [\"user@example.com\"]\n",
+        )
+        .expect("write config.toml");
+
+        let refused = refused_sign_in_emails_from_bus(grok_home);
+        assert!(
+            xai_grok_login::email_is_refused("user@example.com", &refused),
+            "bus list from the pager caller must refuse the listed example.com address"
+        );
+        assert!(
+            !xai_grok_login::email_is_refused("other@example.com", &refused),
+            "unlisted example.com is not refused"
+        );
+
+        let listed = xai_grok_login::GrokAuth {
+            email: Some("user@example.com".into()),
+            user_id: "listed-user".into(),
+            key: "test-session-token".into(),
+            ..xai_grok_login::GrokAuth::default()
+        };
+        assert!(
+            xai_grok_login::flow::refuse_completed_login(&listed, &refused).is_err(),
+            "ordinary login must refuse the listed address"
+        );
+        let pool_err = store_pool_login(grok_home, &listed, &refused)
+            .expect_err("pool login must refuse the listed address");
+        assert!(
+            matches!(pool_err, xai_grok_login::PoolError::Refused),
+            "pool add must be PoolError::Refused, got {pool_err:?}"
+        );
+
+        let empty_home = tempfile::tempdir().expect("empty config home");
+        let empty = refused_sign_in_emails_from_bus(empty_home.path());
+        assert!(empty.is_empty(), "missing list refuses nothing");
+        xai_grok_login::flow::refuse_completed_login(&listed, &empty)
+            .expect("empty list must not refuse ordinary login");
+
+        let parsed = PagerArgs::try_parse_from(["grok-oss", "login", "--pool"])
+            .expect("login --pool must parse");
+        match parsed.command {
+            Some(Command::Login(login)) => {
+                assert!(login.pool, "login --pool must set pool");
+            }
+            other => panic!("expected Login, got {other:?}"),
+        }
+
+        let parsed = PagerArgs::try_parse_from(["grok-oss", "pool", "add-current-login"])
+            .expect("pool add-current-login must parse");
+        match parsed.command {
+            Some(Command::Pool(args)) => {
+                assert!(
+                    matches!(
+                        args.command,
+                        crate::app::pool_cmd::PoolCommand::AddCurrentLogin
+                    ),
+                    "pool add-current-login must select AddCurrentLogin"
+                );
+            }
+            other => panic!("expected Pool, got {other:?}"),
+        }
+
+        let login_cargo =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../xai-grok-login/Cargo.toml");
+        let cargo = std::fs::read_to_string(&login_cargo).expect("read login Cargo.toml");
+        let has_shell_package = cargo.lines().any(|line| {
+            let t = line.trim();
+            t.starts_with("xai-grok-shell =") || t == "[dependencies.xai-grok-shell]"
+        });
+        assert!(
+            !has_shell_package,
+            "xai-grok-login must not depend on the xai-grok-shell package"
+        );
+    }
+
+    #[test]
+    fn refused_email_list_comes_from_config_and_empty_list_refuses_nothing() {
+        use xai_grok_shell::session_bus::config::{load_bus_config, parse_bus_config};
+
+        let dir = tempfile::tempdir().expect("temp grok home");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[bus]\nrefused_sign_in_emails = [\"user@example.com\"]\n",
+        )
+        .expect("write config.toml");
+        let loaded = load_bus_config(dir.path());
+        assert!(
+            xai_grok_login::email_is_refused("user@example.com", &loaded.refused_sign_in_emails),
+            "config.toml list must refuse the listed example.com address"
+        );
+        assert!(
+            !xai_grok_login::email_is_refused("other@example.com", &loaded.refused_sign_in_emails),
+            "unlisted example.com is not refused"
+        );
+
+        let missing_home = tempfile::tempdir().expect("missing config home");
+        let missing = load_bus_config(missing_home.path());
+        assert!(
+            missing.refused_sign_in_emails.is_empty(),
+            "missing config.toml refuses nothing"
+        );
+        assert!(
+            !xai_grok_login::email_is_refused("user@example.com", &missing.refused_sign_in_emails),
+            "missing list refuses nothing"
+        );
+
+        let empty_parsed = parse_bus_config("");
+        assert!(empty_parsed.refused_sign_in_emails.is_empty());
+        assert!(
+            !xai_grok_login::email_is_refused(
+                "user@example.com",
+                &empty_parsed.refused_sign_in_emails
+            ),
+            "empty parse refuses nothing"
+        );
+        let empty_arr = parse_bus_config("[bus]\nrefused_sign_in_emails = []\n");
+        assert!(empty_arr.refused_sign_in_emails.is_empty());
+        assert!(
+            !xai_grok_login::email_is_refused(
+                "user@example.com",
+                &empty_arr.refused_sign_in_emails
+            ),
+            "empty array refuses nothing"
         );
     }
 }

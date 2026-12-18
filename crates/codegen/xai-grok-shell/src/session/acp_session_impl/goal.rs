@@ -573,6 +573,7 @@ impl SessionActor {
             (overrides, tool_names)
         };
 
+        let cancel_token = self.goal_tracker.lock().goal_role_cancel_token();
         let spawner: std::sync::Arc<dyn crate::session::goal_classifier::GoalClassifierSpawner> =
             std::sync::Arc::new(ChannelSpawner {
                 event_tx,
@@ -585,6 +586,7 @@ impl SessionActor {
                 trace_sink: Some((self.chat_state_handle.clone(), task_tool_name)),
                 skeptic_overrides,
                 events: Some(self.events.writer()),
+                cancel_token,
             });
 
         let implementer_scratch =

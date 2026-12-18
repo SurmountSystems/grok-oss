@@ -198,13 +198,20 @@ impl PromptTurnReceiptDrain {
     }
 }
 
-pub(super) fn cancel_shell_child_turn(cmd_tx: &mpsc::UnboundedSender<SessionCommand>) {
+fn cancel_running_child_turn(cmd_tx: &mpsc::UnboundedSender<SessionCommand>) {
     let _ = cmd_tx.send(SessionCommand::Cancel(CancelOptions {
         cancel_subagents: true,
         kill_background_tasks: true,
         trigger: Some(CancelTrigger::Shutdown),
         ..Default::default()
     }));
+}
+
+pub(super) fn cancel_shell_child_turn(cmd_tx: &mpsc::UnboundedSender<SessionCommand>) {
+    cancel_running_child_turn(cmd_tx);
+    // Cancel is ignored after the child turn already returned. Kill of a
+    // turn_end_held coordinator still has to tear that idle session down.
+    let _ = cmd_tx.send(SessionCommand::Shutdown(ShutdownKind::CancelRunningTurn));
 }
 
 async fn drain_prompt_turn_receipts(
@@ -246,7 +253,7 @@ async fn drain_prompt_turn_receipts(
                 };
                 // WHY: Completed deliberately arms no deadline (admitted work may run long); termination relies on the receipt sender always being dropped or sent when the turn ends.
                 if next_disposition != PromptTurnReceiptDisposition::Completed {
-                    cancel_shell_child_turn(child_cmd_tx);
+                    cancel_running_child_turn(child_cmd_tx);
                     deadline = Some(
                         tokio::time::Instant::now() + CANCELLED_RECEIPT_SETTLEMENT_GRACE,
                     );
@@ -255,7 +262,7 @@ async fn drain_prompt_turn_receipts(
             }
             _ = cancel_token.cancelled(), if disposition == Some(PromptTurnReceiptDisposition::Completed) => {
                 disposition = Some(PromptTurnReceiptDisposition::Cancelled);
-                cancel_shell_child_turn(child_cmd_tx);
+                cancel_running_child_turn(child_cmd_tx);
                 deadline = Some(
                     tokio::time::Instant::now() + CANCELLED_RECEIPT_SETTLEMENT_GRACE,
                 );

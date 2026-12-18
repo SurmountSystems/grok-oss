@@ -1584,6 +1584,82 @@ async fn compaction_keeps_last_user_turn_images_and_paths() {
         })
         .await;
 }
+/// Removes a test's own session dir when the test ends, pass or fail.
+struct RemoveSessionDirOnDrop(PathBuf);
+impl Drop for RemoveSessionDirOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+/// A test actor whose session id no other test shares.
+/// Every test in this process resolves the same grok home, and every actor from `create_test_actor` has the
+/// fixed `test-auto-compact` id, so tests that create or remove files under their session dir use this instead.
+async fn create_test_actor_with_own_session_dir(
+    total_tokens: u64,
+    context_window: u64,
+    threshold_percent: u8,
+    gateway_tx: mpsc::UnboundedSender<xai_acp_lib::AcpClientMessage>,
+    persistence_tx: mpsc::UnboundedSender<PersistenceMsg>,
+) -> SessionActor {
+    let mut actor = create_test_actor(
+        total_tokens,
+        context_window,
+        threshold_percent,
+        gateway_tx,
+        persistence_tx,
+    )
+    .await;
+    actor.session_info.id =
+        acp::SessionId::new(format!("test-auto-compact-{}", uuid::Uuid::new_v4()));
+    actor
+}
+/// One test removing its session dir when it ends must not delete files another test still uses in its own.
+/// `get_transcript_path_returns_some_when_file_exists` removes its session dir. While it shared the fixed
+/// `test-auto-compact` id with the paths-note test, that deleted the paths-note test's asset file (issue #310).
+#[tokio::test(flavor = "current_thread")]
+async fn removing_one_tests_session_dir_leaves_another_tests_files_alone() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+            let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
+            let kept = create_test_actor_with_own_session_dir(
+                50_000,
+                200_000,
+                85,
+                gateway_tx.clone(),
+                persistence_tx.clone(),
+            )
+            .await;
+            let removed = create_test_actor_with_own_session_dir(
+                50_000,
+                200_000,
+                85,
+                gateway_tx,
+                persistence_tx,
+            )
+            .await;
+            let kept_dir = crate::session::persistence::session_dir(&kept.session_info);
+            let removed_dir = crate::session::persistence::session_dir(&removed.session_info);
+            let _kept_cleanup = RemoveSessionDirOnDrop(kept_dir.clone());
+            crate::util::grok_home::create_dir_all_owner_only(&kept_dir).unwrap();
+            let kept_file = kept_dir.join("still-in-use.txt");
+            std::fs::write(&kept_file, b"in use").unwrap();
+            crate::util::grok_home::create_dir_all_owner_only(&removed_dir).unwrap();
+            std::fs::remove_dir_all(&removed_dir).unwrap();
+            assert!(
+                kept_file.is_file(),
+                "removing {} deleted {}",
+                removed_dir.display(),
+                kept_file.display()
+            );
+            assert_ne!(
+                kept.session_info.id, removed.session_info.id,
+                "two test actors must not share a session id"
+            );
+        })
+        .await;
+}
 /// Paths of earlier attachments come back as one note listing only regular files inside the session
 /// assets dir, and a second compaction re-harvests that note instead of losing it.
 #[tokio::test(flavor = "current_thread")]
@@ -1594,7 +1670,17 @@ async fn compaction_paths_note_survives_second_compaction_and_filters_missing_fi
             let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
             let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
             let actor = Arc::new(
-                create_test_actor(50_000, 200_000, 85, gateway_tx, persistence_tx).await,
+                create_test_actor_with_own_session_dir(
+                    50_000,
+                    200_000,
+                    85,
+                    gateway_tx,
+                    persistence_tx,
+                )
+                .await,
+            );
+            let _session_dir_cleanup = RemoveSessionDirOnDrop(
+                crate::session::persistence::session_dir(&actor.session_info),
             );
             let assets_dir = crate::session::image_describe::session_assets_dir(
                 &crate::session::persistence::ensure_owner_only_session_dir(
@@ -2180,8 +2266,14 @@ async fn get_transcript_path_returns_some_when_file_exists() {
             let (gateway_tx, _gateway_rx) =
                 mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
             let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel::<PersistenceMsg>();
-            let mut actor =
-                create_test_actor(50_000, 200_000, 85, gateway_tx, persistence_tx).await;
+            let mut actor = create_test_actor_with_own_session_dir(
+                50_000,
+                200_000,
+                85,
+                gateway_tx,
+                persistence_tx,
+            )
+            .await;
             actor.compaction.compaction_mode = xai_chat_state::CompactionMode::Transcript;
             let session_dir = crate::session::persistence::session_dir(&actor.session_info);
             std::fs::create_dir_all(&session_dir).unwrap();

@@ -9,6 +9,7 @@ mod assert_process_pins;
 mod cargo_ci;
 mod current_system;
 mod detect_upstream;
+mod doctest_crates;
 mod ensure_nix_path;
 mod extract_debug;
 mod force_remote;
@@ -27,6 +28,8 @@ mod require_remote_builder;
 mod retry;
 mod sync_upstream;
 
+#[cfg(test)]
+mod doctest_crates_tests;
 #[cfg(test)]
 mod justfile_contracts;
 #[cfg(test)]
@@ -61,12 +64,15 @@ Usage:
   grok-nix-helper generate-announcements [--crate-dir PATH] [--dest PATH]
   grok-nix-helper print-submodule-adds [--parent PATH]
   grok-nix-helper print-rsync-pull --from HOST:SRC --to DEST
+  grok-nix-helper doctest-crates [--root PATH]
 
 retry classifies quality miss vs SSH miss vs flake 502 and execs argv.
 GROK_NIX_FORCE_REMOTE=1 appends --option max-jobs 0, --cores 64,
 --store ssh-ng, --eval-store auto. Banner redacts --store as <builder>.
 print-submodule-adds and print-rsync-pull print argv only; they do not
-run git or rsync. Recon helpers prepare git state. Humans sign: git commit -S.
+run git or rsync. doctest-crates prints package names that contain a
+cargo-runnable rustdoc test, after checking the committed list.
+Recon helpers prepare git state. Humans sign: git commit -S.
 "
 }
 
@@ -168,6 +174,10 @@ fn main() -> ExitCode {
             args.remove(0);
             print_rsync_pull::run(&to_strings(&args))
         }
+        "doctest-crates" => {
+            args.remove(0);
+            doctest_crates::run(&to_strings(&args))
+        }
         other => {
             let _ = writeln!(io::stderr(), "grok-nix-helper: unknown subcommand {other}");
             usage();
@@ -194,6 +204,7 @@ mod tests {
         assert!(text.contains("join-main-into-onto"));
         assert!(text.contains("print-submodule-adds"));
         assert!(text.contains("print-rsync-pull"));
+        assert!(text.contains("doctest-crates"));
         assert!(!text.contains(".sh"));
         assert!(!text.contains("scripts/"));
     }

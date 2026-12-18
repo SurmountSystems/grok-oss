@@ -515,6 +515,9 @@ check: ci
 check-local:
     #!/usr/bin/env bash
     set -euo pipefail
+    if [[ "${RUSTFLAGS:-}" == *"-C link-arg=-fuse-ld=mold"* ]]; then
+      export RUSTDOCFLAGS="${RUSTDOCFLAGS:+${RUSTDOCFLAGS} }-C link-arg=-fuse-ld=mold"
+    fi
     echo "==> cargo fmt --all -- --check"
     cargo fmt --all -- --check
     echo "==> cargo clippy --workspace --all-targets --locked (-D warnings)"
@@ -525,13 +528,27 @@ check-local:
     fi
     echo "==> cargo nextest run --workspace --locked --build-jobs ${link_jobs}"
     cargo nextest run --workspace --locked --build-jobs "${link_jobs}"
-    echo "==> cargo test --doc --workspace --locked"
-    cargo test --doc --workspace --locked --jobs "${link_jobs}"
+    echo "==> cargo test --doc from committed crate list"
+    unset MAKEFLAGS MFLAGS CARGO_MAKEFLAGS
+    doctest_p_args=()
+    while IFS= read -r pkg; do
+      [[ -z "${pkg}" || "${pkg}" == \#* ]] && continue
+      doctest_p_args+=(-p "${pkg}")
+    done < <(just grok_helper doctest-crates)
+    if [[ "${#doctest_p_args[@]}" -eq 0 ]]; then
+      echo "just check-local: committed doctest crate list is empty" >&2
+      exit 2
+    fi
+    cargo test --doc --locked --jobs "${link_jobs}" "${doctest_p_args[@]}"
     echo "just check-local passed"
 
 check-remote:
 	#!/usr/bin/env bash
 	set -euo pipefail
+	if [[ -z "${GROK_CHECK_REMOTE_OUTER_NICE:-}" ]]; then
+	  export GROK_CHECK_REMOTE_OUTER_NICE=1
+	  exec nice -n 19 /usr/bin/env bash "${BASH_SOURCE[0]}" "$@"
+	fi
 	export GROK_NIX_FORCE_REMOTE=1
 	just require_system
 	just require_remote_builder
@@ -651,6 +668,7 @@ check-remote:
 	fi
 	unset CARGO_ENCODED_RUSTFLAGS
 	export RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+	export RUSTDOCFLAGS="-C link-arg=-fuse-ld=mold"
 	lib_path=""
 	if command -v pkg-config >/dev/null 2>&1; then
 	  for pc in libssl libcrypto dbus-1; do
@@ -709,7 +727,10 @@ check-remote:
 	  echo "workspace cargo make -j${CARGO_BUILD_JOBS} jobserver: $*"
 	  make -j"${CARGO_BUILD_JOBS}" --no-print-directory -f "${mk}"
 	}
+	fmt_t0="$(date +%s)"
 	nice -n 19 cargo fmt --all -- --check
+	fmt_wall="$(($(date +%s) - fmt_t0))"
+	clippy_t0="$(date +%s)"
 	clippy_driver="$(command -v clippy-driver || true)"
 	if [[ -z "${clippy_driver}" || ! -x "${clippy_driver}" ]]; then
 	  echo "just check-remote: clippy-driver not on PATH" >&2
@@ -719,15 +740,29 @@ check-remote:
 	export CLIPPY_ARGS="-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__"
 	workspace_run_make_jobserver cargo check --profile "$CARGO_PROFILE" --jobs "$CARGO_BUILD_JOBS" --workspace --all-targets --locked
 	unset RUSTC_WORKSPACE_WRAPPER CLIPPY_ARGS
+	clippy_wall="$(($(date +%s) - clippy_t0))"
 	unset MAKEFLAGS MFLAGS CARGO_MAKEFLAGS
 	nextest_log="${CARGO_TARGET_DIR}/nextest.log"
 	if ! command -v rg >/dev/null 2>&1; then
 	  echo "just check-remote: rg not on PATH" >&2
 	  exit 2
 	fi
+	nextest_t0="$(date +%s)"
 	CARGO_BUILD_JOBS="$CARGO_LINK_JOBS" nice -n 19 cargo nextest run --workspace --locked --build-jobs "$CARGO_LINK_JOBS" -j "$CARGO_BUILD_JOBS" 2>&1 | tee "${nextest_log}"
+	nextest_wall="$(($(date +%s) - nextest_t0))"
 	unset MAKEFLAGS MFLAGS CARGO_MAKEFLAGS
-	workspace_run_make_jobserver cargo test --workspace --doc --locked --profile "$CARGO_PROFILE" --jobs "$CARGO_LINK_JOBS"
+	doctest_t0="$(date +%s)"
+	doctest_p_args=()
+	while IFS= read -r pkg; do
+	  [[ -z "${pkg}" || "${pkg}" == \#* ]] && continue
+	  doctest_p_args+=(-p "${pkg}")
+	done < <(grok-nix-helper doctest-crates)
+	if [[ "${#doctest_p_args[@]}" -eq 0 ]]; then
+	  echo "just check-remote: grok-nix-helper doctest-crates printed no crates" >&2
+	  exit 2
+	fi
+	workspace_run_make_jobserver cargo test --doc --locked --profile "$CARGO_PROFILE" --jobs "$CARGO_BUILD_JOBS" "${doctest_p_args[@]}"
+	doctest_wall="$(($(date +%s) - doctest_t0))"
 	summary="$(rg -a -F -n 'Summary [' "${nextest_log}" | tail -n 1 || true)"
 	if [[ -z "${summary}" ]]; then
 	  echo "just check-remote: nextest Summary line missing" >&2
@@ -735,10 +770,11 @@ check-remote:
 	fi
 	{
 	  echo "workspace-cargo-quality receipt"
-	  echo "fmt: cargo fmt --all -- --check"
-	  echo "clippy: cargo check --workspace --all-targets (clippy-driver -D warnings)"
+	  echo "fmt: cargo fmt --all -- --check fmt_wall=${fmt_wall}"
+	  echo "clippy: cargo check --workspace --all-targets (clippy-driver -D warnings) clippy_wall=${clippy_wall}"
 	  echo "${summary}"
-	  echo "doctests: cargo test --workspace --doc"
+	  echo "nextest_wall=${nextest_wall}"
+	  echo "doctests: cargo test --doc -p (committed list) doctest_wall=${doctest_wall}"
 	} > /home/nixbuilder/grok-oss-target/quality-summary.txt
 	GROK_CHECK_REMOTE_QUALITY
 	cd /home/nixbuilder/grok-oss-src
@@ -954,7 +990,20 @@ test-remote *args: require_system
 	  exit 2
 	fi
 	nextest_log="${CARGO_TARGET_DIR}/test-remote-nextest.log"
-	CARGO_BUILD_JOBS="$CARGO_LINK_JOBS" nice -n 19 cargo nextest run --workspace --locked --build-jobs "$CARGO_LINK_JOBS" -j "$CARGO_BUILD_JOBS" "${remote_args[@]}" 2>&1 | tee "${nextest_log}"
+	package_named=0
+	for arg in "${remote_args[@]}"; do
+	  case "${arg}" in
+	    -p|--package|--package=*)
+	      package_named=1
+	      break
+	      ;;
+	  esac
+	done
+	workspace_args=()
+	if [[ "${package_named}" -eq 0 ]]; then
+	  workspace_args=(--workspace)
+	fi
+	CARGO_BUILD_JOBS="$CARGO_LINK_JOBS" nice -n 19 cargo nextest run "${workspace_args[@]}" --locked --build-jobs "$CARGO_LINK_JOBS" -j "$CARGO_BUILD_JOBS" "${remote_args[@]}" 2>&1 | tee "${nextest_log}"
 	summary="$(rg -a -F -n 'Summary [' "${nextest_log}" | tail -n 1 || true)"
 	if [[ -z "${summary}" ]]; then
 	  echo "just test-remote: nextest Summary line missing" >&2
@@ -1055,7 +1104,7 @@ dev-ci:
 test: test-fmt test-clippy test-unit test-doc
     @echo "just test passed"
 
-test-extra: test-clippy-targets test-clippy-all-targets test-ensure-working-nix-path test-nix-retry-smoke test-nix-retry-does-not-require-helper-binary test-nix-retry-hard-remote-miss-fail-fast test-nix-retry-missing-system-features-fail-fast test-nix-retry-rustfmt-diff-fail-fast test-nix-retry-clippy-compile-fail-fast test-nix-retry-linker-sigkill-retries test-nix-retry-locked-lockfile-fail-fast test-nix-retry-fixed-output-hash-mismatch-fail-fast test-nix-retry-nextest-fail-fast test-nix-retry-force-remote-argv-is-nix test-nix-retry-force-remote-ssh-ng-max-connections test-check-remote-builders-file-smoke test-check-remote-cargo-is-remote-nix-derivation test-check-remote-vendor-unpacks-not-blocked-by-max-jobs-zero test-check-remote-uses-builder-cores test-check-remote-clippy-uses-many-workers test-check-remote-deps-omit-git-sha test-check-remote-omits-local-big-parallel test-check-remote-workspace-rustc-not-local-eligible test-check-remote-preflight-same-path-as-nix-ssh test-check-remote-preflight-remote-daemon-features test-test-remote-workspace-rustc-not-local-eligible test-test-remote-requires-filter test-test-remote-filter-skips-helper
+test-extra: test-clippy-targets test-clippy-all-targets test-ensure-working-nix-path test-nix-retry-smoke test-nix-retry-does-not-require-helper-binary test-nix-retry-hard-remote-miss-fail-fast test-nix-retry-missing-system-features-fail-fast test-nix-retry-rustfmt-diff-fail-fast test-nix-retry-clippy-compile-fail-fast test-nix-retry-linker-sigkill-retries test-nix-retry-locked-lockfile-fail-fast test-nix-retry-fixed-output-hash-mismatch-fail-fast test-nix-retry-nextest-fail-fast test-nix-retry-force-remote-argv-is-nix test-nix-retry-force-remote-ssh-ng-max-connections test-check-remote-builders-file-smoke test-check-remote-cargo-is-remote-nix-derivation test-check-remote-vendor-unpacks-not-blocked-by-max-jobs-zero test-check-remote-uses-builder-cores test-check-remote-outer-recipe-is-nice-19 test-check-remote-clippy-uses-many-workers test-check-remote-deps-omit-git-sha test-check-remote-omits-local-big-parallel test-check-remote-workspace-rustc-not-local-eligible test-check-remote-preflight-same-path-as-nix-ssh test-check-remote-preflight-remote-daemon-features test-test-remote-workspace-rustc-not-local-eligible test-test-remote-requires-filter test-test-remote-filter-skips-helper test-test-remote-package-filter-narrows-run
     @echo "just test-extra passed"
 
 test-fmt:
@@ -1071,8 +1120,21 @@ test-unit:
     just cargo-ci cargo nextest run --workspace --locked
 
 test-doc:
-    @echo "==> cargo test --workspace --doc"
-    just cargo-ci cargo test --workspace --doc --locked
+    #!/usr/bin/env bash
+    set -euo pipefail
+    echo "==> cargo test --doc from committed crate list"
+    unset MAKEFLAGS MFLAGS CARGO_MAKEFLAGS
+    doctest_p_args=()
+    while IFS= read -r pkg; do
+      [[ -z "${pkg}" || "${pkg}" == \#* ]] && continue
+      doctest_p_args+=(-p "${pkg}")
+    done < <(just grok_helper doctest-crates)
+    if [[ "${#doctest_p_args[@]}" -eq 0 ]]; then
+      echo "just test-doc: committed doctest crate list is empty" >&2
+      exit 2
+    fi
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
+    just cargo-ci cargo test --doc --locked --jobs "$CARGO_BUILD_JOBS" "${doctest_p_args[@]}"
 
 test-mem-guard:
     @echo "==> cargo nextest run -p cargo-mem-guard"
@@ -1100,6 +1162,7 @@ test-clippy-all-targets:
     echo "test-clippy-all-targets: ok (instantiated quality buildPhase cargo check --all-targets)"
 
 # EXTRA_CLIPPY_TARGETS overrides the non-host target.
+# Skip a GNU/Linux extra target when its cross C compiler is not on PATH.
 test-clippy-targets:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -1108,6 +1171,15 @@ test-clippy-targets:
     for t in ${targets}; do
       if [[ "${t}" == "${host}" ]]; then
         echo "==> clippy target ${t}: skip (host, already in test-clippy)"
+        continue
+      fi
+      cc=""
+      case "${t}" in
+        aarch64-unknown-linux-gnu) cc="aarch64-linux-gnu-gcc" ;;
+        x86_64-unknown-linux-gnu) cc="x86_64-linux-gnu-gcc" ;;
+      esac
+      if [[ -n "${cc}" ]] && ! command -v "${cc}" >/dev/null 2>&1; then
+        echo "extra-target clippy skipped because the cross C compiler is not on PATH; of-record clippy is \`just check-remote\`."
         continue
       fi
       echo "==> cargo clippy --target ${t} --workspace --all-targets (-D warnings)"
@@ -1182,7 +1254,7 @@ test-check-remote-uses-builder-cores:
     set -euo pipefail
     root="{{ justfile_directory() }}"
     justfile="${root}/justfile"
-    flake="${root}/flake.nix"
+    flake="${root}/flake/grok-oss.nix"
     retry_body="$(awk '
       $0 ~ /^nix_retry / { p=1 }
       p && $0 ~ /^[a-zA-Z0-9_.-]+[ \t]*:/ { exit }
@@ -1310,7 +1382,7 @@ test-check-remote-uses-builder-cores:
     fi
     clippy_cmd="$(grep 'clippy-driver' <<<"${phase}" | head -1 || true)"
     nextest_cmd="$(grep 'cargo nextest' <<<"${phase}" | head -1 || true)"
-    doctest_cmd="$(grep 'cargo test --workspace --doc' <<<"${phase}" | head -1 || true)"
+    doctest_cmd="$(grep 'workspace_run_make_jobserver cargo test --doc' <<<"${phase}" | head -1 || true)"
     if grep -qE -- '-j[[:space:]]*1|--jobs[[:space:]]+1' <<<"${clippy_cmd}"; then
       echo "test-check-remote-uses-builder-cores: clippy must not be given --jobs 1." >&2
       echo "${clippy_cmd}" >&2
@@ -1319,7 +1391,7 @@ test-check-remote-uses-builder-cores:
     unset_line="$(grep -n 'unset MAKEFLAGS' <<<"${phase}" | head -1 | cut -d: -f1 || true)"
     clippy_line="$(grep -n 'clippy-driver' <<<"${phase}" | head -1 | cut -d: -f1 || true)"
     nextest_line="$(grep -n 'cargo nextest' <<<"${phase}" | head -1 | cut -d: -f1 || true)"
-    doctest_line="$(grep -n 'cargo test --workspace --doc' <<<"${phase}" | head -1 | cut -d: -f1 || true)"
+    doctest_line="$(grep -n 'workspace_run_make_jobserver cargo test --doc' <<<"${phase}" | head -1 | cut -d: -f1 || true)"
     if [[ -z "${unset_line}" ]] || ! grep -q 'CARGO_MAKEFLAGS' <<<"${phase}"; then
       echo "test-check-remote-uses-builder-cores: instantiated buildPhase must unset MAKEFLAGS and CARGO_MAKEFLAGS so a 1-token jobserver cannot ignore --jobs." >&2
       echo "${phase}" >&2
@@ -1385,6 +1457,49 @@ test-check-remote-uses-builder-cores:
       exit 1
     fi
     echo "test-check-remote-uses-builder-cores: ok (--cores 64; workspace cargo jobs 64 from cores on argv; nice -n 19; CARGO_PROFILE=dev; package sandbox still 2)"
+
+# 0016 Clause 4.10: the long-build job itself runs at nice 19, including
+# outer rsync/ssh/quality launch, not only inner cargo fmt/nextest.
+test-check-remote-outer-recipe-is-nice-19:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    root="{{ justfile_directory() }}"
+    justfile="${root}/justfile"
+    recipe="$(awk '
+      $0 ~ /^check-remote:/ { p=1 }
+      p && $0 ~ /^[a-zA-Z0-9_.-]+[ \t]*:/ && $0 !~ /^check-remote:/ { exit }
+      p { print }
+    ' "${justfile}")"
+    outer="$(awk '
+      /GROK_CHECK_REMOTE_QUALITY/ { exit }
+      { print }
+    ' <<<"${recipe}")"
+    if [[ -z "${outer}" ]]; then
+      echo "test-check-remote-outer-recipe-is-nice-19: could not extract the check-remote: recipe outer body." >&2
+      exit 1
+    fi
+    if ! grep -qE -- 'rsync' <<<"${outer}"; then
+      echo "test-check-remote-outer-recipe-is-nice-19: outer check-remote recipe must still rsync." >&2
+      echo "${outer}" >&2
+      exit 1
+    fi
+    if ! grep -qE -- 'ssh' <<<"${outer}"; then
+      echo "test-check-remote-outer-recipe-is-nice-19: outer check-remote recipe must still ssh." >&2
+      echo "${outer}" >&2
+      exit 1
+    fi
+    nice_lines="$(grep -E -- 'nice[[:space:]]+-n[[:space:]]+19' <<<"${outer}" || true)"
+    if [[ -z "${nice_lines}" ]]; then
+      echo "test-check-remote-outer-recipe-is-nice-19: check-remote: recipe must invoke nice -n 19 for outer rsync/ssh/quality, not only inner cargo." >&2
+      echo "${outer}" >&2
+      exit 1
+    fi
+    if ! grep -qvE -- 'nice[[:space:]]+-n[[:space:]]+19[[:space:]]+cargo' <<<"${nice_lines}"; then
+      echo "test-check-remote-outer-recipe-is-nice-19: outer nice -n 19 is only cargo; rsync/ssh/quality launch must run at nice 19." >&2
+      echo "${outer}" >&2
+      exit 1
+    fi
+    echo "test-check-remote-outer-recipe-is-nice-19: ok (check-remote: outer recipe invokes nice -n 19 for rsync/ssh/quality)"
 
 test-check-remote-clippy-uses-many-workers:
     #!/usr/bin/env bash
@@ -1946,8 +2061,30 @@ test-test-remote-filter-skips-helper:
       exit 1
     fi
     code="$(printf '%s\n' "${body}" | sed -E '/^[[:space:]]*#/d')"
-    if ! grep -q -F 'cargo nextest run --workspace --locked --build-jobs "$CARGO_LINK_JOBS" -j "$CARGO_BUILD_JOBS" "${remote_args[@]}"' <<<"${code}"; then
-      echo "test-test-remote-filter-skips-helper: filtered test-remote must pass the filter to the check-remote nextest command" >&2
+    if ! grep -q -E -- '-p\|--package\|--package=\*' <<<"${code}"; then
+      echo "test-test-remote-filter-skips-helper: builder script must detect -p, --package, or --package=" >&2
+      exit 1
+    fi
+    if ! grep -q -F 'workspace_args=()' <<<"${code}"; then
+      echo "test-test-remote-filter-skips-helper: a -p filter must reach nextest without --workspace" >&2
+      exit 1
+    fi
+    if ! grep -q -F 'workspace_args=(--workspace)' <<<"${code}"; then
+      echo "test-test-remote-filter-skips-helper: a filter that names no package must still pass --workspace" >&2
+      exit 1
+    fi
+    if ! grep -q -F 'cargo nextest run "${workspace_args[@]}" --locked --build-jobs "$CARGO_LINK_JOBS" -j "$CARGO_BUILD_JOBS" "${remote_args[@]}"' <<<"${code}"; then
+      echo "test-test-remote-filter-skips-helper: nextest must take --workspace only from workspace_args" >&2
+      exit 1
+    fi
+    nextest_count="$(grep -c 'cargo nextest run' <<<"${code}" || true)"
+    if [[ "${nextest_count}" -ne 1 ]]; then
+      echo "test-test-remote-filter-skips-helper: test-remote must run one nextest job, not several copies" >&2
+      exit 1
+    fi
+    nextest_invoke="$(grep 'cargo nextest run' <<<"${code}" | head -1 || true)"
+    if [[ "${nextest_invoke}" == *--workspace* ]]; then
+      echo "test-test-remote-filter-skips-helper: a -p filter must reach nextest without --workspace glued on the nextest line" >&2
       exit 1
     fi
     if ! grep -q -F "nix develop 'path:/home/nixbuilder/grok-oss-src'" <<<"${code}"; then
@@ -1970,7 +2107,7 @@ test-test-remote-filter-skips-helper:
     norun_line="$(grep -n -- '--no-run' <<<"${code}" | head -1 | cut -d: -f1 || true)"
     ssh_line="$(grep -n 'ssh -o BatchMode' <<<"${code}" | head -1 | cut -d: -f1 || true)"
     empty_argv_line="$(grep -n 'filter argv is empty' <<<"${code}" | head -1 | cut -d: -f1 || true)"
-    nextest_line="$(grep -n 'cargo nextest run --workspace --locked' <<<"${code}" | head -1 | cut -d: -f1 || true)"
+    nextest_line="$(grep -n 'cargo nextest run' <<<"${code}" | head -1 | cut -d: -f1 || true)"
     if [[ -z "${missing_line}" || -z "${norun_line}" || -z "${ssh_line}" || -z "${empty_argv_line}" || -z "${nextest_line}" ]]; then
       echo "test-test-remote-filter-skips-helper: missing a local reject, the filter guard, or the nextest line" >&2
       exit 1
@@ -1983,7 +2120,53 @@ test-test-remote-filter-skips-helper:
       echo "test-test-remote-filter-skips-helper: an empty filter must exit before nextest" >&2
       exit 1
     fi
-    echo "test-test-remote-filter-skips-helper: ok (named filter uses builder nextest and does not locate the helper binary)"
+    echo "test-test-remote-filter-skips-helper: ok (named filter uses builder nextest, -p drops --workspace, and does not locate the helper binary)"
+
+test-test-remote-package-filter-narrows-run:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Structural check only. Do not run test-remote with a filter (that would ssh).
+    root="{{ justfile_directory() }}"
+    justfile="${root}/justfile"
+    body="$(awk '
+      /^test-remote[[:space:]]/ { taking=1; print; next }
+      taking {
+        if ($0 ~ /^[[:space:]]/ || length($0) == 0) { print; next }
+        exit
+      }
+    ' "${justfile}")"
+    if [[ -z "${body}" ]]; then
+      echo "test-test-remote-package-filter-narrows-run: could not read the test-remote recipe" >&2
+      exit 1
+    fi
+    code="$(printf '%s\n' "${body}" | sed -E '/^[[:space:]]*#/d')"
+    if ! grep -q -E -- '-p\|--package\|--package=\*' <<<"${code}"; then
+      echo "test-test-remote-package-filter-narrows-run: builder script must detect -p, --package, or --package=" >&2
+      exit 1
+    fi
+    if ! grep -q -F 'workspace_args=()' <<<"${code}"; then
+      echo "test-test-remote-package-filter-narrows-run: a -p filter must reach nextest without --workspace" >&2
+      exit 1
+    fi
+    if ! grep -q -F 'workspace_args=(--workspace)' <<<"${code}"; then
+      echo "test-test-remote-package-filter-narrows-run: a filter that names no package must still pass --workspace" >&2
+      exit 1
+    fi
+    if ! grep -q -F 'cargo nextest run "${workspace_args[@]}" --locked --build-jobs "$CARGO_LINK_JOBS" -j "$CARGO_BUILD_JOBS" "${remote_args[@]}"' <<<"${code}"; then
+      echo "test-test-remote-package-filter-narrows-run: nextest must take --workspace only from workspace_args" >&2
+      exit 1
+    fi
+    nextest_count="$(grep -c 'cargo nextest run' <<<"${code}" || true)"
+    if [[ "${nextest_count}" -ne 1 ]]; then
+      echo "test-test-remote-package-filter-narrows-run: test-remote must run one nextest job, not several copies" >&2
+      exit 1
+    fi
+    nextest_invoke="$(grep 'cargo nextest run' <<<"${code}" | head -1 || true)"
+    if [[ "${nextest_invoke}" == *--workspace* ]]; then
+      echo "test-test-remote-package-filter-narrows-run: a -p filter must reach nextest without --workspace glued on the nextest line" >&2
+      exit 1
+    fi
+    echo "test-test-remote-package-filter-narrows-run: ok (-p drops --workspace; no package keeps --workspace; one nextest job)"
 
 test-ensure-working-nix-path:
     #!/usr/bin/env bash
@@ -2901,6 +3084,25 @@ test-nix-retry-force-remote-ssh-ng-max-connections:
       exit 1
     fi
     echo "test-nix-retry-force-remote-ssh-ng-max-connections: ok (default max-connections=8; --store reuses that URI; host not printed)"
+# Install only after fmt, clippy, nextest, and doctests pass (#331). Never install over a red run.
+install-gated:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    jobs=4
+    # Hold the suite file lock so no other suite or install runs alongside.
+    mkdir -p /tmp/surmount-tests
+    exec 9>/tmp/surmount-tests/suite.lock
+    flock 9
+    echo "==> install-gated: cargo fmt --all -- --check"
+    nice -n 19 cargo fmt --all -- --check
+    echo "==> install-gated: cargo clippy --workspace --all-targets --locked -D warnings"
+    nice -n 19 cargo clippy --workspace --all-targets --locked --jobs "${jobs}" -- -D warnings
+    echo "==> install-gated: cargo nextest run --workspace --locked"
+    nice -n 19 cargo nextest run --workspace --locked --build-jobs "${jobs}" -j "${jobs}"
+    echo "==> install-gated: cargo test --doc --workspace --locked"
+    nice -n 19 cargo test --doc --workspace --locked --jobs "${jobs}"
+    just install
+
 install:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -2916,8 +3118,13 @@ install:
       --config 'target.aarch64-unknown-linux-gnu.rustflags=["-C","link-arg=-fuse-ld=mold","-C","force-unwind-tables=yes"]'
     echo "==> strip unneeded symbols (install artifact only)"
     strip --strip-unneeded target/release/grok-oss
-    echo "==> install -> ${CARGO_HOME:-$HOME/.cargo}/bin/grok-oss"
-    install -Dm755 target/release/grok-oss "${CARGO_HOME:-$HOME/.cargo}/bin/grok-oss"
+    bin="${CARGO_HOME:-$HOME/.cargo}/bin/grok-oss"
+    if [[ -e "${bin}" ]]; then
+      echo "==> backup ${bin} -> ${bin}.prev"
+      cp -p "${bin}" "${bin}.prev"
+    fi
+    echo "==> install -> ${bin}"
+    install -Dm755 target/release/grok-oss "${bin}"
     # Fish starts at ~/.local/bin. Symlink the installed binary there.
     mkdir -p "${HOME}/.local/bin"
     ln -sfn "${CARGO_HOME:-$HOME/.cargo}/bin/grok-oss" "${HOME}/.local/bin/grok-oss"
@@ -3089,3 +3296,66 @@ recon-status:
 
 upstream-sync *ARGS:
     just grok_helper sync-upstream {{ ARGS }}
+
+# Contract for #331: install only after every quality check passes, and keep
+# the previous binary. Runs the install recipes from a throwaway copy of the
+# tree with a stub cargo, so the real ~/.cargo/bin/grok-oss is never touched.
+test-install-gate:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    root="{{ justfile_directory() }}"
+    built="${root}/target/release/grok-oss"
+    if [[ ! -x "${built}" ]]; then
+      echo "test-install-gate: ${built} is missing; build it with just install first." >&2
+      exit 2
+    fi
+    work="$(mktemp -d)"
+    trap 'rm -rf "${work}"' EXIT
+    mkdir -p "${work}/tree/target/release" "${work}/stub" "${work}/cargo-home/bin" "${work}/home"
+    cp "${root}/justfile" "${work}/tree/justfile"
+    cp "${built}" "${work}/tree/target/release/grok-oss"
+    printf '%s\n' '#!/usr/bin/env bash' 'echo "cargo $*" >>"${STUB_LOG}"' 'for arg in "$@"; do' '  if [[ "${arg}" == "${STUB_FAIL_STEP:-}" ]]; then' '    exit 1' '  fi' 'done' >"${work}/stub/cargo"
+    chmod +x "${work}/stub/cargo"
+    dest="${work}/cargo-home/bin/grok-oss"
+    run_recipe() {
+      env PATH="${work}/stub:${PATH}" HOME="${work}/home" CARGO_HOME="${work}/cargo-home" \
+        STUB_LOG="${work}/cargo.log" STUB_FAIL_STEP="${2:-}" \
+        just --justfile "${work}/tree/justfile" --working-directory "${work}/tree" "$1" >"${work}/out" 2>&1
+    }
+    reset_dest() {
+      printf 'previous binary\n' >"${dest}"
+      chmod 755 "${dest}"
+      rm -f "${dest}.prev"
+      : >"${work}/cargo.log"
+    }
+    fail() {
+      echo "test-install-gate: $*" >&2
+      cat "${work}/out" >&2
+      exit 1
+    }
+
+    # Red: a failing check stops the recipe before the build and the install.
+    for step in fmt clippy nextest test; do
+      reset_dest
+      if run_recipe install-gated "${step}"; then
+        fail "install-gated succeeded although cargo ${step} failed"
+      fi
+      grep -q -- "--release" "${work}/cargo.log" && fail "cargo ${step} failed, yet the release build ran"
+      [[ "$(cat "${dest}")" == "previous binary" ]] || fail "cargo ${step} failed, yet ${dest} was replaced"
+      [[ ! -e "${dest}.prev" ]] || fail "cargo ${step} failed, yet a backup was written"
+    done
+
+    # Green: every check passes, so the old binary is kept as .prev and the new one is installed.
+    reset_dest
+    run_recipe install-gated || fail "install-gated failed although every check passed"
+    [[ -f "${dest}.prev" ]] || fail "install-gated did not back up the previous binary"
+    [[ "$(cat "${dest}.prev")" == "previous binary" ]] || fail "${dest}.prev is not the previous binary"
+    [[ "$(stat -c %a "${dest}.prev")" == "755" ]] || fail "${dest}.prev lost the previous permissions"
+    cmp -s "${work}/tree/target/release/grok-oss" "${dest}" || fail "install-gated did not install the built binary"
+
+    # Plain just install also keeps the previous binary.
+    reset_dest
+    run_recipe install || fail "install failed"
+    [[ -f "${dest}.prev" && "$(cat "${dest}.prev")" == "previous binary" ]] || fail "install did not back up the previous binary to ${dest}.prev"
+
+    echo "test-install-gate: ok (a failed fmt, clippy, nextest, or doctest stops before build and install; a green run keeps grok-oss.prev and installs)"

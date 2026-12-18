@@ -389,6 +389,8 @@ pub struct AcpUpdateTracker {
     /// Suppressed-but-blocking tool calls, keyed by tool-call ID, holding the reason the turn is waiting. The turn *is*
     /// blocked on them, though; without this map the spinner falls back to a generic "Waiting…".
     blocking_waits: std::collections::HashMap<String, BlockingWait>,
+    /// Wait-tool finish status after stall kill or bind-first block.
+    wait_tool_finishes: std::collections::HashMap<String, String>,
     /// Task tool `run_in_background` flags, keyed by `task_id` (subagent_id).
     /// Populated when a task tool call is detected (variant == "Task"), consumed by the acp_handler when `SubagentSpawned` arrives.
     pub(crate) task_tool_background: std::collections::HashMap<String, bool>,
@@ -639,6 +641,20 @@ impl AcpUpdateTracker {
             })
             .collect()
     }
+    pub(crate) fn record_wait_tool_finish(&mut self, tool_call_id: &str, status: &str) {
+        self.wait_tool_finishes
+            .insert(tool_call_id.to_owned(), status.to_owned());
+    }
+    pub(crate) fn wait_tool_finish_status(&self, tool_call_id: &str) -> Option<&str> {
+        self.wait_tool_finishes
+            .get(tool_call_id)
+            .map(String::as_str)
+    }
+    pub(crate) fn wait_tool_finishes_cancelled_or_blocked(&self) -> bool {
+        self.wait_tool_finishes
+            .values()
+            .any(|status| status == "cancelled" || status == "blocked")
+    }
     pub(crate) fn remove_blocking_waits(&mut self, keys: &[String]) {
         for key in keys {
             self.blocking_waits.remove(key);
@@ -703,6 +719,8 @@ impl AcpUpdateTracker {
     pub fn set_compaction_activity(&mut self, activity: Option<TurnActivity>) {
         self.compaction_activity = activity;
     }
+    /// Store compact remainder for the occupancy ceiling. Does not push a banner.
+    /// Live AUTO completion uses [`Self::complete_compaction`].
     pub fn defer_compaction(
         &mut self,
         tokens_before: Option<u64>,
@@ -717,6 +735,31 @@ impl AcpUpdateTracker {
             last_used: None,
             saved_too_little,
         });
+    }
+
+    /// Push `CompactionCompleted` when AUTO compact finishes, not at `finish_turn`.
+    ///
+    /// Plan mode never ends the turn, so deferring the banner to `close_turn`
+    /// left "Context N% full. Compacting…" in scrollback after occupancy dropped.
+    /// `pending_compaction` still holds the occupancy ceiling for
+    /// [`Self::note_context_used`].
+    pub fn complete_compaction(
+        &mut self,
+        scrollback: &mut ScrollbackState,
+        tokens_before: Option<u64>,
+        estimate_after: u64,
+        elapsed_ms: Option<i64>,
+        saved_too_little: bool,
+    ) {
+        self.defer_compaction(tokens_before, estimate_after, elapsed_ms, saved_too_little);
+        scrollback.push_block(RenderBlock::session_event(
+            SessionEvent::CompactionCompleted {
+                tokens_before,
+                tokens_after: estimate_after,
+                elapsed_ms,
+                saved_too_little,
+            },
+        ));
     }
     pub fn note_context_used(&mut self, used: u64) {
         let Some(pending) = self.pending_compaction.as_mut() else {
@@ -1083,12 +1126,20 @@ impl AcpUpdateTracker {
         scrollback: &mut ScrollbackState,
     ) -> bool {
         if !meta.is_replay {
-            debug!(
-                target: crate::tracing::ACP_UPDATE_TARGET,
-                "[acp] {} | {}",
-                update_summary(&update),
-                meta_summary(meta),
-            );
+            // Token flood: log the first agent/thought chunk of a stream, not every word.
+            let token_flood = matches!(
+                &update,
+                acp::SessionUpdate::AgentMessageChunk(_) | acp::SessionUpdate::AgentThoughtChunk(_)
+            ) && (self.current_agent_msg.is_some()
+                || self.current_thinking.is_some());
+            if !token_flood {
+                debug!(
+                    target: crate::tracing::ACP_UPDATE_TARGET,
+                    "[acp] {} | {}",
+                    update_summary(&update),
+                    meta_summary(meta),
+                );
+            }
         }
         if self.retry_activity.is_some() {
             self.retry_activity = None;
@@ -1217,16 +1268,9 @@ impl AcpUpdateTracker {
                 scrollback.finish_running(entry_id);
             }
         }
-        if let Some(pending) = self.pending_compaction.take() {
-            scrollback.push_block(RenderBlock::session_event(
-                SessionEvent::CompactionCompleted {
-                    tokens_before: pending.tokens_before,
-                    tokens_after: pending.last_used.unwrap_or(pending.estimate_after),
-                    elapsed_ms: pending.elapsed_ms,
-                    saved_too_little: pending.saved_too_little,
-                },
-            ));
-        }
+        // Banner already pushed from [`Self::complete_compaction`]. Drop the
+        // occupancy ceiling; do not emit a second CompactionCompleted.
+        let _ = self.pending_compaction.take();
         self.last_thinking_elapsed_ms = None;
         self.last_stream_start_ms = None;
         self.compaction_activity = None;
@@ -1375,11 +1419,10 @@ impl AcpUpdateTracker {
         {
             entry.created_at = Some(utc_ms_to_local(ts_ms));
         }
-        if meta.is_replay {
-            scrollback.push_chunk_to_agent_deferred(id, &text)
-        } else {
-            scrollback.push_chunk_to_agent(id, &text)
-        }
+        // Render on the next paint (`ensure_wrapped`) or `finish`, not per token.
+        // Word-by-word CommonMark of a long soft-break paragraph is quadratic if
+        // each chunk calls `push_and_render`.
+        scrollback.push_chunk_to_agent_deferred(id, &text)
     }
     /// Handle an agent thought chunk (streaming thinking).
     fn handle_thought_chunk(
@@ -1414,11 +1457,8 @@ impl AcpUpdateTracker {
         {
             self.last_thinking_elapsed_ms = Some(agent_ts - stream_start);
         }
-        let pushed = if meta.is_replay {
-            scrollback.push_chunk_to_thinking_deferred(id, text)
-        } else {
-            scrollback.push_chunk_to_thinking(id, text)
-        };
+        // Same deferred render as live agent chunks: next paint or `finish`.
+        let pushed = scrollback.push_chunk_to_thinking_deferred(id, text);
         // Contract D: a reply that leaked into thought chunks is not reasoning.
         // Peel it while streaming so pause cannot freeze a half-apology as the
         // expanded thought the operator reads as the answer.

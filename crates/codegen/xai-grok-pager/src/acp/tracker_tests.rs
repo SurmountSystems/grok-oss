@@ -1,4 +1,5 @@
 use super::*;
+use crate::scrollback::blocks::SessionEvent;
 use crate::scrollback::blocks::tool::VerbGroupKind;
 use std::sync::Arc;
 /// Default meta with no timestamps (simulates old grok-shell or tests that don't care about timing).
@@ -91,6 +92,40 @@ fn streaming_agent_message() {
     assert!(tracker.handle_update(agent_chunk("world!"), &meta(), &mut sb));
     assert_eq!(sb.len(), 1);
     assert!(tracker.current_agent_msg.is_some());
+}
+
+#[test]
+fn live_space_split_400_line_stream_keeps_bottom_marker() {
+    let mut sb = ScrollbackState::new();
+    let mut tracker = AcpUpdateTracker::new();
+    let mut body = String::from("# Scroll correctness fixture\n\n");
+    body.push_str("MARKER_TOP_OF_RESPONSE unique-alpha-token\n\n");
+    for i in 0..400 {
+        body.push_str(&format!("scroll-marker-{i:04} lorem line body text here\n"));
+    }
+    body.push_str("\nMARKER_BOTTOM_OF_RESPONSE unique-omega-token\n");
+    let mut first = true;
+    for word in body.split(' ') {
+        let chunk = if first {
+            first = false;
+            word.to_string()
+        } else {
+            format!(" {word}")
+        };
+        assert!(
+            tracker.handle_update(agent_chunk(&chunk), &meta(), &mut sb),
+            "live agent chunk must apply"
+        );
+    }
+    let id = tracker.current_agent_msg.expect("streaming agent id");
+    let text = match &sb.get_by_id(id).expect("agent entry").block {
+        RenderBlock::AgentMessage(msg) => msg.text(),
+        other => panic!("expected agent message, got {other:?}"),
+    };
+    assert!(
+        text.contains("MARKER_BOTTOM_OF_RESPONSE"),
+        "live space-split stream must keep the bottom marker in source"
+    );
 }
 #[test]
 fn agent_output_epoch_tracks_visible_live_output() {
@@ -6213,5 +6248,57 @@ fn empty_agent_chunk_after_thinking_does_not_drop_the_reply() {
             .iter()
             .any(|b| b.contains("Here is the answer")),
         "a later real assistant chunk must still become the reply, got {agent_bodies:?}"
+    );
+}
+
+#[test]
+fn compaction_completed_block_pushed_on_auto_compact_completed_not_finish_turn() {
+    let mut sb = ScrollbackState::new();
+    let mut tracker = AcpUpdateTracker::new();
+    tracker.complete_compaction(&mut sb, Some(250_900), 88_538, Some(1_500), false);
+    let events = sb.session_events();
+    match events.last() {
+        Some(SessionEvent::CompactionCompleted {
+            tokens_before,
+            tokens_after,
+            elapsed_ms,
+            saved_too_little,
+        }) => {
+            assert_eq!(*tokens_before, Some(250_900));
+            assert_eq!(*tokens_after, 88_538);
+            assert_eq!(*elapsed_ms, Some(1_500));
+            assert!(!*saved_too_little);
+        }
+        other => panic!(
+            "auto compact completed must push CompactionCompleted before finish_turn, got {other:?}"
+        ),
+    }
+    let n = sb.len();
+    assert_eq!(
+        tracker.compact_occupancy_ceiling(),
+        Some(88_538),
+        "note_context_used occupancy ceiling stays after the banner push"
+    );
+    tracker.note_context_used(250_900);
+    assert_eq!(
+        tracker.compact_occupancy_ceiling(),
+        Some(88_538),
+        "pre-compact occupancy must not raise the ceiling"
+    );
+    tracker.note_context_used(80_000);
+    assert_eq!(tracker.compact_occupancy_ceiling(), Some(80_000));
+    tracker.finish_turn(&mut sb);
+    assert_eq!(
+        sb.len(),
+        n,
+        "finish_turn must not push a second CompactionCompleted"
+    );
+    assert_eq!(
+        sb.session_events()
+            .iter()
+            .filter(|e| matches!(e, SessionEvent::CompactionCompleted { .. }))
+            .count(),
+        1,
+        "exactly one CompactionCompleted after finish_turn"
     );
 }

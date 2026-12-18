@@ -33,6 +33,7 @@ fn summary(
             started_at_epoch_ms: 0,
             duration_ms: ms,
             persona: None,
+            retry_state: None,
         },
         loop_task_id: None,
         tool_calls: tools,
