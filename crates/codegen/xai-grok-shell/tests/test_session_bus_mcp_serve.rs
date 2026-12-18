@@ -188,8 +188,40 @@ fn mcp_serve_bus_exposes_events_since_and_bus_wait() {
     assert_tool_named(&tools, "bus_wait");
 }
 
+/// Env var that marks the child process in_own_process starts for one test.
+const OWN_PROCESS_TEST_ENV: &str = "GROK_TEST_OWN_PROCESS";
+
+/// Runs body in a child process of this test binary that runs only the test name.
+/// Listen sockets are counted per process, and other tests in this binary bind session
+/// sockets while they run, so a count taken in the shared process is not this test's own.
+fn in_own_process(name: &str, body: impl FnOnce()) {
+    if std::env::var(OWN_PROCESS_TEST_ENV).as_deref() == Ok(name) {
+        body();
+        return;
+    }
+    let exe = std::env::current_exe().expect("current test binary");
+    let out = std::process::Command::new(exe)
+        .args([name, "--exact", "--nocapture"])
+        .env(OWN_PROCESS_TEST_ENV, name)
+        .output()
+        .expect("run the test in its own process");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{name} failed in its own process:\n{stdout}\n{stderr}"
+    );
+}
+
 #[test]
 fn mcp_serve_bus_does_not_open_a_network_listener() {
+    in_own_process(
+        "mcp_serve_bus_does_not_open_a_network_listener",
+        mcp_serve_bus_does_not_open_a_network_listener_body,
+    );
+}
+
+fn mcp_serve_bus_does_not_open_a_network_listener_body() {
     let session_id = "sess-mcp-stdio-only";
     let (xdg, grok_home, _listener) = live_l1(session_id);
     let pid = std::process::id();

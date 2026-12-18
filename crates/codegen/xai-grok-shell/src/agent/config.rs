@@ -5461,6 +5461,10 @@ pub(crate) fn sampling_config_for_model(
         console_api_key: None,
         rate_limit_home: None,
         pool_limited_wait_observer: None,
+        pool_token_refresher: None,
+        pool_event_observer: None,
+        pool_health_probe: None,
+        pool_headroom_order: None,
     };
     crate::agent::inference_override::overlay_inference_model(&mut sampling.model);
     sampling

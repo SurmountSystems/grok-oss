@@ -12,7 +12,7 @@ pub(super) struct LockHeartbeat;
 /// The lock is released when the inner `File` is dropped (closing the FD).
 ///
 /// Field order is load-bearing: `_heartbeat` drops before `_file`, so the
-/// heartbeat thread is stopped and joined while the flock is still held.
+/// heartbeat thread is stopped and joined while the file lock is still held.
 /// A late heartbeat can never write holder info into a lock file a sibling has
 /// already re-acquired.
 pub(crate) struct AuthFileLock {
@@ -29,9 +29,9 @@ impl AuthFileLock {
     /// the lock by `unlink`ing the file and recreating it on a fresh inode
     /// (see [`crate::auth::manager::lock`]). The usual cause of a "stuck"
     /// holder is a process **suspended across system sleep** while holding the
-    /// lock: it stays alive (so the kernel never releases its flock) yet makes
+    /// lock: it stays alive (so the kernel never releases its file lock) yet makes
     /// no progress, so siblings break it. When such a holder resumes, its
-    /// flock lives on the now-deleted inode — it no longer holds the live lock
+    /// file lock lives on the now-deleted inode — it no longer holds the live lock
     /// even though this `AuthFileLock` still exists.
     ///
     /// Callers about to perform an irreversible, lock-protected action
@@ -59,7 +59,7 @@ impl AuthFileLock {
 
     /// Re-check liveness and mint the witness. `None` means a sibling broke
     /// this lock as stuck (see [`Self::still_live`]); on non-Unix liveness is
-    /// assumed (no flock-break protocol there).
+    /// assumed (no file-lock-break protocol there).
     pub(crate) fn live(&self, auth_json_path: &Path) -> Option<LiveAuthFileLock<'_>> {
         self.still_live(auth_json_path)
             .then_some(LiveAuthFileLock(self))
@@ -70,7 +70,7 @@ impl AuthFileLock {
 /// [`AuthFileLock::live`]: a function requiring it cannot be reached with a
 /// lock whose inode a sibling already broke — the post-suspend case
 /// [`AuthFileLock::still_live`] exists for. Borrowed, so it cannot outlive
-/// the flock it vouches for (though liveness is proved at mint time, not
+/// the file lock it vouches for (though liveness is proved at mint time, not
 /// continuously).
 pub(crate) struct LiveAuthFileLock<'a>(#[allow(dead_code)] &'a AuthFileLock);
 

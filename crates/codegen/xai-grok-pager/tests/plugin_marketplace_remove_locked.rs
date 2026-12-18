@@ -1,5 +1,5 @@
-//! Regression: `grok plugin marketplace remove` must fail closed when the config-init flock
-//! cannot be acquired — proceeding unlocked is the race the flock exists to prevent.
+//! Regression: `grok plugin marketplace remove` must fail closed when the config-init file lock
+//! cannot be acquired — proceeding unlocked is the race the file lock exists to prevent.
 
 #[test]
 fn cli_marketplace_remove_fails_closed_when_init_flock_held() {

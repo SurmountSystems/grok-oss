@@ -50,8 +50,8 @@ const PERSISTENT_EXIT_DRAIN: Duration = Duration::from_secs(1);
 /// Bounds how long a permanently-"busy" signal (an orphaned parked interaction, a wedged turn) can pin the leader to an old binary. The cap is ~24h at the default 1h check interval.
 /// This is the periodic auto-update checker, not `/rebuild` `RelaunchForUpdate` (that drain stays up until nested ids and the parent turn are idle).
 const MAX_AUTO_UPDATE_BUSY_DEFERRALS: u32 = 24;
-/// Bounded wait for the leader flock when it is held but no socket is bound yet.
-/// Causes: a spawner mid-handoff, an old-flow client holding the flock across its ~10s spawn window, or a same-version sibling briefly holding it.
+/// Bounded wait for the leader file lock when it is held but no socket is bound yet.
+/// Causes: a spawner mid-handoff, an old-flow client holding the file lock across its ~10s spawn window, or a same-version sibling briefly holding it.
 /// Exceeds that old-flow window so a legitimately-spawning peer wins the race.
 const LEADER_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Run the auto-update checker loop. The second signal covers relay-driven (grok.com WebSocket) leaders, whose traffic bypasses the IPC server and never sets `agent_busy`.
@@ -710,7 +710,7 @@ pub struct LeaderRunOptions {
     /// Inert on a build without worker support.
     pub cursor_worker: Option<CursorWorkerStartArgs>,
 }
-/// Another process is wedged inside its own open+flock of the leader lock (stalled grok home). Only `tracing`
+/// Another process is wedged inside its own open+file lock of the leader lock (stalled grok home). Only `tracing`
 /// here: a socket probe, pid read, or log open under the grok home could wedge this process too. Best effort: a
 /// client-spawned leader's stderr is `$GROK_HOME/leader.log`, so even this line can park in `write(2)` there.
 fn refuse_in_flight_leader_lock(e: crate::leader::LockError) -> anyhow::Error {

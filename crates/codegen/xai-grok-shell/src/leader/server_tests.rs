@@ -677,6 +677,7 @@ async fn runtime_profile_reports_unsupported_build_end_to_end() {
 /// Temp `$GROK_HOME` plus the mock marker; this does not call xAI.
 #[tokio::test]
 #[allow(clippy::await_holding_lock)] // SNAPSHOT_TEST_ENV_LOCK serializes GROK_HOME.
+#[serial_test::serial]
 async fn agent_leader_serves_pool_usage_over_control_command() {
     let temp = TempDir::new().unwrap();
     let home = temp.path().join("home");

@@ -3839,6 +3839,11 @@ fn reset_overlay_dims_all_rows_except_target() {
     use ratatui::buffer::Buffer;
     use ratatui::style::Modifier;
     use xai_grok_pager::views::settings_modal::ResetConfirmOverlay;
+    use xai_grok_pager_render::theme::color_support::{ColorLevel, set_level_for_test};
+    // Pin true color: with NO_COLOR in the host environment the theme quantizes gray to Reset,
+    // and muted() then paints the footer hint labels with DIM, so this test failed on a host
+    // with NO_COLOR=1 (Dec 17, 2026). The contract is about the overlay, not the host's colors.
+    set_level_for_test(ColorLevel::TrueColor);
     // Set up a state with at least 3 rows visible AND navigate to a specific target (NOT the initially-selected row)
     // That lets us assert dim-vs-full-intensity for both target and non-target rows
     let mut s = make_state();

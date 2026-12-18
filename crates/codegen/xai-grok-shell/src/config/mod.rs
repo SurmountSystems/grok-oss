@@ -1540,7 +1540,7 @@ pub fn apply_sandbox(
 pub use xai_grok_config::{deep_merge_toml, expand_env_vars_in_string, expand_env_vars_in_toml};
 pub use xai_grok_workspace::project_config::find_project_configs;
 /// Locked read-modify-write of `~/.grok/config.toml`: the whole window runs under the config-init
-/// flock and lands via atomic replace; unchanged configs skip the write.
+/// file lock and lands via atomic replace; unchanged configs skip the write.
 fn update_config_toml_locked(
     grok_home: &std::path::Path,
     mutate: impl FnOnce(&mut toml::value::Table) -> Result<bool, Box<dyn std::error::Error>>,
@@ -1607,7 +1607,7 @@ fn plugins_list_remove(table: &mut toml::value::Table, list: &str, value: &str) 
     entries.retain(|v| v.as_str().is_none_or(|s| s != value));
     entries.len() != before
 }
-/// Run one `update_config_toml_locked` writer on the blocking pool: the flock poll blocks, so
+/// Run one `update_config_toml_locked` writer on the blocking pool: the file lock poll blocks, so
 /// LocalSet callers must hop here. Errors are stringified to cross the spawn boundary.
 async fn config_write_blocking<F>(write: F) -> Result<(), String>
 where
@@ -1675,7 +1675,7 @@ pub fn remove_disabled_plugin(plugin_id: &str) -> Result<(), Box<dyn std::error:
     })
 }
 /// Async [`add_dismissed_plugin_cta`] for UI callers (see [`config_write_blocking`]): the locked
-/// write sleep-polls the config-init flock, so it must stay off the render path.
+/// write sleep-polls the config-init file lock, so it must stay off the render path.
 pub async fn run_add_dismissed_plugin_cta(plugin_id: String) -> Result<(), String> {
     config_write_blocking(move || add_dismissed_plugin_cta(&plugin_id)).await
 }
@@ -1687,7 +1687,7 @@ pub fn add_dismissed_plugin_cta(plugin_id: &str) -> Result<(), Box<dyn std::erro
     add_dismissed_plugin_cta_to_file(plugin_id, &config_path)
 }
 /// Add a dismissed plugin CTA to a specific config file (path-parameterized for tests); runs
-/// under the config-init flock with an atomic replace like every config.toml writer.
+/// under the config-init file lock with an atomic replace like every config.toml writer.
 #[doc(hidden)]
 pub fn add_dismissed_plugin_cta_to_file(
     plugin_id: &str,
@@ -1803,7 +1803,7 @@ pub(crate) fn post_install_plugin(repo_key: &str) -> (Vec<String>, Vec<String>) 
     (names, warnings)
 }
 /// Auto-enable each plugin in `[plugins].enabled`, returning warnings for failures; takes the
-/// config-init flock per write — callers must not hold the registry flock (init ⊃ registry).
+/// config-init file lock per write — callers must not hold the registry file lock (init ⊃ registry).
 pub(crate) fn auto_enable_plugins(names: &[String]) -> Vec<String> {
     let mut warnings = Vec::new();
     for name in names {

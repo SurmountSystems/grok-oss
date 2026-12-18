@@ -33,3 +33,5 @@ pub use output::{OutputFormat, RenderOptions, Verbosity, render_error, render_re
 
 #[cfg(test)]
 mod e1_bus_command_tests;
+#[cfg(test)]
+mod quit_key_tests;

@@ -57,6 +57,8 @@ pub mod share_cmd;
 pub mod signal_streams;
 pub mod slash;
 pub mod startup;
+#[cfg(test)]
+mod test_process_env;
 pub mod tips;
 pub mod tool_usage;
 pub mod tutorial_docs;

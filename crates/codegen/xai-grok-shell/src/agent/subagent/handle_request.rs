@@ -472,10 +472,17 @@ pub(crate) async fn run_shell_child(
     // stack. This task only awaits the oneshot, so the test runtime can poll.
     const SHELL_CHILD_STACK: usize = 16 * 1024 * 1024;
     let (tx, rx) = tokio::sync::oneshot::channel();
+    // A test's per-thread grok home must follow the child onto its worker thread, or the
+    // child resolves the process-wide GROK_HOME that other tests repoint and delete. It is
+    // always None in production.
+    let test_grok_home = xai_dirs::thread_grok_home_for_tests();
     let spawned = std::thread::Builder::new()
         .name("shell-child-run".into())
         .stack_size(SHELL_CHILD_STACK)
         .spawn(move || {
+            let _test_grok_home = test_grok_home
+                .as_deref()
+                .map(xai_dirs::set_thread_grok_home_for_tests);
             let runtime = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -1233,7 +1240,7 @@ async fn run_shell_child_body(
         subagent_id: subagent_id.clone(),
         attempt_id: attempt_id.clone(),
         child_session_id: child_session_id.0.to_string(),
-        parent_session_id: ctx.parent_session_id.clone(),
+        parent_session_id: spawned_update_parent_session_id(&ctx.parent_session_id, &request),
         parent_prompt_id: request.parent_prompt_id.clone(),
         subagent_type: request.subagent_type.clone(),
         description: request.description.clone(),
@@ -2971,3 +2978,20 @@ mod handle_request_l2_session_tests;
 #[cfg(test)]
 #[path = "handle_request_nested_auth_refresh.rs"]
 mod handle_request_nested_auth_refresh;
+
+/// Parent named in `SubagentSpawned`: the session that spawned the child.
+///
+/// An L2's child (an L3 under Structured Hierarchical Subagents) carries its
+/// L2 in `immediate_parent_session_id`; every other spawn names the root
+/// session. The notification envelope and the child's meta.json still belong
+/// to the root session (GitHub issue 308).
+fn spawned_update_parent_session_id(root_session_id: &str, request: &SubagentRequest) -> String {
+    request
+        .runtime_overrides
+        .immediate_parent_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|spawner| !spawner.is_empty())
+        .unwrap_or(root_session_id)
+        .to_owned()
+}

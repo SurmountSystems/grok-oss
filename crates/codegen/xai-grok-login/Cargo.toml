@@ -40,6 +40,7 @@ strum = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = [
     "io-std",
+    "io-util",
     "process",
     "rt",
     "macros",
@@ -85,6 +86,7 @@ libc = { workspace = true }
 windows = { workspace = true, features = ["Win32_Security_Credentials"] }
 
 [dev-dependencies]
+ctor = { workspace = true }
 tempfile = { workspace = true }
 serial_test = { workspace = true }
 filetime = { workspace = true }

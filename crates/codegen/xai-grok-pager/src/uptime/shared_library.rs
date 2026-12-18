@@ -8,8 +8,10 @@
 //! running.
 //!
 //! The `duckdb_result` layout matches libduckdb-sys 1.10505.0 (DuckDB 1.5.5).
-//! A loaded library whose version string is not 1.5 is refused so a mismatched
-//! ABI is not called.
+//! A loaded library is used only when its C API is 1.5: DuckDB 1.5.x, or
+//! DuckDB 2.0.x, whose packaged duckdb.h targets C API 1.5.6 with the same
+//! duckdb_result layout and the same signatures for every function bound
+//! here. Any other version is refused so a mismatched ABI is not called.
 
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
@@ -198,7 +200,7 @@ fn load_uncached_wide(names: &[&str]) -> Result<DuckApi, QueryFail> {
             continue;
         };
         match bind(handle) {
-            Ok(api) if version_is_1_5(&api) => return Ok(api),
+            Ok(api) if speaks_c_api_1_5(&api) => return Ok(api),
             Ok(_) | Err(()) => close_library(handle),
         }
     }
@@ -208,14 +210,22 @@ fn load_uncached_wide(names: &[&str]) -> Result<DuckApi, QueryFail> {
 }
 
 #[cfg(target_pointer_width = "64")]
-fn version_is_1_5(api: &DuckApi) -> bool {
+fn speaks_c_api_1_5(api: &DuckApi) -> bool {
     // SAFETY: `duckdb_library_version` returns a process-lifetime C string.
     let ptr = unsafe { (api.library_version)() };
     if ptr.is_null() {
         return false;
     }
     let text = unsafe { CStr::from_ptr(ptr) }.to_string_lossy();
-    text.starts_with("v1.5.") || text.starts_with("1.5.")
+    library_version_has_c_api_1_5(&text)
+}
+
+/// DuckDB library versions whose C API is 1.5. DuckDB 2.0 kept C API 1.5
+/// (its duckdb.h sets DUCKDB_API_VERSION 1.5.6), so a host with DuckDB 2.0.x
+/// is read like 1.5.x instead of silently turning tracking off.
+fn library_version_has_c_api_1_5(text: &str) -> bool {
+    let text = text.strip_prefix('v').unwrap_or(text);
+    text.starts_with("1.5.") || text.starts_with("2.0.")
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -476,12 +486,13 @@ fn raw_symbol(handle: usize, name: &CStr) -> *mut c_void {
     unsafe { libc::dlsym(handle as *mut c_void, name.as_ptr()) }
 }
 
+/// Keep a refused library mapped. libduckdb registers thread-exit destructors
+/// in libc; `dlclose` would unmap the code they point at, and the next thread
+/// exit would jump into unmapped memory (SIGSEGV with a host libduckdb whose
+/// C API is not 1.5). The handle is leaked on purpose.
 #[cfg(all(target_pointer_width = "64", unix))]
 fn close_library(handle: usize) {
-    // SAFETY: `handle` came from `dlopen` and is not used again.
-    unsafe {
-        libc::dlclose(handle as *mut c_void);
-    }
+    let _ = handle;
 }
 
 #[cfg(all(target_pointer_width = "64", windows))]
@@ -520,5 +531,22 @@ fn close_library(handle: usize) {
     // SAFETY: `handle` came from `LoadLibraryA` and is not used again.
     unsafe {
         windows_sys::Win32::System::LibraryLoader::FreeLibrary(handle as *mut c_void);
+    }
+}
+
+#[cfg(test)]
+mod c_api_version_tests {
+    use super::library_version_has_c_api_1_5;
+
+    /// Grok OSS: #305. DuckDB 2.0 ships C API 1.5, so a host with libduckdb
+    /// 2.0.x must be read, not refused. Other versions stay refused.
+    #[test]
+    fn duckdb_2_0_is_read_because_it_keeps_c_api_1_5_and_other_versions_are_refused() {
+        for accepted in ["v1.5.5", "1.5.0", "v2.0.1", "2.0.0"] {
+            assert!(library_version_has_c_api_1_5(accepted), "{accepted}");
+        }
+        for refused in ["v1.4.3", "v2.1.0", "v3.0.0", "v0.10.0", "", "v1.50.0x"] {
+            assert!(!library_version_has_c_api_1_5(refused), "{refused}");
+        }
     }
 }

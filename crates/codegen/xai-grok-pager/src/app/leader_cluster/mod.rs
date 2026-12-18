@@ -286,7 +286,7 @@ struct PagerLeaderCluster {
     server_cancel: CancellationToken,
     /// The current generation's server/agent/bridge tasks.
     /// `kill_leader` aborts and drains them so a respawn can never race a still-running old agent on the same GROK_HOME.
-    /// (Two agents writing one updates.jsonl is the corruption the real leader's flock exists to prevent.)
+    /// (Two agents writing one updates.jsonl is the corruption the real leader's file lock exists to prevent.)
     generation_tasks: Vec<tokio::task::JoinHandle<()>>,
     /// Owned by [`run_cluster_scenario`], which frees the agents only after the `LocalSet`; a killed generation's
     /// agent stays allocated (I/O tasks gone, background tasks idling against a live agent) rather than freed under them.
@@ -294,7 +294,7 @@ struct PagerLeaderCluster {
     client_count: Arc<AtomicUsize>,
     workdir: TempDir,
     authenticated: bool,
-    /// Held for the cluster's lifetime so a `LeaderReconnector`-driven `connect_or_spawn` can never win the flock and spawn a subprocess.
+    /// Held for the cluster's lifetime so a `LeaderReconnector`-driven `connect_or_spawn` can never win the file lock and spawn a subprocess.
     /// It always takes the wait-for-socket path onto our in-process server.
     _flock: LeaderLock,
     /// Restored on drop, INCLUDING panic unwinds.
@@ -326,11 +326,11 @@ impl PagerLeaderCluster {
             crate::test_util::EnvVarGuard::set("GROK_TRACE_UPLOAD", "false"),
             // Pin every leader-path derivation (LeaderLock::new / reconnect's connect_or_spawn) to this cluster's socket
             crate::test_util::EnvVarGuard::set(LEADER_SOCKET_ENV, &sock_path),
-            // Keep the flock's acquire slot inside the sandbox rather than the host's `/tmp/grok-file-lock-<uid>`
+            // Keep the file lock's acquire slot inside the sandbox rather than the host's `/tmp/grok-file-lock-<uid>`
             crate::test_util::EnvVarGuard::set(SLOT_DIR_ENV, grok_home.path().join("lock-slots")),
         ];
 
-        // Hold the flock for the cluster's lifetime (see field doc).
+        // Hold the file lock for the cluster's lifetime (see field doc).
         let mut flock = LeaderLock::new("");
         assert!(
             flock.try_acquire().expect("acquire cluster flock"),
@@ -439,7 +439,7 @@ impl PagerLeaderCluster {
 
     /// Connect a pager client.
     /// With `reconnect: true` the bridge gets a real `LeaderReconnector`.
-    /// The socket is pinned via `GROK_LEADER_SOCKET` and the cluster holds the flock, so reconnects always adopt the in-process server.
+    /// The socket is pinned via `GROK_LEADER_SOCKET` and the cluster holds the file lock, so reconnects always adopt the in-process server.
     async fn client(&mut self, name: &str, reconnect: bool) -> ClusterClient {
         let conn = bounded(
             "client connect",

@@ -40,12 +40,12 @@ impl From<&ActiveSession> for RunningSessionRow {
     }
 }
 
-/// Flock-safe live grok-oss rows under the default grok home.
+/// File-lock-safe live grok-oss rows under the default grok home.
 pub fn list_running_sessions() -> io::Result<Vec<RunningSessionRow>> {
     list_running_sessions_in(&xai_grok_config::grok_home())
 }
 
-/// Flock-safe live grok-oss rows under `root`.
+/// File-lock-safe live grok-oss rows under `root`.
 ///
 /// Filter is [`xai_grok_shell::util::is_grok_process`] (Linux `/proc` cmdline
 /// contains `grok`). That is not

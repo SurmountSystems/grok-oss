@@ -102,6 +102,10 @@ fn try_become_leader(grok_home: &Path) -> bool {
     };
     match file.try_lock_exclusive() {
         Ok(()) => {
+            // Name this process in the lock file so other processes can say
+            // who the leader is (#303). Best effort.
+            let _ = file.set_len(0);
+            let _ = (&file).write_all(format!("{}\n", std::process::id()).as_bytes());
             if let Ok(mut map) = holds().lock() {
                 map.insert(
                     grok_home.to_path_buf(),
@@ -229,16 +233,65 @@ fn snapshot_report(grok_home: &Path) -> PoolUsageReport {
     stamp_leader(build_pool_usage_report(grok_home, now), grok_home)
 }
 
+/// Pool usage from the snapshot on disk, with the leader named honestly
+/// (#303). Takes no lock and makes no network call.
+pub fn pool_usage_snapshot_report(grok_home: &Path) -> PoolUsageReport {
+    snapshot_report(grok_home)
+}
+
 fn stamp_leader(mut report: PoolUsageReport, grok_home: &Path) -> PoolUsageReport {
     let this_process = we_hold_leader_for(grok_home);
     report.leader.this_process = this_process;
     if this_process {
         report.leader.pid = std::process::id();
+        report.leader.running = true;
         if let Some(since) = hold_since(grok_home) {
             report.leader.since = since;
         }
+    } else if report.leader.pid == std::process::id() {
+        // Built in this process, not served by the leader: never name this
+        // process as someone else's leader (#303).
+        match leader_from_lock_file(grok_home) {
+            Some((pid, since)) => {
+                report.leader.pid = pid;
+                report.leader.running = true;
+                if let Some(since) = since {
+                    report.leader.since = since;
+                }
+            }
+            None => {
+                report.leader.pid = 0;
+                report.leader.running = false;
+            }
+        }
     }
     report
+}
+
+/// The leader writes its pid into limits_leader.lock when it takes the file
+/// lock. Returns that pid (and when it took the lock) when the process is
+/// still alive and is not this process.
+fn leader_from_lock_file(grok_home: &Path) -> Option<(u32, Option<Timestamp>)> {
+    let path = leader_lock_path(grok_home);
+    let pid: u32 = fs::read_to_string(&path).ok()?.trim().parse().ok()?;
+    if pid == 0 || pid == std::process::id() || !pid_is_alive(pid) {
+        return None;
+    }
+    let since = fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| Timestamp::try_from(t).ok());
+    Some((pid, since))
+}
+
+#[cfg(target_os = "linux")]
+fn pid_is_alive(pid: u32) -> bool {
+    Path::new("/proc").join(pid.to_string()).exists()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pid_is_alive(_pid: u32) -> bool {
+    true
 }
 
 fn mark_live_poll(mut report: PoolUsageReport) -> PoolUsageReport {
@@ -398,7 +451,7 @@ fn parse_ts(value: &serde_json::Value) -> Option<Timestamp> {
 fn account_from_json(value: &serde_json::Value) -> Option<PoolAccountUsage> {
     let obj = value.as_object()?;
     Some(PoolAccountUsage {
-        order: obj.get("order").and_then(|v| v.as_u64()).unwrap_or(0) as u8,
+        order: obj.get("order").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
         account: obj
             .get("account")
             .and_then(|v| v.as_str())
@@ -469,11 +522,16 @@ fn report_from_bytes(buf: &[u8]) -> Option<PoolUsageReport> {
         earliest_reset: total_value.get("earliest_reset").and_then(parse_ts),
         latest_reset: total_value.get("latest_reset").and_then(parse_ts),
     };
+    let leader_pid = leader_value
+        .get("pid")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
     let leader = PoolUsageLeader {
-        pid: leader_value
-            .get("pid")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u32,
+        pid: leader_pid,
+        running: leader_value
+            .get("running")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(leader_pid != 0),
         since: leader_value
             .get("since")
             .and_then(parse_ts)
@@ -530,6 +588,7 @@ pub async fn limits_leader_report(grok_home: &std::path::Path, refresh: bool) ->
     }
     if try_become_leader(grok_home) {
         install_handler_for(grok_home.to_path_buf());
+        ensure_pool_refresh_worker(grok_home);
         let _ = ensure_limits_billing_ask_socket(grok_home);
         return single_flight_poll(grok_home, refresh).await;
     }
@@ -537,6 +596,65 @@ pub async fn limits_leader_report(grok_home: &std::path::Path, refresh: bool) ->
         return stamp_leader(report, grok_home);
     }
     snapshot_report(grok_home)
+}
+
+/// How often the limits leader looks for pool slots whose access token is due
+/// for refresh (#328). Slots come due at about 80% of their lifetime, so a
+/// five-minute tick refreshes each one well before it expires.
+pub(crate) const POOL_REFRESH_TICK: Duration = Duration::from_secs(300);
+
+fn pool_refresh_workers() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
+    static WORKERS: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+    WORKERS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Start the leader's proactive pool refresh (#328) once per grok home. The
+/// worker runs only while this process holds the limits leader file lock, so
+/// followers never call the identity provider from this path. Mock homes
+/// (tests) and processes without a tokio runtime do not start it.
+fn ensure_pool_refresh_worker(grok_home: &Path) {
+    if mock_enabled(grok_home) || cfg!(test) {
+        return;
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let Ok(mut workers) = pool_refresh_workers().lock() else {
+        return;
+    };
+    if !workers.insert(grok_home.to_path_buf()) {
+        return;
+    }
+    drop(workers);
+    let home = grok_home.to_path_buf();
+    runtime.spawn(async move {
+        while we_hold_leader_for(&home) {
+            let pool = xai_grok_login::SuperGrokPool::open(&home);
+            // #330: the proactive pass sends each exchange through the pool leader too.
+            let refresher = xai_grok_login::RoutedPoolSlotRefresher(
+                crate::extensions::billing::pool_refresh_router(&home),
+            );
+            match pool.refresh_due_slots(Timestamp::now(), &refresher).await {
+                Ok(outcomes) => {
+                    let refreshed = outcomes
+                        .iter()
+                        .filter(|(_, o)| *o == xai_grok_login::SlotRefreshOutcome::Refreshed)
+                        .count();
+                    if refreshed > 0 {
+                        tracing::info!(
+                            refreshed,
+                            "limits leader: refreshed pool slots before expiry"
+                        );
+                    }
+                }
+                Err(err) => tracing::warn!(%err, "limits leader: pool refresh pass failed"),
+            }
+            tokio::time::sleep(POOL_REFRESH_TICK).await;
+        }
+        if let Ok(mut workers) = pool_refresh_workers().lock() {
+            workers.remove(&home);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -627,6 +745,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn only_the_limits_leader_calls_xai_with_many_sessions_open() {
         if let Some(kind) = child_kind() {
             run_child_body(&kind).await;
@@ -663,6 +782,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn limits_leader_polls_every_pool_account_once_per_hour() {
         if child_kind().is_some() {
             return;
@@ -691,6 +811,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn next_process_becomes_limits_leader_when_leader_exits() {
         if let Some(kind) = child_kind() {
             run_child_body(&kind).await;
@@ -725,6 +846,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn dead_limits_socket_file_is_replaced_by_new_leader() {
         if child_kind().is_some() {
             return;
@@ -750,6 +872,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn limits_socket_is_mode_0600() {
         if child_kind().is_some() {
             return;
@@ -768,6 +891,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn old_binary_document_read_still_works_on_limits_socket() {
         if child_kind().is_some() {
             return;
@@ -794,6 +918,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn leader_keeps_limits_snapshot_json_fresh_for_old_binaries() {
         if child_kind().is_some() {
             return;
@@ -818,6 +943,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn concurrent_refresh_requests_share_one_poll() {
         if child_kind().is_some() {
             return;
@@ -842,6 +968,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn other_sessions_read_pool_usage_without_calling_xai() {
         if let Some(kind) = child_kind() {
             run_child_body(&kind).await;
@@ -877,6 +1004,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn force_refresh_polls_every_pool_account_once_even_with_many_sessions() {
         if let Some(kind) = child_kind() {
             run_child_body(&kind).await;
@@ -907,6 +1035,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn pool_429_backs_off_only_that_account() {
         if child_kind().is_some() {
             return;
@@ -943,6 +1072,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn pool_usage_works_without_the_agent_leader() {
         if child_kind().is_some() {
             return;
@@ -965,5 +1095,107 @@ mod tests {
             "limits leader uses limits_leader.lock, not leader.sock"
         );
         let _ = AtomicU32::new(0).load(Ordering::SeqCst);
+    }
+
+    #[test]
+    // Grok OSS: #302. A limits leader must not hang forever, holding limits_leader.lock, while another process holds the snapshot file lock. This diverges from upstream xAI because Grok OSS elects one limits leader per GROK_HOME.
+    #[serial_test::serial]
+    fn limits_leader_never_hangs_holding_the_leader_lock() {
+        if child_kind().is_some() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path().to_path_buf();
+        let _env = SharedSnapshotEnvGuard::acquire(&home);
+        let _wait = crate::auth::limits_snapshot_hub::SnapshotLockWaitEnvGuard::set(300);
+        write_four_pool_accounts(&home);
+        let stale_at = now_unix_ms().saturating_sub((SNAPSHOT_TTL_SECS + 5) * 1000);
+        write_limits_snapshot_file(&home, &LimitsSnapshotDocument::empty(stale_at))
+            .expect("stale snapshot");
+        let lock_path = home.join(crate::auth::limits_snapshot_hub::LOCK_FILE_NAME);
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .expect("snapshot lock file");
+        holder
+            .try_lock_exclusive()
+            .expect("hold the snapshot file lock like another process");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let body_home = home.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("runtime");
+            let reports = rt.block_on(async move {
+                let first = limits_leader_report(&body_home, false).await;
+                let second = limits_leader_report(&body_home, false).await;
+                (first, second)
+            });
+            let _ = tx.send(reports);
+        });
+        let (first, second) = rx.recv_timeout(Duration::from_secs(15)).expect(
+            "limits_leader_report must return within its bound while another process holds the snapshot file lock",
+        );
+        assert!(first.printout_not_billing_truth);
+        assert!(second.printout_not_billing_truth);
+        assert_eq!(
+            hit_count(&home),
+            0,
+            "no xAI poll while the snapshot file lock is held elsewhere"
+        );
+        let _ = holder.unlock();
+    }
+
+    #[test]
+    // Grok OSS: #303. With no limits leader running, the pool printout must not name the calling process as the leader. This diverges from upstream xAI because Grok OSS elects one limits leader per GROK_HOME.
+    #[serial_test::serial]
+    fn limits_pool_without_a_leader_does_not_name_the_caller_as_leader() {
+        if child_kind().is_some() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path();
+        let _env = SharedSnapshotEnvGuard::acquire(home);
+        write_four_pool_accounts(home);
+
+        let report = stamp_leader(build_pool_usage_report(home, Timestamp::now()), home);
+        assert!(!report.leader.this_process);
+        assert_ne!(
+            report.leader.pid,
+            std::process::id(),
+            "the caller is not the leader and must not be named as one"
+        );
+        assert_eq!(report.leader.pid, 0, "no leader is running");
+        assert!(!report.leader.running, "no leader is running");
+
+        // Another live process holds limits_leader.lock and named itself in it.
+        // Test-only stand-in leader; killed and reaped at the end of this test.
+        #[allow(clippy::disallowed_methods)]
+        let mut other = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("stand-in leader process");
+        let lock_path = home.join(LEADER_LOCK_FILE_NAME);
+        fs::write(&lock_path, format!("{}\n", other.id())).expect("leader pid in lock file");
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("leader lock file");
+        holder
+            .try_lock_exclusive()
+            .expect("hold limits_leader.lock like another process");
+        let named = stamp_leader(build_pool_usage_report(home, Timestamp::now()), home);
+        assert!(!named.leader.this_process);
+        assert_eq!(named.leader.pid, other.id(), "names the real leader");
+        assert!(named.leader.running);
+        let _ = holder.unlock();
+        let _ = other.kill();
+        let _ = other.wait();
     }
 }

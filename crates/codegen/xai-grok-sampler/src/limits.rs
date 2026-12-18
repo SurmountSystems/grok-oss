@@ -127,6 +127,9 @@ fn earliest_reset_among_limited_pool(config: &SamplerConfig) -> Option<u64> {
 }
 
 fn grok_home_from_env() -> PathBuf {
+    if let Some(home) = xai_dirs::thread_grok_home_for_tests() {
+        return home;
+    }
     if let Ok(v) = std::env::var("GROK_HOME") {
         return PathBuf::from(v);
     }

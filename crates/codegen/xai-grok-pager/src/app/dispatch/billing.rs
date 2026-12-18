@@ -436,6 +436,17 @@ fn apply_recheck_meta(app: &mut AppView, mut meta: xai_grok_login::AuthMeta) {
     app.apply_auth_meta(&meta);
 }
 
+/// Decode the meta a check_subscription reply carries. None means the shell reports "not
+/// authenticated" or the check RPC failed (already logged as subscription.check.rpc_failed).
+pub(super) fn check_subscription_meta(
+    meta: Option<serde_json::Value>,
+) -> Result<Option<xai_grok_login::AuthMeta>, serde_json::Error> {
+    // The shell sends meta null with authenticated false when it holds no login.
+    meta.filter(|value| !value.is_null())
+        .map(serde_json::from_value)
+        .transpose()
+}
+
 /// `x.ai/auth/check_subscription` completed.
 /// A failed check only promotes the deferred gate it was verifying (the `verify` generation).
 /// Generic watch, focus, and paywall-chain failures never touch it.
@@ -445,30 +456,25 @@ pub(super) fn handle_check_subscription_complete(
     meta: Option<serde_json::Value>,
 ) -> Vec<Effect> {
     let was_blocked = !app.has_access();
-    let applied = match meta {
-        Some(meta_val) => {
-            match serde_json::from_value::<xai_grok_login::AuthMeta>(meta_val) {
-                Ok(auth_meta) => {
-                    apply_recheck_meta(app, auth_meta);
-                    true
-                }
-                Err(e) => {
-                    // The shell sent meta we can't decode, a protocol bug rather than a transient failure
-                    // The check result is lost, so a verify deferral falls through to promotion below
-                    crate::unified_log::error(
-                        "subscription.check.meta_parse_failed",
-                        None,
-                        Some(serde_json::json!({
-                            "verify": verify,
-                            "error": e.to_string(),
-                        })),
-                    );
-                    false
-                }
-            }
+    let applied = match check_subscription_meta(meta) {
+        Ok(Some(auth_meta)) => {
+            apply_recheck_meta(app, auth_meta);
+            true
         }
-        // A `None` meta means the shell reports "not authenticated" or the check RPC failed (already logged as subscription.check.rpc_failed)
-        None => false,
+        Ok(None) => false,
+        Err(e) => {
+            // The shell sent meta we can't decode, a protocol bug rather than a transient failure
+            // The check result is lost, so a verify deferral falls through to promotion below
+            crate::unified_log::error(
+                "subscription.check.meta_parse_failed",
+                None,
+                Some(serde_json::json!({
+                    "verify": verify,
+                    "error": e.to_string(),
+                })),
+            );
+            false
+        }
     };
     if !applied && let Some(generation) = verify {
         app.promote_deferred_gate(generation, "check_failed");
@@ -612,4 +618,30 @@ pub(super) fn dispatch_open_supergrok_url(app: &mut AppView) -> Vec<Effect> {
     let url = crate::app::link_opener::ensure_query_param(url, "referrer", "grok-build");
     super::ctx::open_url_or_show(app, &url);
     vec![]
+}
+
+#[cfg(test)]
+mod check_subscription_meta_contract_tests {
+    use super::check_subscription_meta;
+
+    /// Contract: the shell answers check_subscription with meta null when it holds no login
+    /// ({"authenticated": false, "meta": null}). That reads as not signed in, never as
+    /// subscription.check.meta_parse_failed (logged every minute by L1 on Dec 17, 2026).
+    #[test]
+    fn check_subscription_null_meta_reads_as_not_signed_in_not_a_parse_failure() {
+        assert!(matches!(
+            check_subscription_meta(Some(serde_json::Value::Null)),
+            Ok(None)
+        ));
+        assert!(matches!(check_subscription_meta(None), Ok(None)));
+        let meta =
+            check_subscription_meta(Some(serde_json::json!({ "email": "user@example.com" })))
+                .expect("object meta decodes")
+                .expect("object meta is Some");
+        assert_eq!(meta.email.as_deref(), Some("user@example.com"));
+        assert!(
+            check_subscription_meta(Some(serde_json::json!("not meta"))).is_err(),
+            "a real protocol mismatch still fails to parse"
+        );
+    }
 }

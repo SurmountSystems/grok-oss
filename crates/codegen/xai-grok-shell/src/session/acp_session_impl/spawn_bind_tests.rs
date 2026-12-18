@@ -19,6 +19,17 @@ fn wait_tool_status(result: &ToolRunResult) -> Option<&str> {
     }
 }
 
+/// A real spawn call: the bind tests below used to pass a placeholder
+/// prompt, which hid GitHub issue 307. They now pass the arguments a model
+/// would send.
+fn real_spawn_args() -> serde_json::Value {
+    serde_json::json!({
+        "prompt": "You are L3-example-bind. Run the named test against example-host fixtures and report.",
+        "description": "L3 example bind check",
+        "subagent_type": "explore",
+    })
+}
+
 fn wait_tool_output(result: &ToolRunResult) -> Option<&str> {
     match &result.output {
         ToolsToolOutput::TaskOutput(TaskOutputOutput::Result(inner)) => Some(inner.output.as_str()),
@@ -38,14 +49,9 @@ async fn l2_that_cannot_continue_sends_blocked_result_to_l1() {
         "this L2 has no workspace bind"
     );
 
-    let spawn = live_dispatch_nested_l2_tool(
-        &ops,
-        l2,
-        "spawn_subagent",
-        serde_json::json!({ "prompt": "nested spawn" }),
-    )
-    .await
-    .expect("bind-first spawn must return a wait-tool result on the live dispatch path");
+    let spawn = live_dispatch_nested_l2_tool(&ops, l2, "spawn_subagent", real_spawn_args())
+        .await
+        .expect("bind-first spawn must return a wait-tool result on the live dispatch path");
     assert_eq!(
         wait_tool_status(&spawn),
         Some("blocked"),
@@ -78,7 +84,7 @@ async fn l2_that_cannot_continue_sends_blocked_result_to_l1() {
         "wait-tool blocked result must keep the bind-first error text, got {wait:?}"
     );
 
-    let fail = spawn_subagent_from_nested_l2(&ops, l2)
+    let fail = spawn_subagent_from_nested_l2(&ops, l2, real_spawn_args(), Default::default())
         .await
         .expect_err("unbound nested spawn still ends the L2 on the workspace path");
     assert!(
@@ -115,13 +121,9 @@ async fn nested_l2_keeps_its_workspace_binding_for_spawn() {
         "a nested L2 that still has its workspace bind must be allowed to spawn"
     );
 
-    let dispatched = live_dispatch_nested_l2_tool(
-        &ops,
-        sid.0.as_ref(),
-        "spawn_subagent",
-        serde_json::json!({ "prompt": "nested spawn" }),
-    )
-    .await;
+    let dispatched =
+        live_dispatch_nested_l2_tool(&ops, sid.0.as_ref(), "spawn_subagent", real_spawn_args())
+            .await;
     assert!(
         nested_l2_workspace_is_bound(&ops, sid.0.as_ref()),
         "keep-bind must still have the workspace session after spawn dispatch"
@@ -141,7 +143,9 @@ async fn nested_l2_keeps_its_workspace_binding_for_spawn() {
         }
     }
 
-    let helper = spawn_subagent_from_nested_l2(&ops, sid.0.as_ref()).await;
+    let helper =
+        spawn_subagent_from_nested_l2(&ops, sid.0.as_ref(), real_spawn_args(), Default::default())
+            .await;
     assert!(
         nested_l2_workspace_is_bound(&ops, sid.0.as_ref()),
         "helper spawn through the bind must not drop the workspace session"
@@ -168,4 +172,233 @@ async fn nested_l2_keeps_its_workspace_binding_for_spawn() {
             );
         }
     }
+}
+
+/// Records every spawn request the task tool hands the backend, then refuses
+/// so no child session starts.
+#[derive(Default)]
+struct RecordingSpawnBackend {
+    requests: std::sync::Mutex<
+        Vec<xai_grok_tools::implementations::grok_build::task::types::SubagentRequest>,
+    >,
+}
+
+impl RecordingSpawnBackend {
+    fn requests(
+        &self,
+    ) -> Vec<xai_grok_tools::implementations::grok_build::task::types::SubagentRequest> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl xai_grok_tools::implementations::grok_build::task::backend::SubagentBackend
+    for RecordingSpawnBackend
+{
+    async fn spawn(
+        &self,
+        request: xai_grok_tools::implementations::grok_build::task::types::SubagentRequest,
+        _registered_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Result<
+        xai_grok_tools::implementations::grok_build::task::types::SubagentResult,
+        xai_tool_runtime::ToolError,
+    > {
+        self.requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(request);
+        Err(xai_tool_runtime::ToolError::custom(
+            "recorded_spawn",
+            "test backend recorded the spawn and started no child",
+        ))
+    }
+
+    async fn query(
+        &self,
+        _id: &str,
+        _block: bool,
+        _timeout_ms: Option<u64>,
+    ) -> Option<xai_grok_tools::implementations::grok_build::task::types::SubagentSnapshot> {
+        None
+    }
+
+    async fn cancel(
+        &self,
+        _id: &str,
+    ) -> xai_grok_tools::implementations::grok_build::task::types::SubagentCancelOutcome {
+        xai_grok_tools::implementations::grok_build::task::types::SubagentCancelOutcome::NotFound
+    }
+
+    async fn validate_type(
+        &self,
+        _subagent_type: &str,
+        _parent_session_id: &str,
+    ) -> xai_grok_tools::implementations::grok_build::task::types::SubagentValidateTypeOutcome {
+        xai_grok_tools::implementations::grok_build::task::types::SubagentValidateTypeOutcome::Ok
+    }
+
+    async fn describe_subagent_type(
+        &self,
+        _subagent_type: &str,
+        _harness_agent_type: Option<&str>,
+        _parent_session_id: &str,
+    ) -> xai_grok_tools::implementations::grok_build::task::types::SubagentDescribeOutcome {
+        xai_grok_tools::implementations::grok_build::task::types::SubagentDescribeOutcome::Unavailable
+    }
+}
+
+/// GitHub issue 307. A spawn_subagent call on the live dispatch path must
+/// hand the child the caller's own prompt, description and subagent_type,
+/// not a placeholder. The bind tests above pass a placeholder themselves
+/// and never look at what the child receives, so they could not see this.
+#[tokio::test]
+async fn a_nested_spawn_passes_the_callers_prompt_and_description_to_the_child() {
+    use xai_grok_tools::implementations::grok_build::kill_task::KillTaskTool;
+    use xai_grok_tools::implementations::grok_build::task::TaskTool;
+    use xai_grok_tools::implementations::grok_build::task::backend::SubagentBackendResource;
+    use xai_grok_tools::implementations::grok_build::task::types::{
+        MaxSubagentDepth, SessionIdResource, SubagentDepthCounter,
+    };
+    use xai_grok_tools::implementations::grok_build::task_output::TaskOutputTool;
+    use xai_grok_tools::registry::types::ToolConfig;
+
+    let agent = crate::session::acp_session::support::test_agent_with_tools(vec![
+        // Same model-facing names production advertises (xai-grok-agent config.rs task_tool_config).
+        ToolConfig::for_tool::<TaskTool>()
+            .with_name("spawn_subagent")
+            .with_param_rename("run_in_background", "background"),
+        ToolConfig::for_tool::<TaskOutputTool>().with_name("get_command_or_subagent_output"),
+        ToolConfig::for_tool::<KillTaskTool>(),
+    ])
+    .await;
+    let ops = xai_grok_workspace::WorkspaceOps::for_test();
+    let l2 = acp::SessionId::new("l2-real-spawn-args");
+    let toolset = agent.tool_bridge().toolset();
+    let hunk = xai_hunk_tracker::HunkTrackerHandle::noop();
+    assert!(
+        bind_installed_toolset(&ops, &l2, &std::env::temp_dir(), &hunk, &toolset).is_some(),
+        "the L2 test session must bind its toolset"
+    );
+    let backend = Arc::new(RecordingSpawnBackend::default());
+    let bridge = agent.tool_bridge();
+    bridge
+        .update_resource(SubagentBackendResource(backend.clone()))
+        .await;
+    bridge.update_resource(SubagentDepthCounter(1)).await;
+    bridge.update_resource(MaxSubagentDepth(2)).await;
+    bridge
+        .update_resource(SessionIdResource(l2.0.to_string()))
+        .await;
+
+    let prompt = "You are L3-example-tests. Write the named test first against example-host fixtures, run it red, then report.";
+    let description = "L3 example contract tests";
+    let dispatched = live_dispatch_nested_l2_tool(
+        &ops,
+        l2.0.as_ref(),
+        "spawn_subagent",
+        serde_json::json!({
+            "prompt": prompt,
+            "description": description,
+            "subagent_type": "explore",
+            "background": true,
+        }),
+    )
+    .await;
+
+    let seen = backend.requests();
+    assert_eq!(
+        seen.len(),
+        1,
+        "spawn_subagent must reach the backend exactly once, got {} requests; dispatch returned {dispatched:?}",
+        seen.len()
+    );
+    let child = &seen[0];
+    assert!(
+        child.prompt.contains(prompt),
+        "the child must receive the caller's prompt, got {:?}",
+        child.prompt
+    );
+    assert!(
+        !child.prompt.contains("nested spawn"),
+        "the child prompt must not be the placeholder, got {:?}",
+        child.prompt
+    );
+    assert_eq!(
+        child.description, description,
+        "the child must receive the caller's description"
+    );
+    assert_eq!(
+        child.subagent_type, "explore",
+        "the child must receive the caller's subagent_type"
+    );
+    assert!(
+        child.run_in_background,
+        "the caller's run_in_background must reach the child request"
+    );
+    assert_eq!(
+        child.parent_session_id,
+        l2.0.as_ref(),
+        "the spawner is the L2 session"
+    );
+}
+
+/// Structured Hierarchical Subagents (spec 0016): L3s never spawn and there
+/// is no L4. Now that the live dispatch path forwards the caller's real
+/// arguments (GitHub issue 307), an L3's spawn_subagent call on that path
+/// must still be refused before it reaches the backend.
+#[tokio::test]
+async fn an_l3_spawn_on_the_live_dispatch_path_is_refused_there_is_no_l4() {
+    use xai_grok_tools::implementations::grok_build::kill_task::KillTaskTool;
+    use xai_grok_tools::implementations::grok_build::task::TaskTool;
+    use xai_grok_tools::implementations::grok_build::task::backend::SubagentBackendResource;
+    use xai_grok_tools::implementations::grok_build::task::types::{
+        MaxSubagentDepth, SessionIdResource, SubagentDepthCounter,
+    };
+    use xai_grok_tools::implementations::grok_build::task_output::TaskOutputTool;
+    use xai_grok_tools::registry::types::ToolConfig;
+
+    let agent = crate::session::acp_session::support::test_agent_with_tools(vec![
+        ToolConfig::for_tool::<TaskTool>()
+            .with_name("spawn_subagent")
+            .with_param_rename("run_in_background", "background"),
+        ToolConfig::for_tool::<TaskOutputTool>().with_name("get_command_or_subagent_output"),
+        ToolConfig::for_tool::<KillTaskTool>(),
+    ])
+    .await;
+    let ops = xai_grok_workspace::WorkspaceOps::for_test();
+    let l3 = acp::SessionId::new("l3-must-not-spawn");
+    let toolset = agent.tool_bridge().toolset();
+    let hunk = xai_hunk_tracker::HunkTrackerHandle::noop();
+    assert!(
+        bind_installed_toolset(&ops, &l3, &std::env::temp_dir(), &hunk, &toolset).is_some(),
+        "the L3 test session must bind its toolset"
+    );
+    let backend = Arc::new(RecordingSpawnBackend::default());
+    let bridge = agent.tool_bridge();
+    bridge
+        .update_resource(SubagentBackendResource(backend.clone()))
+        .await;
+    bridge.update_resource(SubagentDepthCounter(2)).await;
+    bridge.update_resource(MaxSubagentDepth(2)).await;
+    bridge
+        .update_resource(SessionIdResource(l3.0.to_string()))
+        .await;
+
+    let dispatched =
+        live_dispatch_nested_l2_tool(&ops, l3.0.as_ref(), "spawn_subagent", real_spawn_args())
+            .await;
+
+    assert!(
+        backend.requests().is_empty(),
+        "an L3 spawn must never reach the backend, got {:?}",
+        backend.requests()
+    );
+    let err = dispatched.expect_err("an L3 spawn_subagent call must be refused");
+    assert!(
+        err.to_string().contains("depth limit exceeded"),
+        "an L3 spawn is refused on depth (no L4), got {err}"
+    );
 }

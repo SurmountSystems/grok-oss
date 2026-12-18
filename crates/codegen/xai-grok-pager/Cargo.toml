@@ -197,6 +197,7 @@ core-foundation = { workspace = true }
 windows-sys = { version = "0.101", features = ["Win32_System_Console"] }
 
 [dev-dependencies]
+ctor = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 xai-interjection-core = { workspace = true }
 # The fixture that builds a `[ui.status_line]` section field by field.

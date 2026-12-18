@@ -529,6 +529,7 @@ impl AgentView {
         self.plan_decision_resolved = false;
         self.operator_closed_plan_pane = false;
         self.plan_approved_implement = false;
+        self.persist_plan_approved_implement_flag(false);
         self.plan_feedback_in_flight = None;
         self.isolated_preview_rewrite_wait_prompt = None;
         self.persist_plan_decision_resolved_flag(false);
@@ -558,6 +559,18 @@ impl AgentView {
         if xai_grok_shell::session::plan_mode::load_plan_decision_resolved(&cwd, &sid) {
             self.plan_decision_resolved = true;
         }
+        // Issue #313: an approved plan stays approved across `--resume`.
+        if crate::slash::commands::plan::load_plan_approved_implement(&cwd, &sid) {
+            self.plan_approved_implement = true;
+        }
+    }
+
+    fn persist_plan_approved_implement_flag(&self, approved: bool) {
+        let Some(sid) = self.session.session_id.as_ref().map(|s| s.0.to_string()) else {
+            return;
+        };
+        let cwd = self.session.cwd.to_string_lossy();
+        crate::slash::commands::plan::persist_plan_approved_implement(&cwd, &sid, approved);
     }
 
     fn persist_plan_decision_resolved_flag(&self, resolved: bool) {
@@ -1388,6 +1401,7 @@ impl AgentView {
         self.plan_decision_resolved = true;
         self.plan_approved_implement = true;
         self.persist_plan_decision_resolved_flag(true);
+        self.persist_plan_approved_implement_flag(true);
         self.close_plan_review_and_forget(PlanReviewOutcome::Approved);
         self.cancel_line_viewer();
         let implement = crate::views::plan_approval_view::PLAN_APPROVED_IMPLEMENT_MESSAGE;
@@ -1547,6 +1561,7 @@ impl AgentView {
             self.line_viewer = None;
             self.casual_commenting_range = None;
             self.plan_approved_implement = true;
+            self.persist_plan_approved_implement_flag(true);
             self.last_sent_plan_revise_notes = None;
             return InputOutcome::Action(Action::ExecutePlan {
                 plan_file_content: Self::plan_content_with_review(snapshot, notes),
@@ -1601,6 +1616,7 @@ impl AgentView {
         self.plan_decision_resolved = true;
         self.plan_approved_implement = true;
         self.persist_plan_decision_resolved_flag(true);
+        self.persist_plan_approved_implement_flag(true);
         if sent {
             // Notes ride the approval as a UserPrompt row. Interject is a
             // paste chip, Enter on an open pane, reopen freeform after the
@@ -1788,6 +1804,7 @@ impl AgentView {
         // above and does not take this path. Revise does not call abandon.
         self.plan_decision_resolved = true;
         self.plan_approved_implement = false;
+        self.persist_plan_approved_implement_flag(false);
         self.persist_plan_decision_resolved_flag(true);
         self.clear_isolated_preview_open_marker();
         // A local idle park can still look like a running turn. Exit finishes
@@ -1858,12 +1875,14 @@ impl AgentView {
                 self.plan_decision_resolved = true;
                 self.plan_approved_implement = true;
                 self.persist_plan_decision_resolved_flag(true);
+                self.persist_plan_approved_implement_flag(true);
                 self.line_viewer = None;
                 self.leave_plan_after_approved_build();
             }
             PostTurnPlanCommit::Abandoned => {
                 pav.send_abandoned();
                 self.plan_approved_implement = false;
+                self.persist_plan_approved_implement_flag(false);
                 self.close_plan_review_and_forget(PlanReviewOutcome::Abandoned);
             }
             PostTurnPlanCommit::Revised => {

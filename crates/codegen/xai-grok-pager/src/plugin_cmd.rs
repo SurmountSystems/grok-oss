@@ -879,7 +879,7 @@ fn marketplace_add(url: &str, force: bool) -> Result<()> {
     }
 
     // Dedupe against the FULL unfiltered source list by canonical git-URL identity, mirroring the
-    // shell modal twin; the locked add core below re-checks under the flock.
+    // shell modal twin; the locked add core below re-checks under the file lock.
     let existing = xai_grok_shell::plugin::load_marketplace_sources();
     let already_configured = match &input {
         MarketplaceAddInput::GitUrl(git_url) => {
@@ -918,7 +918,7 @@ fn marketplace_add(url: &str, force: bool) -> Result<()> {
         }
     };
 
-    // Shared locked add core (same as the shell modal): init flock across the
+    // Shared locked add core (same as the shell modal): init file lock across the
     // read-modify-write, idempotent normalized dedup, atomic replace.
     let grok_home = xai_grok_config::grok_home();
     let _flock = xai_grok_shell::util::config::acquire_init_lock(&grok_home)?;
@@ -1005,7 +1005,7 @@ fn marketplace_remove(
 
     let identity = source.identity();
 
-    // Uninstall + config rewrite under the init flock with atomic replace, mirroring the shell
+    // Uninstall + config rewrite under the init file lock with atomic replace, mirroring the shell
     // modal twin (`remove_source_locked`); an unlocked remove is the lost-update race.
     let grok_home = xai_grok_config::grok_home();
     let _flock = xai_grok_shell::util::config::acquire_init_lock(&grok_home)?;

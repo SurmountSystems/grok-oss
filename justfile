@@ -3084,6 +3084,25 @@ test-nix-retry-force-remote-ssh-ng-max-connections:
       exit 1
     fi
     echo "test-nix-retry-force-remote-ssh-ng-max-connections: ok (default max-connections=8; --store reuses that URI; host not printed)"
+# Install only after fmt, clippy, nextest, and doctests pass (#331). Never install over a red run.
+install-gated:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    jobs=4
+    # Hold the suite file lock so no other suite or install runs alongside.
+    mkdir -p /tmp/surmount-tests
+    exec 9>/tmp/surmount-tests/suite.lock
+    flock 9
+    echo "==> install-gated: cargo fmt --all -- --check"
+    nice -n 19 cargo fmt --all -- --check
+    echo "==> install-gated: cargo clippy --workspace --all-targets --locked -D warnings"
+    nice -n 19 cargo clippy --workspace --all-targets --locked --jobs "${jobs}" -- -D warnings
+    echo "==> install-gated: cargo nextest run --workspace --locked"
+    nice -n 19 cargo nextest run --workspace --locked --build-jobs "${jobs}" -j "${jobs}"
+    echo "==> install-gated: cargo test --doc --workspace --locked"
+    nice -n 19 cargo test --doc --workspace --locked --jobs "${jobs}"
+    just install
+
 install:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -3099,8 +3118,13 @@ install:
       --config 'target.aarch64-unknown-linux-gnu.rustflags=["-C","link-arg=-fuse-ld=mold","-C","force-unwind-tables=yes"]'
     echo "==> strip unneeded symbols (install artifact only)"
     strip --strip-unneeded target/release/grok-oss
-    echo "==> install -> ${CARGO_HOME:-$HOME/.cargo}/bin/grok-oss"
-    install -Dm755 target/release/grok-oss "${CARGO_HOME:-$HOME/.cargo}/bin/grok-oss"
+    bin="${CARGO_HOME:-$HOME/.cargo}/bin/grok-oss"
+    if [[ -e "${bin}" ]]; then
+      echo "==> backup ${bin} -> ${bin}.prev"
+      cp -p "${bin}" "${bin}.prev"
+    fi
+    echo "==> install -> ${bin}"
+    install -Dm755 target/release/grok-oss "${bin}"
     # Fish starts at ~/.local/bin. Symlink the installed binary there.
     mkdir -p "${HOME}/.local/bin"
     ln -sfn "${CARGO_HOME:-$HOME/.cargo}/bin/grok-oss" "${HOME}/.local/bin/grok-oss"
@@ -3272,3 +3296,66 @@ recon-status:
 
 upstream-sync *ARGS:
     just grok_helper sync-upstream {{ ARGS }}
+
+# Contract for #331: install only after every quality check passes, and keep
+# the previous binary. Runs the install recipes from a throwaway copy of the
+# tree with a stub cargo, so the real ~/.cargo/bin/grok-oss is never touched.
+test-install-gate:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    root="{{ justfile_directory() }}"
+    built="${root}/target/release/grok-oss"
+    if [[ ! -x "${built}" ]]; then
+      echo "test-install-gate: ${built} is missing; build it with just install first." >&2
+      exit 2
+    fi
+    work="$(mktemp -d)"
+    trap 'rm -rf "${work}"' EXIT
+    mkdir -p "${work}/tree/target/release" "${work}/stub" "${work}/cargo-home/bin" "${work}/home"
+    cp "${root}/justfile" "${work}/tree/justfile"
+    cp "${built}" "${work}/tree/target/release/grok-oss"
+    printf '%s\n' '#!/usr/bin/env bash' 'echo "cargo $*" >>"${STUB_LOG}"' 'for arg in "$@"; do' '  if [[ "${arg}" == "${STUB_FAIL_STEP:-}" ]]; then' '    exit 1' '  fi' 'done' >"${work}/stub/cargo"
+    chmod +x "${work}/stub/cargo"
+    dest="${work}/cargo-home/bin/grok-oss"
+    run_recipe() {
+      env PATH="${work}/stub:${PATH}" HOME="${work}/home" CARGO_HOME="${work}/cargo-home" \
+        STUB_LOG="${work}/cargo.log" STUB_FAIL_STEP="${2:-}" \
+        just --justfile "${work}/tree/justfile" --working-directory "${work}/tree" "$1" >"${work}/out" 2>&1
+    }
+    reset_dest() {
+      printf 'previous binary\n' >"${dest}"
+      chmod 755 "${dest}"
+      rm -f "${dest}.prev"
+      : >"${work}/cargo.log"
+    }
+    fail() {
+      echo "test-install-gate: $*" >&2
+      cat "${work}/out" >&2
+      exit 1
+    }
+
+    # Red: a failing check stops the recipe before the build and the install.
+    for step in fmt clippy nextest test; do
+      reset_dest
+      if run_recipe install-gated "${step}"; then
+        fail "install-gated succeeded although cargo ${step} failed"
+      fi
+      grep -q -- "--release" "${work}/cargo.log" && fail "cargo ${step} failed, yet the release build ran"
+      [[ "$(cat "${dest}")" == "previous binary" ]] || fail "cargo ${step} failed, yet ${dest} was replaced"
+      [[ ! -e "${dest}.prev" ]] || fail "cargo ${step} failed, yet a backup was written"
+    done
+
+    # Green: every check passes, so the old binary is kept as .prev and the new one is installed.
+    reset_dest
+    run_recipe install-gated || fail "install-gated failed although every check passed"
+    [[ -f "${dest}.prev" ]] || fail "install-gated did not back up the previous binary"
+    [[ "$(cat "${dest}.prev")" == "previous binary" ]] || fail "${dest}.prev is not the previous binary"
+    [[ "$(stat -c %a "${dest}.prev")" == "755" ]] || fail "${dest}.prev lost the previous permissions"
+    cmp -s "${work}/tree/target/release/grok-oss" "${dest}" || fail "install-gated did not install the built binary"
+
+    # Plain just install also keeps the previous binary.
+    reset_dest
+    run_recipe install || fail "install failed"
+    [[ -f "${dest}.prev" && "$(cat "${dest}.prev")" == "previous binary" ]] || fail "install did not back up the previous binary to ${dest}.prev"
+
+    echo "test-install-gate: ok (a failed fmt, clippy, nextest, or doctest stops before build and install; a green run keeps grok-oss.prev and installs)"

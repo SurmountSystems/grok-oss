@@ -33,6 +33,8 @@ pub mod model;
 pub mod oidc;
 pub mod openrouter;
 pub mod pool;
+pub mod pool_leader;
+pub use pool_leader::{PoolRefreshRouter, RoutedPoolRefresh, RoutedPoolSlotRefresher};
 #[cfg(test)]
 mod pooled_mode_contract_tests;
 pub mod pre_tui;
@@ -375,11 +377,38 @@ pub use meta::{AuthMeta, GateInfo};
 pub use model::{AuthMode, GrokAuth, email_is_refused, lookup_auth};
 pub use model::{TOKEN_TTL, UserInfo, default_coding_data_retention_opt_out, is_expired};
 pub use pool::{
-    DEFAULT_LIMIT_WAIT, LoadedPoolAccount, POOL_CAP, POOL_FILE_NAME, PoolError, PoolSlot,
-    SuperGrokPool, pool_refresh_url, pool_secret_url, pooled_mode,
+    DEFAULT_LIMIT_WAIT, LoadedPoolAccount, POOL_FILE_NAME, PoolError, PoolRefreshResult,
+    PoolSignIn, PoolSlot, PoolSlotRefresher, SlotRefreshOutcome, SuperGrokPool, pool_refresh_url,
+    pool_secret_url, pooled_mode,
 };
 pub use refresh::DiagnosticUploader;
 pub use side_call_bearer::{SharedAuthKeyProvider, shared_api_key_provider};
 pub use startup_migration::{MigrationReport, run_startup_migration_once};
 pub use storage::auth_json_path;
-pub use storage::{clear_api_key, read_api_key, read_auth_json, store_api_key};
+pub use storage::{
+    clear_api_key, read_api_key, read_auth_json, read_auth_json_fresh, store_api_key,
+};
+
+/// Contract: login crate tests never write the operator's real unified log.
+/// Every log line a test emits goes to a per-process temp file instead of
+/// $GROK_HOME/logs/unified.jsonl (found Dec 17, 2026: pool refresh tests
+/// appended fixture lines to the real log).
+/// Before main, so no login test can open the writer on the real unified log.
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn redirect_unified_log_for_tests() {
+    xai_grok_telemetry::unified_log::redirect_to_temp_for_tests();
+}
+
+#[cfg(test)]
+mod unified_log_isolation_contract_tests {
+    #[test]
+    fn login_tests_never_write_the_real_unified_log() {
+        let path = xai_grok_telemetry::unified_log::path();
+        assert!(
+            path.starts_with(std::env::temp_dir()),
+            "login tests must log to a temp file, not {}",
+            path.display()
+        );
+    }
+}

@@ -1,5 +1,5 @@
-//! The machine-local acquire slot: an exclusive flock on a small file under a local directory, held
-//! for exactly one open+flock attempt on the target. The slot name is a pure function of the target
+//! The machine-local acquire slot: an exclusive file lock on a small file under a local directory, held
+//! for exactly one open+file lock attempt on the target. The slot name is a pure function of the target
 //! path string, so nothing here canonicalizes or stats the target. Slot files are never unlinked:
 //! unlinking races a sibling that already opened the old inode and leaves two holders of one slot.
 
@@ -285,7 +285,7 @@ mod unix {
         }
     }
 
-    /// Holds the slot flock for one attempt. Closing the only descriptor releases it.
+    /// Holds the slot file lock for one attempt. Closing the only descriptor releases it.
     pub(crate) struct SlotGuard {
         _file: File,
     }

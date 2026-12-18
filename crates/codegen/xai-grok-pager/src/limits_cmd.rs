@@ -1336,8 +1336,8 @@ async fn collect_limits_report_at(grok_home: &Path) -> Result<(LimitsCliReport, 
     let console_present = dual.console_key_paths_present();
     let console_key_available = console_present;
 
-    // SuperGrok credits via the flock snapshot hub. Explicit collect is
-    // ForceRefresh: this process fetches once if it holds exclusive flock,
+    // SuperGrok credits via the file lock snapshot hub. Explicit collect is
+    // ForceRefresh: this process fetches once if it holds exclusive file lock,
     // otherwise waits on the leader and reuses that snapshot.
     let targets = xai_grok_shell::auth::load_supergrok_billing_poll_targets(grok_home);
     let active_id = xai_grok_shell::auth::active_supergrok_identity_id(grok_home);
@@ -1454,7 +1454,7 @@ async fn collect_limits_report_at(grok_home: &Path) -> Result<(LimitsCliReport, 
     // cents. Never paint those dollars as the console Billing Credits card.
     let has_mgmt_key = xai_grok_shell::auth::resolve_management_api_key_default().is_some();
     // Management HTTP ran only inside the hub leader fetch (if this process
-    // held the flock). Followers read prepaid/postpaid/series from the snapshot.
+    // held the file lock). Followers read prepaid/postpaid/series from the snapshot.
     let live_prepaid_cents = hub_doc.management.as_ref().and_then(|m| m.prepaid_cents);
     let stored_prepaid_cents = xai_grok_shell::auth::cached_console_team_prepaid_cents_default();
     let console_prepaid_cents = match (stored_prepaid_cents, live_prepaid_cents) {
@@ -1781,7 +1781,13 @@ pub async fn run_limits_pool_at(
     args: &LimitsPoolArgs,
     writer: &mut impl Write,
 ) -> Result<()> {
-    let report = xai_grok_shell::auth::limits_leader_report(grok_home, args.refresh).await;
+    // Without --refresh this reads the leader's snapshot only: no lock, no
+    // leader election and no network call (B6).
+    let report = if args.refresh {
+        xai_grok_shell::auth::limits_leader_report(grok_home, true).await
+    } else {
+        xai_grok_shell::auth::pool_usage_snapshot_report(grok_home)
+    };
     let format = resolved_pool_format(args.format, args.json);
     // Surfaces say "pooled mode, N accounts" or "single-login mode". Keep the
     // JSON/TOON body a single object so encodings share snake_case fields.
@@ -5080,6 +5086,36 @@ mod tests {
         );
     }
 
+    /// Grok OSS: #303. `grok-oss limits pool --json` writes exactly one JSON
+    /// document to stdout. The "pooled mode, N accounts" surface line goes to
+    /// stderr, so `| jq` works.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn limits_pool_json_stdout_parses_as_one_json_document() {
+        use tempfile::TempDir;
+        use xai_grok_test_support::EnvGuard;
+
+        let home = TempDir::new().expect("temp grok home");
+        let _env = EnvGuard::set("GROK_HOME", home.path());
+        let _xai = EnvGuard::unset("XAI_API_KEY");
+        let _legacy = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
+        write_pool_fixture(home.path());
+
+        let args = pool_args_from_cli(parse_limits_argv(&["grok-oss", "limits", "pool", "--json"]));
+        let mut stdout = Vec::new();
+        run_limits_pool_at(home.path(), &args, &mut stdout)
+            .await
+            .expect("limits pool --json");
+        let text = String::from_utf8(stdout).expect("utf8 stdout");
+        let value: serde_json::Value =
+            serde_json::from_str(&text).expect("stdout is exactly one JSON document");
+        assert_eq!(value["kind"], "supergrok_pool_usage");
+        assert!(
+            !text.contains("pool_limits:") && !text.contains("accounts\n{"),
+            "no surface line on stdout: {text}"
+        );
+    }
+
     /// Named contract: `grok-oss limits pool` and `grok-oss bus limits` show
     /// each pool account's order once, 1 to 4, in stored order, for 0-based
     /// and 1-based pool files. JSON and TOON agree. Single-login stays 0.
@@ -5176,7 +5212,7 @@ mod tests {
             !single.accounts.is_empty(),
             "single-login fixture must list the personal account"
         );
-        let single_orders: Vec<u8> = single.accounts.iter().map(|a| a.order).collect();
+        let single_orders: Vec<u32> = single.accounts.iter().map(|a| a.order).collect();
         assert!(
             single_orders.iter().all(|order| *order == 0),
             "account_from_listing still passes 0 for single-login, got {single_orders:?}"

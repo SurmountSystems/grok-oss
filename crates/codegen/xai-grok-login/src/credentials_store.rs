@@ -692,7 +692,40 @@ impl CredentialsStore {
     }
 }
 
+thread_local! {
+    /// Test isolation: the file backend for stores opened on this thread only.
+    static THREAD_FORCE_FILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Restores the previous per-thread backend choice on drop.
+#[must_use = "the per-thread file backend ends when the guard drops"]
+pub struct ThreadForceFileGuard {
+    prev: bool,
+}
+
+impl Drop for ThreadForceFileGuard {
+    fn drop(&mut self) {
+        let prev = self.prev;
+        let _ = THREAD_FORCE_FILE.try_with(|cell| cell.set(prev));
+    }
+}
+
+/// Tests: use the file backend for stores opened on this thread, like FORCE_FILE_ENV but without
+/// the process-wide variable that tests running in parallel share. Production never sets it.
+pub fn force_file_backend_on_this_thread_for_tests() -> ThreadForceFileGuard {
+    let prev = THREAD_FORCE_FILE
+        .try_with(|cell| cell.replace(true))
+        .unwrap_or(false);
+    ThreadForceFileGuard { prev }
+}
+
 fn force_file_backend() -> bool {
+    if THREAD_FORCE_FILE
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(false)
+    {
+        return true;
+    }
     std::env::var(FORCE_FILE_ENV)
         .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(false)
@@ -764,9 +797,9 @@ enum KeyringOpKind {
 
 fn note_primary_attempt(kind: KeyringOpKind, url: &str) {
     match kind {
-        KeyringOpKind::Read => note_keyring_search_items(SERVICE_NAME, url),
-        KeyringOpKind::Write => note_keyring_set_secret(SERVICE_NAME, url),
-        KeyringOpKind::Delete => note_keyring_delete(SERVICE_NAME, url),
+        KeyringOpKind::Read => note_keyring_search_items(&keyring_service_name(), url),
+        KeyringOpKind::Write => note_keyring_set_secret(&keyring_service_name(), url),
+        KeyringOpKind::Delete => note_keyring_delete(&keyring_service_name(), url),
     }
 }
 
@@ -916,12 +949,12 @@ fn primary_get(url: &str) -> Result<Option<(String, String)>, CredentialsStoreEr
     if test_hooks::mock_primary_active() {
         return test_hooks::mock_primary_get(url);
     }
-    note_keyring_search_items(SERVICE_NAME, url);
-    let entry = keyring::Entry::new(SERVICE_NAME, url)
+    note_keyring_search_items(&keyring_service_name(), url);
+    let entry = keyring::Entry::new(&keyring_service_name(), url)
         .map_err(|e| CredentialsStoreError::Keyring(e.to_string()))?;
     match entry.get_password() {
         Ok(secret) if !secret.is_empty() => {
-            note_keyring_get_secret(SERVICE_NAME, url);
+            note_keyring_get_secret(&keyring_service_name(), url);
             Ok(Some((BEARER_USERNAME.to_owned(), secret)))
         }
         Ok(_) => Ok(None),
@@ -935,8 +968,8 @@ fn primary_set(url: &str, secret: &str) -> Result<(), CredentialsStoreError> {
     if test_hooks::mock_primary_active() {
         return test_hooks::mock_primary_set(url, secret);
     }
-    note_keyring_set_secret(SERVICE_NAME, url);
-    let entry = keyring::Entry::new(SERVICE_NAME, url)
+    note_keyring_set_secret(&keyring_service_name(), url);
+    let entry = keyring::Entry::new(&keyring_service_name(), url)
         .map_err(|e| CredentialsStoreError::Keyring(e.to_string()))?;
     entry
         .set_password(secret)
@@ -948,8 +981,8 @@ fn primary_delete(url: &str) -> Result<(), CredentialsStoreError> {
     if test_hooks::mock_primary_active() {
         return test_hooks::mock_primary_delete(url);
     }
-    note_keyring_delete(SERVICE_NAME, url);
-    let entry = keyring::Entry::new(SERVICE_NAME, url)
+    note_keyring_delete(&keyring_service_name(), url);
+    let entry = keyring::Entry::new(&keyring_service_name(), url)
         .map_err(|e| CredentialsStoreError::Keyring(e.to_string()))?;
     match entry.delete_credential() {
         Ok(()) => Ok(()),
@@ -1108,14 +1141,14 @@ pub mod test_hooks {
     pub(super) fn mock_primary_get(
         url: &str,
     ) -> Result<Option<(String, String)>, CredentialsStoreError> {
-        note_keyring_search_items(SERVICE_NAME, url);
+        note_keyring_search_items(&keyring_service_name(), url);
         let secret = {
             let g = HOOKS.lock().expect("keyring test hooks lock");
             g.mock_secrets.get(url).cloned()
         };
         match secret {
             Some(s) if !s.is_empty() => {
-                note_keyring_get_secret(SERVICE_NAME, url);
+                note_keyring_get_secret(&keyring_service_name(), url);
                 Ok(Some((BEARER_USERNAME.to_owned(), s)))
             }
             _ => Ok(None),
@@ -1123,14 +1156,14 @@ pub mod test_hooks {
     }
 
     pub(super) fn mock_primary_set(url: &str, secret: &str) -> Result<(), CredentialsStoreError> {
-        note_keyring_set_secret(SERVICE_NAME, url);
+        note_keyring_set_secret(&keyring_service_name(), url);
         let mut g = HOOKS.lock().expect("keyring test hooks lock");
         g.mock_secrets.insert(url.to_owned(), secret.to_owned());
         Ok(())
     }
 
     pub(super) fn mock_primary_delete(url: &str) -> Result<(), CredentialsStoreError> {
-        note_keyring_delete(SERVICE_NAME, url);
+        note_keyring_delete(&keyring_service_name(), url);
         let mut g = HOOKS.lock().expect("keyring test hooks lock");
         g.mock_secrets.remove(url);
         Ok(())
@@ -1972,4 +2005,104 @@ fn count_threads_named(name: &str) -> usize {
         (comm.trim() == name).then_some(())
     })
     .count()
+}
+
+/// The keyring service this process uses. Unit tests (cfg(test)), cargo test-harness
+/// binaries and GROK_KEYRING_TEST_NAMESPACE get their own per-process namespace,
+/// SERVICE_NAME-test-<pid>, so test code never reads or writes the production service even
+/// when it reaches the real Secret Service. Builds on #315, which keeps unit tests on the file
+/// store and the mock primary.
+pub(crate) fn keyring_service_name() -> std::borrow::Cow<'static, str> {
+    static NAME: LazyLock<String> = LazyLock::new(|| {
+        let test_env = cfg!(test)
+            || std::env::var_os("GROK_KEYRING_TEST_NAMESPACE").is_some()
+            || std::env::current_exe().is_ok_and(|exe| is_test_harness_exe(&exe));
+        if test_env {
+            format!("{SERVICE_NAME}-test-{}", std::process::id())
+        } else {
+            SERVICE_NAME.to_owned()
+        }
+    });
+    std::borrow::Cow::Borrowed(NAME.as_str())
+}
+/// The environment label pool slots are paired with (#329): "test" while this build resolves a
+/// test keyring namespace, else "prod".
+pub(crate) fn pool_env_label() -> &'static str {
+    if keyring_service_name() == SERVICE_NAME {
+        "prod"
+    } else {
+        "test"
+    }
+}
+/// Whether exe is a cargo test harness binary: target/<profile>/deps/<crate>-<16 hex>, or the
+/// newer build-dir layout target/<profile>/build/<crate>/<hash>/out/<crate>-<16 hex>.
+pub(crate) fn is_test_harness_exe(exe: &Path) -> bool {
+    let Some(name) = exe.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let parent = exe
+        .parent()
+        .and_then(|dir| dir.file_name())
+        .and_then(|n| n.to_str());
+    let in_harness_dir = match parent {
+        Some("deps") => true,
+        Some("out") => exe
+            .ancestors()
+            .skip(2)
+            .any(|dir| dir.file_name().is_some_and(|n| n == "build")),
+        _ => false,
+    };
+    let Some((_, hash)) = name.rsplit_once('-') else {
+        return false;
+    };
+    in_harness_dir && hash.len() == 16 && hash.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Contract: test and production keyring items are separate. Builds on #315 (unit tests use
+/// the file store and the mock primary); this pins that no test path can name the production
+/// Secret Service service, even if it reaches the real keyring.
+#[cfg(test)]
+mod keyring_namespace_contract_tests {
+    use super::*;
+
+    #[test]
+    fn tests_never_touch_the_production_keyring_service() {
+        let service = keyring_service_name();
+        assert_ne!(
+            service.as_ref(),
+            SERVICE_NAME,
+            "a test resolved the production service"
+        );
+        assert_eq!(
+            service.as_ref(),
+            format!("{SERVICE_NAME}-test-{}", std::process::id()),
+            "tests use a per-process test namespace"
+        );
+    }
+
+    #[test]
+    fn test_harness_binaries_are_detected_from_their_path() {
+        assert!(is_test_harness_exe(Path::new(
+            "/w/target/debug/deps/xai_grok_shell-0123456789abcdef"
+        )));
+        assert!(is_test_harness_exe(Path::new(
+            "/w/target/release/deps/grok_oss-fedcba9876543210"
+        )));
+        // Newer cargo build-dir layout: target/<profile>/build/<crate>/<hash>/out/<crate>-<hash>.
+        assert!(is_test_harness_exe(Path::new(
+            "/w/target/debug/build/xai-grok-shell/0123456789abcdef/out/xai_grok_shell-0123456789abcdef"
+        )));
+        assert!(!is_test_harness_exe(Path::new(
+            "/w/target/debug/build/foo/0123456789abcdef/out/build-script-build"
+        )));
+        assert!(!is_test_harness_exe(Path::new(
+            "/home/user/.cargo/bin/grok-oss"
+        )));
+        assert!(!is_test_harness_exe(Path::new(
+            "/w/target/release/grok-oss"
+        )));
+        assert!(!is_test_harness_exe(Path::new(
+            "/w/target/debug/deps/libfoo-0123456789abcdef.so"
+        )));
+    }
 }

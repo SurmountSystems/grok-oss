@@ -220,3 +220,44 @@ fn use_personal_in_pooled_mode_changes_nothing() {
         "pooled_mode must not rewrite pool secrets"
     );
 }
+
+/// F (Dec 17, 2026): the main login and the pool stay separate. Adding or refreshing a pool slot
+/// never changes auth.json, and refreshing the main login never changes a pool slot.
+#[tokio::test]
+async fn login_and_pool_stay_separate() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    write_single_login(home, "solo@example.com", "solo-user", "tok-solo");
+    let auth_before = read_auth_bytes(home);
+    let pool = SuperGrokPool::open(home);
+    pool.add_account(
+        &fixture_auth("pool-a@example.com", "pool-user-a", "tok-a"),
+        &[],
+    )
+    .expect("store pool account");
+    pool.refresh_account("pool-user-a", "tok-a-2", Some("tok-a-2-refresh"))
+        .expect("refresh pool slot");
+    assert_eq!(
+        read_auth_bytes(home),
+        auth_before,
+        "a pool add or refresh never changes the main login"
+    );
+    let pool_file_before = std::fs::read(home.join(POOL_FILE_NAME)).unwrap();
+    let slot_before = pool.read_secrets("pool-user-a").unwrap();
+    let manager = std::sync::Arc::new(crate::AuthManager::new(
+        home,
+        crate::GrokComConfig::default(),
+    ));
+    let mut main = fixture_auth("solo@example.com", "solo-user", "tok-solo-2");
+    main.refresh_token = Some("tok-solo-2-refresh".into());
+    manager.update(main).await.expect("store main login");
+    assert_eq!(
+        pool.read_secrets("pool-user-a").unwrap(),
+        slot_before,
+        "a main login refresh never changes a pool slot"
+    );
+    assert_eq!(
+        std::fs::read(home.join(POOL_FILE_NAME)).unwrap(),
+        pool_file_before
+    );
+}

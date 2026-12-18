@@ -150,6 +150,47 @@ pub fn redirect_to_temp_for_tests() {
     }
 }
 
+thread_local! {
+    /// Test isolation: a unified log file for this thread only. See [redirect_this_thread_for_tests].
+    static THREAD_LOG: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Restores the previous per-thread log on drop.
+#[must_use = "the per-thread log ends when the guard drops"]
+pub struct ThreadLogGuard {
+    prev: Option<PathBuf>,
+}
+
+impl Drop for ThreadLogGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        let _ = THREAD_LOG.try_with(|cell| *cell.borrow_mut() = prev);
+    }
+}
+
+/// Tests: write every entry emitted on this thread to this file instead of the shared log, and
+/// read it back with [snapshot_log] on this thread. A current-thread tokio test runs its spawned
+/// tasks on this thread too, so the test sees only its own lines. Production never sets it.
+pub fn redirect_this_thread_for_tests(path: PathBuf) -> ThreadLogGuard {
+    let prev = THREAD_LOG
+        .try_with(|cell| cell.borrow_mut().replace(path))
+        .ok()
+        .flatten();
+    ThreadLogGuard { prev }
+}
+
+fn thread_log() -> Option<PathBuf> {
+    THREAD_LOG
+        .try_with(|cell| cell.borrow().clone())
+        .ok()
+        .flatten()
+}
+
+/// The file this thread reads and writes: its own test log when set, else the shared log.
+fn this_thread_log_path() -> PathBuf {
+    thread_log().unwrap_or_else(log_path)
+}
+
 fn log_path() -> PathBuf {
     if TEST_REDIRECT.load(std::sync::atomic::Ordering::Relaxed) {
         return test_log_dir().join(LOG_FILE);
@@ -278,6 +319,12 @@ impl LogWriter {
 }
 
 fn write_lines(lines: &[u8]) {
+    if let Some(path) = thread_log() {
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = file.write_all(lines);
+        }
+        return;
+    }
     let Ok(mut guard) = WRITER.lock() else { return };
     let writer = match guard.as_mut() {
         Some(w) => w,
@@ -417,13 +464,13 @@ pub fn debug(msg: &str, sid: Option<&str>, ctx: Option<serde_json::Value>) {
 
 /// The resolved log path, for error messages that point the user here.
 pub fn path() -> PathBuf {
-    log_path()
+    this_thread_log_path()
 }
 
 /// Read the current unified log file and return its contents. Returns `None` if the log file doesn't exist or can't be
 /// read. Used by diagnostic uploads to capture the log state at a point in time.
 pub fn snapshot_log() -> Option<Vec<u8>> {
-    let path = log_path();
+    let path = this_thread_log_path();
     // Flush pending writes before reading.
     if let Ok(mut guard) = WRITER.lock()
         && let Some(ref mut w) = *guard
@@ -441,7 +488,7 @@ pub fn snapshot_log() -> Option<Vec<u8>> {
 /// where `"sid"` matches `session_id`, and returns the filtered lines as JSONL bytes. Returns `None` if the log is empty
 /// or contains no entries for this session.
 pub fn snapshot_session_log(session_id: &str) -> Option<Vec<u8>> {
-    let path = log_path();
+    let path = this_thread_log_path();
     if let Ok(mut guard) = WRITER.lock()
         && let Some(ref mut w) = *guard
     {
@@ -897,5 +944,38 @@ mod tests {
         };
         assert_eq!(first.msg, "first");
         assert_eq!(second.msg, "second");
+    }
+}
+
+#[cfg(test)]
+mod thread_log_isolation_contract_tests {
+    use super::*;
+
+    /// A test that redirects its thread's log sees only its own lines, even while other threads log the same message.
+    #[test]
+    fn a_thread_log_holds_only_lines_from_its_own_thread() {
+        redirect_to_temp_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let _own = redirect_this_thread_for_tests(dir.path().join("unified.jsonl"));
+        let others: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..25 {
+                        info("thread-log-contract", None, None);
+                    }
+                })
+            })
+            .collect();
+        info("thread-log-contract", None, None);
+        for t in others {
+            t.join().unwrap();
+        }
+        let own = snapshot_log().unwrap_or_default();
+        let count = String::from_utf8_lossy(&own)
+            .lines()
+            .filter(|l| l.contains("thread-log-contract"))
+            .count();
+        assert_eq!(count, 1, "exactly this thread's one line");
+        assert_eq!(path(), dir.path().join("unified.jsonl"));
     }
 }

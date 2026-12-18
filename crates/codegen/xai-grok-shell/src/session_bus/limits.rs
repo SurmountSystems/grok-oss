@@ -1,13 +1,14 @@
 //! Session-bus `limits` read method. Does not consult `[bus] allow_act`.
 //! grok-oss limits output is a client printout, not xAI billing truth.
 
-use crate::auth::{PoolUsageReport, build_pool_usage_report};
+use crate::auth::{PoolUsageReport, pool_usage_snapshot_report};
 
 /// `grok-oss bus limits`. Read method. Does not need `[bus] allow_act`.
 /// Snapshot-only: does not take `limits_leader.lock` and does not hop.
 pub fn limits_reply(grok_home: &std::path::Path, refresh: bool) -> PoolUsageReport {
     let _ = refresh;
-    build_pool_usage_report(grok_home, jiff::Timestamp::now())
+    // Names the real limits leader, or none, never the calling process (#303).
+    pool_usage_snapshot_report(grok_home)
 }
 
 #[cfg(test)]
@@ -61,5 +62,16 @@ mod tests {
             report.mode
         );
         let _ = std::fs::remove_dir_all(&grok_home);
+    }
+
+    #[test]
+    // Grok OSS: #303. bus limits must not name the calling process as the limits leader when no leader is running.
+    fn bus_limits_without_a_leader_does_not_name_the_caller_as_leader() {
+        let home = unique_grok_home();
+        let report = limits_reply(&home, false);
+        assert!(!report.leader.this_process);
+        assert_ne!(report.leader.pid, std::process::id());
+        assert!(!report.leader.running, "no leader is running");
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

@@ -518,7 +518,7 @@ impl SessionActor {
                         ))
                         .await;
                     } else {
-                        // Registry flock (bounded 30s poll) + clone — never on the LocalSet (invariant: plugin/acquire.rs).
+                        // Registry file lock (bounded 30s poll) + clone — never on the LocalSet (invariant: plugin/acquire.rs).
                         let installed = match tokio::task::spawn_blocking({
                             let source = source.clone();
                             let cwd = cwd.to_path_buf();
@@ -608,7 +608,7 @@ impl SessionActor {
                     .await;
                 } else {
                     use crate::plugin::UninstallError;
-                    // Takes the registry flock + removes directories — never
+                    // Takes the registry file lock + removes directories — never
                     // on the LocalSet (invariant: plugin/acquire.rs).
                     let uninstalled = match tokio::task::spawn_blocking({
                         let name = name.clone();

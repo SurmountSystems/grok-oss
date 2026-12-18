@@ -22,8 +22,8 @@ use crate::token_economy::{compute_period_pacing, resolve_period_start};
 /// One SuperGrok pool (or single-login) account row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PoolAccountUsage {
-    /// Pool order 1-4; 0 for a single-login identity.
-    pub order: u8,
+    /// Pool order counted from 1; 0 for a single-login identity.
+    pub order: u32,
     /// Masked email: first two characters, `...@`, domain.
     pub account: String,
     /// `"weekly"` | `"monthly"` | `"unknown"`.
@@ -121,9 +121,12 @@ pub struct PoolTotalUsage {
 /// Limits-leader identity for this printout. B6 owns election; this does not take that lock.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PoolUsageLeader {
+    /// Process id of the limits leader. 0 when no leader is running.
     pub pid: u32,
     pub since: Timestamp,
     pub this_process: bool,
+    /// False when no process holds limits_leader.lock (#303).
+    pub running: bool,
 }
 
 /// Frozen SuperGrok pool usage report.
@@ -288,6 +291,7 @@ fn assemble_pool_usage_report(
             pid: std::process::id(),
             since: now,
             this_process: true,
+            running: true,
         },
     }
 }
@@ -343,7 +347,7 @@ fn identity_for<'a>(
 
 fn account_from_pool_slot(
     slot: &xai_grok_login::PoolSlot,
-    order: u8,
+    order: u32,
     row: Option<&LimitsSnapshotIdentity>,
     now: Timestamp,
     read_at: Option<Timestamp>,
@@ -382,12 +386,12 @@ fn account_from_listing(
     )
 }
 
-/// Map stored pool-file orders to printout 1-4.
+/// Map stored pool-file orders to printout orders counted from 1.
 ///
 /// If any slot is 0, the file is 0-based: add 1 to each stored order.
 /// If the minimum is 1, leave stored orders. Single-login still uses 0.
-fn display_pool_order(slots: &[xai_grok_login::PoolSlot]) -> Vec<u8> {
-    let stored: Vec<u8> = slots.iter().map(|slot| slot.order).collect();
+fn display_pool_order(slots: &[xai_grok_login::PoolSlot]) -> Vec<u32> {
+    let stored: Vec<u32> = slots.iter().map(|slot| slot.order).collect();
     if stored.iter().copied().any(|order| order == 0) {
         stored
             .into_iter()
@@ -399,7 +403,7 @@ fn display_pool_order(slots: &[xai_grok_login::PoolSlot]) -> Vec<u8> {
 }
 
 fn fill_account(
-    order: u8,
+    order: u32,
     account: String,
     row: Option<&LimitsSnapshotIdentity>,
     now: Timestamp,
@@ -692,7 +696,7 @@ mod tests {
             .timestamp()
     }
 
-    fn write_pool(home: &Path, slots: &[(&str, &str, u8)]) {
+    fn write_pool(home: &Path, slots: &[(&str, &str, u32)]) {
         let rows: Vec<serde_json::Value> = slots
             .iter()
             .map(|(email, user_id, order)| {
@@ -958,12 +962,15 @@ mod tests {
         assert_ne!(used, 50.0, "must not sum two unified rows into 50% used");
     }
 
-    fn pool_slot(email: &str, user_id: &str, order: u8) -> xai_grok_login::PoolSlot {
+    fn pool_slot(email: &str, user_id: &str, order: u32) -> xai_grok_login::PoolSlot {
         xai_grok_login::PoolSlot {
             email: email.into(),
             user_id: user_id.into(),
             order,
             reset_time: None,
+            sign_in: None,
+            refresh_blocked_until: None,
+            refresh_blocked_reason: None,
         }
     }
 
@@ -1013,7 +1020,7 @@ mod tests {
             !report.accounts.is_empty(),
             "single-login fixture must list the personal account"
         );
-        let orders: Vec<u8> = report.accounts.iter().map(|a| a.order).collect();
+        let orders: Vec<u32> = report.accounts.iter().map(|a| a.order).collect();
         assert!(
             orders.iter().all(|order| *order == 0),
             "account_from_listing still passes 0 for single-login, got {orders:?}"

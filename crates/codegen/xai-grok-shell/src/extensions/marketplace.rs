@@ -192,7 +192,7 @@ fn refresh_sources(
 }
 
 /// Auto-enable a freshly installed/updated repo's plugins, logging warnings; `post_install_plugin`
-/// polls the config-init flock, so blocking pool only, never the LocalSet.
+/// polls the config-init file lock, so blocking pool only, never the LocalSet.
 async fn run_post_install(repo_key: &str) {
     let repo_key = repo_key.to_string();
     let post_warnings =
@@ -417,8 +417,8 @@ async fn handle_uninstall(
 ) -> xai_hooks_plugins_types::ActionOutcome {
     use xai_hooks_plugins_types::OutcomeStatus;
 
-    // Registry + fs work on the blocking pool under the registry flock
-    // (never block the LocalSet on fs or the flock poll).
+    // Registry + fs work on the blocking pool under the registry file lock
+    // (never block the LocalSet on fs or the file lock poll).
     let source = source_url_or_path.to_string();
     let path = plugin_relative_path.to_string();
     let outcome = match tokio::task::spawn_blocking(move || uninstall_locked(&source, &path)).await
@@ -444,7 +444,7 @@ async fn handle_uninstall(
 }
 
 /// Blocking core of [`handle_uninstall`], whole window under the registry
-/// flock; save failures surface (an unpersisted deregister is not success).
+/// file lock; save failures surface (an unpersisted deregister is not success).
 fn uninstall_locked(
     source_url_or_path: &str,
     plugin_relative_path: &str,
@@ -774,7 +774,7 @@ async fn handle_add_source(url: &str) -> xai_hooks_plugins_types::ActionOutcome 
         }
     };
 
-    // Run the write under the config write guard (SAVE_LOCK + init flock), off the reactor; an
+    // Run the write under the config write guard (SAVE_LOCK + init file lock), off the reactor; an
     // unguarded add is exactly the read-modify-write race the guard prevents.
     let config_path = xai_grok_config::grok_home().join("config.toml");
     let save_guard = match crate::util::config::lock_config_writes().await {
@@ -826,7 +826,7 @@ async fn handle_add_source(url: &str) -> xai_hooks_plugins_types::ActionOutcome 
 /// plugins that were installed from it.
 async fn handle_remove_source(source_url_or_path: &str) -> xai_hooks_plugins_types::ActionOutcome {
     let src = source_url_or_path.to_string();
-    // Guard (SAVE_LOCK + init flock) held across the whole blocking read-modify-write so a
+    // Guard (SAVE_LOCK + init file lock) held across the whole blocking read-modify-write so a
     // concurrent auto-register can't re-add the source mid-removal.
     let save_guard = match crate::util::config::lock_config_writes().await {
         Ok(guard) => guard,
@@ -1015,7 +1015,7 @@ fn purge_default_skills_installs_impl(
         return;
     }
 
-    // Registry flock across load→mutate→save like every other writer
+    // Registry file lock across load→mutate→save like every other writer
     // (init ⊃ registry lock order); a timeout skips and retries next startup.
     let _registry_lock = match crate::plugin::acquire::lock_install_registry_in(
         install_dir,
@@ -1088,7 +1088,7 @@ fn purge_default_skills_installs_impl(
 }
 
 /// Auto-register the official xAI marketplace source on first run. Gated by the caller (`init_process`); see `Config::resolve_official_marketplace_auto_register`. No-op once `official_marketplace_auto_installed` is set.
-/// Under a process-wide flock it adds the source (or just sets the flag if it's already present in config.toml or a JSON store). Best-effort: errors are logged and never block startup.
+/// Under a process-wide file lock it adds the source (or just sets the flag if it's already present in config.toml or a JSON store). Best-effort: errors are logged and never block startup.
 pub(crate) fn ensure_official_marketplace_source(grok_home: &std::path::Path) {
     ensure_official_marketplace_source_with(
         grok_home,
@@ -1691,7 +1691,7 @@ mod default_skills_purge_tests {
         ));
     }
 
-    /// While another writer holds the registry flock the purge must skip; the sticky flag stays unset so it retries.
+    /// While another writer holds the registry file lock the purge must skip; the sticky flag stays unset so it retries.
     #[test]
     fn purge_skips_while_registry_flock_held() {
         let tmp = tempfile::tempdir().unwrap();

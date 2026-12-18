@@ -18,7 +18,7 @@ Recorded Operator answers (2026-12-08):
 
 - **Launch order.** Approved as written, plus this split: E in group 3 is look, expect, and score. Group 4 is B3, then E2 (type and key), then B4, B5, B6. Group 2 is also gated on the 0015 revision on disk.
 
-- **Flock of Shepherds.** Add it to specification 0016 Clause 4.1 as an informal name for the L0 through L3 set only. It never replaces the names L1, L2, or L3. Owned by Hunter's Surmount Specs grok-oss session. This session does not edit `~/Projects/surmount/specs` and does not run a stream N.
+- **Structured Hierarchical Subagents.** Specification 0016 Clause 4.1 names the L0 through L3 set only. It never replaces the names L1, L2, or L3. Owned by Hunter's Surmount Specs grok-oss session. This session does not edit `~/Projects/surmount/specs` and does not run a stream N.
 
 ## Agent notes
 
@@ -74,7 +74,7 @@ Group 4 is serial on the shared bus server files:
 
 One runner L2 owns `just check-remote` then `just install` after a wave whose writers have landed. Writers do not start that recipe. Do not restart a live remote compile at five minutes.
 
-B0 answers are recorded above. Hunter's Surmount Specs grok-oss session owns the 0016 Flock of Shepherds sentence and the 0015 TOON-on-wire revision. This session does not spawn a stream N.
+B0 answers are recorded above. Hunter's Surmount Specs grok-oss session owns the 0016 Structured Hierarchical Subagents sentence and the 0015 TOON-on-wire revision. This session does not spawn a stream N.
 
 ## Context
 
@@ -90,7 +90,7 @@ Specification 0015 Session Bus (`~/Projects/surmount/specs/0015_Session_Bus.md`,
 
 `grok-oss eyes` exists. Live mode in `live_leader.rs` treats a leader as running when `$GROK_HOME/leader.sock` (or `GROK_LEADER_SOCKET`) exists, then reads and writes `$GROK_HOME/eyes/live.json`. `apply_newer_snapshot` copies only `snap.composer` into the Operator box. Key and touch do not reach the TUI. PTY mode writes `eyes/session.json` and is a simulation. `on_operator_tui_key` already ends eyes and focuses the Operator box.
 
-Leader IPC is a different product: `~/.grok/leader.sock`, `use_leader` defaults false (`use_leader_from_toml` unwrap_or false). `run_leader_server` at `server.rs:1649` does `remove_file` on the socket path, then binds. The comment at 1631 says the caller cleans the stale socket before bind and takes the lock after the socket exists. Unix `LeaderListener` is a `tokio::net::UnixListener` alias. No chmod 0600. No `SO_PEERCRED`. That is the anti-pattern 0015 Clause 4.2 item 8 forbids for the session bus (do not unlink a live socket; flock first; bind temp; rename). Leader IPC stays JSON and unchanged.
+Leader IPC is a different product: `~/.grok/leader.sock`, `use_leader` defaults false (`use_leader_from_toml` unwrap_or false). `run_leader_server` at `server.rs:1649` does `remove_file` on the socket path, then binds. The comment at 1631 says the caller cleans the stale socket before bind and takes the lock after the socket exists. Unix `LeaderListener` is a `tokio::net::UnixListener` alias. No chmod 0600. No `SO_PEERCRED`. That is the anti-pattern 0015 Clause 4.2 item 8 forbids for the session bus (do not unlink a live socket; file lock first; bind temp; rename). Leader IPC stays JSON and unchanged.
 
 Docs extraction: `xai-grok-pager-bin/src/main.rs:2142` calls `extract_user_guide_docs` on every process that gets past the early version/doctor/eyes returns. `limits`, `running`, `sessions`, `mcp`, and other subcommands rewrite `~/.grok/docs/user-guide/`.
 
@@ -386,7 +386,7 @@ Unverified this turn and still unverified until sampled: four TUI PIDs and delet
 
 ## Open questions
 
-Nothing is blocked. Flock of Shepherds is decided: informal name in 0016 Clause 4.1, owned by Hunter's Surmount Specs grok-oss session.
+Nothing is blocked. Structured Hierarchical Subagents is decided: the name in 0016 Clause 4.1, owned by Hunter's Surmount Specs grok-oss session.
 
 ### Critical Files for Implementation
 - `crates/codegen/xai-grok-shell/src/session_bus/` (new): socket, `SO_PEERCRED`, lock, TOON frames, methods

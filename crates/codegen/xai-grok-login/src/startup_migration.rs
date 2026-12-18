@@ -359,6 +359,9 @@ mod tests {
                 user_id: "user-1".into(),
                 order: 0,
                 reset_time: None,
+                sign_in: None,
+                refresh_blocked_until: None,
+                refresh_blocked_reason: None,
             }],
         };
         fs::write(

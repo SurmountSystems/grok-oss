@@ -84,8 +84,8 @@ async fn save_config_locked(
         .map_err(|e| anyhow::anyhow!("config write task failed: {e}"))??;
     Ok(())
 }
-/// Guard for a user `config.toml` read-modify-write: [`SAVE_LOCK`] plus the config-init flock —
-/// without the flock leg, a SAVE_LOCK writer and a flock writer silently drop each other's edits.
+/// Guard for a user `config.toml` read-modify-write: [`SAVE_LOCK`] plus the config-init file lock —
+/// without the file lock leg, a SAVE_LOCK writer and a file lock writer silently drop each other's edits.
 #[must_use]
 pub(crate) struct ConfigWriteGuard {
     _save: tokio::sync::MutexGuard<'static, ()>,
@@ -106,9 +106,9 @@ impl ConfigWriteGuard {
         .await
     }
 }
-/// Acquire the user `config.toml` write guard (SAVE_LOCK ⊃ init flock) on the blocking pool;
+/// Acquire the user `config.toml` write guard (SAVE_LOCK ⊃ init file lock) on the blocking pool;
 /// fails closed — callers must not fall back to an unguarded write.
-/// `SAVE_LOCK` moves into that task so a cancelled await cannot release it while flock is still being acquired.
+/// `SAVE_LOCK` moves into that task so a cancelled await cannot release it while the file lock is still being acquired.
 pub(crate) async fn lock_config_writes() -> std::io::Result<ConfigWriteGuard> {
     let save = SAVE_LOCK.lock().await;
     let grok_home = crate::util::grok_home::grok_home();

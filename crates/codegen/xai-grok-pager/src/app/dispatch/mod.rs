@@ -32,6 +32,8 @@ mod queue;
 pub(crate) mod rebuild;
 #[cfg(test)]
 mod rebuild_wal_already_issued;
+#[cfg(test)]
+mod resume_approved_plan;
 mod rewind;
 mod router;
 mod running;

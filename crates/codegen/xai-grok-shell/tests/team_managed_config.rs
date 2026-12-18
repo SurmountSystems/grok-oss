@@ -1162,7 +1162,7 @@ async fn gate_purge_skips_while_lock_contended() {
 
     write_team_auth(&home, "team-b");
 
-    // Hold the managed-config flock (the same lock the gate purge tries), so the purge skips.
+    // Hold the managed-config file lock (the same lock the gate purge tries), so the purge skips.
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -1228,7 +1228,7 @@ async fn gate_purge_retries_past_a_transient_lock_holder() {
 
     write_team_auth(&home, "team-b");
 
-    // Acquire the flock BEFORE the gate call, then hand it to a helper that releases
+    // Acquire the file lock BEFORE the gate call, then hand it to a helper that releases
     // it ~20ms in — inside the purge's retry window.
     let lock = std::fs::OpenOptions::new()
         .read(true)
@@ -1240,7 +1240,7 @@ async fn gate_purge_retries_past_a_transient_lock_holder() {
     lock.lock().unwrap();
     let holder = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(20));
-        drop(lock); // releases the flock
+        drop(lock); // releases the file lock
     });
 
     assert!(
@@ -1729,7 +1729,7 @@ async fn lock_contention_does_not_fall_through_to_team() {
     .unwrap();
     write_team_auth(&home, "team-007");
 
-    // Hold the managed-config lock (same flock the client uses) so apply_fetched
+    // Hold the managed-config lock (same file lock the client uses) so apply_fetched
     // skips and returns Ok(false).
     let lock = std::fs::OpenOptions::new()
         .read(true)
@@ -2294,7 +2294,7 @@ async fn contended_sync_writes_no_marker() {
     write_config(&home, &url);
     write_team_auth(&home, "team-a");
 
-    // Hold the managed-config flock across the sync: apply skips, so nothing is persisted.
+    // Hold the managed-config file lock across the sync: apply skips, so nothing is persisted.
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)

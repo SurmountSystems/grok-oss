@@ -1524,6 +1524,63 @@ mod tests {
         clear_included_billing_cache();
     }
 
+    /// Contract (Dec 17, 2026): the included-billing cache is one map for the whole test
+    /// process, and #[serial] tests such as
+    /// load_candidates_picks_up_remembered_billing_sooner_reset fill it and read it back. A
+    /// test that runs in parallel must not clear it, or it can empty the map in the middle of
+    /// a serial test (seen as "later.headroom.reset_at.is_some()" failing in a full run).
+    #[test]
+    fn no_parallel_test_clears_the_process_billing_cache() {
+        fn rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read src dir").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    rs_files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        rs_files(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        let call = ["clear_included_billing_cache", "()"].concat();
+        let mut offenders = Vec::new();
+        for file in files {
+            let text = std::fs::read_to_string(&file).expect("read source");
+            let lines: Vec<&str> = text.lines().collect();
+            for (n, line) in lines.iter().enumerate() {
+                if !line.contains(&call) || line.contains("pub fn ") {
+                    continue;
+                }
+                let Some(fn_line) = (0..=n).rev().find(|&i| {
+                    let t = lines[i].trim_start();
+                    t.starts_with("fn ") || t.starts_with("async fn ") || t.starts_with("pub fn ")
+                }) else {
+                    continue;
+                };
+                let attrs: Vec<&str> = lines[..fn_line]
+                    .iter()
+                    .rev()
+                    .map(|l| l.trim())
+                    .take_while(|l| l.starts_with("#[") || l.starts_with("//"))
+                    .filter(|l| l.starts_with("#["))
+                    .collect();
+                let is_test = attrs.iter().any(|a| a.contains("test"));
+                let is_serial = attrs.iter().any(|a| a.contains("serial"));
+                if is_test && !is_serial {
+                    offenders.push(format!("{}:{}", file.display(), n + 1));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "parallel tests clear the process billing cache: {offenders:?}"
+        );
+    }
+
     /// A refresh that never reaches the identity provider keeps the stored
     /// access token for a later retry. The poll outcome is `network`, not
     /// `reauth`.
@@ -1534,8 +1591,9 @@ mod tests {
 
         const STORED: &str = "stored-personal-access-for-later-retry";
         const USER: &str = "personal-network-refresh-user";
+        // No clear_included_billing_cache here: this test runs in parallel, and the cache is
+        // shared with #[serial] tests. USER is unique to this test.
 
-        clear_included_billing_cache();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("closed-port bind");
@@ -1589,7 +1647,6 @@ mod tests {
             crate::auth::limits_snapshot_hub::POLL_OUTCOME_REAUTH,
             "a network miss is not a rejected grant"
         );
-        clear_included_billing_cache();
     }
 
     /// Minimal mock IdP: discovery + token endpoint returning a fixed access token.

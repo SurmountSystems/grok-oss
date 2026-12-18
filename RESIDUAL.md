@@ -34,7 +34,7 @@ or code — not only here. Closed campaign history:
 
 - **This Grok Build window still needs left grok-oss `/rebuild` to show the identity and stale-queue fix (2026-09-09).** The source tree now shows grok-oss version plus git SHA after exec, occupancy-drops Human-turn queue rows even when memory is already non-empty, and keeps `resume_restore_must_not_show_waiting_when_nested_and_sampler_are_gone` on post-rebuild load. This stock Grok Build TUI 1.0.13 debugger is a different binary and does not pick up that chrome. Left grok-oss PID 88691 loads the fix only after that process `/rebuild`s or is restarted onto a newly installed `grok-oss`. Named `just test-remote` stays operator-owned. Report: `/home/hunter/.agents/reports/impl-rebuild-identity-and-stale-queue.md`.
 
-- **Remote operation performance (2026-09-03).** This nested overlay had wait/kill/get_output and no `spawn_subagent`. Load path: `apply_child_tool_policy` strips Task when `nested_spawn_allowed` is false (`child_depth >= max`). Operator `config.toml` has no `max_depth`. A remote `grok_build_settings.subagents_max_depth` of 1 no longer wins over the L1→L2→L3 default. Named tests: `resolve_max_depth_remote_one_does_not_block_l2_spawn`, `l2_grok_build_child_tool_policy_keeps_spawn_subagent`, `max_depth_child_tool_policy_strips_spawn_subagent_and_keeps_bash_lifecycle`. SSH TUI default draw cadence is 33ms when the display-refresh probe is skipped (`ssh_probe_skip_uses_slower_default_cadence`). Leftover: this running grok-oss binary still omits `spawn_subagent` until the Operator installs grok-oss and reopens the session; copying `enqueue.json` onto the remote grok home; the GPUI L0 window; grok-rate-limit HTTP cooldowns were already the shared flock store and were not changed this slice. Compaction `image_url` serialization belongs to the image L2. Report: `/home/hunter/.agents/reports/fix-remote-operation-performance.md`.
+- **Remote operation performance (2026-09-03).** This nested overlay had wait/kill/get_output and no `spawn_subagent`. Load path: `apply_child_tool_policy` strips Task when `nested_spawn_allowed` is false (`child_depth >= max`). Operator `config.toml` has no `max_depth`. A remote `grok_build_settings.subagents_max_depth` of 1 no longer wins over the L1→L2→L3 default. Named tests: `resolve_max_depth_remote_one_does_not_block_l2_spawn`, `l2_grok_build_child_tool_policy_keeps_spawn_subagent`, `max_depth_child_tool_policy_strips_spawn_subagent_and_keeps_bash_lifecycle`. SSH TUI default draw cadence is 33ms when the display-refresh probe is skipped (`ssh_probe_skip_uses_slower_default_cadence`). Leftover: this running grok-oss binary still omits `spawn_subagent` until the Operator installs grok-oss and reopens the session; copying `enqueue.json` onto the remote grok home; the GPUI L0 window; grok-rate-limit HTTP cooldowns were already the shared file lock store and were not changed this slice. Compaction `image_url` serialization belongs to the image L2. Report: `/home/hunter/.agents/reports/fix-remote-operation-performance.md`.
 
 - **Waiting for the model is not always a hang (shipped in source 2026-09-01).** Live nested wait, live sampler wait, queued `pending_prompts` (1 queued while nested still running), and false wait after nested ids already completed are distinct. `/unstick` does not auto-fire on a long live wait. Named tests: `waiting_for_the_model_is_not_idle_when_nested_subagent_still_running`, `waiting_for_the_model_is_not_idle_when_prompt_is_queued`, `parent_must_not_wait_for_the_model_after_waited_nested_already_completed`. This running grok-oss TUI will not show that wait-kind chrome until you install grok-oss and reopen the session. Named `just test-remote` stays operator-owned. The wait tool on the shell may still be Pending after chrome drops; this slice does not complete that ACP call.
 
@@ -891,14 +891,14 @@ or code — not only here. Closed campaign history:
      **Phase R rate limits by API type (shipped 2026-08-03; verified green
      2026-08-07):** Imagine image/edit, Imagine video, Voice STT, Responses
      (`web_search`), chat/BYOK (sampler host+fingerprint), billing, Management,
-     and GitHub update all wait/observe the flock store with type-appropriate
+     and GitHub update all wait/observe the file lock store with type-appropriate
      keys. Lasting truth: [`FORK.md`](FORK.md) § Multi-session rate limits.
      Join: [`.agents/joins/impl-phase-r-rate-limits-by-api-type-2026-08-03.md`](.agents/joins/impl-phase-r-rate-limits-by-api-type-2026-08-03.md).
      Prior audit (credential path ≠ rate-limit skip):
      `.agents/joins/console-bypass-paths-code-audit-2026-08-02.md`.
    - **Multiproc SuperGrok billing + Management shared cooldowns (shipped
      2026-08-03):** SuperGrok session billing and Management API HTTP paths
-     wait on / observe the flock JSON shared rate-limit store under
+     wait on / observe the file lock JSON shared rate-limit store under
      `$GROK_HOME/rate_limits/`. Report:
      [`.agents/joins/impl-shared-rate-limit-billing-management-2026-08-03.md`](.agents/joins/impl-shared-rate-limit-billing-management-2026-08-03.md).
      Phase R class table (Imagine / voice / BYOK / inference) is **shipped**
@@ -1002,7 +1002,7 @@ or code — not only here. Closed campaign history:
    **Item 3** live extras-after-full (C5 code exists; never live-proved at
    included ≥ 100%); optional Management process-cache polish only if dogfood
    still wants it. **Phase R** rate limits by API type is **shipped** (Imagine
-   / voice / BYOK / chat share flock cooldowns with class keys; dual-auth public
+   / voice / BYOK / chat share file lock cooldowns with class keys; dual-auth public
    host paths remain a credential fact only). Plan **Revise** workflow is
    process-pinned (host + project AGENTS); re-open only if product CTAs still
    misbehave. One-click copy (§13) **shipped**. Do **not** invent C4 SuperGrok
@@ -1198,7 +1198,7 @@ parallel "fixes."
 |------|------|-----|
 | 1 | ~~**Default prefer included SuperGrok period allowance for new installs**~~ **shipped 2026-08-03** | Empty/new config → `auto_use_included_limits=true`; explicit false preserved; doctor + user-guide. Report: `impl-item1-default-prefer-free-allowance-2026-08-03`. |
 | 2 | ~~**TUI force-refresh parity with CLI**~~ **shipped 2026-08-02** | Explicit TUI `/limits` open force-busts Management caches like CLI `grok limits`. Report: `impl-tui-limits-force-refresh-2026-08-02`. |
-| 3 | ~~**Multiproc SuperGrok billing + Management shared cooldowns**~~ **shipped 2026-08-03** | Flock JSON store on billing + Management HTTP. Report: `impl-shared-rate-limit-billing-management-2026-08-03`. |
+| 3 | ~~**Multiproc SuperGrok billing + Management shared cooldowns**~~ **shipped 2026-08-03** | File lock JSON store on billing + Management HTTP. Report: `impl-shared-rate-limit-billing-management-2026-08-03`. |
 | 4 | ~~**Durable multi-process included poll history**~~ **shipped 2026-08-03** | `$GROK_HOME/included_poll_history/` ring. Report: `impl-durable-included-poll-history-2026-08-03`. |
 | 5 | ~~**Item 5 spend series + team default credits**~~ **shipped 2026-08-03** | Documented Management POST series; default credits own line (not prepaid `$N`). Report: `impl-item5-spend-series-default-credits-2026-08-03`. |
 | 6 | **Dogfood included SuperGrok period after SessionToken rank-align** (`just install` done 2026-08-08) | Client fix: SessionToken bearer follows included SuperGrok period ranked primary, not sticky Team base. Report: `impl-free-period-client-path-bug-2026-08-08`. Expect included SuperGrok period used % to rise under SuperGrok session (or SuperGrok dollar credits after free period full). |

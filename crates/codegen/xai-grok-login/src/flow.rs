@@ -1192,6 +1192,8 @@ pub fn perform_logout(
             xai_grok_telemetry::external::IdentityAttrs::default(),
         );
         xai_grok_telemetry::external::flush();
+        // Sessions that still hold this login follow the logout instead of writing it back (#325).
+        auth_manager.record_deliberate_logout(scope);
         if let Some(scope) = scope {
             auth_manager.remove_scope(scope)?;
         } else {

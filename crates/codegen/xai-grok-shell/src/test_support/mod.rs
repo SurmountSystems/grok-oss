@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod keyring_isolation_tests;
 pub(crate) mod lsp_runtime;
 
 pub(crate) const TEST_MODEL: &str = "test-model";
@@ -21,12 +23,36 @@ pub(crate) fn set_unix_mode(path: &std::path::Path, mode: u32) {
 /// Integration binaries under `tests/` isolate via `TestSandbox` homes instead.
 #[ctor::ctor(unsafe)]
 fn redirect_unified_log_for_tests() {
+    // A private home unless a parent test process already chose one for this
+    // child process, so a test never reads or writes the operator's ~/.grok.
     if std::env::var_os("GROK_HOME").is_none() {
         let home = std::env::temp_dir().join(format!("grok-home-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&home);
         unsafe {
             std::env::set_var("GROK_HOME", &home);
         }
+    }
+    // Pin the process-wide grok_home() OnceLock to this home now. Otherwise the
+    // first test to call it pins it to whatever GROK_HOME that test had set,
+    // often a TempDir that is deleted when that test ends, and later tests
+    // then write session files under a directory another test removes.
+    let _ = xai_dirs::grok_home();
+    unsafe {
+        // Test repos use no global or system git config: the operator's
+        // signing settings and global hooks (core.hooksPath) must not decide
+        // whether a test passes (#305). Same isolation `git_head_sha` already
+        // uses. Tests that commit get an identity from here.
+        std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+        std::env::set_var("GIT_AUTHOR_NAME", "Test");
+        std::env::set_var("GIT_AUTHOR_EMAIL", "test@example.com");
+        std::env::set_var("GIT_COMMITTER_NAME", "Test");
+        std::env::set_var("GIT_COMMITTER_EMAIL", "test@example.com");
+        // SuperGrok session secrets go to each test's own GROK_HOME, never the
+        // OS keyring. The keyring keys them by account name only, so tests and
+        // concurrent test processes shared one secret, and fixture tokens
+        // reached the operator's keyring (#315).
+        std::env::set_var("GROK_CREDENTIALS_FORCE_FILE", "1");
     }
     xai_grok_telemetry::unified_log::redirect_to_temp_for_tests();
 }

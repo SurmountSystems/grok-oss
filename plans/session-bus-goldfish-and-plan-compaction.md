@@ -99,7 +99,7 @@ Traced brief: `/home/hunter/Downloads/bus-prompt.txt`. File:line facts in that f
 
 Existing plan `plans/bus-eyes-hardening.md` (committed in `5e2ca35c`) already holds the 2026-12-08 Operator answers, stream names B1 through B6, E, E2, the test names, and audit log `~/.local/state/grok-oss/bus-audit.jsonl`. Those names and decisions stay. This plan adds find-by-name, the full eyes verb set on the bus, real TUI control, per-session arming, a TOON reference doc, an end-to-end test, and stream K.
 
-Gates from the December 8 plan are met: 0015 already makes TOON the wire (0015 4.9 items 4-11, changelog 2026-12-09). 0016 4.1 item 12 has Flock of Shepherds. The live 0016 file name in the specs working tree is `0016_Structured_Hierarchical_Subagents.md`. The December 8 plan still cites the old name. This session does not edit specs.
+Gates from the December 8 plan are met: 0015 already makes TOON the wire (0015 4.9 items 4-11, changelog 2026-12-09). 0016 4.1 item 12 has Structured Hierarchical Subagents. The live 0016 file name in the specs working tree is `0016_Structured_Hierarchical_Subagents.md`. The December 8 plan still cites the old name. This session does not edit specs.
 
 W-1 is landed at HEAD: `touch approve` is rejected (`cli.rs:17-18`, test `cli.rs:1929-1950`), subcommands skip the docs rewrite (`cli.rs:26-28`), `17-sessions.md:345-389` is honest, `check-remote` already runs under outer nice 19 (`justfile:535-538`). F is landed (L2 strip including `general-purpose`, check-42). Stream C and R are of-record green (check-49). This plan does not redo W-1, F, C, or R.
 
@@ -624,7 +624,7 @@ Every section and bullet of `/home/hunter/Downloads/bus-prompt.txt` maps to a pl
 | Start: end-to-end test | Step 9 | L2-S-docs | | |
 | Start: stream K | Steps 3, 10 | L2-K | | |
 | Start: gates met, 0015 TOON wire (4.9 items 4-11, changelog 2026-12-09) | Context | | | B1 no longer waits on specs |
-| Start: 0016 4.1 item 12 Flock of Shepherds | Context | | | Already on disk |
+| Start: 0016 4.1 item 12 Structured Hierarchical Subagents | Context | | | Already on disk |
 | Start: W-1 landed, cli.rs:17-18, test 1929-1950, subcommands 26-28, 17-sessions.md:345-389, justfile:535-538 | Context | | | **Already landed. Do not redo.** |
 | Start: B1-B6, E, E2 not started (no session_bus, no SO_PEERCRED, allow_act, [bus], mcp-serve) | Context, Steps 4-8 | | | |
 | Start: specs working tree uncommitted 0016 rename; plan still cites old name | Context, D6 | L2-S-trace | L3-S-spec-deltas | **Deferred.** This repo does not edit specs. Cite the live file name in this plan. |

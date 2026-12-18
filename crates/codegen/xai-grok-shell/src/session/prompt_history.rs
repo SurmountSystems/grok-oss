@@ -184,6 +184,12 @@ mod tests {
     use xai_grok_test_support::EnvGuard;
 
     fn test_cwd() -> (TempDir, EnvGuard, String) {
+        // About 115 other tests in this crate swap GROK_HOME under the unkeyed #[serial] lock. A keyed lock does not
+        // exclude them, so they could swap GROK_HOME in the middle of this test (issue #309).
+        assert!(
+            serial_test::is_locked_serially(None),
+            "GROK_HOME tests must hold the unkeyed #[serial] lock every other GROK_HOME test in this crate holds (issue #309)"
+        );
         let home = TempDir::new().unwrap();
         let env = EnvGuard::set("GROK_HOME", home.path());
         let cwd = home
@@ -195,7 +201,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(GROK_HOME)]
+    #[serial_test::serial]
     fn test_append_and_load() {
         let (_home, _env, cwd) = test_cwd();
 
@@ -222,7 +228,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(GROK_HOME)]
+    #[serial_test::serial]
     fn test_deduplication() {
         let (_home, _env, cwd) = test_cwd();
 
@@ -244,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(GROK_HOME)]
+    #[serial_test::serial]
     fn test_empty_file() {
         let (_home, _env, cwd) = test_cwd();
         let prompts = load_prompts(&cwd).unwrap();
@@ -261,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(GROK_HOME)]
+    #[serial_test::serial]
     fn test_load_bash_prompts_filters_correctly() {
         let (_home, _env, cwd) = test_cwd();
 
@@ -298,7 +304,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(GROK_HOME)]
+    #[serial_test::serial]
     fn test_backward_compat_missing_is_bash() {
         let (_home, _env, cwd) = test_cwd();
         let path = prompt_history_path(&cwd);
@@ -320,7 +326,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(GROK_HOME)]
+    #[serial_test::serial]
     fn test_load_bash_prompts_deduplicates() {
         let (_home, _env, cwd) = test_cwd();
 
@@ -340,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(GROK_HOME)]
+    #[serial_test::serial]
     fn test_load_bash_prompts_empty_file() {
         let (_home, _env, cwd) = test_cwd();
         let bash = load_bash_prompts(&cwd).unwrap();
@@ -348,7 +354,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(GROK_HOME)]
+    #[serial_test::serial]
     fn test_load_prompts_for_session_filters_by_session_id() {
         let (_home, _env, cwd) = test_cwd();
 
@@ -378,7 +384,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(GROK_HOME)]
+    #[serial_test::serial]
     async fn test_append_prompt_async_round_trips_for_session() {
         let (_home, _env, cwd) = test_cwd();
 

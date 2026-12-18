@@ -2153,7 +2153,7 @@ retry is not catalog-proven.
 |------------|----------|
 | `xai-grok-shell` `session::acp_session_tests::replay_buffer_send_update_tests::stream_started_emits_retry_state_stream_resumed` | Stream start emits StreamResumed retry state |
 | `xai-grok-sampler` `actor::request_task::wait_before_attempt_aborts_on_cancel` | Esc cancels shared cooldown wait |
-| `xai-grok-sampler` **integration** `peer_process_rate_limit::peer_process_does_not_sample_during_shared_rate_limit_cooldown` | Process B must not fire sampling HTTP while process A's flock 429 cooldown is live on disk; filename fingerprints the bearer |
+| `xai-grok-sampler` **integration** `peer_process_rate_limit::peer_process_does_not_sample_during_shared_rate_limit_cooldown` | Process B must not fire sampling HTTP while process A's file lock 429 cooldown is live on disk; filename fingerprints the bearer |
 | `xai-grok-sampler` `actor::request_task::retry_footer_reason_uses_short_transport_label` | Short transport footer (not opaque `Transport error: error`) |
 | `xai-grok-sampler` `actor::request_task::retry_footer_backoff_hint_appends_next_try_in` | Backoff suffix `· next try in Ns` |
 | `xai-grok-sampler` `client::tests::stream_headers_timeout_defaults_to_120_secs_when_env_unset` | Default stream headers timeout is **120s** when env unset (`0` / invalid → 120; positive override honored) |
@@ -2323,7 +2323,7 @@ Do not call SuperGrok free.
 | `letter_key_types_and_is_not_the_only_submit` | Letter keys type; they are not the only submit | **Keep** |
 | `sampling_config_auto_use_*` | `sampling_config_for_model` / `prepare_sampling_config_for_model` fills console failover when included SuperGrok period limits are full | **Keep** |
 | `sampling_config_hops_to_sibling_included_before_dollar_credits` | Next stored SuperGrok login's included SuperGrok period limits beat this login's SuperGrok dollar credits | **Keep** |
-| `limits_snapshot_second_process_within_the_hour_does_not_http` | Second grok-oss process within the hour reads the flock snapshot and does not HTTP SuperGrok credits or Management credits APIs | **Keep** |
+| `limits_snapshot_second_process_within_the_hour_does_not_http` | Second grok-oss process within the hour reads the file lock snapshot and does not HTTP SuperGrok credits or Management credits APIs | **Keep** |
 | `limits_snapshot_honor_ttl_fresh_within_hour_does_not_http` | HonorTtl with a snapshot younger than one hour does not HTTP | **Keep** |
 | `limits_snapshot_force_refresh_leader_http_fetches_when_snapshot_is_younger_than_one_hour` | ForceRefresh still fetches when the snapshot is younger than one hour | **Keep** |
 | `personal_included_period_limits_reset_uses_personal_supergrok_not_leftover_business_credits` | Personal included SuperGrok period limits stay the paying identity over leftover Business SuperGrok dollar credits | **Keep** |

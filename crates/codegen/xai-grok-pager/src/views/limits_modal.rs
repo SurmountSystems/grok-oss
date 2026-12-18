@@ -1914,6 +1914,7 @@ mod tests {
                 pid: 1,
                 since,
                 this_process: true,
+                running: true,
             },
         }
     }

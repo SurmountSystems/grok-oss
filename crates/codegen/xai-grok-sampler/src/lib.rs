@@ -25,6 +25,7 @@ pub mod exhausted_identity;
 pub mod handle;
 pub mod limits;
 pub mod metrics;
+pub mod pool_failover;
 pub mod prefer_live_primary;
 mod prewarm;
 mod request_compression;

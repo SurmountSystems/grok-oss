@@ -428,7 +428,7 @@ pub fn managed_policy_compromised_for(identity: &ServingIdentity) -> bool {
         .is_some_and(|home| managed_policy_compromised_for_at(&home, identity).is_some())
 }
 
-// No retry: the gate reads this under the flock the apply holds across its write sequence.
+// No retry: the gate reads this under the file lock the apply holds across its write sequence.
 pub(crate) fn managed_policy_compromised_for_at(
     home: &Path,
     identity: &ServingIdentity,

@@ -2704,20 +2704,20 @@ pub(crate) fn wait_tool_run_result_for_nested_l2(
     }
 }
 
-/// Dispatch `spawn_subagent` through [`WorkspaceOps::call_tool`]. Always
+/// Dispatch the caller's own `spawn_subagent` call through
+/// [`WorkspaceOps::call_tool_with_context`]. `args` and `ctx` are the
+/// prepared call's arguments and context, so the child receives the caller's
+/// prompt, description and subagent_type (GitHub issue 307). Always
 /// dispatches, including when the nested L2 is already bound. Bind-first fail
 /// ends the L2 session and returns a blocked wait-tool result for L1.
 pub(crate) async fn spawn_subagent_from_nested_l2(
     workspace_ops: &xai_grok_workspace::WorkspaceOps,
     l2_session_id: &str,
+    args: serde_json::Value,
+    ctx: xai_tool_runtime::ToolCallContext,
 ) -> Result<NestedL2SpawnOk, NestedL2SpawnFail> {
     let call = workspace_ops
-        .call_tool(
-            "spawn_subagent",
-            serde_json::json!({ "prompt": "nested spawn" }),
-            "nested-l2-spawn",
-            Some(l2_session_id),
-        )
+        .call_tool_with_context("spawn_subagent", args, Some(l2_session_id), ctx)
         .await;
     match call {
         Ok(result) => Ok(NestedL2SpawnOk {
@@ -2755,16 +2755,31 @@ pub(crate) async fn dispatch_nested_l2_spawn_or_wait(
     slot: xai_grok_tools::types::source_summary::SourceSummarySlot,
 ) -> Result<ToolRunResult, xai_tool_runtime::ToolError> {
     match prepared.tool_name.as_str() {
-        "spawn_subagent" => match spawn_subagent_from_nested_l2(workspace_ops, session_id).await {
-            Ok(ok) => Ok(ok.result),
-            Err(fail) if fail.parent.kind == SpawnParentResultKind::Blocked => {
-                Ok(wait_tool_run_result_for_nested_l2(&fail.parent, session_id))
+        "spawn_subagent" => {
+            let mut ctx = xai_tool_runtime::ToolCallContext::new(
+                xai_tool_protocol::ToolCallId::new(prepared.tool_call_id.0.as_ref())
+                    .unwrap_or_else(|_| xai_tool_protocol::ToolCallId::new_v7()),
+            );
+            ctx.insert(origin);
+            ctx.insert(slot);
+            match spawn_subagent_from_nested_l2(
+                workspace_ops,
+                session_id,
+                prepared.execution_arguments().clone(),
+                ctx,
+            )
+            .await
+            {
+                Ok(ok) => Ok(ok.result),
+                Err(fail) if fail.parent.kind == SpawnParentResultKind::Blocked => {
+                    Ok(wait_tool_run_result_for_nested_l2(&fail.parent, session_id))
+                }
+                Err(fail) => Err(xai_tool_runtime::ToolError::custom(
+                    "nested_l2_spawn",
+                    fail.parent.message,
+                )),
             }
-            Err(fail) => Err(xai_tool_runtime::ToolError::custom(
-                "nested_l2_spawn",
-                fail.parent.message,
-            )),
-        },
+        }
         "get_command_or_subagent_output" => {
             let mut ctx = xai_tool_runtime::ToolCallContext::new(
                 xai_tool_protocol::ToolCallId::new(prepared.tool_call_id.0.as_ref())

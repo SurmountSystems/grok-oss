@@ -249,7 +249,7 @@ fn shutdown_with_terminal_restore(exit_code: i32) -> ! {
     let _ = crossterm::terminal::disable_raw_mode();
     // Mark after teardown so concurrent paths see TERMINAL_OWNED == true until all escape sequences and tcsetattr have been written
     TERMINAL_OWNED.store(false, Ordering::Release);
-    // Best-effort unregister (non-blocking flock to avoid hanging).
+    // Best-effort unregister (non-blocking file lock to avoid hanging).
     if let Some(ref sid) = *CURRENT_SESSION_ID.lock() {
         let _ = xai_grok_active_sessions::try_unregister(sid);
     }

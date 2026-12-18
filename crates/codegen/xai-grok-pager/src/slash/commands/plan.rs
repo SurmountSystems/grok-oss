@@ -95,6 +95,44 @@ pub(crate) fn persist_isolated_preview_open(cwd: &str, session_id: &str, open: b
     }
 }
 
+/// Session sidecar: the operator approved the current plan and implement
+/// started (issue #313). A new process reads it so `--resume` does not open
+/// the plan review screen again for a plan that was already approved.
+const PLAN_APPROVED_IMPLEMENT_FILE: &str = "plan_approved_implement";
+
+fn plan_approved_implement_path(cwd: &str, session_id: &str) -> Option<std::path::PathBuf> {
+    xai_grok_shell::session::unsent_prompt_draft::unsent_prompt_draft_path(cwd, session_id)
+        .and_then(|p| p.parent().map(|dir| dir.join(PLAN_APPROVED_IMPLEMENT_FILE)))
+}
+
+/// Write or clear the approved-plan marker. Approve writes it. A new plan
+/// present, Exit and Abandon clear it.
+pub(crate) fn persist_plan_approved_implement(cwd: &str, session_id: &str, approved: bool) {
+    let Some(path) = plan_approved_implement_path(cwd, session_id) else {
+        return;
+    };
+    if approved {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(
+            &path, b"1
+",
+        );
+    } else {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// True when the last decision on this session's plan was Approve: the marker
+/// exists, `plan_mode.json` says the decision is resolved, and no plan is
+/// waiting for approval. Does not consume the marker.
+pub(crate) fn load_plan_approved_implement(cwd: &str, session_id: &str) -> bool {
+    plan_approved_implement_path(cwd, session_id).is_some_and(|path| path.is_file())
+        && xai_grok_shell::session::plan_mode::load_plan_decision_resolved(cwd, session_id)
+        && !xai_grok_shell::session::plan_mode::load_awaiting_plan_approval(cwd, session_id)
+}
+
 /// True when Isolated Preview was docked at the last `/rebuild` persist.
 /// Consumes the marker so a later resume without the pane does not dock.
 /// This helper is crate-visible so load can dock Isolated Preview again.

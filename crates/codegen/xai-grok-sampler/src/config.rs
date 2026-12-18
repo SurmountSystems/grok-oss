@@ -167,6 +167,20 @@ pub struct SamplerConfig {
     /// Shell wires this to `SuperGrokPool::observe_limited_wait`. Sampler does not depend on login.
     #[serde(skip)]
     pub pool_limited_wait_observer: Option<crate::auth::SharedPoolLimitedWaitObserver>,
+    /// Pooled mode: refresh one pool slot by user id after a credential
+    /// rejection (once per slot per window). Shell wires this to the slot's
+    /// own sign-in details. None: no refresh, straight to failover.
+    #[serde(skip)]
+    pub pool_token_refresher: Option<crate::pool_failover::SharedPoolTokenRefresher>,
+    /// Pooled mode: receives each failover step (slot order and reason only).
+    #[serde(skip)]
+    pub pool_event_observer: Option<crate::pool_failover::SharedPoolEventObserver>,
+    /// Shared-store health of a pool slot by user id (other sessions' cooldowns).
+    #[serde(skip)]
+    pub pool_health_probe: Option<crate::pool_failover::SharedPoolHealthProbe>,
+    /// Pool user ids, best headroom first, for choosing the next slot.
+    #[serde(skip)]
+    pub pool_headroom_order: Option<crate::pool_failover::SharedPoolHeadroomOrder>,
 }
 
 /// Debug helper: show map keys, redact values (auth headers / query secrets).
@@ -312,6 +326,10 @@ impl Default for SamplerConfig {
             console_api_key: None,
             rate_limit_home: None,
             pool_limited_wait_observer: None,
+            pool_token_refresher: None,
+            pool_event_observer: None,
+            pool_health_probe: None,
+            pool_headroom_order: None,
         }
     }
 }

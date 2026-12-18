@@ -1,4 +1,4 @@
-//! Regression: settings saves must serialize against config-init-flock writers, or the two
+//! Regression: settings saves must serialize against config-init-file-lock writers, or the two
 //! domains interleave read-modify-writes and the last atomic rename drops the other side's edit.
 
 use std::path::Path;
@@ -49,7 +49,7 @@ fn settings_save_serializes_against_init_flock_writer() {
     let config_path = grok_home.path().join("config.toml");
     std::fs::write(&config_path, "[cli]\n").unwrap();
 
-    // Flock-holding writer mid read-modify-write (the shape of
+    // File-lock-holding writer mid read-modify-write (the shape of
     // session-start auto-enable's `add_enabled_plugin`).
     let flock =
         xai_grok_shell::util::config::acquire_init_lock(grok_home.path()).expect("init flock");
@@ -67,7 +67,7 @@ fn settings_save_serializes_against_init_flock_writer() {
     });
 
     // The saver fails closed after 1s of `try_lock` retries. A fixed sleep spends
-    // that budget before this thread is scheduled to drop the flock.
+    // that budget before this thread is scheduled to drop the file lock.
     let lock_path = grok_home.path().join(".config-init.lock");
     assert!(
         wait_for(Instant::now() + Duration::from_secs(10), || {

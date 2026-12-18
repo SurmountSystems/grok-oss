@@ -108,7 +108,7 @@ fn locked_gate_snapshot(
         store::GateLockAttempt::Acquired(lock_file) => lock_file,
         store::GateLockAttempt::Contended(lock_file) => {
             // No `block_in_place`: bootstrap runs inside a `LocalSet`, where tokio panics on it even on a multi-thread runtime.
-            // Plain blocking is safe here: no task ever holds this flock across an await, and the wait is bounded by `lock_wait`.
+            // Plain blocking is safe here: no task ever holds this file lock across an await, and the wait is bounded by `lock_wait`.
             store::wait_for_gate_lock(&lock_file, home, lock_wait)?;
             lock_file
         }

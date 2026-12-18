@@ -97,7 +97,7 @@ const RELAY_ON_DEMAND_FLAG: &str = "--relay-on-demand";
 const CLIENT_LEADER_VERSION: &str = xai_grok_version::VERSION;
 /// Max wait for an evicted leader to exit before force-killing (relaunch drain ~5s).
 const EVICT_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
-/// How long the SAME live grok flock-holder may stay unconnectable before
+/// How long the SAME live grok file-lock holder may stay unconnectable before
 /// `connect_or_spawn` treats it as a "zombie leader" and evicts it.
 const ZOMBIE_EVICT_DEADLINE: Duration = Duration::from_secs(30);
 /// Package semver plus an optional parenthetical git sha. A bracket channel is ignored.
@@ -1247,9 +1247,9 @@ fn should_evict_conn(conn: &LeaderConnection) -> bool {
         CLIENT_LEADER_VERSION,
     )
 }
-/// Ask a stale leader to vacate so it releases the flock: graceful `RelaunchForUpdate` if relaunch-capable (the leader dedupes concurrent requests
+/// Ask a stale leader to vacate so it releases the file lock: graceful `RelaunchForUpdate` if relaunch-capable (the leader dedupes concurrent requests
 /// and re-checks the directional guard, so this is idempotent and never downgrades), else SIGTERM its pid.
-/// Best-effort and non-waiting; the caller retries the spawn loop, where the replacement is created under the flock.
+/// Best-effort and non-waiting; the caller retries the spawn loop, where the replacement is created under the file lock.
 async fn request_leader_vacate(conn: &LeaderConnection, pid: Option<u32>) {
     let leader_version = conn.registration().leader_binary_version.clone();
     let (method, outcome) = if conn.registration().supports_relaunch() {
@@ -1293,8 +1293,8 @@ async fn request_leader_vacate(conn: &LeaderConnection, pid: Option<u32>) {
         })),
     );
 }
-/// Evict a below-floor leader that holds the socket but NOT the flock (the caller
-/// MUST hold the flock, so this teardown is serialized against other clients).
+/// Evict a below-floor leader that holds the socket but NOT the file lock (the caller
+/// MUST hold the file lock, so this teardown is serialized against other clients).
 /// Signals it to vacate, waits for the pid to exit, then re-sends SIGTERM if it overran the grace window, so the caller can reclaim the socket and respawn.
 async fn evict_leader(conn: LeaderConnection, lock: &LeaderLock) {
     let pid = lock.read_pid();
@@ -1372,15 +1372,15 @@ fn zombie_evict_decision(
         }
     }
 }
-/// The live *grok* PID that ACTUALLY holds the flock on the lock file, if any.
-/// `None` for a dead / non-grok PID, OR when the file PID can't be confirmed to be the real flock holder, so the auto-kill zombie net never SIGKILLs a process that does not hold the flock (a stale-but-live PID left in `leader.lock`, or a brief spawner that held the flock without rewriting the file).
+/// The live *grok* PID that ACTUALLY holds the file lock on the lock file, if any.
+/// `None` for a dead / non-grok PID, OR when the file PID can't be confirmed to be the real file-lock holder, so the auto-kill zombie net never SIGKILLs a process that does not hold the file lock (a stale-but-live PID left in `leader.lock`, or a brief spawner that held the file lock without rewriting the file).
 /// Uses the stricter (name-matching) grok check since this drives the auto-kill path. macOS/BSD have no `/proc/locks`, so the holder is unconfirmable and this returns `None` (eviction skipped), accepting that a genuine zombie there is not auto-killed.
 fn live_grok_lock_holder(lock: &LeaderLock) -> Option<u32> {
     let file_pid = lock.read_pid()?;
     let pid = evictable_holder(file_pid, confirmed_flock_holder(lock.lock_path()))?;
     (crate::util::is_process_alive(pid) && crate::util::is_grok_process_strict(pid)).then_some(pid)
 }
-/// Safety gate: a file PID is evictable only when the confirmed flock `holder` is
+/// Safety gate: a file PID is evictable only when the confirmed file-lock `holder` is
 /// known AND equals it. An unknown holder, or a file PID that differs from the real
 /// holder, is NOT evictable. Pure so the "do not evict" invariant is unit-testable.
 fn evictable_holder(file_pid: u32, holder: Option<u32>) -> Option<u32> {
@@ -1389,9 +1389,9 @@ fn evictable_holder(file_pid: u32, holder: Option<u32>) -> Option<u32> {
         _ => None,
     }
 }
-/// PID that actually holds the exclusive flock on the lock file, or `None` when it can't be determined.
+/// PID that actually holds the exclusive file lock on the lock file, or `None` when it can't be determined.
 /// Linux reads `/proc/locks`; other platforms lack that interface,
-/// so the holder is unknowable there and we return `None` (callers must not auto-kill a PID they can't confirm holds the flock).
+/// so the holder is unknowable there and we return `None` (callers must not auto-kill a PID they can't confirm holds the file lock).
 fn confirmed_flock_holder(lock_path: &Path) -> Option<u32> {
     #[cfg(target_os = "linux")]
     {
@@ -1403,7 +1403,7 @@ fn confirmed_flock_holder(lock_path: &Path) -> Option<u32> {
         None
     }
 }
-/// The flock-holder PID for `lock_path` per `/proc/locks`: stat the path for its
+/// The file-lock holder PID for `lock_path` per `/proc/locks`: stat the path for its
 /// device:inode, then find the matching `FLOCK`/`WRITE` (fs2's exclusive lock)
 /// entry. Linux-only.
 #[cfg(target_os = "linux")]
@@ -1486,7 +1486,7 @@ fn is_connect_level_failure(error: &ConnectionError) -> bool {
 fn is_terminal_refusal(error: &ConnectionError) -> bool {
     matches!(error, ConnectionError::SandboxConfinement(_))
 }
-/// Evict a suspected zombie leader (holds the flock but is not connectable).
+/// Evict a suspected zombie leader (holds the file lock but is not connectable).
 /// SIGTERM, wait, then escalate to SIGKILL if it overran the grace window.
 async fn evict_zombie_leader(pid: u32, sock_path: &Path, waited: Duration) {
     use crate::util::KillSignal;
@@ -1524,7 +1524,7 @@ async fn evict_zombie_leader(pid: u32, sock_path: &Path, waited: Duration) {
         })),
     );
 }
-/// Connect to existing leader or spawn a new one. Uses OS-level file locking (flock) to coordinate: Try to connect to existing socket (fast path) If connection fails, try to acquire exclusive lock
+/// Connect to existing leader or spawn a new one. Uses OS-level file locking (`flock(2)`) to coordinate: Try to connect to existing socket (fast path) If connection fails, try to acquire exclusive lock
 /// If lock acquired, we are responsible for spawning the leader If lock not acquired, another process is leader/spawning; wait and retry The `env_urls.grok_ws_url` determines which leader instance to connect to.
 /// Different WS URLs get different leader processes (via hashed socket paths).
 pub async fn connect_or_spawn(
@@ -1966,7 +1966,7 @@ mod tests {
         );
         assert_eq!(timer, None);
     }
-    /// Eviction safety gate: a file PID is evictable only when the confirmed flock
+    /// Eviction safety gate: a file PID is evictable only when the confirmed file-lock
     /// holder is known AND equals it. An unknown holder or a mismatch is not evicted.
     #[test]
     fn evictable_holder_requires_confirmed_matching_holder() {
@@ -1981,7 +1981,7 @@ mod tests {
         assert_eq!(glibc_dev_major_minor(0xfd01), (253, 1));
         assert_eq!(glibc_dev_major_minor(0), (0, 0));
     }
-    /// `/proc/locks` parsing: match an exclusive FLOCK holder by device:inode and
+    /// `/proc/locks` parsing: match an exclusive `FLOCK` holder by device:inode and
     /// return its PID; skip waiters, POSIX locks, and non-matching dev/inode.
     #[test]
     fn parse_flock_holder_matches_dev_inode_and_pid() {
@@ -2003,7 +2003,7 @@ mod tests {
 ";
         assert_eq!(parse_flock_holder(sample, 253, 1, 1000), Some(592));
     }
-    /// A stale-but-live PID in the lock file, one that differs from the real flock holder,
+    /// A stale-but-live PID in the lock file, one that differs from the real file-lock holder,
     /// is classified "do not evict" end-to-end through the parse and gate helpers.
     #[test]
     fn stale_file_pid_not_matching_holder_is_not_evictable() {
@@ -2215,7 +2215,7 @@ mod tests {
         assert!(!should_evict(Some("unknown"), client));
     }
     /// Under-lock eviction decision for the concurrent-clients race: against one stale leader, only clients strictly newer than it evict; same-or-older clients keep it.
-    /// With flock mutual exclusion (lock.rs `try_acquire_fails_when_held`) and eviction running only under the flock, this yields exactly one client that evicts and spawns, so no split-brain.
+    /// With file-lock mutual exclusion (lock.rs `try_acquire_fails_when_held`) and eviction running only under the file lock, this yields exactly one client that evicts and spawns, so no split-brain.
     #[test]
     fn concurrent_clients_only_newer_evict_same_stale_leader() {
         let stale_leader = "0.1.219";

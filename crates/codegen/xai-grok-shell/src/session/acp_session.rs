@@ -2071,6 +2071,9 @@ mod parallel_dispatch_tests;
 #[path = "acp_session_tests/parent_paste_describes_not_inline.rs"]
 mod parent_paste_describes_not_inline;
 #[cfg(test)]
+#[path = "acp_session_tests/turn/pooled_session_failover_jsonl_tests.rs"]
+mod pooled_session_failover_jsonl_tests;
+#[cfg(test)]
 #[path = "acp_session_tests/prompt_context_persistence_tests.rs"]
 mod prompt_context_persistence_tests;
 #[cfg(test)]

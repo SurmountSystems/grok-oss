@@ -598,3 +598,26 @@ fn uptime_slash_output_contains_the_short_window_text_and_does_not_open_a_socket
     );
     assert!(!synthetic_probe_enabled());
 }
+
+/// Grok OSS: #305. A libduckdb this crate refuses (wrong version) or cannot
+/// use must stay mapped. Unloading it left thread-exit destructors pointing at
+/// unmapped code, and the next thread exit crashed the whole process with
+/// SIGSEGV. A worker that touches the library and exits must not crash.
+#[test]
+fn operator_a_refused_duckdb_library_does_not_crash_the_process_at_thread_exit() {
+    let (_dir, store) = open_store();
+    store
+        .record(observation(Outcome::ModelRequestSucceeded, NOW_UNIX_MS))
+        .expect("record");
+    let worker = std::thread::spawn(move || {
+        let _ = store.read_rows();
+        let _ = super::shared_library::installed_api();
+    });
+    worker
+        .join()
+        .expect("a worker that touched libduckdb exits without crashing");
+    // A second worker exiting after the library was refused must be safe too.
+    std::thread::spawn(|| ())
+        .join()
+        .expect("second worker exits");
+}

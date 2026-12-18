@@ -553,6 +553,46 @@ async fn apply_retry_decision(
     completion: &mut CompletionState,
     parent: &tracing::Span,
 ) -> bool {
+    // Pooled mode: every pool slot is a peer. A 429, a credential rejection
+    // or an exhausted limit on a pool slot refreshes that slot once or moves
+    // to the next healthy pool slot, never to a console key. Single-login
+    // mode is NotPooled and falls through unchanged.
+    let pooled_slot_failed = crate::pool_failover::active_key_is_pool_slot(config);
+    if pooled_slot_failed && err.is_rate_limited() {
+        record_http_429_shared_limit(config, err);
+    }
+    match crate::pool_failover::handle_pooled_failure(config, err).await {
+        crate::pool_failover::PooledStep::NotPooled => {}
+        crate::pool_failover::PooledStep::Retry { reason } => {
+            match SamplingClient::new(config.clone()) {
+                Ok(fresh) => *client = fresh,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "failed to rebuild sampling client after pool failover"
+                    );
+                }
+            }
+            *retry_count += 1;
+            emit_retrying_with_reason(
+                event_tx,
+                request_id,
+                *retry_count,
+                max_retries,
+                err,
+                config,
+                reason,
+            );
+            return true;
+        }
+        crate::pool_failover::PooledStep::AllSlotsOut { message } => {
+            let out_err = SamplingError::auth_unknown(message);
+            let terminal_event_queued = emit_failed(event_tx, request_id, &out_err);
+            send_completion(completion, Err(out_err), terminal_event_queued);
+            return false;
+        }
+    }
+
     // Credit exhaustion is fatal for one account but not for the request when
     // another key remains. Rotate before classify. Console team prepaid while
     // SuperGrok is live stays on the session and does not mark SuperGrok used up.
@@ -595,7 +635,9 @@ async fn apply_retry_decision(
     // Plain HTTP 429 with another identity hops now. Same-key backoff stays
     // for a single key. RateLimited does not write the credit memo.
     if err.is_rate_limited() {
-        record_http_429_shared_limit(config, err);
+        if !pooled_slot_failed {
+            record_http_429_shared_limit(config, err);
+        }
         if let Some(hop_reason) = try_rotate_to_failover_key(
             config,
             client,

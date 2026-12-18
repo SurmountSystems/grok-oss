@@ -1,4 +1,4 @@
-//! Session-bus ACT: `interject`, `queue`, `type_text`, `key`, `touch`, `scroll`, `cancel`.
+//! Session-bus ACT: `interject`, `queue`, `type_text`, `key`, `touch`, `scroll`, `cancel`, `quit`.
 //!
 //! `[bus] allow_act` and `[bus] readonly` are read from `$GROK_HOME/config.toml`.
 //! Origin ids are bound to one successful act. Interject and queue must not
@@ -63,6 +63,10 @@ pub enum ActEffect {
     TurnStarted,
     Interjected,
     UnknownKey,
+    /// The bus asked the TUI to quit; the session is exiting.
+    SessionExiting,
+    /// The plan review screen has focus; typed text was refused.
+    PlanReviewOpen,
     NotAppliedTimeout,
 }
 
@@ -79,6 +83,8 @@ impl ActEffect {
             Self::TurnStarted => "turn_started",
             Self::Interjected => "interjected",
             Self::UnknownKey => "unknown_key",
+            Self::SessionExiting => "session_exiting",
+            Self::PlanReviewOpen => "plan_review_open",
             Self::NotAppliedTimeout => "not_applied_timeout",
         }
     }
@@ -94,6 +100,8 @@ impl ActEffect {
             "turn_started" => Self::TurnStarted,
             "interjected" => Self::Interjected,
             "unknown_key" => Self::UnknownKey,
+            "session_exiting" => Self::SessionExiting,
+            "plan_review_open" => Self::PlanReviewOpen,
             _ => Self::NotAppliedTimeout,
         }
     }
@@ -171,13 +179,40 @@ fn origin_already_used(xdg_state_home: &Path, origin_id: &str) -> Result<bool, A
     }
 }
 
-/// Known bus key names: enter/return, esc/escape, tab, backspace, or one character.
+/// Known bus key names: enter/return, esc/escape, tab, backspace, one
+/// character, or a quit key (see [`is_quit_key_name`]).
 #[must_use]
 pub fn is_known_key_name(name: &str) -> bool {
+    if is_quit_key_name(name) {
+        return true;
+    }
     match name.trim().to_ascii_lowercase().as_str() {
         "enter" | "return" | "esc" | "escape" | "tab" | "backspace" => true,
         other => other.chars().count() == 1,
     }
+}
+
+/// The pager quit keys: Ctrl+C, Ctrl+Shift+C and Ctrl+Q (issue #312).
+/// Accepts `ctrl+c`, `ctrl+shift+c`, `ctrl+q`, the `-` separator, the
+/// short `C-`/`S-` prefixes, and any case. Over the bus each one quits the
+/// session the same way `bus quit` does.
+#[must_use]
+pub fn is_quit_key_name(name: &str) -> bool {
+    let lowered = name.trim().to_ascii_lowercase();
+    let parts: Vec<&str> = lowered.split(['+', '-']).collect();
+    let Some((key, modifiers)) = parts.split_last() else {
+        return false;
+    };
+    let mut ctrl = false;
+    let mut shift = false;
+    for modifier in modifiers {
+        match *modifier {
+            "ctrl" | "control" | "c" => ctrl = true,
+            "shift" | "s" => shift = true,
+            _ => return false,
+        }
+    }
+    ctrl && matches!((*key, shift), ("c", _) | ("q", false))
 }
 
 fn is_escape_key(name: &str) -> bool {
@@ -188,6 +223,8 @@ fn predicted_effect(method: &str, text: &str) -> ActEffect {
     match method {
         "type" => ActEffect::Typed,
         "key" if is_escape_key(text) => ActEffect::CancelNeedsSecondPress,
+        "key" if is_quit_key_name(text) => ActEffect::SessionExiting,
+        "quit" => ActEffect::SessionExiting,
         "key" | "press" | "pause" | "soft-stop" | "soft_stop" | "touch" | "scroll" => {
             ActEffect::KeySent
         }
@@ -288,6 +325,13 @@ pub fn key(request: ActRequest<'_>) -> Result<ActAccepted, ActError> {
         });
     }
     accept(request, "key", false)
+}
+
+/// Quit the live L1 gracefully, the same as the pager's own quit (issue #312).
+/// Gated like every act: `[bus] allow_act`, `[bus] readonly`, and the
+/// connected client. The reply effect is `session_exiting`.
+pub fn quit(request: ActRequest<'_>) -> Result<ActAccepted, ActError> {
+    accept(request, "quit", false)
 }
 
 /// Send a touch through the bus.

@@ -946,6 +946,10 @@ impl SessionActor {
             console_api_key: None,
             rate_limit_home: None,
             pool_limited_wait_observer: None,
+            pool_token_refresher: None,
+            pool_event_observer: None,
+            pool_health_probe: None,
+            pool_headroom_order: None,
         };
         let ranked_auto_home = if use_bearer_resolver
             && !self.startup_hints.is_subagent
@@ -1230,6 +1234,7 @@ impl SessionActor {
     /// Refresh auth and push a fresh `SamplerConfig` before each turn.
     pub(crate) async fn prepare_sampler_for_turn(&self) {
         self.refresh_token_if_expired().await;
+        crate::auth::limits_pins::begin_pool_turn();
         let mut sampler_config = self.reconstruct_full_config().await;
         if self.tool_context.task_output_token_budget.is_some()
             || self.tool_context.sampler_retry_only_before_output
@@ -2648,7 +2653,14 @@ impl SessionActor {
         sampler_config.stashed_bearer_resolver = None;
         sampler_config.failover_api_keys.clear();
         sampler_config.failover_base_url = None;
-        sampler_config.auth_pool.clear();
+        // Pooled mode keeps its pool slots: the sampler's pool failover moves
+        // a rejected, rate-limited or used-up slot to the next healthy slot
+        // (#304). Clearing auth_pool here left every main-session turn on the
+        // first slot only, so one dead slot failed the turn with "run grok
+        // login" while the other slots were never tried.
+        if !pooled_reconstruct(&sampler_config) {
+            sampler_config.auth_pool.clear();
+        }
         sampler_config.console_api_key = None;
         if pacer_owns_429 {
             sampler_config.rate_limit_retry_threshold =
@@ -3486,4 +3498,10 @@ mod ranked_auto_turn_tests {
         assert_eq!(session_identity.as_deref(), Some("tok-personal-dollars"));
         clear_included_billing_cache();
     }
+}
+
+/// True when reconstruct installed pooled live failover: the live key is one
+/// of the pool slots in auth_pool.
+fn pooled_reconstruct(config: &xai_grok_sampler::SamplerConfig) -> bool {
+    xai_grok_sampler::pool_failover::active_key_is_pool_slot(config)
 }

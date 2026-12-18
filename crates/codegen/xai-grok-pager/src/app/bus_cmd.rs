@@ -233,12 +233,19 @@ fn run_command(command: &BusCommand) -> Result<()> {
             session,
             key,
             client,
-        } => run_typed_act(session, client, "key", key),
+        } => {
+            if xai_grok_shell::session_bus::act::is_quit_key_name(key) {
+                run_quit_act(session, client, "key", key)
+            } else {
+                run_typed_act(session, client, "key", key)
+            }
+        }
         BusCommand::Touch {
             session,
             label,
             client,
         } => run_typed_act(session, client, "touch", label),
+        BusCommand::Quit { session, client } => run_quit_act(session, client, "quit", ""),
         BusCommand::Scroll {
             session,
             lines,
@@ -891,6 +898,21 @@ fn run_plan(session: &str) -> Result<()> {
     });
     print_ok_fields("plan", json!({ "path": path.display().to_string() }), 0)?;
     emit_plan_body(&body)
+}
+
+/// `bus quit` and the quit keys (issue #312). The live TUI accepted the quit,
+/// so the reply says the session is exiting.
+fn run_quit_act(name: &str, client: &str, method: &str, text: &str) -> Result<()> {
+    let mut extra = Map::new();
+    extra.insert(
+        "effect".to_owned(),
+        Value::String("session_exiting".to_owned()),
+    );
+    extra.insert(
+        "note".to_owned(),
+        Value::String("the session is exiting".to_owned()),
+    );
+    run_typed_act_fields(name, client, method, text, extra)
 }
 
 fn run_typed_act(name: &str, client: &str, method: &str, text: &str) -> Result<()> {

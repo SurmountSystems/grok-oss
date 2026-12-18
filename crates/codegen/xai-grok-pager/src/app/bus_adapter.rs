@@ -9,7 +9,7 @@ use std::time::Instant;
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
 };
-use xai_grok_shell::session_bus::act::{is_known_key_name, with_skip_apply_wait};
+use xai_grok_shell::session_bus::act::{is_known_key_name, is_quit_key_name, with_skip_apply_wait};
 use xai_grok_shell::session_bus::act_inbox::{self, PendingAct};
 use xai_grok_shell::session_bus::config::load_bus_config;
 use xai_grok_shell::session_bus::events::{RaiseEventRequest, raise_event};
@@ -28,7 +28,21 @@ use crate::input::key::KeyShortcut;
 use crate::scrollback::ScrollbackState;
 use crate::views::file_search::line_viewer::SelectedPlanCta;
 use crate::views::list_pane::ListPaneState;
-use crate::views::plan_approval_view::PlanPromptIntent;
+use crate::views::plan_approval_view::{PlanApprovalFocus, PlanPromptIntent};
+
+/// Error code and effect when `bus type` is refused because the plan review
+/// screen has the plan focused (issue #314). Use `bus touch approve|revise|comment`.
+pub(crate) const PLAN_REVIEW_OPEN: &str = "plan_review_open";
+
+/// True when the plan review screen has the plan itself focused, not a text
+/// box. Text typed then would end up in a plan line comment on Enter, so the
+/// bus refuses it. `bus touch revise` or `bus touch comment` focuses the text box.
+pub(crate) fn plan_review_holds_focus(agent: &AgentView) -> bool {
+    match agent.plan_approval_view.as_ref() {
+        Some(pav) => pav.focus == PlanApprovalFocus::Preview,
+        None => agent.is_plan_viewer() && agent.casual_commenting_range.is_none(),
+    }
+}
 
 /// Clear BusArm on a real Operator TTY key so `bus: connected <client>` drops.
 /// Call only for `InputOrigin::Terminal`. Bus-injected keys must not call this.
@@ -133,10 +147,8 @@ fn apply_act(
     act: &PendingAct,
 ) -> (bool, &'static str) {
     let (applied, effect) = match act.method.as_str() {
-        "type" => {
-            drain_type(app, &act.text);
-            (true, "typed")
-        }
+        "type" => drain_type(app, &act.text),
+        "quit" => drain_quit(app),
         "key" => drain_key(app, &act.text, &act.origin_id, session_id),
         "touch" => drain_touch(app, agent_id, &act.text),
         "scroll" => {
@@ -329,10 +341,13 @@ fn note_bus_activity(app: &mut AppView) {
     }
 }
 
-fn drain_type(app: &mut AppView, text: &str) {
+fn drain_type(app: &mut AppView, text: &str) -> (bool, &'static str) {
+    if mut_agent(app).is_some_and(|agent| plan_review_holds_focus(agent)) {
+        return (false, PLAN_REVIEW_OPEN);
+    }
     crate::app::dispatch::dispatch(Action::FocusPrompt, app);
     let Some(agent) = mut_agent(app) else {
-        return;
+        return (true, "typed");
     };
     // Event::Paste chips multi-line text as `[Pasted: N lines]` and
     // normalizes CRLF, so `prompt.text()` no longer contains the raw act
@@ -351,6 +366,13 @@ fn drain_type(app: &mut AppView, text: &str) {
     }
     let composer = agent.prompt.text().to_string();
     agent.bus_arm.note_bus_type(&composer);
+    (true, "typed")
+}
+
+/// Quit the TUI the way a confirmed quit key does (issue #312).
+fn drain_quit(app: &mut AppView) -> (bool, &'static str) {
+    dispatch_and_keep_effects(app, Action::Quit);
+    (true, "session_exiting")
 }
 
 fn drain_key(
@@ -361,6 +383,9 @@ fn drain_key(
 ) -> (bool, &'static str) {
     if !is_known_key_name(name) {
         return (false, "unknown_key");
+    }
+    if is_quit_key_name(name) {
+        return drain_quit(app);
     }
     crate::app::dispatch::dispatch(Action::FocusPrompt, app);
     if name.eq_ignore_ascii_case("esc") || name.eq_ignore_ascii_case("escape") {

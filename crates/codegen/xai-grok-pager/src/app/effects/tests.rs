@@ -1386,7 +1386,7 @@ fn unregister_best_effort_removes_entry_when_lock_free() {
             "lock-free unregister must remove the entry",
         );
 }
-/// Contended: the quit path must skip the shared flock rather than block.
+/// Contended: the quit path must skip the shared file lock rather than block.
 /// The unregister runs on a worker joined against a deadline so a blocking regression fails fast instead of deadlocking the test binary.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]

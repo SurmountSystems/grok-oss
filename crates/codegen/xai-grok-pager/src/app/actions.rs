@@ -1816,8 +1816,8 @@ pub enum Effect {
     },
     /// Persist `[privacy].privacy_banner_acked` (RFC 3339 dismiss time).
     PersistPrivacyBannerAcked { acked_at: String },
-    /// Persist a plugin CTA dismissal to `[plugin_cta].dismissed`; the locked write sleep-polls the config-init flock, so it must run off the render path.
-    /// config-init flock, so it must run off the render path.
+    /// Persist a plugin CTA dismissal to `[plugin_cta].dismissed`; the locked write sleep-polls the config-init file lock, so it must run off the render path.
+    /// config-init file lock, so it must run off the render path.
     PersistPluginCtaDismissed { plugin_id: String },
     /// Persist the consent answer to `[consent]` in config.toml.
     PersistConsentAnswer {

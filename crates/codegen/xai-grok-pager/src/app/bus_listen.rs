@@ -98,6 +98,28 @@ pub(crate) fn publish_live_sessions(app: &AppView) {
             }
             ingest_look_if_changed(agent, &next_look);
         }
+        // A session replaced inside this process (a new session in the same
+        // agent view, or a closed agent) must not keep its socket: dropping
+        // the listener closes it and unlinks the socket file (#301).
+        let current: std::collections::HashSet<String> = app
+            .agents
+            .values()
+            .filter_map(|agent| agent.session.session_id.as_ref().map(|id| id.to_string()))
+            .collect();
+        let replaced: Vec<String> = map
+            .keys()
+            .filter(|id| !current.contains(id.as_str()))
+            .cloned()
+            .collect();
+        for id in &replaced {
+            map.remove(id);
+            PREV_LOOK.with(|prev| {
+                prev.borrow_mut().remove(id);
+            });
+            INGEST_CTX.with(|ctx| {
+                ctx.borrow_mut().remove(id);
+            });
+        }
     });
 }
 
@@ -822,8 +844,11 @@ fn complete_query_ok_payload(buf: &[u8]) -> Option<&[u8]> {
     buf.get(4..4 + len)
 }
 
-fn handle_socket_act(app: &AppView, session_id: &str, pending: PendingSocketAct) {
-    let grok_home = xai_grok_config::grok_home();
+pub(crate) fn handle_socket_act(app: &AppView, session_id: &str, pending: PendingSocketAct) {
+    // `$GROK_HOME` at reply time, then the process cache, like the drain.
+    let grok_home = std::env::var_os("GROK_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(xai_grok_config::grok_home);
     let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else {
         let _ = pending.reply_error("io");
         return;
@@ -836,7 +861,7 @@ fn handle_socket_act(app: &AppView, session_id: &str, pending: PendingSocketAct)
 
     if !matches!(
         method.as_str(),
-        "type" | "key" | "touch" | "scroll" | "interject" | "queue"
+        "type" | "key" | "touch" | "scroll" | "interject" | "queue" | "quit"
     ) {
         let _ = pending.reply_error(unknown_socket_method_code());
         return;
@@ -861,6 +886,23 @@ fn handle_socket_act(app: &AppView, session_id: &str, pending: PendingSocketAct)
         Some(Ok(())) => {}
     }
 
+    // Issue #314: typed text must not land in a plan line comment. Refuse
+    // while the plan review screen has the plan focused, so `--submit` never
+    // presses Enter after it.
+    if method == "type"
+        && app.agents.values().any(|agent| {
+            agent
+                .session
+                .session_id
+                .as_ref()
+                .is_some_and(|id| id.to_string() == session_id)
+                && super::bus_adapter::plan_review_holds_focus(agent)
+        })
+    {
+        let _ = pending.reply_error(super::bus_adapter::PLAN_REVIEW_OPEN);
+        return;
+    }
+
     let request = ActRequest {
         xdg_runtime_dir: &xdg,
         grok_home: &grok_home,
@@ -878,6 +920,7 @@ fn handle_socket_act(app: &AppView, session_id: &str, pending: PendingSocketAct)
         "scroll" => act::scroll(request),
         "interject" => act::interject(request),
         "queue" => act::queue(request),
+        "quit" => act::quit(request),
         _ => {
             let _ = pending.reply_error(unknown_socket_method_code());
             return;
@@ -2464,5 +2507,59 @@ mod ingest_wiring_tests {
             !should_skip_ingest(false, None),
             "root occupancy None must not skip"
         );
+    }
+}
+
+#[cfg(test)]
+mod session_replaced_tests {
+    use super::{LISTENERS, publish_live_sessions, unbind_live_session};
+    use crate::app::agent_view::test_fixtures::make_agent;
+    use crate::app::app_view::tests::test_app;
+    use agent_client_protocol::v1::schema as acp;
+    use std::os::unix::net::UnixStream;
+    use tempfile::TempDir;
+    use xai_grok_test_support::EnvGuard;
+
+    /// Grok OSS: #301. Starting a new session in the same process must close
+    /// the old session's bus socket and unlink it, so `bus sessions` shows one
+    /// live entry per process.
+    #[test]
+    #[serial_test::serial]
+    fn starting_a_new_session_in_the_same_process_unbinds_the_old_bus_socket() {
+        let xdg = TempDir::new().expect("xdg temp");
+        let _env = EnvGuard::set("XDG_RUNTIME_DIR", xdg.path());
+        let old_id = format!("replaced-old-{}", std::process::id());
+        let new_id = format!("replaced-new-{}", std::process::id());
+        let mut app = test_app();
+        let mut agent = make_agent();
+        let agent_id = agent.session.id;
+        agent.session.session_id = Some(acp::SessionId::new(old_id.clone()));
+        app.agents.insert(agent_id, agent);
+
+        publish_live_sessions(&app);
+        let old_path = LISTENERS
+            .with(|cell| {
+                cell.borrow()
+                    .get(&old_id)
+                    .map(|l| l.socket_path().to_path_buf())
+            })
+            .expect("the first session is bound");
+        assert!(old_path.exists(), "old socket exists while it is live");
+
+        // The pager replaces the session inside the same agent view.
+        if let Some(agent) = app.agents.get_mut(&agent_id) {
+            agent.session.session_id = Some(acp::SessionId::new(new_id.clone()));
+        }
+        publish_live_sessions(&app);
+
+        assert!(!old_path.exists(), "the old socket file is unlinked");
+        assert!(
+            UnixStream::connect(&old_path).is_err(),
+            "a connect to the old socket fails"
+        );
+        let mut bound: Vec<String> = LISTENERS.with(|cell| cell.borrow().keys().cloned().collect());
+        bound.sort();
+        assert_eq!(bound, vec![new_id.clone()], "only the new session is bound");
+        unbind_live_session(&new_id);
     }
 }

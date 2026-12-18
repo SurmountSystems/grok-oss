@@ -240,6 +240,7 @@ fn is_act_method(kind: &str) -> bool {
             | "scroll"
             | "interject"
             | "queue"
+            | "quit"
             | "press"
             | "pause"
             | "soft-stop"

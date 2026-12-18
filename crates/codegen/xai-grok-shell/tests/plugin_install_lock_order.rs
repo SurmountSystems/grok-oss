@@ -1,4 +1,4 @@
-//! Regression: `install_plugin` must release the registry flock before the post-install config
+//! Regression: `install_plugin` must release the registry file lock before the post-install config
 //! write — holding registry ⊃ config-init inverts the documented order and deadlocks writers.
 
 use std::time::{Duration, Instant};
@@ -28,7 +28,7 @@ fn install_releases_registry_lock_before_post_install_config_write() {
     )
     .unwrap();
 
-    // Hold the config-init flock, as a concurrent marketplace remove does.
+    // Hold the config-init file lock, as a concurrent marketplace remove does.
     let init_flock =
         xai_grok_shell::util::config::acquire_init_lock(grok_home.path()).expect("init flock");
 
@@ -46,7 +46,7 @@ fn install_releases_registry_lock_before_post_install_config_write() {
         "install never saved the registry"
     );
 
-    // While the installer waits on the held config-init flock, the registry flock must be free —
+    // While the installer waits on the held config-init file lock, the registry file lock must be free —
     // the ABBA cross starves every other registry writer for the full timeout.
     let lock_path = install_dir.join("registry.lock");
     let registry_lock_freed = wait_for(Instant::now() + Duration::from_millis(500), || {

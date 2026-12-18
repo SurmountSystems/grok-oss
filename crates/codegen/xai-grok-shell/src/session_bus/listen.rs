@@ -1806,7 +1806,7 @@ impl SessionFileLock {
             let _ = std::fs::set_permissions(path, perms);
             loop {
                 // libc flock(2); this is the file lock.
-                // SAFETY: `file` is open; flock applies to this fd.
+                // SAFETY: `file` is open; the file lock applies to this fd.
                 let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
                 if rc == 0 {
                     return Ok(Self { _file: file });
@@ -1878,16 +1878,10 @@ impl SessionListener {
     /// Type/key/touch/scroll return `AcceptedBus::Act` so the TUI can check BusArm.
     #[cfg(unix)]
     pub fn try_accept_bus(&self) -> Option<AcceptedBus> {
-        if let Some(queued) = pop_incoming(&self.session_id) {
-            return Some(queued);
-        }
-        let (stream, _) = match self.listener.accept() {
-            Ok(pair) => pair,
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return None,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => return None,
-            Err(_) => return None,
-        };
-        handle_incoming_stream(&self.session_id, self.owner_uid, stream)
+        // The serve thread started at bind is the only acceptor, so frames come out in the order
+        // they arrived. A second acceptor here could take a later type before the serve thread
+        // had recorded the connect before it (issue #316).
+        pop_incoming(&self.session_id)
     }
 
     #[cfg(not(unix))]
@@ -2204,6 +2198,73 @@ mod type_over_socket_tests {
         assert!(
             handle.join().expect("acceptor"),
             "live listener accepted type"
+        );
+        let _ = std::fs::remove_dir_all(&xdg);
+    }
+
+    /// A connect frame still arriving must be recorded before a type sent after it is checked (issue #316).
+    /// Two threads used to accept on one session socket: the serve thread (reading the connect frame) and
+    /// the caller of `try_accept_bus`. The caller could take the later type connection first and see
+    /// `act_armed: false`, so `bus type` right after `bus connect` was refused as `not_armed`.
+    #[test]
+    fn a_type_sent_while_connect_is_still_arriving_is_not_handed_out_before_the_connect() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        let xdg = unique_xdg();
+        let session_id = "sess-type-order";
+        let listener = bind_session_socket(BindRequest {
+            xdg_runtime_dir: &xdg,
+            session_id,
+            layer: SessionLayer::L1,
+        })
+        .expect("bind");
+        let frame = super::super::frames::encode_connect_frame("e2e");
+        let (first, rest) = frame.split_at(frame.len() / 2);
+        let mut connect = UnixStream::connect(socket_path(&xdg, session_id)).expect("connect");
+        connect
+            .write_all(first)
+            .expect("first half of the connect frame");
+        std::thread::sleep(Duration::from_millis(50));
+        let xdg_for_type = xdg.clone();
+        let typer = std::thread::spawn(move || {
+            send_type(
+                &xdg_for_type,
+                session_id,
+                "type",
+                "e2e",
+                "bus-type-1",
+                "MARKER",
+            )
+        });
+        let window = Instant::now();
+        let mut early_act = false;
+        while window.elapsed() < Duration::from_millis(120) {
+            match listener.try_accept_bus() {
+                Some(AcceptedBus::Act(pending)) => {
+                    early_act = true;
+                    let _ = pending.reply_error("not_armed");
+                }
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        connect.write_all(rest).expect("rest of the connect frame");
+        let _ = connect.shutdown(std::net::Shutdown::Write);
+        let drain = Instant::now();
+        while drain.elapsed() < Duration::from_secs(5) {
+            match listener.try_accept_bus() {
+                Some(AcceptedBus::Act(pending)) => {
+                    let _ = pending.reply_ok();
+                    break;
+                }
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        let _ = typer.join();
+        assert!(
+            !early_act,
+            "a type was handed out while the connect before it was still arriving"
         );
         let _ = std::fs::remove_dir_all(&xdg);
     }

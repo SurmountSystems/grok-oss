@@ -110,7 +110,11 @@ See ~/.grok/README.md for more information.
     /// Later eyes verbs use that same session. A pseudoterminal starts only when no session is open.
     /// This does not call the model.
     Eyes(Box<EyesArgs>),
-    /// Session bus client: sessions, look, connect, disconnect, type, key, touch, scroll, expect, resolve, subagents, transcript, owns, score, subscribe, events-since, approve, deny, limits, cancel, queue-list, queue-cancel, queue-edit, queue-send-now, queue-move, queue-clear, pause, soft-stop, controls, press.
+    /// Session bus client: sessions, look, connect, disconnect, type, key, touch, scroll, expect, resolve, subagents, transcript, owns, score, subscribe, events-since, approve, deny, limits, cancel, queue-list, queue-cancel, queue-edit, queue-send-now, queue-move, queue-clear, pause, soft-stop, controls, press, quit.
+    ///
+    /// `bus quit` and the quit keys ctrl+c, ctrl+shift+c and ctrl+q quit the session and
+    /// reply `effect: session_exiting`. `bus type` while the plan review screen has the
+    /// plan focused replies `error: plan_review_open`; use `bus touch approve|revise|comment`.
     Bus(Box<BusArgs>),
     /// Stdio MCP serve over the live L1 session bus.
     #[command(name = "mcp-serve")]
@@ -350,6 +354,11 @@ pub enum BusCommand {
         client: Option<String>,
     },
     /// Insert text into the live composer. Does not press Enter unless `--submit`.
+    ///
+    /// While the plan review screen has the plan focused, type is refused with
+    /// `error: plan_review_open` and `--submit` does not press Enter. Use
+    /// `bus touch approve|revise|comment`. Revise and comment focus the plan text
+    /// box, and then type works.
     Type {
         /// Live L1 name or session id.
         session: String,
@@ -395,7 +404,22 @@ pub enum BusCommand {
         #[arg(required = true, num_args = 1.., value_name = "TEXT")]
         text: Vec<String>,
     },
+    /// Quit the live L1 gracefully, the same as the pager's own quit.
+    ///
+    /// Gated like every act: `[bus] allow_act`, `[bus] readonly`, and the connected
+    /// client. Replies `ok: quit` with `effect: session_exiting`. The session then
+    /// exits and its socket goes away.
+    Quit {
+        /// Live L1 name or session id.
+        session: String,
+        /// Client name. Falls back to `GROK_BUS_CLIENT`.
+        #[arg(long, env = "GROK_BUS_CLIENT")]
+        client: String,
+    },
     /// Send one named key. Enter submits.
+    ///
+    /// Quit keys: ctrl+c, ctrl+shift+c and ctrl+q quit the session like `bus quit`
+    /// and reply `effect: session_exiting`.
     Key {
         /// Live L1 name or session id.
         session: String,
@@ -3020,6 +3044,54 @@ mod tests {
             }
             other => panic!("expected bus type, got {other:?}"),
         }
+    }
+
+    /// #312 and #314: `bus quit` parses, and the help names the quit keys,
+    /// the session_exiting reply, and the plan_review_open refusal.
+    #[test]
+    fn bus_quit_parses_and_help_names_quit_keys_and_plan_review_open() {
+        let parsed =
+            PagerArgs::try_parse_from(["grok-oss", "bus", "quit", "sess", "--client", "e2e"])
+                .expect("bus quit must parse");
+        match parsed.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
+                command: BusCommand::Quit { session, client },
+                ..
+            }) => {
+                assert_eq!(session, "sess");
+                assert_eq!(client, "e2e");
+            }
+            other => panic!("expected bus quit, got {other:?}"),
+        }
+        let quit_help = bus_verb_long_help("quit");
+        assert!(
+            quit_help.contains("session_exiting"),
+            "bus quit --help must say the reply is session_exiting, got {quit_help}"
+        );
+        let key_help = bus_verb_long_help("key");
+        for key in ["ctrl+c", "ctrl+shift+c", "ctrl+q"] {
+            assert!(
+                key_help.contains(key),
+                "bus key --help must name the quit key {key}, got {key_help}"
+            );
+        }
+        let type_help = bus_verb_long_help("type");
+        assert!(
+            type_help.contains("plan_review_open") && type_help.contains("touch"),
+            "bus type --help must document plan_review_open and point at bus touch, got {type_help}"
+        );
+        let bus_help = {
+            use clap::CommandFactory;
+            let mut cmd = PagerArgs::command();
+            let bus = cmd.find_subcommand_mut("bus").expect("bus");
+            let mut help = Vec::new();
+            bus.write_long_help(&mut help).expect("bus --help");
+            String::from_utf8(help).expect("utf8 help")
+        };
+        assert!(
+            bus_help.contains("quit") && bus_help.contains("plan_review_open"),
+            "bus --help must list quit and document plan_review_open, got {bus_help}"
+        );
     }
 
     #[test]

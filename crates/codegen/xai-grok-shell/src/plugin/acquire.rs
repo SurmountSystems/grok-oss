@@ -63,7 +63,7 @@ pub(crate) enum UpdateAcquireError {
 #[derive(Debug)]
 pub(crate) enum RunError<E> {
     Op(E),
-    /// The install-registry flock could not be acquired (see
+    /// The install-registry file lock could not be acquired (see
     /// [`lock_install_registry`]); `detail` names the path and timeout.
     RegistryLock {
         detail: String,
@@ -72,7 +72,7 @@ pub(crate) enum RunError<E> {
     TaskJoin(tokio::task::JoinError),
 }
 
-/// Exclusive flock guard over the install registry; drop releases it.
+/// Exclusive file lock guard over the install registry; drop releases it.
 #[derive(Debug)]
 pub(crate) struct InstallRegistryLock {
     _file: std::fs::File,
@@ -82,7 +82,7 @@ pub(crate) struct InstallRegistryLock {
 /// loop, and a timeout reads as "another plugin operation is in progress".
 const REGISTRY_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// THE registry-mutation chokepoint: every writer holds this flock from load past save, or
+/// THE registry-mutation chokepoint: every writer holds this file lock from load past save, or
 /// interleaved windows lose entries. Lock order: config-init ⊃ registry ⊃ cache; never on the LocalSet.
 pub(crate) fn lock_install_registry() -> Result<InstallRegistryLock, String> {
     lock_install_registry_in(
@@ -415,7 +415,7 @@ pub(crate) fn marketplace_update(
 }
 
 /// Resolve the marketplace root for an update, force-syncing git sources; caches key on the
-/// RESOLVED source identity — a raw-provenance key would re-enter the held source-cache flock.
+/// RESOLVED source identity — a raw-provenance key would re-enter the held source-cache file lock.
 fn update_source_root<'cache>(
     source: &MarketplaceSource,
     source_cache: &'cache mut HashMap<String, MarketplaceSourceRoot>,
@@ -783,7 +783,7 @@ mod tests {
         }));
     }
 
-    /// Writer exclusion (per-OFD flock, in-process too): a second writer times out while held, then acquires after release.
+    /// Writer exclusion (per-OFD file lock, in-process too): a second writer times out while held, then acquires after release.
     #[test]
     fn registry_lock_excludes_second_holder_until_released() {
         use std::time::Duration;
@@ -803,7 +803,7 @@ mod tests {
             .expect("lock re-acquirable after release");
     }
 
-    /// Update cache key: two provenance spellings of one source share ONE entry — a raw key re-syncs and self-conflicts on the flock.
+    /// Update cache key: two provenance spellings of one source share ONE entry — a raw key re-syncs and self-conflicts on the file lock.
     #[test]
     fn provenance_spellings_of_one_source_share_one_update_cache_entry() {
         use std::collections::HashMap;

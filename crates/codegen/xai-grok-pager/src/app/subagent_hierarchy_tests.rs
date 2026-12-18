@@ -325,3 +325,23 @@ fn l2_view_arrow_opens_its_l3_children() {
         "L3 views live on L1 subagent_views, not as a nested L2 overlay"
     );
 }
+
+/// GitHub issue 308. The shell now names the L2 as parent_session_id when an
+/// L2 spawns a child. With the L2 overlay closed, that spawn must store
+/// depth 2 and the L2 as parent, so `bus subagents` lists it as L3 under
+/// the L2 instead of L2 under L1.
+#[test]
+fn an_l2_child_named_by_its_l2_lists_as_l3_under_that_l2_with_the_overlay_closed() {
+    let mut sessions = std::collections::HashMap::new();
+    sessions.insert(L2.to_string(), info_at(L2, L1, 1, "coordinator", None));
+
+    let (depth, parent) = spawn_depth_and_parent(&sessions, L2, None);
+
+    assert_eq!(depth, Some(2), "an L2's child is stored at depth 2");
+    assert_eq!(parent, L2, "an L2's child keeps the L2 as its parent");
+    assert_eq!(
+        xai_grok_shell::session_bus::descendant_layer(depth),
+        "L3",
+        "the bus row layer for an L2's child is L3"
+    );
+}

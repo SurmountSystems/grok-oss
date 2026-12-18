@@ -169,8 +169,18 @@ fn session_bus_send_connect_is_accepted_with_matching_peer_uid() {
     let listener =
         bind_session_socket(l1_bind(xdg.path(), "sess-connect")).expect("bind for live connect");
     send_connect(xdg.path(), "sess-connect", "e2e").expect("notify live TUI of connect");
-    let client = listener
-        .try_accept_connect()
-        .expect("TUI must observe the live connect");
+    // The serve thread queues the frame after send_connect returns; the TUI polls for it each
+    // tick, so poll here too, with a deadline, instead of racing that thread.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let client = loop {
+        if let Some(client) = listener.try_accept_connect() {
+            break client;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "TUI must observe the live connect"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
     assert_eq!(client, "e2e");
 }
