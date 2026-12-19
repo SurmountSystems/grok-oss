@@ -92,7 +92,7 @@ impl SlashCommand for LimitsCommand {
                 display: crate::limits_cmd::LIMITS_WORD_POOL.into(),
                 match_text: crate::limits_cmd::LIMITS_WORD_POOL.into(),
                 insert_text: crate::limits_cmd::LIMITS_WORD_POOL.into(),
-                description: "Open the SuperGrok pool section (snapshot-only, not xAI billing truth)".into(),
+                description: "Open the pool section".into(),
             },
             ArgItem {
                 display: "--help".into(),
@@ -186,6 +186,51 @@ mod tests {
                 "expected ShowLimitsJson for {args:?}, got {result:?}"
             );
         }
+    }
+
+    fn pool_suggestion_description() -> String {
+        let models = ModelState::default();
+        let app_ctx = crate::slash::command::AppCtx {
+            models: &models,
+            cwd: std::path::Path::new("."),
+            has_session_announcements: false,
+            billing_surface_visible: true,
+            usage_command_visible: true,
+            workflows_available: false,
+            saved_workflows: &[],
+            workflow_runs: &[],
+            screen_mode: crate::app::ScreenMode::Inline,
+            current_title: None,
+        };
+        let items = LimitsCommand
+            .suggest_args(&app_ctx, "")
+            .expect("slash /limits suggestions");
+        items
+            .into_iter()
+            .find(|item| item.insert_text == crate::limits_cmd::LIMITS_WORD_POOL)
+            .map(|item| item.description)
+            .expect("pool suggestion")
+    }
+
+    #[test]
+    fn limits_pool_slash_description_omits_snapshot_only() {
+        let description = pool_suggestion_description();
+        assert_eq!(description, "Open the pool section");
+        assert!(
+            !description.to_ascii_lowercase().contains("snapshot-only"),
+            "slash /limits pool description must not say snapshot-only: {description}"
+        );
+    }
+
+    #[test]
+    fn limits_pool_slash_description_has_no_snapshot_only_disclaimer() {
+        let description = pool_suggestion_description();
+        assert_eq!(description, "Open the pool section");
+        assert!(
+            !description.contains("snapshot-only")
+                && !description.contains("not xAI billing truth"),
+            "slash /limits pool description must not carry a snapshot-only disclaimer: {description}"
+        );
     }
 
     #[test]

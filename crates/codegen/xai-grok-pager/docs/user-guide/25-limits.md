@@ -50,7 +50,7 @@ Every grok-oss process that reads limits tries a non-blocking exclusive file loc
 
 Pooled mode is on when `$GROK_HOME/supergrok_pool.json` lists at least one account whose email is not refused and whose secrets load from Secret Service. There is no main or primary account. Pool accounts are equal peers in stored order. Single-login mode is on when the pool has no usable account. It works as today (`auth.json` plus `supergrok-session` items, personal and business pins, console failover). Switching back to single-login mode loses nothing. How to add pool accounts is on [Authentication](02-authentication.md#supergrok-pool).
 
-`/limits`, `grok-oss limits`, `grok-oss limits pool`, and `grok-oss bus look` say `pooled mode, N accounts` or `single-login mode`. `/limits` shows a SuperGrok pool section in pooled mode. `/limits pool` opens straight to it. Status bar text stays as it is.
+`/limits`, `grok-oss limits`, `grok-oss limits pool`, and `grok-oss bus look` say `pooled mode, N accounts` or `single-login mode`. `/limits` shows a SuperGrok pool section in pooled mode. `/limits pool` opens straight to it. Status bar text stays as it is. `/limits` uses each slot's optional `plan_label` for the pool heading and the account-tab plan row. How to set it is on [Authentication](02-authentication.md#supergrok-pool).
 
 Outside the TUI:
 

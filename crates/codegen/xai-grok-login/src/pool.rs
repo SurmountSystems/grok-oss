@@ -67,6 +67,10 @@ pub struct PoolSlot {
     /// Short reason name for the block ("rejected", "network", ...). No secrets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_blocked_reason: Option<String>,
+    /// Optional per-account plan name from the pool file. Refresh must not
+    /// overwrite it; email replacement copies it onto the new slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_label: Option<String>,
 }
 
 /// Non-secret sign-in details for one pool slot (no tokens).
@@ -374,14 +378,15 @@ impl SuperGrokPool {
             self.write_file(&file)?;
             return Ok(slot);
         }
-        let order = match matches.first().copied() {
+        let (order, plan_label) = match matches.first().copied() {
             Some(index) => {
-                file.slots
+                let existing = file
+                    .slots
                     .get(index)
-                    .expect("slot index came from this pool file")
-                    .order
+                    .expect("slot index came from this pool file");
+                (existing.order, existing.plan_label.clone())
             }
-            None => next_free_order(&file.slots),
+            None => (next_free_order(&file.slots), None),
         };
         let slot = PoolSlot {
             email,
@@ -391,6 +396,7 @@ impl SuperGrokPool {
             sign_in: PoolSignIn::from_auth(auth),
             refresh_blocked_until: None,
             refresh_blocked_reason: None,
+            plan_label,
         };
         // Step 1 and 2: the new secrets, then the new row (appended, so it is the newest).
         self.write_secrets(user_id, &auth.key, auth.refresh_token.as_deref())?;
@@ -1275,6 +1281,74 @@ mod pool_contract_tests {
 
     fn credential_file(dir: &Path) -> String {
         std::fs::read_to_string(dir.join("provider_credentials.json")).unwrap_or_default()
+    }
+
+    fn set_plan_label_on_disk(pool: &SuperGrokPool, user_id: &str, label: &str) {
+        let path = pool.path();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let mut file: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let slots = file
+            .get_mut("slots")
+            .and_then(|v| v.as_array_mut())
+            .expect("slots");
+        for slot in slots {
+            if slot.get("user_id").and_then(|v| v.as_str()) == Some(user_id) {
+                slot.as_object_mut()
+                    .expect("slot object")
+                    .insert("plan_label".into(), serde_json::Value::String(label.into()));
+            }
+        }
+        std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+    }
+
+    fn plan_label_on_disk(pool: &SuperGrokPool, user_id: &str) -> Option<String> {
+        let raw = std::fs::read_to_string(pool.path()).unwrap();
+        let file: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        file.get("slots")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .find(|slot| slot.get("user_id").and_then(|v| v.as_str()) == Some(user_id))
+            .and_then(|slot| {
+                slot.get("plan_label")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+            })
+    }
+
+    /// Configured `plan_label` survives in-place refresh and same-email rewrite.
+    #[test]
+    fn pool_slot_rewrite_keeps_configured_plan_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = SuperGrokPool::open(dir.path());
+        pool.add_account(&account("user1@example.com", "user-1", "tok-1"), &[])
+            .unwrap();
+        set_plan_label_on_disk(&pool, "user-1", "Cursor Ultra");
+        assert_eq!(
+            plan_label_on_disk(&pool, "user-1").as_deref(),
+            Some("Cursor Ultra")
+        );
+
+        pool.add_account(&account("user1@example.com", "user-1", "tok-1b"), &[])
+            .unwrap();
+        assert_eq!(
+            plan_label_on_disk(&pool, "user-1").as_deref(),
+            Some("Cursor Ultra"),
+            "in-place refresh must keep plan_label"
+        );
+
+        pool.add_account(&account("user1@example.com", "user-1b", "tok-1c"), &[])
+            .unwrap();
+        assert_eq!(
+            plan_label_on_disk(&pool, "user-1b").as_deref(),
+            Some("Cursor Ultra"),
+            "email replacement must copy plan_label"
+        );
+        assert_eq!(plan_label_on_disk(&pool, "user-1"), None);
+
+        pool.add_account(&account("user2@example.com", "user-2", "tok-2"), &[])
+            .unwrap();
+        assert_eq!(plan_label_on_disk(&pool, "user-2"), None);
     }
 
     /// Contract (#326): the pool has no cap. Far more slots than the old cap of 4, and more than

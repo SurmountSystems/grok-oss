@@ -56,6 +56,17 @@ Pool secrets stay in Secret Service at `supergrok-pool:{user_id}` and `supergrok
 
 Sampling in pooled mode uses the first pool account that is not limited as the live key, the other pool accounts in stored order as failover, then the console key last. A pool JWT hops as SuperGrok. A 429 on one pool account skips that account until its reset, then uses it again. When every pool account is limited, grok-oss names the earliest reset and uses console. A real SuperGrok HTTP 402 on a pool account hops like the single login. A client printout of 100% does not skip a pool account. grok-oss limits output is a client printout, not xAI billing truth.
 
+Each pool slot may include optional `plan_label` in `$GROK_HOME/supergrok_pool.json`. Empty, whitespace-only, and absent values are omitted. `/limits` uses that label for the pool heading and the account-tab plan row when that account's token has no plan-name claim. Example fixture:
+
+```json
+{
+  "email": "user1@example.com",
+  "user_id": "fixture-user-1",
+  "order": 0,
+  "plan_label": "Cursor Ultra"
+}
+```
+
 `$GROK_HOME/provider_credentials.json` is leftover. Live store is Secret Service. Startup migration runs once in a new binary after install. It never deletes a Secret Service item. It keeps the single login usable. It writes a dated copy of each metadata file it changes (metadata only, never secrets). If Secret Service is down, it leaves the leftover file, warns once, and does not read it as a live store. Production writes do not create `provider_credentials.json`. No grok-home file holds a credential value.
 
 Named tests for pooled login, leftover sweep, and Gate 0 live in [`FORK.md`](../../../../../FORK.md) under Named tests are contracts. Pool usage printout is on [Limits](25-limits.md).

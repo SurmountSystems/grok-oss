@@ -9,6 +9,14 @@ use crate::test_util::test_terminal;
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+
+/// Inner text of a painted `/limits` card row. Outer left and right
+/// frame glyphs stay on every row, so `line.trim()` still sees them.
+fn inner_card_line(line: &str) -> &str {
+    line.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '─' | '│' | '┌' | '┐' | '└' | '┘' | '├' | '┤')
+    })
+}
 #[test]
 fn welcome_show_toast_scrubs_control_chars() {
     let mut app = test_app();
@@ -9083,8 +9091,12 @@ fn closed_plan_header_opens_limits_and_credits_without_a_false_percent() {
             personal_at < business_at,
             "opening the card through dispatch_show_limits shows Personal before Business:\n{card}"
         );
-        let limits_section = card.lines().position(|line| line.trim() == "Limits");
-        let credits_section = card.lines().position(|line| line.trim() == "Credits");
+        let limits_section = card
+            .lines()
+            .position(|line| inner_card_line(line) == "Limits");
+        let credits_section = card
+            .lines()
+            .position(|line| inner_card_line(line) == "Credits");
         assert!(
             matches!(
                 (limits_section, credits_section),
@@ -9857,8 +9869,12 @@ fn clicking_the_header_credits_chip_switches_the_next_request_to_included_period
         personal_at < business_at,
         "the card still opens with Personal before Business:\n{card}"
     );
-    let limits_section = card.lines().position(|line| line.trim() == "Limits");
-    let credits_section = card.lines().position(|line| line.trim() == "Credits");
+    let limits_section = card
+        .lines()
+        .position(|line| inner_card_line(line) == "Limits");
+    let credits_section = card
+        .lines()
+        .position(|line| inner_card_line(line) == "Credits");
     assert!(
         matches!(
             (limits_section, credits_section),

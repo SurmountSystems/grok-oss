@@ -457,6 +457,12 @@ fn account_from_json(value: &serde_json::Value) -> Option<PoolAccountUsage> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_owned(),
+        plan: obj
+            .get("plan")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         period: intern_period(obj.get("period").and_then(|v| v.as_str()).unwrap_or("")),
         used_pct: obj.get("used_pct").and_then(|v| v.as_f64()),
         remaining_pct: obj.get("remaining_pct").and_then(|v| v.as_i64()),

@@ -5,6 +5,7 @@ mod auth_provider;
 mod config;
 pub mod credential_provider;
 pub mod credentials_store;
+pub mod detected_plan;
 #[path = "devbox_login_stub.rs"]
 pub(crate) mod devbox_login;
 pub(crate) mod device_code;
@@ -16,10 +17,11 @@ pub mod free_period_debit_unproven_guard;
 pub mod harness_secrets;
 pub mod included_poll_history;
 mod jwt;
+mod limits_leader;
 pub mod limits_pins;
 pub mod limits_snapshot_hub;
-mod limits_leader;
 mod pool_usage;
+pub use detected_plan::detect_plan;
 pub(crate) mod manager;
 // The login crate owns this model. Do not add a second copy under shell.
 use xai_grok_login::model;
@@ -117,12 +119,8 @@ pub use limits_snapshot_hub::{
     SNAPSHOT_LOCK_FILE_NAME, SNAPSHOT_TTL, SNAPSHOT_TTL_SECS, apply_limits_snapshot,
     coordinate_limits_snapshot, coordinate_limits_snapshot_immediate,
     fetch_management_into_snapshot, read_limits_snapshot_file, select_team_prepaid_meter,
-    shared_limits_snapshot_disabled, should_also_call_management_prepaid_balance, snapshot_is_stale,
-    snapshot_json_contains_secrets, write_limits_snapshot_file,
-};
-pub use pool_usage::{
-    PoolAccountUsage, PoolTotalUsage, PoolUsageLeader, PoolUsageReport, build_pool_usage_report,
-    pool_usage_look_line, refresh_pool_usage,
+    shared_limits_snapshot_disabled, should_also_call_management_prepaid_balance,
+    snapshot_is_stale, snapshot_json_contains_secrets, write_limits_snapshot_file,
 };
 pub use manager::{AuthManager, shared_api_key_provider};
 pub(crate) use manager::{AuthRemedy, SilentRefresh};
@@ -141,6 +139,10 @@ pub use openrouter::{
     is_openrouter_catalog_id, load_openrouter_api_key, load_openrouter_api_key_default,
     openrouter_balance_usd_from_credits, run_openrouter_login, run_openrouter_logout,
     store_openrouter_api_key, usd_to_cents,
+};
+pub use pool_usage::{
+    PoolAccountUsage, PoolTotalUsage, PoolUsageLeader, PoolUsageReport, build_pool_usage_report,
+    pool_usage_look_line, refresh_pool_usage,
 };
 pub(crate) use refresh::DiagnosticUploader;
 pub use secret_entry::{

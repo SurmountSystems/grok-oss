@@ -362,6 +362,7 @@ mod tests {
                 sign_in: None,
                 refresh_blocked_until: None,
                 refresh_blocked_reason: None,
+                plan_label: None,
             }],
         };
         fs::write(

@@ -122,6 +122,7 @@ fn mountinfo_parser_decodes_paths_and_reads_per_mount_flags() {
             id: 42,
             mountpoint: PathBuf::from("/tmp/deny target"),
             is_read_only: true,
+            fstype: "ext4".to_string(),
         }
     );
 }
@@ -158,6 +159,7 @@ fn data_mount_entry_requires_exact_read_only_mountpoint() {
                 id: 42,
                 mountpoint: PathBuf::from("/readonly"),
                 is_read_only: true,
+                fstype: String::new(),
             },
             Some("not the mountpoint"),
         ),
@@ -167,6 +169,7 @@ fn data_mount_entry_requires_exact_read_only_mountpoint() {
                 id: 42,
                 mountpoint: PathBuf::from("/data"),
                 is_read_only: false,
+                fstype: String::new(),
             },
             Some("not read-only"),
         ),
@@ -176,6 +179,7 @@ fn data_mount_entry_requires_exact_read_only_mountpoint() {
                 id: 42,
                 mountpoint: PathBuf::from("/real/data"),
                 is_read_only: true,
+                fstype: String::new(),
             },
             Some("not the mountpoint"),
         ),
@@ -185,6 +189,7 @@ fn data_mount_entry_requires_exact_read_only_mountpoint() {
                 id: 42,
                 mountpoint: PathBuf::from("/data"),
                 is_read_only: true,
+                fstype: String::new(),
             },
             None,
         ),

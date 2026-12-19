@@ -26,6 +26,8 @@ pub struct PoolAccountUsage {
     pub order: u32,
     /// Masked email: first two characters, `...@`, domain.
     pub account: String,
+    /// Detected plan for this account. Serialized only when Some. Never a token.
+    pub plan: Option<String>,
     /// `"weekly"` | `"monthly"` | `"unknown"`.
     pub period: &'static str,
     pub used_pct: Option<f64>,
@@ -63,9 +65,12 @@ impl Serialize for PoolAccountUsage {
         } else {
             self.pace
         };
-        let mut st = serializer.serialize_struct("PoolAccountUsage", 14)?;
+        let mut st = serializer.serialize_struct("PoolAccountUsage", 15)?;
         st.serialize_field("order", &self.order)?;
         st.serialize_field("account", &self.account)?;
+        if let Some(plan) = self.plan.as_deref() {
+            st.serialize_field("plan", &plan)?;
+        }
         st.serialize_field("period", &self.period)?;
         if let Some(v) = self.used_pct {
             st.serialize_field("used_pct", &v)?;
@@ -243,6 +248,7 @@ fn assemble_pool_usage_report(
         .collect();
     let pooled = !usable.is_empty();
     let live_id = live_identity_id(grok_home, now, &usable, pooled);
+    let loaded = pool.load_for_use(&refused).unwrap_or_default();
 
     let mut accounts = Vec::new();
     if pooled {
@@ -251,6 +257,12 @@ fn assemble_pool_usage_report(
             let row = snapshot
                 .as_ref()
                 .and_then(|doc| identity_for(&doc.identities, &slot.user_id));
+            let jwt = loaded
+                .iter()
+                .find(|account| account.slot.user_id == slot.user_id)
+                .map(|account| account.key.as_str())
+                .unwrap_or("");
+            let plan = super::detect_plan(jwt, slot.plan_label.as_deref());
             accounts.push(account_from_pool_slot(
                 slot,
                 order,
@@ -259,6 +271,7 @@ fn assemble_pool_usage_report(
                 read_at,
                 ok_reading,
                 live_id.as_deref() == Some(slot.user_id.as_str()),
+                plan,
             ));
         }
     } else {
@@ -353,6 +366,7 @@ fn account_from_pool_slot(
     read_at: Option<Timestamp>,
     ok_reading: OkReading,
     live: bool,
+    plan: Option<String>,
 ) -> PoolAccountUsage {
     fill_account(
         order,
@@ -363,6 +377,7 @@ fn account_from_pool_slot(
         ok_reading,
         live,
         slot.reset_time,
+        plan,
     )
 }
 
@@ -382,6 +397,7 @@ fn account_from_listing(
         read_at,
         ok_reading,
         live,
+        None,
         None,
     )
 }
@@ -411,6 +427,7 @@ fn fill_account(
     ok_reading: OkReading,
     live: bool,
     rate_limited_until: Option<Timestamp>,
+    plan: Option<String>,
 ) -> PoolAccountUsage {
     let period = period_label(row.and_then(|r| r.period_type.as_deref()));
     let next_reset = row.and_then(|r| r.period_end.as_deref().and_then(parse_reset));
@@ -437,6 +454,7 @@ fn fill_account(
         return PoolAccountUsage {
             order,
             account,
+            plan,
             period,
             used_pct: None,
             remaining_pct: None,
@@ -470,6 +488,7 @@ fn fill_account(
     PoolAccountUsage {
         order,
         account,
+        plan,
         period,
         used_pct: Some(used),
         remaining_pct,
@@ -962,6 +981,39 @@ mod tests {
         assert_ne!(used, 50.0, "must not sum two unified rows into 50% used");
     }
 
+    #[test]
+    fn pool_usage_report_serializes_plan_from_slot_label_when_jwt_has_no_plan_name_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::write(
+            home.join("supergrok_pool.json"),
+            serde_json::json!({
+                "slots": [{
+                    "email": "user1@example.com",
+                    "user_id": "user-1",
+                    "order": 1,
+                    "plan_label": "Cursor Ultra",
+                    "sign_in": { "oidc_issuer": "https://auth.example-host" }
+                }]
+            })
+            .to_string(),
+        )
+        .expect("pool file");
+        let report = build_pool_usage_report(home, Timestamp::from_second(1_700_000_000).unwrap());
+        let json = serde_json::to_value(&report).expect("serialize");
+        let account = json
+            .get("accounts")
+            .and_then(|a| a.as_array())
+            .and_then(|a| a.first());
+        let plan = account.and_then(|a| a.get("plan")).and_then(|v| v.as_str());
+        assert_eq!(plan, Some("Cursor Ultra"));
+        let dumped = json.to_string();
+        assert!(
+            !dumped.contains("eyJ") && !dumped.contains("tok-"),
+            "report JSON must not include tokens: {dumped}"
+        );
+    }
+
     fn pool_slot(email: &str, user_id: &str, order: u32) -> xai_grok_login::PoolSlot {
         xai_grok_login::PoolSlot {
             email: email.into(),
@@ -971,6 +1023,7 @@ mod tests {
             sign_in: None,
             refresh_blocked_until: None,
             refresh_blocked_reason: None,
+            plan_label: None,
         }
     }
 

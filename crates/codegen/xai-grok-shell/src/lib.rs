@@ -42,6 +42,8 @@ pub mod auth {
     pub mod accounts_tab;
     #[path = "allowance_exhaust_from_billing.rs"]
     pub mod allowance_exhaust_from_billing;
+    #[path = "detected_plan.rs"]
+    pub mod detected_plan;
     #[path = "dual_auth_status.rs"]
     pub mod dual_auth_status;
     #[path = "free_period_debit_unproven_guard.rs"]
@@ -82,6 +84,7 @@ pub mod auth {
         supergrok_billing_poll_outcomes_snapshot, supergrok_identity_last_poll_auth_failed,
         supergrok_identity_last_poll_ok, supergrok_out_of_allowance_with_console_ready,
     };
+    pub use detected_plan::detect_plan;
     pub use dual_auth_status::{
         DualAuthStatus, NOTE_SINGLE_SUPERGROK_SESSION_CANNOT_SEE_TEAM_PLAN,
         collect_dual_auth_status, collect_dual_auth_status_with,

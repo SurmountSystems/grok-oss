@@ -14,6 +14,9 @@ use ratatui::text::{Line, Span};
 
 use crate::theme::Theme;
 use crate::views::limits_honesty::NOTE_LIMITS_PRINTOUT_NOT_USAGE;
+use crate::views::limits_pool_heading::{
+    account_plan_row_title, plan_from_jwt_and_config, pool_heading,
+};
 use crate::views::limits_snapshot::{
     AllowanceMeterTone, IncludedSource, LimitsSnapshot, countdown_is_zero, earliest_reset_at,
     format_limits_detail_with_meter_source, format_reset_countdown,
@@ -157,12 +160,10 @@ fn inject_countdown_line(body: &str, countdown: &str) -> String {
     out
 }
 
-const SUPERGROK_POOL_HEADING: &str = "SuperGrok pool (client printout, not xAI billing truth):";
-
 fn pool_section_scroll(lines: &[String]) -> Option<u16> {
     lines
         .iter()
-        .position(|line| line.trim_start().starts_with("SuperGrok pool"))
+        .position(|line| line.contains(" pool:"))
         .map(|idx| idx as u16)
 }
 
@@ -174,13 +175,20 @@ fn super_grok_pool_section_lines(snap: &LimitsSnapshot) -> Vec<String> {
     if report.accounts.is_empty() && report.mode != "pooled" {
         return Vec::new();
     }
+    let plans: Vec<Option<&str>> = report
+        .accounts
+        .iter()
+        .map(|acct| acct.plan.as_deref())
+        .collect();
+    let heading = pool_heading(&plans);
+    let include_plan_on_rows = heading == "Account pool:";
     let mut lines = vec![
         String::new(),
-        SUPERGROK_POOL_HEADING.to_string(),
+        heading,
         format!("  {}", pool_mode_surface(report)),
     ];
     for acct in &report.accounts {
-        lines.push(format_pool_account_row(acct));
+        lines.push(format_pool_account_row(acct, include_plan_on_rows));
     }
     lines.push(format_pool_total_row(&report.total));
     lines
@@ -229,7 +237,10 @@ fn pool_remaining_phrase(remaining_pct: Option<i64>) -> String {
     }
 }
 
-fn format_pool_account_row(acct: &xai_grok_shell::auth::PoolAccountUsage) -> String {
+fn format_pool_account_row(
+    acct: &xai_grok_shell::auth::PoolAccountUsage,
+    include_plan: bool,
+) -> String {
     let used = pool_used_phrase(acct.used_pct);
     let remaining = pool_remaining_phrase(acct.remaining_pct);
     let pace = pool_pace_sentence(acct.pace, acct.pace_points);
@@ -239,8 +250,18 @@ fn format_pool_account_row(acct: &xai_grok_shell::auth::PoolAccountUsage) -> Str
     };
     let reading = pool_reading_phrase(acct.reading);
     let live = if acct.live { "  live" } else { "" };
+    let plan_bit = if include_plan {
+        acct.plan
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|plan| format!("  {plan}"))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     format!(
-        "  {}  {}  {used}  {remaining}  {pace}  {reset}  {reading}{live}",
+        "  {}  {}{plan_bit}  {used}  {remaining}  {pace}  {reset}  {reading}{live}",
         acct.order, acct.account
     )
 }
@@ -813,14 +834,89 @@ fn account_billing_fields(
 /// A hard-expired row is not a session. The other role's token is not this
 /// role's session.
 fn account_has_live_session(role: xai_grok_shell::auth::SupergrokAccountRole) -> bool {
+    live_session_jwt_and_user_id(role).is_some()
+}
+
+/// Live JWT and `user_id` for `role`. A hard-expired row is not a session.
+fn live_session_jwt_and_user_id(
+    role: xai_grok_shell::auth::SupergrokAccountRole,
+) -> Option<(String, String)> {
+    session_jwt_and_user_id(role, true)
+}
+
+/// JWT and `user_id` for `role`. Live rows win. When `require_live` is false,
+/// a hard-expired stored row still identifies the account so plan detection
+/// can use a plan-name claim or pool `plan_label`.
+fn session_jwt_and_user_id(
+    role: xai_grok_shell::auth::SupergrokAccountRole,
+    require_live: bool,
+) -> Option<(String, String)> {
     let home = limits_reading_grok_home();
-    xai_grok_shell::auth::load_supergrok_session_candidates(&home)
-        .iter()
-        .any(|candidate| {
-            !candidate.hard_expired
-                && candidate.headroom.role == role
-                && !candidate.access_token.trim().is_empty()
+    let candidates = xai_grok_shell::auth::load_supergrok_session_candidates(&home);
+    let live = candidates.iter().find(|candidate| {
+        !candidate.hard_expired
+            && candidate.headroom.role == role
+            && !candidate.access_token.trim().is_empty()
+    });
+    let candidate = if require_live {
+        live
+    } else {
+        live.or_else(|| {
+            candidates.iter().find(|candidate| {
+                candidate.headroom.role == role && !candidate.access_token.trim().is_empty()
+            })
         })
+    }?;
+    let jwt = candidate.access_token.clone();
+    let user_id = user_id_for_access_token(&home, &jwt);
+    Some((jwt, user_id))
+}
+
+fn user_id_for_access_token(home: &std::path::Path, jwt: &str) -> String {
+    xai_grok_shell::auth::read_auth_json(&home.join("auth.json"))
+        .ok()
+        .and_then(|map| {
+            map.values()
+                .find(|auth| auth.key.trim() == jwt.trim())
+                .map(|auth| auth.user_id.trim().to_owned())
+                .filter(|id| !id.is_empty())
+        })
+        .unwrap_or_default()
+}
+
+/// `plan_label` for `user_id` from the pool file. JSON lookup so this crate
+/// does not construct `PoolSlot`.
+fn plan_label_for_user_id(home: &std::path::Path, user_id: &str) -> Option<String> {
+    if user_id.is_empty() {
+        return None;
+    }
+    let text = std::fs::read_to_string(home.join(xai_grok_login::POOL_FILE_NAME)).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let slots = value.get("slots")?.as_array()?;
+    for slot in slots {
+        if slot.get("user_id").and_then(|v| v.as_str()) != Some(user_id) {
+            continue;
+        }
+        let label = slot
+            .get("plan_label")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if label.is_empty() {
+            return None;
+        }
+        return Some(label.to_owned());
+    }
+    None
+}
+
+fn detected_plan_for_account_tab(
+    role: xai_grok_shell::auth::SupergrokAccountRole,
+) -> Option<String> {
+    let home = limits_reading_grok_home();
+    let (jwt, user_id) = session_jwt_and_user_id(role, false)?;
+    let config_label = plan_label_for_user_id(&home, &user_id);
+    plan_from_jwt_and_config(&jwt, config_label.as_deref())
 }
 
 fn missing_session_line(role: xai_grok_shell::auth::SupergrokAccountRole) -> &'static str {
@@ -833,7 +929,7 @@ fn missing_session_line(role: xai_grok_shell::auth::SupergrokAccountRole) -> &'s
 
 /// Limits and Credits sections for the open account.
 ///
-/// One `Limits` heading and one `Credits` heading. The Heavy row is this
+/// One `Limits` heading and one `Credits` heading. The plan row is this
 /// tab's identity only. Included usage is that account's percent remaining.
 /// Prepaid balance is that account's own cents when the billing response
 /// has them. Empty fields stay empty. A missing session adds one line.
@@ -856,22 +952,15 @@ fn personal_snapshot_poll_outcome_is_reauth() -> bool {
         .any(|row| row.identity_id == personal.headroom.identity_id && row.poll_outcome == "reauth")
 }
 
-fn heavy_row_title(role: xai_grok_shell::auth::SupergrokAccountRole) -> &'static str {
-    if role == xai_grok_shell::auth::SupergrokAccountRole::Business {
-        "Business SuperGrok Heavy"
-    } else {
-        "Personal SuperGrok Heavy"
-    }
-}
-
-/// One Heavy meter line for the open tab. Remaining percent uses the same
+/// One plan-row meter line for the open tab. Remaining percent uses the same
 /// arithmetic as `limits_percent_figure`. Dollars are SuperGrok dollar
 /// credits for this identity. Unread prepaid is omitted.
 fn heavy_row_line(
     role: xai_grok_shell::auth::SupergrokAccountRole,
     fields: &AccountBillingFields,
 ) -> String {
-    let mut line = heavy_row_title(role).to_string();
+    let plan = detected_plan_for_account_tab(role);
+    let mut line = account_plan_row_title(role, plan.as_deref());
     if let Some(pct) = fields.usage_pct.filter(|pct| pct.is_finite()) {
         let used = pct.round().clamp(0.0, 100.0) as u8;
         let remaining = 100u8.saturating_sub(used);
@@ -1686,26 +1775,29 @@ pub fn render_limits_modal(
         );
         y = y.saturating_add(1);
     }
-    // The section parser drops any row that still has a frame glyph. Clear
-    // those glyphs on the section rows only, inside the popup, so Limits and
-    // Credits stay on the card and stay readable as sections.
+    // Clear inner frame glyphs on section rows only. Leave popup.x and
+    // popup.x + popup.width - 1 so the card frame stays.
     if let Some(popup) = state.window.popup_area {
         clear_section_frame_glyphs(buf, popup, &section_rows);
     }
 }
 
-/// Remove frame glyphs on section rows so those rows stay inside the card
-/// and the section parser can read them.
+/// Remove inner frame glyphs on section rows. Outer left and right cells
+/// stay so the card border is intact.
 fn clear_section_frame_glyphs(buf: &mut Buffer, popup: Rect, rows: &[u16]) {
     let bottom = popup.y.saturating_add(popup.height);
-    let right = popup.x.saturating_add(popup.width);
+    if popup.width < 3 {
+        return;
+    }
+    let inner_left = popup.x.saturating_add(1);
+    let inner_right = popup.x.saturating_add(popup.width.saturating_sub(1));
     for y in rows {
         let y = *y;
         if y < popup.y || y >= bottom {
             continue;
         }
-        let mut x = popup.x;
-        while x < right {
+        let mut x = inner_left;
+        while x < inner_right {
             let Some(cell) = buf.cell_mut((x, y)) else {
                 x = x.saturating_add(1);
                 continue;
@@ -1818,6 +1910,22 @@ mod tests {
     use crate::views::credit_bar::{ConsoleTeamPrepaidGap, CreditBalance, SamplingIdentityKind};
     use crate::views::limits_snapshot::LimitsSnapshot;
 
+    /// Inner text of a painted `/limits` card row. Outer left and right
+    /// frame glyphs stay on every row, so `line.trim()` still sees them.
+    fn inner_card_line(line: &str) -> &str {
+        line.trim_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '─' | '│' | '┌' | '┐' | '└' | '┘' | '├' | '┤')
+        })
+    }
+
+    fn collapsed_inner_card(card: &str) -> String {
+        card.lines()
+            .map(inner_card_line)
+            .flat_map(|line| line.split_whitespace())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     fn weekly_bal(pct: f64, reset_at: Timestamp) -> CreditBalance {
         CreditBalance {
             usage_pct: pct,
@@ -1870,6 +1978,7 @@ mod tests {
                 xai_grok_shell::auth::PoolAccountUsage {
                     order: 1,
                     account: "al...@example.com".into(),
+                    plan: None,
                     period: "weekly",
                     used_pct: Some(62.0),
                     remaining_pct: Some(38),
@@ -1885,6 +1994,7 @@ mod tests {
                 xai_grok_shell::auth::PoolAccountUsage {
                     order: 2,
                     account: "bo...@example.com".into(),
+                    plan: None,
                     period: "weekly",
                     used_pct: Some(50.0),
                     remaining_pct: Some(50),
@@ -1959,8 +2069,19 @@ mod tests {
         );
         let heading = lines
             .iter()
-            .position(|line| line.trim_start().starts_with("SuperGrok pool"))
-            .expect("SuperGrok pool heading");
+            .position(|line| line.contains(" pool:"))
+            .expect("pool heading");
+        assert_eq!(
+            lines[heading].trim(),
+            "Account pool:",
+            "fixture with plan None shows Account pool: {joined}"
+        );
+        assert!(
+            !lines[heading].contains("client printout")
+                && !lines[heading].contains("not xAI billing truth"),
+            "pool heading has no parenthetical: {}",
+            lines[heading]
+        );
         assert!(
             heading > 0,
             "pool section is not the first line so /limits pool can scroll to it"
@@ -2006,6 +2127,145 @@ mod tests {
                 && !joined.to_ascii_lowercase().contains("extras")
                 && !joined.contains("free SuperGrok"),
             "must not call a pool used up, teach extras, or call SuperGrok free: {joined}"
+        );
+    }
+
+    #[test]
+    fn pool_heading_account_pool_when_config_labels_are_mixed() {
+        let reset = str::parse::<Timestamp>("2026-08-03T19:25:00Z").unwrap();
+        let now = str::parse::<Timestamp>("2026-08-01T12:00:00Z").unwrap();
+        let mut report = fixture_pooled_report();
+        report.accounts[0].plan = Some("Cursor Ultra".into());
+        report.accounts[1].plan = Some("SuperGrok Heavy".into());
+        let bal = weekly_bal(24.0, reset);
+        let snap =
+            LimitsSnapshot::from_billing(Some(&bal), None, SamplingIdentityKind::SuperGrokSession)
+                .with_pool_usage(report);
+        let state = LimitsModalState::new(snap);
+        let lines = state.content_lines(now);
+        let joined = lines.join("\n");
+        let heading = lines
+            .iter()
+            .position(|line| line.contains(" pool:"))
+            .expect("pool heading");
+        assert_eq!(
+            lines[heading].trim(),
+            "Account pool:",
+            "mixed config labels show Account pool: {joined}"
+        );
+        let row1 = lines
+            .iter()
+            .find(|line| line.contains("al...@example.com"))
+            .expect("first account row");
+        let row2 = lines
+            .iter()
+            .find(|line| line.contains("bo...@example.com"))
+            .expect("second account row");
+        assert!(
+            row1.contains("Cursor Ultra"),
+            "first slot plan is on its row: {row1}"
+        );
+        assert!(
+            row2.contains("SuperGrok Heavy"),
+            "second slot plan is on its row: {row2}"
+        );
+        assert!(
+            !row1.contains("SuperGrok Heavy"),
+            "first row must not carry the other slot's plan: {row1}"
+        );
+        assert!(
+            !row2.contains("Cursor Ultra"),
+            "second row must not carry the other slot's plan: {row2}"
+        );
+    }
+
+    fn paint_pooled_limits_card() -> (Buffer, Rect, LimitsModalState) {
+        let reset = str::parse::<Timestamp>("2026-08-03T19:25:00Z").unwrap();
+        let now = str::parse::<Timestamp>("2026-08-01T12:00:00Z").unwrap();
+        let bal = weekly_bal(24.0, reset);
+        let snap =
+            LimitsSnapshot::from_billing(Some(&bal), None, SamplingIdentityKind::SuperGrokSession)
+                .with_pool_usage(fixture_pooled_report());
+        let mut state = LimitsModalState::new(snap);
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 120, 40);
+        let mut buf = Buffer::empty(area);
+        render_limits_modal(&mut buf, area, &mut state, &theme, false, now);
+        (buf, area, state)
+    }
+
+    fn is_box_frame_glyph(symbol: &str) -> bool {
+        matches!(symbol, "─" | "│" | "┌" | "┐" | "└" | "┘" | "├" | "┤")
+    }
+
+    #[test]
+    fn limits_card_keeps_outer_left_and_right_borders_on_every_row() {
+        let (buf, _area, state) = paint_pooled_limits_card();
+        let popup = state.window.popup_area.expect("popup");
+        let right = popup.x.saturating_add(popup.width.saturating_sub(1));
+        let bottom = popup.y.saturating_add(popup.height.saturating_sub(1));
+        for y in popup.y..=bottom {
+            let left_g = buf[(popup.x, y)].symbol();
+            let right_g = buf[(right, y)].symbol();
+            let (want_left, want_right) = if y == popup.y {
+                ("┌", "┐")
+            } else if y == bottom {
+                ("└", "┘")
+            } else {
+                ("│", "│")
+            };
+            assert_eq!(
+                left_g, want_left,
+                "left frame at y={y} popup={popup:?} must stay {want_left}, got {left_g:?}"
+            );
+            assert_eq!(
+                right_g, want_right,
+                "right frame at y={y} popup={popup:?} must stay {want_right}, got {right_g:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn limits_card_keeps_border_glyphs_on_popup_x() {
+        let (buf, _area, state) = paint_pooled_limits_card();
+        let popup = state.window.popup_area.expect("popup");
+        let bottom = popup.y.saturating_add(popup.height.saturating_sub(1));
+        for y in popup.y..=bottom {
+            let glyph = buf[(popup.x, y)].symbol();
+            assert!(
+                is_box_frame_glyph(glyph),
+                "popup.x must keep a frame glyph at y={y}, got {glyph:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn limits_card_keeps_border_glyphs_on_popup_x_plus_width_minus_one() {
+        let (buf, _area, state) = paint_pooled_limits_card();
+        let popup = state.window.popup_area.expect("popup");
+        let right = popup.x.saturating_add(popup.width.saturating_sub(1));
+        let bottom = popup.y.saturating_add(popup.height.saturating_sub(1));
+        for y in popup.y..=bottom {
+            let glyph = buf[(right, y)].symbol();
+            assert!(
+                is_box_frame_glyph(glyph),
+                "popup.x+width-1 must keep a frame glyph at y={y}, got {glyph:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn limits_and_credits_section_rows_are_not_dropped_as_chrome() {
+        let (buf, area, state) = paint_pooled_limits_card();
+        let body = account_body_lines(&buf, area, &state);
+        let joined = body.join("\n");
+        assert!(
+            section_text(&body, "Limits").is_some(),
+            "Limits section must stay readable after outer borders are kept: {joined}"
+        );
+        assert!(
+            section_text(&body, "Credits").is_some(),
+            "Credits section must stay readable after outer borders are kept: {joined}"
         );
     }
 
@@ -2508,11 +2768,13 @@ mod tests {
             "Personal comes before Business on the tab row:\n{tab_line}"
         );
         assert!(
-            opened.lines().any(|line| line.trim() == "Limits"),
+            opened.lines().any(|line| inner_card_line(line) == "Limits"),
             "Limits is a section inside the open tab:\n{opened}"
         );
         assert!(
-            opened.lines().any(|line| line.trim() == "Credits"),
+            opened
+                .lines()
+                .any(|line| inner_card_line(line) == "Credits"),
             "Credits is a section inside the open tab:\n{opened}"
         );
         assert_eq!(
@@ -5051,8 +5313,8 @@ mod tests {
             "Personal is ordered before Business:\n{tab_line}"
         );
         assert!(
-            card.lines().any(|line| line.trim() == "Limits")
-                && card.lines().any(|line| line.trim() == "Credits"),
+            card.lines().any(|line| inner_card_line(line) == "Limits")
+                && card.lines().any(|line| inner_card_line(line) == "Credits"),
             "Limits and Credits are sections inside the open tab:\n{card}"
         );
 
@@ -5089,8 +5351,12 @@ mod tests {
             "Personal stays before Business when the meter is SuperGrok dollar credits:\n{dollar_tabs}"
         );
         assert!(
-            dollar_card.lines().any(|line| line.trim() == "Limits")
-                && dollar_card.lines().any(|line| line.trim() == "Credits"),
+            dollar_card
+                .lines()
+                .any(|line| inner_card_line(line) == "Limits")
+                && dollar_card
+                    .lines()
+                    .any(|line| inner_card_line(line) == "Credits"),
             "Limits and Credits stay sections when the meter is SuperGrok dollar credits:\n{dollar_card}"
         );
 
@@ -5241,8 +5507,12 @@ mod tests {
             "Personal is ordered before Business:\n{drawing_tabs}"
         );
         assert!(
-            drawing_card.lines().any(|line| line.trim() == "Limits")
-                && drawing_card.lines().any(|line| line.trim() == "Credits"),
+            drawing_card
+                .lines()
+                .any(|line| inner_card_line(line) == "Limits")
+                && drawing_card
+                    .lines()
+                    .any(|line| inner_card_line(line) == "Credits"),
             "Limits and Credits are sections inside the open tab:\n{drawing_card}"
         );
 
@@ -5357,8 +5627,12 @@ mod tests {
             "Personal stays before Business:\n{credits_tabs}"
         );
         assert!(
-            credits_card.lines().any(|line| line.trim() == "Limits")
-                && credits_card.lines().any(|line| line.trim() == "Credits"),
+            credits_card
+                .lines()
+                .any(|line| inner_card_line(line) == "Limits")
+                && credits_card
+                    .lines()
+                    .any(|line| inner_card_line(line) == "Credits"),
             "Limits and Credits are sections inside the open Business tab:\n{credits_card}"
         );
 
@@ -5822,8 +6096,8 @@ mod tests {
             "opening the control shows Personal before Business:\n{tab_line}"
         );
         assert!(
-            card.lines().any(|line| line.trim() == "Limits")
-                && card.lines().any(|line| line.trim() == "Credits"),
+            card.lines().any(|line| inner_card_line(line) == "Limits")
+                && card.lines().any(|line| inner_card_line(line) == "Credits"),
             "Limits and Credits are sections inside the open tab:\n{card}"
         );
         assert_eq!(state.window.active_tab, LIMITS_TAB);
@@ -6058,7 +6332,7 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let collapsed = card.split_whitespace().collect::<Vec<_>>().join(" ");
+        let collapsed = collapsed_inner_card(&card);
         assert!(
             collapsed.contains(owed),
             "the Personal tab must contain `{owed}` when pollOutcome is reauth:\n{card}"
@@ -6570,7 +6844,22 @@ mod tests {
         taking.then_some(body)
     }
 
+    fn strip_popup_outer_cells(line: &str, area: Rect, popup: Rect) -> String {
+        let chars: Vec<char> = line.chars().collect();
+        let start = popup.x.saturating_sub(area.x) as usize;
+        let width = popup.width as usize;
+        if width < 2 {
+            return line.to_string();
+        }
+        let end = start.saturating_add(width).min(chars.len());
+        if start >= chars.len() || end.saturating_sub(start) < 2 {
+            return chars.get(start..end).unwrap_or(&[]).iter().collect();
+        }
+        chars[start + 1..end - 1].iter().collect()
+    }
+
     fn account_body_lines(buf: &Buffer, area: Rect, state: &LimitsModalState) -> Vec<String> {
+        let popup = state.window.popup_area.unwrap_or(area);
         let tab_rows: Vec<u16> = state
             .window
             .tab_rects
@@ -6580,11 +6869,17 @@ mod tests {
         painted_lines(buf, area)
             .into_iter()
             .enumerate()
-            .filter(|(index, line)| {
-                let y = area.y.saturating_add(*index as u16);
-                !tab_rows.contains(&y) && !line_is_chrome_or_footer(line)
+            .filter_map(|(index, line)| {
+                let y = area.y.saturating_add(index as u16);
+                if tab_rows.contains(&y) {
+                    return None;
+                }
+                let inner = strip_popup_outer_cells(&line, area, popup);
+                if line_is_chrome_or_footer(&inner) {
+                    return None;
+                }
+                Some(inner)
             })
-            .map(|(_, line)| line)
             .collect()
     }
 
@@ -6898,6 +7193,13 @@ mod tests {
             serde_json::to_vec_pretty(&map).expect("auth.json"),
         )
         .expect("write auth.json");
+        write_pool_plan_labels(
+            home.path(),
+            &[
+                ("user1@example.com", "u-personal-heavy", "SuperGrok Heavy"),
+                ("user2@example.com", "u-business-heavy", "SuperGrok Heavy"),
+            ],
+        );
 
         let personal_id =
             poll_target_for_role(xai_grok_shell::auth::SupergrokAccountRole::Personal)
@@ -7025,6 +7327,51 @@ mod tests {
         );
         assert!(card.contains("Resets in: 6d 3h"), "{owed}\n{card}");
         assert!(!card.contains("Resets in: 6d 11h"), "{owed}\n{card}");
+    }
+
+    fn write_pool_plan_labels(home: &std::path::Path, slots: &[(&str, &str, &str)]) {
+        let rows: Vec<serde_json::Value> = slots
+            .iter()
+            .enumerate()
+            .map(|(i, (email, user_id, plan_label))| {
+                serde_json::json!({
+                    "email": email,
+                    "user_id": user_id,
+                    "order": i,
+                    "plan_label": plan_label,
+                })
+            })
+            .collect();
+        std::fs::write(
+            home.join(xai_grok_login::POOL_FILE_NAME),
+            serde_json::json!({ "slots": rows }).to_string(),
+        )
+        .expect("pool plan_label fixture");
+    }
+
+    /// Config `plan_label` on the Business slot is Cursor Ultra. The Business
+    /// tab paints `Business Cursor Ultra`, not a hardcoded SuperGrok Heavy row.
+    #[test]
+    #[serial_test::serial]
+    fn account_tab_plan_row_business_cursor_ultra_from_config_label() {
+        let fixture = seed_dual_heavy_identities();
+        write_pool_plan_labels(
+            fixture._home.path(),
+            &[
+                ("user1@example.com", "u-personal-heavy", "SuperGrok Heavy"),
+                ("user2@example.com", "u-business-heavy", "Cursor Ultra"),
+            ],
+        );
+        let mut state = LimitsModalState::new(dual_heavy_snapshot(fixture.personal_end));
+        let card = paint_limits_tab(&mut state, CREDITS_TAB, fixture.now);
+        assert!(
+            card.contains("Business Cursor Ultra"),
+            "Business tab must use the pool plan_label Cursor Ultra:\n{card}"
+        );
+        assert!(
+            !card.contains("Business SuperGrok Heavy"),
+            "Business tab must not keep a hardcoded SuperGrok Heavy title:\n{card}"
+        );
     }
 
     /// Owed: Personal reset line is `Resets in: 6d 3h` (minutes and seconds
