@@ -597,6 +597,7 @@ mod tests {
 
     /// Multi-line commands and commands longer than [`MAX_VALUE_LEN`] bytes must reach the shell, not be rejected for exceeding the length limit.
     #[test]
+    #[serial_test::serial]
     fn multi_line_and_long_commands_still_run() {
         let multi_line = "true\necho '{\"name\": \"multi-line\"}'";
         let resolved = resolve(FeedbackUserConfig {
@@ -615,6 +616,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn command_output_wins_then_falls_back_per_field() {
         // A command's emitted fields win over the declarative sources.
         let resolved = resolve(FeedbackUserConfig {
@@ -651,6 +653,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn command_failure_falls_back_to_declarative_sources() {
         for command in [
             "/nonexistent/grok-identity-binary", // command not found: sh exits 127
@@ -671,6 +674,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn cache_resolves_once_per_config_and_reresolves_on_change() {
         let dir = tempfile::tempdir().unwrap();
         let counter = dir.path().join("runs");
@@ -725,6 +729,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn cache_incomplete_results_expire_after_ttl() {
         let dir = tempfile::tempdir().unwrap();
         // First run resolves only the username; later runs resolve both.
@@ -781,6 +786,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn cache_retry_keeps_a_previously_resolved_field() {
         // First run resolves only the name; the post-TTL retry resolves only the email
         // The retry must not drop the name the first run already resolved
@@ -850,6 +856,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn cache_single_flights_concurrent_resolution() {
         // Two concurrent submissions must run the slow command once, not once each
         // The cache holds its lock across resolution so the work isn't duplicated

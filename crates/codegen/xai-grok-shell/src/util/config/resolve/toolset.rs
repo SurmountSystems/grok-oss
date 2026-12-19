@@ -199,6 +199,7 @@ mod login_shell_capture_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn env_beats_config_and_remote() {
         let _g = guard();
         unsafe { std::env::set_var(ENV_LOGIN_SHELL_CAPTURE, "0") };
@@ -212,6 +213,7 @@ mod login_shell_capture_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn requirements_win_outright() {
         let _g = guard();
         unsafe { std::env::set_var(ENV_LOGIN_SHELL_CAPTURE, "1") };
@@ -275,6 +277,7 @@ mod login_shell_capture_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn env_beats_overlay() {
         let _g = guard();
         // `GROK_LOGIN_ENV` outranks the overlay

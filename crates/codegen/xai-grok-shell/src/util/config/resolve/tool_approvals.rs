@@ -196,6 +196,7 @@ mod remember_tool_approvals_gate_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn env_overrides_config_and_remote() {
         let _g = guard();
         unsafe { std::env::set_var(ENV_REMEMBER_TOOL_APPROVALS, "1") };
@@ -207,6 +208,7 @@ mod remember_tool_approvals_gate_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn requirement_beats_env() {
         let _g = guard();
         unsafe { std::env::set_var(ENV_REMEMBER_TOOL_APPROVALS, "1") };

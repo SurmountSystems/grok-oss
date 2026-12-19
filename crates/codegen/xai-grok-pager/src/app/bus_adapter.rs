@@ -33,6 +33,21 @@ use crate::views::plan_approval_view::{PlanApprovalFocus, PlanPromptIntent};
 /// Error code and effect when `bus type` is refused because the plan review
 /// screen has the plan focused (issue #314). Use `bus touch approve|revise|comment`.
 pub(crate) const PLAN_REVIEW_OPEN: &str = "plan_review_open";
+/// Error code when bus type --submit (Enter) is refused because the session's
+/// sign-in has expired (ReAuthRequired prompt on scrollback, issue #320).
+pub(crate) const AUTH_EXPIRED: &str = "auth_expired";
+/// Re-authentication hint paired with error: auth_expired on bus type --submit.
+pub(crate) const AUTH_EXPIRED_HINT: &str = "Session sign-in has expired; run grok-oss login (or /login in the session) to re-authenticate.";
+
+/// True when the agent has a recent ReAuthRequired prompt on scrollback and
+/// the composer is not submitting /login.
+pub(crate) fn auth_expired_blocks_submit(agent: &AgentView) -> bool {
+    if !crate::app::dispatch::scrollback_has_reauth_prompt(&agent.scrollback) {
+        return false;
+    }
+    let draft = agent.prompt.text();
+    !draft.trim().starts_with("/login")
+}
 
 /// True when the plan review screen has the plan itself focused, not a text
 /// box. Text typed then would end up in a plan line comment on Enter, so the

@@ -410,6 +410,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn env_off_preserves_unicode() {
         let _g = lock_and_reset();
         unsafe {

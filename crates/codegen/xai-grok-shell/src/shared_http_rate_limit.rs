@@ -289,6 +289,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn observe_http_rate_limit_writes_shared_store() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = std::env::var_os(DISABLE_ENV);
@@ -338,6 +339,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn wait_before_http_respects_shared_cooldown() {
         let prev = {
             let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());

@@ -1,4 +1,6 @@
 #[cfg(test)]
+mod env_isolation_tests;
+#[cfg(test)]
 mod keyring_isolation_tests;
 pub(crate) mod lsp_runtime;
 

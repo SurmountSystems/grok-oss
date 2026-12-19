@@ -500,3 +500,109 @@ fn socket_bus_quit_is_accepted_and_quits_the_tui() {
         fx.app.pending_effects
     );
 }
+
+/// Issue #320: with a fake server returning 401 and an expired login, plain
+/// `bus type` still replies ok, while the `--submit` Enter step replies
+/// `error: auth_expired` instead of `io` (or silently succeeding).
+#[test]
+#[serial(eyes_live_grok_home)]
+fn socket_bus_type_submit_replies_auth_expired_after_401_on_expired_login() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    let mut fx = live_act_fixture("ae");
+    let (runtime, home, _state, session_id) = cloned_paths(&fx);
+
+    // Seed an expired OIDC login in the isolated GROK_HOME.
+    let expired_auth = serde_json::json!({
+        "key": "expired-test-token",
+        "auth_mode": "oidc",
+        "expires_at": "2020-01-01T00:00:00Z"
+    });
+    std::fs::write(
+        home.join("auth.json"),
+        serde_json::to_string(&expired_auth).expect("serialize expired auth"),
+    )
+    .expect("write expired auth.json");
+
+    // Start a fake HTTP server that rejects the expired bearer with HTTP 401.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake 401 server");
+    let addr = listener.local_addr().expect("fake 401 server addr");
+    let server = std::thread::spawn(move || {
+        if let Ok((mut conn, _)) = listener.accept() {
+            let mut req_buf = [0u8; 512];
+            let _ = conn.read(&mut req_buf);
+            let body = r#"{"error":"Your session has expired"}"#;
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = conn.write_all(resp.as_bytes());
+        }
+    });
+
+    // Hit the fake server with the expired login and confirm it returns 401.
+    let mut probe = TcpStream::connect(addr).expect("connect fake 401 server");
+    probe
+        .write_all(b"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer expired-test-token\r\nContent-Length: 0\r\n\r\n")
+        .expect("write probe request");
+    let mut resp_text = String::new();
+    probe
+        .read_to_string(&mut resp_text)
+        .expect("read 401 response");
+    server.join().expect("join fake 401 server");
+    assert!(
+        resp_text.starts_with("HTTP/1.1 401"),
+        "expected 401, got {resp_text}"
+    );
+
+    // Surface the 401 terminal auth failure on the L1 session (ReAuthRequired banner).
+    for agent in fx.app.agents.values_mut() {
+        if agent
+            .session
+            .session_id
+            .as_ref()
+            .is_some_and(|id| id.to_string() == session_id)
+        {
+            agent
+                .scrollback
+                .push_block(crate::scrollback::RenderBlock::session_event(
+                    crate::scrollback::blocks::SessionEvent::ReAuthRequired,
+                ));
+        }
+    }
+
+    // Plain `bus type` without --submit must still succeed (`ok: type`).
+    let rt_type = runtime.clone();
+    let sid_type = session_id.clone();
+    let type_client = std::thread::spawn(move || {
+        send_type(
+            &rt_type,
+            &sid_type,
+            "type",
+            CLIENT,
+            "sock-type-auth-1",
+            "Restart wave 2",
+        )
+    });
+    serve_one_socket_act(&fx._listener, &fx.app, &session_id);
+    type_client
+        .join()
+        .expect("type client thread")
+        .expect("plain bus type must still succeed when sign-in is expired");
+
+    // The `--submit` Enter step must refuse with `auth_expired`, never `io` or Ok.
+    let rt_key = runtime.clone();
+    let sid_key = session_id.clone();
+    let key_client = std::thread::spawn(move || {
+        send_type(&rt_key, &sid_key, "key", CLIENT, "sock-key-auth-1", "Enter")
+    });
+    serve_one_socket_act(&fx._listener, &fx.app, &session_id);
+    match key_client.join().expect("key client thread") {
+        Err(SendActError::Refused { code }) => assert_eq!(code, "auth_expired"),
+        other => panic!(
+            "bus type --submit on an auth-expired session must reply auth_expired, got {other:?}"
+        ),
+    }
+}

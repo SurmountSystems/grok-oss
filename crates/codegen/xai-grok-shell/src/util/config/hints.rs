@@ -295,6 +295,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn contextual_hints_env_master_forces_all_on() {
         let _g = contextual_hints_guard();
         unsafe { std::env::set_var(ENV_CONTEXTUAL_HINTS, "1") };
@@ -324,6 +325,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn contextual_hints_env_master_zero_forces_all_off() {
         let _g = contextual_hints_guard();
         unsafe { std::env::set_var(ENV_CONTEXTUAL_HINTS, "0") };

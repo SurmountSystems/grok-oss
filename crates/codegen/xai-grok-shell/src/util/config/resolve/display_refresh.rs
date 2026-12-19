@@ -422,6 +422,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn env_overrides_probe_and_auto() {
         let _g = guard();
         unsafe {
@@ -444,6 +445,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn requirement_beats_env() {
         let _g = guard();
         unsafe {

@@ -903,6 +903,24 @@ pub(crate) fn handle_socket_act(app: &AppView, session_id: &str, pending: Pendin
         return;
     }
 
+    // Issue #320: refuse Enter submit when the session's sign-in has expired
+    // (ReAuthRequired) so bus type --submit reports auth_expired instead
+    // of io or a silent drop. Plain bus type without --submit still succeeds.
+    if method == "key"
+        && text.eq_ignore_ascii_case("enter")
+        && app.agents.values().any(|agent| {
+            agent
+                .session
+                .session_id
+                .as_ref()
+                .is_some_and(|id| id.to_string() == session_id)
+                && super::bus_adapter::auth_expired_blocks_submit(agent)
+        })
+    {
+        let _ = pending.reply_error(super::bus_adapter::AUTH_EXPIRED);
+        return;
+    }
+
     let request = ActRequest {
         xdg_runtime_dir: &xdg,
         grok_home: &grok_home,

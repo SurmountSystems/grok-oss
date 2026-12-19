@@ -929,6 +929,10 @@ fn run_typed_act(name: &str, client: &str, method: &str, text: &str) -> Result<(
     // check a process-local map.
     match send_type(&xdg, &session_id, method, client, &origin_id, text) {
         Ok(()) => print_ok_fields(method, json!({}), 0),
+        Err(err) if err.code() == crate::app::bus_adapter::AUTH_EXPIRED => print_err_fields(
+            err.code(),
+            json!({ "hint": crate::app::bus_adapter::AUTH_EXPIRED_HINT }),
+        ),
         Err(err) => print_err(err.code()),
     }
 }

@@ -3097,10 +3097,33 @@ install-gated:
     nice -n 19 cargo fmt --all -- --check
     echo "==> install-gated: cargo clippy --workspace --all-targets --locked -D warnings"
     nice -n 19 cargo clippy --workspace --all-targets --locked --jobs "${jobs}" -- -D warnings
-    echo "==> install-gated: cargo nextest run --workspace --locked"
-    nice -n 19 cargo nextest run --workspace --locked --build-jobs "${jobs}" -j "${jobs}"
-    echo "==> install-gated: cargo test --doc --workspace --locked"
-    nice -n 19 cargo test --doc --workspace --locked --jobs "${jobs}"
+    # Run the test suites against a throwaway HOME so host git config (hooks, GPG
+    # signing), host theme config, and host skill caches cannot decide test results.
+    export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+    export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+    # Not under /tmp: tests classify paths under the temp dir as scratch, not as home.
+    mkdir -p "$HOME/.local/state"
+    hermetic_home="$(mktemp -d "$HOME/.local/state/install-gated-home.XXXXXX")"
+    trap 'chmod -R u+w "${hermetic_home}" 2>/dev/null; rm -rf "${hermetic_home}"' EXIT
+    mkdir -p "${hermetic_home}/.grok" "${hermetic_home}/.config" "${hermetic_home}/.local/share" \
+      "${hermetic_home}/.local/state" "${hermetic_home}/.cache"
+    hermetic_env=(
+      HOME="${hermetic_home}"
+      GROK_HOME="${hermetic_home}/.grok"
+      XDG_CONFIG_HOME="${hermetic_home}/.config"
+      XDG_DATA_HOME="${hermetic_home}/.local/share"
+      XDG_STATE_HOME="${hermetic_home}/.local/state"
+      XDG_CACHE_HOME="${hermetic_home}/.cache"
+      GIT_CONFIG_GLOBAL=/dev/null
+      GIT_CONFIG_NOSYSTEM=1
+    )
+    echo "==> install-gated: cargo nextest run --workspace --locked (hermetic HOME)"
+    env "${hermetic_env[@]}" nice -n 19 cargo nextest run --workspace --locked --build-jobs "${jobs}" -j "${jobs}"
+    echo "==> install-gated: cargo test --doc --workspace --locked (hermetic HOME)"
+    env "${hermetic_env[@]}" nice -n 19 cargo test --doc --workspace --locked --jobs "${jobs}"
+    chmod -R u+w "${hermetic_home}" 2>/dev/null || true
+    rm -rf "${hermetic_home}"
+    trap - EXIT
     just install
 
 install:

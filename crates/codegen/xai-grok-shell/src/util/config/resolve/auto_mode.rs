@@ -365,6 +365,7 @@ mod auto_permission_mode_gate_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn env_overrides_config_and_remote() {
         let _g = guard();
         unsafe { std::env::set_var(ENV_AUTO_PERMISSION_MODE, "1") };
@@ -381,6 +382,7 @@ mod auto_permission_mode_gate_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn requirement_beats_env() {
         let _g = guard();
         unsafe { std::env::set_var(ENV_AUTO_PERMISSION_MODE, "1") };
@@ -392,6 +394,7 @@ mod auto_permission_mode_gate_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn remote_cache_round_trips_and_disk_reader_honors_env() {
         let _g = guard();
         // Gate `enabled` round-trips through the single RwLock store.

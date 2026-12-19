@@ -59,6 +59,7 @@ pub(crate) use billing::{
     background_billing_poll_fetch_billing, background_billing_poll_snapshot_mode,
     is_credit_limit_error,
 };
+pub(crate) use ctx::sync_sleep_inhibitor;
 #[cfg(test)]
 pub(crate) use ctx::{SwitchCause, switch_to_agent};
 pub(crate) use dashboard::{DashboardStopReadiness, dashboard_stop_readiness};

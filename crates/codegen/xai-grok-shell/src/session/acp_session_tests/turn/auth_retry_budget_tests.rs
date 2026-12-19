@@ -353,6 +353,30 @@ async fn run_prompt(
 
 /// [`run_prompt`] with an explicit virtual-time cap: under `start_paused` virtual spend scales
 /// with host load, so caps are anti-hang bounds only and never assert timing.
+async fn await_with_hang_guard<F: std::future::Future>(cap_secs: u64, fut: F) -> F::Output {
+    // Wall-clock hang guard that does not register a tokio virtual timer.
+    // Under start_paused(true), tokio::time::timeout auto-advances past the
+    // entire budget whenever the current-thread runtime parks on real
+    // loopback TCP I/O under host load (issue #323).
+    let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
+    let (expired_tx, expired_rx) = tokio::sync::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        if cancel_rx
+            .recv_timeout(Duration::from_secs(cap_secs))
+            .is_err()
+        {
+            let _ = expired_tx.send(());
+        }
+    });
+    tokio::pin!(fut);
+    let out = tokio::select! {
+        res = &mut fut => res,
+        _ = expired_rx => panic!("turn must finish within {cap_secs}s wall-clock timeout"),
+    };
+    let _ = cancel_tx.send(());
+    out
+}
+
 async fn run_prompt_with_cap(
     actor: &Arc<SessionActor>,
     prompt_id: &str,
@@ -361,11 +385,8 @@ async fn run_prompt_with_cap(
     let prompt_blocks = vec![acp::ContentBlock::Text(acp::TextContent::new(
         "hello".to_string(),
     ))];
-    // Hang guard, not a latency assertion: only a wedged turn reaches it
-    // The exhaustion test runs on a paused clock, and the 401 ladder plus refresh waits burn far past any real-time budget in virtual time
-    // Auto-advance makes that virtual time free
-    tokio::time::timeout(
-        Duration::from_secs(cap_secs),
+    await_with_hang_guard(
+        cap_secs,
         actor.handle_prompt(
             prompt_id,
             prompt_blocks,
@@ -383,7 +404,6 @@ async fn run_prompt_with_cap(
         ),
     )
     .await
-    .expect("turn must finish within timeout")
 }
 
 /// The turn future needs a session-sized stack (spawn.rs: 8 MiB); default test stacks overflow.
@@ -1684,4 +1704,26 @@ fn pooled_turn_tries_every_slot_and_never_the_dead_main_login() {
         !rendered.contains("grok login"),
         "with pool slots on disk the error must not tell the operator to run grok login: {rendered}"
     );
+}
+
+/// Issue #323: under start_paused(true), a tokio::time::timeout hang guard
+/// registers a virtual timer on the paused clock. While a turn awaits real
+/// loopback TCP I/O (or any external OS-thread completion) under host load,
+/// Tokio auto-advances virtual time straight to that timeout and aborts the
+/// turn with Elapsed(()) even though real wall time was milliseconds.
+#[test]
+fn paused_clock_hang_guard_does_not_fire_while_awaiting_real_io() {
+    on_session_stack(|| {
+        run_current_thread(true, || async {
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                let _ = tx.send(());
+            });
+            await_with_hang_guard(600, async move {
+                rx.await.expect("background I/O must complete");
+            })
+            .await;
+        });
+    });
 }

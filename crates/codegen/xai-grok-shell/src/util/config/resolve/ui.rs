@@ -223,6 +223,7 @@ mod show_thinking_blocks_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn env_overrides_config_and_remote() {
         let _g = guard();
         unsafe { std::env::set_var(ENV_SHOW_THINKING_BLOCKS, "0") };
@@ -234,6 +235,7 @@ mod show_thinking_blocks_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn requirement_beats_env() {
         let _g = guard();
         unsafe { std::env::set_var(ENV_SHOW_THINKING_BLOCKS, "0") };
@@ -294,6 +296,7 @@ mod always_expand_thinking_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn env_overrides_config() {
         let _g = guard();
         unsafe { std::env::set_var(ENV_ALWAYS_EXPAND_THINKING, "1") };
@@ -338,6 +341,7 @@ mod group_tool_verbs_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn each_layer_can_turn_it_off() {
         let _g = guard();
         let off = toml_ui(false);
@@ -361,6 +365,7 @@ mod group_tool_verbs_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn env_overrides_config_and_remote() {
         let _g = guard();
         unsafe { std::env::set_var(ENV_GROUP_TOOL_VERBS, "0") };
@@ -372,6 +377,7 @@ mod group_tool_verbs_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn requirement_beats_env() {
         let _g = guard();
         unsafe { std::env::set_var(ENV_GROUP_TOOL_VERBS, "0") };
@@ -429,6 +435,7 @@ mod collapsed_edit_blocks_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn each_layer_can_turn_it_on() {
         let _g = guard();
         let on = toml_ui(true);
@@ -452,6 +459,7 @@ mod collapsed_edit_blocks_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn env_overrides_config_and_remote() {
         let _g = guard();
         unsafe { std::env::set_var(ENV_COLLAPSED_EDIT_BLOCKS, "0") };
@@ -463,6 +471,7 @@ mod collapsed_edit_blocks_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn requirement_beats_env() {
         let _g = guard();
         unsafe { std::env::set_var(ENV_COLLAPSED_EDIT_BLOCKS, "1") };
