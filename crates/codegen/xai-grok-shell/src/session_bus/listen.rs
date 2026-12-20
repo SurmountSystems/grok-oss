@@ -243,7 +243,11 @@ impl SendActError {
 #[derive(Debug)]
 pub enum AcceptedBus {
     /// Connect arms that session for that client. Client name is recorded on the live TUI.
-    Connect { client: String },
+    Connect {
+        client: String,
+        client_label: Option<String>,
+        client_identity_file: Option<String>,
+    },
     /// Typed act waiting for the TUI to check BusArm and reply.
     Act(PendingSocketAct),
     /// Read: fail unless the latest look contains every string.
@@ -260,6 +264,7 @@ pub struct PendingSocketAct {
     client: String,
     origin_id: String,
     text: String,
+    client_label: Option<String>,
     #[cfg(unix)]
     stream: std::os::unix::net::UnixStream,
 }
@@ -273,6 +278,11 @@ impl PendingSocketAct {
     #[must_use]
     pub fn client(&self) -> &str {
         &self.client
+    }
+
+    #[must_use]
+    pub fn client_label(&self) -> Option<&str> {
+        self.client_label.as_deref()
     }
 
     #[must_use]
@@ -389,7 +399,10 @@ pub(crate) struct LiveMeta {
     pub title: Option<String>,
     pub act_armed: bool,
     /// Client recorded when the live TUI accepted connect. Connect arms that session for that client.
+    /// Status-indicator display name (`query.ok` `connected_client:`).
     pub connected_client: Option<String>,
+    /// Stable client id (`query.ok` `connected_client_id:` when present).
+    pub connected_client_id: Option<String>,
     pub look_state: Option<SessionLookState>,
     pub transcript_turns: Option<Vec<TranscriptTurn>>,
     /// Nested-agent transcripts keyed by child session id. `bus transcript --child`.
@@ -501,16 +514,43 @@ pub fn set_session_act_armed(session_id: &str, armed: bool) -> anyhow::Result<()
         meta.act_armed = armed;
         if !armed {
             meta.connected_client = None;
+            meta.connected_client_id = None;
         }
     });
     Ok(())
 }
 
 /// Persist the connected client on the live TUI. Connect arms that session for that client.
+/// Sets both id and display name to `client`.
 pub fn set_session_connected_client(session_id: &str, client: &str) -> anyhow::Result<()> {
+    set_session_connected_identity(session_id, client, client)
+}
+
+/// Record connected client id and status-indicator display name. Connection stays active.
+pub fn set_session_connected_identity(
+    session_id: &str,
+    client_id: &str,
+    display_name: &str,
+) -> anyhow::Result<()> {
     let _ = with_session_meta(session_id, |meta| {
         meta.act_armed = true;
-        meta.connected_client = Some(client.to_owned());
+        meta.connected_client_id = Some(client_id.to_owned());
+        meta.connected_client = Some(display_name.to_owned());
+    });
+    Ok(())
+}
+
+/// Update the status-indicator display name when `client_id` matches. No-op otherwise.
+/// Connection stays. Acts stay active.
+pub fn update_session_connected_label(
+    session_id: &str,
+    client_id: &str,
+    display_name: &str,
+) -> anyhow::Result<()> {
+    let _ = with_session_meta(session_id, |meta| {
+        if meta.connected_client_id.as_deref() == Some(client_id) {
+            meta.connected_client = Some(display_name.to_owned());
+        }
     });
     Ok(())
 }
@@ -882,6 +922,11 @@ fn encode_query_ok_payload(meta: Option<&LiveMeta>) -> String {
         payload.push_str(&toon_line(client));
         payload.push('\n');
     }
+    if let Some(client_id) = &meta.connected_client_id {
+        payload.push_str("connected_client_id: ");
+        payload.push_str(&toon_line(client_id));
+        payload.push('\n');
+    }
     payload.push_str("binary_version: ");
     payload.push_str(&toon_line(&meta.binary_version));
     payload.push('\n');
@@ -1234,9 +1279,26 @@ pub(crate) fn owns_over_socket(
 /// Notify the live TUI that this client connected. Arm state lives in the
 /// session process, not in a client lease file.
 pub fn send_connect(xdg_runtime_dir: &Path, session_id: &str, client: &str) -> io::Result<()> {
+    send_connect_identity(xdg_runtime_dir, session_id, client, None, None)
+}
+
+/// Connect with optional status-indicator label and identity-file path.
+pub fn send_connect_identity(
+    xdg_runtime_dir: &Path,
+    session_id: &str,
+    client_id: &str,
+    client_label: Option<&str>,
+    identity_file: Option<&str>,
+) -> io::Result<()> {
     #[cfg(not(unix))]
     {
-        let _ = (xdg_runtime_dir, session_id, client);
+        let _ = (
+            xdg_runtime_dir,
+            session_id,
+            client_id,
+            client_label,
+            identity_file,
+        );
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "session bus connect notify is Unix-only",
@@ -1250,7 +1312,11 @@ pub fn send_connect(xdg_runtime_dir: &Path, session_id: &str, client: &str) -> i
         let path = socket_path(xdg_runtime_dir, session_id);
         let mut stream = UnixStream::connect(&path)?;
         let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-        stream.write_all(&super::frames::encode_connect_frame(client))?;
+        stream.write_all(&super::frames::encode_connect_identity(
+            client_id,
+            client_label,
+            identity_file,
+        ))?;
         let _ = stream.shutdown(std::net::Shutdown::Write);
         Ok(())
     }
@@ -1396,9 +1462,38 @@ pub fn send_type(
     origin_id: &str,
     text: &str,
 ) -> Result<(), SendActError> {
+    send_type_labeled(
+        xdg_runtime_dir,
+        session_id,
+        method,
+        client,
+        None,
+        origin_id,
+        text,
+    )
+}
+
+/// Typed act with optional status-indicator `client_label`.
+pub fn send_type_labeled(
+    xdg_runtime_dir: &Path,
+    session_id: &str,
+    method: &str,
+    client_id: &str,
+    client_label: Option<&str>,
+    origin_id: &str,
+    text: &str,
+) -> Result<(), SendActError> {
     #[cfg(not(unix))]
     {
-        let _ = (xdg_runtime_dir, session_id, method, client, origin_id, text);
+        let _ = (
+            xdg_runtime_dir,
+            session_id,
+            method,
+            client_id,
+            client_label,
+            origin_id,
+            text,
+        );
         return Err(SendActError::Io(io::Error::new(
             io::ErrorKind::Unsupported,
             "session bus type requires a Unix socket",
@@ -1414,8 +1509,12 @@ pub fn send_type(
         let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
         // TUI poll_connects runs on the animation tick. Wait for type.ok.
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        stream.write_all(&super::frames::encode_act_frame(
-            method, client, origin_id, text,
+        stream.write_all(&super::frames::encode_act_frame_labeled(
+            method,
+            client_id,
+            origin_id,
+            text,
+            client_label,
         ))?;
         let _ = stream.shutdown(std::net::Shutdown::Write);
         let mut buf = Vec::new();
@@ -1685,16 +1784,30 @@ fn dispatch_complete_frame(
         let needles = super::frames::expect_needles_from_frame(buf).unwrap_or_default();
         return Some(AcceptedBus::Expect(PendingSocketExpect { needles, stream }));
     }
-    if let Some(client) = super::frames::connect_client_from_frame(buf) {
-        let _ = set_session_connected_client(session_id, &client);
-        return Some(AcceptedBus::Connect { client });
+    if let Some(frame) = super::frames::connect_from_frame(buf) {
+        let display = frame
+            .client_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(frame.client.as_str());
+        let _ = set_session_connected_identity(session_id, &frame.client, display);
+        return Some(AcceptedBus::Connect {
+            client: frame.client,
+            client_label: frame.client_label,
+            client_identity_file: frame.client_identity_file,
+        });
     }
     if let Some(act) = super::frames::act_from_frame(buf) {
+        if let Some(label) = act.client_label.as_deref() {
+            let _ = update_session_connected_label(session_id, &act.client, label);
+        }
         return Some(AcceptedBus::Act(PendingSocketAct {
             method: act.method,
             client: act.client,
             origin_id: act.origin_id,
             text: act.text,
+            client_label: act.client_label,
             stream,
         }));
     }
@@ -1894,7 +2007,7 @@ impl SessionListener {
     /// Look and Stream D already replied and return `AcceptedBus::Read` (not an arm).
     pub fn try_accept_connect(&self) -> Option<String> {
         match self.try_accept_bus()? {
-            AcceptedBus::Connect { client } => Some(client),
+            AcceptedBus::Connect { client, .. } => Some(client),
             AcceptedBus::Act(act) => {
                 let _ = act.reply_error("not_armed");
                 None
@@ -1931,6 +2044,7 @@ impl SessionListener {
             meta.act_armed = armed;
             if !armed {
                 meta.connected_client = None;
+                meta.connected_client_id = None;
             }
         });
     }
@@ -2434,6 +2548,123 @@ mod type_over_socket_tests {
             None,
             "Disconnect over the live socket must clear connected_client; try_accept_bus currently ignores kind disconnect"
         );
+    }
+
+    fn wait_connected_meta(session_id: &str) -> super::LiveMeta {
+        let start = Instant::now();
+        loop {
+            if let Some(meta) = live_meta(session_id)
+                && meta.connected_client.is_some()
+            {
+                return meta;
+            }
+            if start.elapsed() > Duration::from_secs(2) {
+                panic!("live meta did not record a connected client");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn connect_frame_optional_client_label_updates_live_meta_display_only() {
+        let xdg = unique_xdg();
+        let session_id = "ident-conn";
+        let listener = bind_session_socket(BindRequest {
+            xdg_runtime_dir: &xdg,
+            session_id,
+            layer: SessionLayer::L1,
+        })
+        .expect("bind");
+        send_connect_identity(
+            &xdg,
+            session_id,
+            "fixture-bot",
+            Some("Fixture Bot"),
+            Some("bus_client.json"),
+        )
+        .expect("connect identity");
+        let meta = wait_connected_meta(session_id);
+        assert_eq!(meta.connected_client_id.as_deref(), Some("fixture-bot"));
+        assert_eq!(meta.connected_client.as_deref(), Some("Fixture Bot"));
+        assert!(meta.act_armed);
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&xdg);
+    }
+
+    #[test]
+    fn act_frame_client_label_updates_live_meta_without_dropping_connection() {
+        let xdg = unique_xdg();
+        let session_id = "ident-act";
+        let listener = bind_session_socket(BindRequest {
+            xdg_runtime_dir: &xdg,
+            session_id,
+            layer: SessionLayer::L1,
+        })
+        .expect("bind");
+        let keep = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let keep_thread = keep.clone();
+        let handle = std::thread::spawn(move || {
+            let start = Instant::now();
+            let mut got_type = false;
+            while keep_thread.load(std::sync::atomic::Ordering::SeqCst)
+                && start.elapsed() < Duration::from_secs(8)
+            {
+                match listener.try_accept_bus() {
+                    Some(AcceptedBus::Connect { .. }) => {}
+                    Some(AcceptedBus::Act(pending)) => {
+                        pending.reply_ok().expect("type.ok");
+                        got_type = true;
+                    }
+                    Some(AcceptedBus::Expect(pending)) => {
+                        let _ = pending.reply_error("expect_miss");
+                    }
+                    Some(AcceptedBus::Read) => {}
+                    None => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+            got_type
+        });
+        send_connect_identity(&xdg, session_id, "fixture-bot", Some("Fixture Bot"), None)
+            .expect("connect identity");
+        let meta = wait_connected_meta(session_id);
+        assert_eq!(meta.connected_client_id.as_deref(), Some("fixture-bot"));
+        assert_eq!(meta.connected_client.as_deref(), Some("Fixture Bot"));
+        send_type_labeled(
+            &xdg,
+            session_id,
+            "type",
+            "fixture-bot",
+            Some("Fixture Bot Renamed"),
+            "bus-type-label-1",
+            "hello",
+        )
+        .expect("type labeled");
+        let start = Instant::now();
+        let updated = loop {
+            let meta = live_meta(session_id).expect("live meta");
+            if meta.connected_client.as_deref() == Some("Fixture Bot Renamed") {
+                break meta;
+            }
+            if start.elapsed() > Duration::from_secs(2) {
+                break meta;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(updated.connected_client_id.as_deref(), Some("fixture-bot"));
+        assert_eq!(
+            updated.connected_client.as_deref(),
+            Some("Fixture Bot Renamed")
+        );
+        assert!(
+            updated.act_armed,
+            "client_label on act must keep the connection and leave acts active"
+        );
+        keep.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            handle.join().expect("acceptor"),
+            "live listener accepted type"
+        );
+        let _ = std::fs::remove_dir_all(&xdg);
     }
 
     #[test]

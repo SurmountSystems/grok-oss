@@ -8,7 +8,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::acp::tracker::TurnActivity;
 use xai_grok_shell::session_bus::act::{self, ActRequest};
@@ -16,13 +16,13 @@ use xai_grok_shell::session_bus::config::load_bus_config;
 use xai_grok_shell::session_bus::listen::{
     AcceptedBus, BindRequest, PendingSocketAct, PendingSocketExpect, SessionLayer, SessionListener,
     SessionLookState, TranscriptTurn, TurnSummary, bind_session_socket, bus_prompt_text,
-    set_session_act_armed,
+    set_session_act_armed, set_session_connected_identity, update_session_connected_label,
 };
 use xai_grok_shell::session_bus::look_contract::clip_last_line;
 use xai_grok_shell::session_bus::{
-    BgCommandRow, ConsiderLookChange, DescendantRow, EmitSessionEnd, SubagentsSnapshot,
-    consider_look_change, descendant_layer, emit_session_end, maybe_flush_outbox,
-    occupancy_path_is_nested, should_skip_ingest,
+    BgCommandRow, ClientIdentityCache, ConsiderLookChange, DescendantRow, EmitSessionEnd,
+    IDENTITY_CACHE_MIN_INTERVAL, SubagentsSnapshot, consider_look_change, descendant_layer,
+    emit_session_end, maybe_flush_outbox, occupancy_path_is_nested, should_skip_ingest,
 };
 use xai_grok_tools::implementations::editor_infra::format_soft_assignment_reminder;
 
@@ -47,8 +47,18 @@ thread_local! {
     static LISTENERS: RefCell<HashMap<String, SessionListener>> = RefCell::new(HashMap::new());
     static PREV_LOOK: RefCell<HashMap<String, SessionLookState>> = RefCell::new(HashMap::new());
     static INGEST_CTX: RefCell<HashMap<String, IngestSessionCtx>> = RefCell::new(HashMap::new());
+    static IDENTITY_CACHES: RefCell<HashMap<String, ClientIdentityCache>> =
+        RefCell::new(HashMap::new());
     static BUS_ACT_SESSION: RefCell<Option<String>> = const { RefCell::new(None) };
     static BUS_ACT_CHILD: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn identity_cache_interval() -> Duration {
+    if cfg!(test) {
+        Duration::ZERO
+    } else {
+        IDENTITY_CACHE_MIN_INTERVAL
+    }
 }
 
 pub(crate) fn publish_live_sessions(app: &AppView) {
@@ -119,6 +129,9 @@ pub(crate) fn publish_live_sessions(app: &AppView) {
             INGEST_CTX.with(|ctx| {
                 ctx.borrow_mut().remove(id);
             });
+            IDENTITY_CACHES.with(|caches| {
+                caches.borrow_mut().remove(id);
+            });
         }
     });
 }
@@ -133,6 +146,8 @@ enum PendingBus {
     Connect {
         session_id: String,
         client: String,
+        client_label: Option<String>,
+        client_identity_file: Option<String>,
     },
     Act {
         session_id: String,
@@ -143,9 +158,7 @@ enum PendingBus {
         pending: PendingSocketExpect,
     },
     /// CLI look or Stream D already replied. Pulse the chip.
-    Read {
-        session_id: String,
-    },
+    Read { session_id: String },
 }
 
 /// Drain queued connect, expect, look/Stream D, and typed-act frames. Connect arms that session for that client.
@@ -161,9 +174,15 @@ pub(crate) fn poll_connects(app: &mut AppView) -> bool {
         for (id, listener) in map.iter() {
             while let Some(accepted) = listener.try_accept_bus() {
                 match accepted {
-                    AcceptedBus::Connect { client } => out.push(PendingBus::Connect {
+                    AcceptedBus::Connect {
+                        client,
+                        client_label,
+                        client_identity_file,
+                    } => out.push(PendingBus::Connect {
                         session_id: id.clone(),
                         client,
+                        client_label,
+                        client_identity_file,
                     }),
                     AcceptedBus::Act(act) => out.push(PendingBus::Act {
                         session_id: id.clone(),
@@ -188,13 +207,29 @@ pub(crate) fn poll_connects(app: &mut AppView) -> bool {
         let mut acts = Vec::new();
         for item in pending {
             match item {
-                PendingBus::Connect { session_id, client } => {
+                PendingBus::Connect {
+                    session_id,
+                    client,
+                    client_label,
+                    client_identity_file,
+                } => {
                     tracing::info!(
                         session_id = %session_id,
                         client = %client,
                         "session bus accepted connect of named client"
                     );
+                    let display = client_label
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or(client.as_str());
+                    let identity_file = client_identity_file
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(PathBuf::from);
                     let _ = set_session_act_armed(&session_id, true);
+                    let _ = set_session_connected_identity(&session_id, &client, display);
                     for agent in app.agents.values_mut() {
                         let Some(id) = agent.session.session_id.as_ref() else {
                             continue;
@@ -204,7 +239,13 @@ pub(crate) fn poll_connects(app: &mut AppView) -> bool {
                         }
                         if agent
                             .bus_arm
-                            .connect(&session_id, &client, allow_act)
+                            .connect_identity(
+                                &session_id,
+                                &client,
+                                display,
+                                identity_file.clone(),
+                                allow_act,
+                            )
                             .is_ok()
                         {
                             painted = true;
@@ -225,6 +266,9 @@ pub(crate) fn poll_connects(app: &mut AppView) -> bool {
             }
         }
         for (session_id, act) in acts {
+            if apply_act_client_label(app, &session_id, &act) {
+                painted = true;
+            }
             handle_socket_act(app, &session_id, act);
         }
     }
@@ -233,7 +277,68 @@ pub(crate) fn poll_connects(app: &mut AppView) -> bool {
         .agents
         .values_mut()
         .any(|agent| agent.bus_arm.take_pulse_poll_pending());
-    painted || disconnected || pulsing
+    let identity_painted = refresh_connected_identity_labels(app);
+    painted || disconnected || pulsing || identity_painted
+}
+
+fn apply_act_client_label(app: &mut AppView, session_id: &str, act: &PendingSocketAct) -> bool {
+    let Some(label) = act.client_label().map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let mut painted = false;
+    for agent in app.agents.values_mut() {
+        let Some(id) = agent.session.session_id.as_ref() else {
+            continue;
+        };
+        if id.to_string() != session_id {
+            continue;
+        }
+        if agent.bus_arm.connected_client_id() != Some(act.client()) {
+            continue;
+        }
+        agent.bus_arm.set_connected_display(label);
+        painted = true;
+    }
+    let _ = update_session_connected_label(session_id, act.client(), label);
+    painted
+}
+
+fn refresh_connected_identity_labels(app: &mut AppView) -> bool {
+    let mut painted = false;
+    IDENTITY_CACHES.with(|cell| {
+        let mut caches = cell.borrow_mut();
+        for agent in app.agents.values_mut() {
+            let Some(session) = agent.session.session_id.as_ref() else {
+                continue;
+            };
+            let session_id = session.to_string();
+            let Some(path) = agent.bus_arm.identity_file().map(Path::to_path_buf) else {
+                continue;
+            };
+            let Some(client_id) = agent.bus_arm.connected_client_id().map(str::to_owned) else {
+                continue;
+            };
+            let cache = caches
+                .entry(session_id.clone())
+                .or_insert_with(|| ClientIdentityCache::new(identity_cache_interval()));
+            if let Some(display) = cache.refresh(&path) {
+                agent.bus_arm.set_connected_display(&display);
+                let _ = update_session_connected_label(&session_id, &client_id, &display);
+                painted = true;
+            }
+        }
+        caches.retain(|id, _| {
+            app.agents.values().any(|agent| {
+                agent
+                    .session
+                    .session_id
+                    .as_ref()
+                    .is_some_and(|session| session.to_string() == *id)
+                    && agent.bus_arm.identity_file().is_some()
+            })
+        });
+    });
+    painted
 }
 
 /// Stamp `last_activity_at` on the armed session so the modem-light pulses.
@@ -2454,6 +2559,223 @@ mod look_stream_d_activity_tests {
                 "Stream D {kind} on an armed session must make poll request a redraw"
             );
         }
+    }
+
+    fn bump_identity_mtime(path: &Path) {
+        let current = std::fs::metadata(path)
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        if let Ok(file) = std::fs::File::options().write(true).open(path) {
+            if let Some(current) = current {
+                let bumped = current + Duration::from_secs(2);
+                if file.set_modified(bumped).is_ok() {
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1100));
+        let bytes = std::fs::read(path).expect("reread for mtime");
+        std::fs::write(path, bytes).expect("rewrite for mtime");
+    }
+
+    fn status_label(listen: &ArmedListen) -> Option<String> {
+        listen
+            .app
+            .agents
+            .get(&listen.agent_id)
+            .and_then(|agent| agent.bus_arm.status_chip())
+    }
+
+    fn bind_unconnected(tag: &str) -> (ArmedListen, tempfile::TempDir) {
+        let grok_home = tempfile::TempDir::new().expect("grok home");
+        std::fs::write(
+            grok_home.path().join("config.toml"),
+            "[bus]\nallow_act = true\n",
+        )
+        .expect("write bus config");
+        let xdg = TempDir::new().expect("xdg temp");
+        let session_id = unique_session_id(tag);
+        let listener = bind_session_socket(BindRequest {
+            xdg_runtime_dir: xdg.path(),
+            session_id: &session_id,
+            layer: SessionLayer::L1,
+        })
+        .expect("bind L1 bus socket");
+        LISTENERS.with(|cell| {
+            cell.borrow_mut().insert(session_id.clone(), listener);
+        });
+        let mut app = test_app();
+        let mut agent = make_agent();
+        agent.session.session_id = Some(acp::SessionId::new(session_id.clone()));
+        let agent_id = agent.session.id;
+        app.agents.insert(agent_id, agent);
+        (
+            ArmedListen {
+                app,
+                session_id,
+                socket_path: PathBuf::new(),
+                agent_id,
+                xdg,
+            },
+            grok_home,
+        )
+    }
+
+    #[test]
+    fn connected_client_label_updates_live_on_rename_via_bus_frame() {
+        let (mut listen, grok_home) = bind_unconnected("rename-frame");
+        let _thread_home = xai_dirs::set_thread_grok_home_for_tests(grok_home.path());
+        let _xdg_env = crate::test_util::EnvVarGuard::set("XDG_RUNTIME_DIR", listen.xdg.path());
+        let _home_env = crate::test_util::EnvVarGuard::set("GROK_HOME", grok_home.path());
+        xai_grok_shell::session_bus::listen::send_connect_identity(
+            listen.xdg.path(),
+            &listen.session_id,
+            "fixture-bot",
+            Some("Fixture Bot"),
+            None,
+        )
+        .expect("connect identity");
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            poll_connects(&mut listen.app);
+            if status_label(&listen).as_deref() == Some("◉ Fixture Bot") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            status_label(&listen).as_deref(),
+            Some("◉ Fixture Bot"),
+            "connect client_label is the status indicator"
+        );
+        listen
+            .app
+            .agents
+            .get(&listen.agent_id)
+            .expect("agent")
+            .bus_arm
+            .refuse_act_for_client("fixture-bot")
+            .expect("auth stays on client id after labeled connect");
+        let xdg_path = listen.xdg.path().to_path_buf();
+        let session_id = listen.session_id.clone();
+        let handle = std::thread::spawn(move || {
+            xai_grok_shell::session_bus::listen::send_type_labeled(
+                &xdg_path,
+                &session_id,
+                "type",
+                "fixture-bot",
+                Some("Fixture Bot Renamed"),
+                "bus-type-label-1",
+                "hello",
+            )
+        });
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            poll_connects(&mut listen.app);
+            if status_label(&listen).as_deref() == Some("◉ Fixture Bot Renamed") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        handle
+            .join()
+            .expect("type thread")
+            .expect("type labeled reply");
+        assert_eq!(
+            status_label(&listen).as_deref(),
+            Some("◉ Fixture Bot Renamed"),
+            "act client_label updates the status indicator live"
+        );
+        listen
+            .app
+            .agents
+            .get(&listen.agent_id)
+            .expect("agent")
+            .bus_arm
+            .refuse_act_for_client("fixture-bot")
+            .expect("auth stays on client id after rename");
+        assert!(
+            listen
+                .app
+                .agents
+                .get(&listen.agent_id)
+                .expect("agent")
+                .bus_arm
+                .is_armed(),
+            "rename keeps the connection"
+        );
+    }
+
+    #[test]
+    fn connected_client_label_updates_live_on_identity_file_mtime_change() {
+        let (mut listen, grok_home) = bind_unconnected("ident-mtime");
+        let identity_path = grok_home.path().join("bus_client.json");
+        std::fs::write(
+            &identity_path,
+            r#"{"client_id":"fixture-bot","display_name":"Fixture Bot"}"#,
+        )
+        .expect("write identity json");
+        let _thread_home = xai_dirs::set_thread_grok_home_for_tests(grok_home.path());
+        let _xdg_env = crate::test_util::EnvVarGuard::set("XDG_RUNTIME_DIR", listen.xdg.path());
+        let _home_env = crate::test_util::EnvVarGuard::set("GROK_HOME", grok_home.path());
+        xai_grok_shell::session_bus::listen::send_connect_identity(
+            listen.xdg.path(),
+            &listen.session_id,
+            "fixture-bot",
+            Some("Fixture Bot"),
+            Some(identity_path.to_str().expect("utf8 identity path")),
+        )
+        .expect("connect identity");
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            poll_connects(&mut listen.app);
+            if status_label(&listen).as_deref() == Some("◉ Fixture Bot") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            status_label(&listen).as_deref(),
+            Some("◉ Fixture Bot"),
+            "connect uses the identity display name"
+        );
+        std::fs::write(
+            &identity_path,
+            r#"{"client_id":"fixture-bot","display_name":"Fixture Bot Renamed"}"#,
+        )
+        .expect("rewrite identity json");
+        bump_identity_mtime(&identity_path);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            poll_connects(&mut listen.app);
+            if status_label(&listen).as_deref() == Some("◉ Fixture Bot Renamed") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            status_label(&listen).as_deref(),
+            Some("◉ Fixture Bot Renamed"),
+            "identity file mtime change updates the status indicator"
+        );
+        listen
+            .app
+            .agents
+            .get(&listen.agent_id)
+            .expect("agent")
+            .bus_arm
+            .refuse_act_for_client("fixture-bot")
+            .expect("auth stays on client id after identity rename");
+        assert!(
+            listen
+                .app
+                .agents
+                .get(&listen.agent_id)
+                .expect("agent")
+                .bus_arm
+                .is_armed(),
+            "identity rename keeps the connection"
+        );
     }
 }
 

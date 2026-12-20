@@ -10,9 +10,10 @@ Frames on the socket are a 4-byte big-endian length plus TOON `v: 1`. L2 and L3 
 
 ## Connect
 
-`grok-oss bus connect NAME --client NAME` resolves a live L1 session title or a session id and arms that one session for that client. Connecting is act-gated: it needs `[bus] allow_act = true`. An exact id match always wins and is never ambiguous. `--client` falls back to `GROK_BUS_CLIENT` when the flag is omitted. Connect takes `--format` and `--verbosity` like every other bus command. It does not take `--depth`. The TUI status bar shows a compact agent-magenta modem-light chip `◉ <client>` while it is armed. Bus activity pulses that chip for about 500 ms between `◉` and `◎`, then it settles to filled `◉ <client>`. A title that matches more than one live session errors, arms nothing, and lists each match's `id`, `binary_version`, and `binary_built_at`.
+`grok-oss bus connect NAME` connects a live L1 session title or a session id. `--client` is optional. When it is omitted, identity is `$GROK_HOME/bus_client.json` (client id plus display name), then `GROK_BUS_CLIENT`. A non-empty `--client` is both the id and the display name. Connecting is act-gated: it needs `[bus] allow_act = true`. An exact id match always wins and is never ambiguous. Connect takes `--format` and `--verbosity` like every other bus command. It does not take `--depth`. The TUI status indicator shows `◉ <display name>` while the session is connected. A rename in the identity file, or a bus frame `client_label`, updates that status indicator live. Auth stays on the client id. Bus activity pulses the status indicator for about 500 ms between `◉` and `◎`, then it settles to filled `◉ <display name>`. A title that matches more than one live session errors, connects nothing, and lists each match's `id`, `binary_version`, and `binary_built_at`.
 
 ```bash
+grok-oss bus connect NAME
 grok-oss bus connect NAME --client NAME
 grok-oss bus connect 01JFNEWSESSION00000000000000 --client elephant
 ```
@@ -1126,9 +1127,9 @@ act_armed: true
 connected_client: elephant
 ```
 
-The elephant then runs `bus connect NAME --client NAME`. `--client` falls back to `GROK_BUS_CLIENT`.
+The elephant then runs `bus connect NAME --client NAME`. When `--client` is omitted, identity file then `GROK_BUS_CLIENT` fill the client.
 
-The TUI status bar shows a compact agent-magenta modem-light chip `◉ <client>` while that session is armed. Bus reads and acts pulse the chip for about 500 ms between `◉` and `◎`, then it settles to filled `◉ <client>`.
+The TUI status bar shows a compact agent-magenta modem-light `◉ <client>` while that session is connected. The status indicator tracks a rename of the display name from the identity file or a bus frame `client_label`. Bus reads and acts pulse it for about 500 ms between `◉` and `◎`, then it settles to filled `◉ <client>`.
 
 Pressing the same key twice within 2 seconds takes control back, clears the status bar, and acts then fail with `preempted` until the next connect. No auto re-arm. No immediate re-attach.
 

@@ -125,35 +125,61 @@ fn parse_flat_toon_object(text: &str) -> Result<BTreeMap<String, String>, FrameE
     Ok(fields)
 }
 
+/// Parsed connect frame. `client` is the stable client id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectFrame {
+    pub client: String,
+    pub client_label: Option<String>,
+    pub client_identity_file: Option<String>,
+}
+
 /// Length-prefixed TOON connect frame. The live TUI accepts this on its socket.
 /// Arm state lives in the session process, not in a client lease file.
 #[must_use]
 pub fn encode_connect_frame(client: &str) -> Vec<u8> {
-    let payload = format!("v: 1\nkind: connect\nclient: {client}\n");
-    let bytes = payload.into_bytes();
-    let mut out = Vec::with_capacity(4 + bytes.len());
-    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-    out.extend_from_slice(&bytes);
-    out
+    encode_connect_identity(client, None, None)
 }
 
-/// Client name from a connect frame, or None if this is not a valid connect.
+/// Connect with optional status-indicator label and identity-file path.
+/// Wire: `client:` is client id. Optional `client_label:` and `client_identity_file:`.
 #[must_use]
-pub fn connect_client_from_frame(bytes: &[u8]) -> Option<String> {
-    if bytes.len() < 4 {
-        return None;
+pub fn encode_connect_identity(
+    client_id: &str,
+    client_label: Option<&str>,
+    identity_file: Option<&str>,
+) -> Vec<u8> {
+    let mut payload = format!("v: 1\nkind: connect\nclient: {client_id}\n");
+    if let Some(label) = client_label
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        payload.push_str("client_label: ");
+        payload.push_str(&toon_line_value(label));
+        payload.push('\n');
     }
-    let length = u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?);
-    if length as usize > MAX_MESSAGE_BYTES {
-        return None;
+    if let Some(file) = identity_file
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        payload.push_str("client_identity_file: ");
+        payload.push_str(&toon_line_value(file));
+        payload.push('\n');
     }
-    let payload = bytes.get(4..4 + length as usize)?;
-    let text = std::str::from_utf8(payload).ok()?;
-    let fields = parse_flat_toon_object(text).ok()?;
-    let v = fields.get("v")?.parse::<u32>().ok()?;
-    if v != 1 {
-        return None;
-    }
+    length_prefixed(payload.as_bytes())
+}
+
+fn optional_toon_field(fields: &BTreeMap<String, String>, key: &str) -> Option<String> {
+    fields
+        .get(key)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Full connect frame, or None if this is not a valid connect.
+#[must_use]
+pub fn connect_from_frame(bytes: &[u8]) -> Option<ConnectFrame> {
+    let fields = complete_toon_fields(bytes)?;
     if fields.get("kind").map(String::as_str) != Some("connect") {
         return None;
     }
@@ -161,7 +187,17 @@ pub fn connect_client_from_frame(bytes: &[u8]) -> Option<String> {
     if client.is_empty() {
         return None;
     }
-    Some(client.to_owned())
+    Some(ConnectFrame {
+        client: client.to_owned(),
+        client_label: optional_toon_field(&fields, "client_label"),
+        client_identity_file: optional_toon_field(&fields, "client_identity_file"),
+    })
+}
+
+/// Client id from a connect frame, or None if this is not a valid connect.
+#[must_use]
+pub fn connect_client_from_frame(bytes: &[u8]) -> Option<String> {
+    connect_from_frame(bytes).map(|frame| frame.client)
 }
 
 /// Length-prefixed TOON look request. `bus look` from a second process.
@@ -366,6 +402,8 @@ pub struct ActFrame {
     pub client: String,
     pub origin_id: String,
     pub text: String,
+    /// Status-indicator display name. None when the wire omitted `client_label:`.
+    pub client_label: Option<String>,
 }
 
 /// Length-prefixed TOON typed act. Same framing as connect and look.
@@ -375,16 +413,35 @@ pub struct ActFrame {
 /// and origin_id only. Act text is not flattened through `toon_line_value`.
 #[must_use]
 pub fn encode_act_frame(method: &str, client: &str, origin_id: &str, text: &str) -> Vec<u8> {
+    encode_act_frame_labeled(method, client, origin_id, text, None)
+}
+
+/// Typed act with optional status-indicator `client_label:`.
+#[must_use]
+pub fn encode_act_frame_labeled(
+    method: &str,
+    client: &str,
+    origin_id: &str,
+    text: &str,
+    client_label: Option<&str>,
+) -> Vec<u8> {
     let method = toon_line_value(method);
     let client = toon_line_value(client);
     let origin_id = toon_line_value(origin_id);
+    let label_line = client_label
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|label| format!("client_label: {}\n", toon_line_value(label)))
+        .unwrap_or_default();
     let payload = if wire_text_needs_escape(text) {
         format!(
-            "v: 1\nkind: {method}\nclient: {client}\norigin_id: {origin_id}\nenc: esc1\ntext: {}\n",
+            "v: 1\nkind: {method}\nclient: {client}\n{label_line}origin_id: {origin_id}\nenc: esc1\ntext: {}\n",
             wire_text_encode(text)
         )
     } else {
-        format!("v: 1\nkind: {method}\nclient: {client}\norigin_id: {origin_id}\ntext: {text}\n")
+        format!(
+            "v: 1\nkind: {method}\nclient: {client}\n{label_line}origin_id: {origin_id}\ntext: {text}\n"
+        )
     };
     length_prefixed(payload.as_bytes())
 }
@@ -419,6 +476,7 @@ pub fn act_from_frame(bytes: &[u8]) -> Option<ActFrame> {
         client: client.to_owned(),
         origin_id: origin_id.to_owned(),
         text,
+        client_label: optional_toon_field(&fields, "client_label"),
     })
 }
 

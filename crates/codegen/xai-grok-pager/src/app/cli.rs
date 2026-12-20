@@ -341,9 +341,9 @@ pub enum BusCommand {
     Connect {
         /// Live L1 name or session id.
         name: String,
-        /// Client name for this attach. Falls back to `GROK_BUS_CLIENT`.
-        #[arg(long, env = "GROK_BUS_CLIENT")]
-        client: String,
+        /// Optional client id. When omitted, identity file then `GROK_BUS_CLIENT`.
+        #[arg(long)]
+        client: Option<String>,
     },
     /// Detach a named client. Sends the disconnect frame and prints act_armed false.
     Disconnect {

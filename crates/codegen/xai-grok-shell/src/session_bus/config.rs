@@ -25,6 +25,12 @@ pub struct BusConfig {
     /// Trimmed, case-insensitive compare at sign-in. Empty or missing refuses nothing.
     #[serde(default)]
     pub refused_sign_in_emails: Vec<String>,
+    /// Fallback bus client id/display when env and identity file are absent.
+    #[serde(default)]
+    pub client_name: Option<String>,
+    /// Optional identity JSON path. Relative paths are resolved from `$GROK_HOME`.
+    #[serde(default)]
+    pub client_identity_file: Option<String>,
 }
 
 impl BusConfig {

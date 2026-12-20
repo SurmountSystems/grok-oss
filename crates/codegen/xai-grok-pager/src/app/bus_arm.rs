@@ -9,6 +9,7 @@
 //! Bus-origin keys never call this path.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Wire code for a refused connect or act. TOON `error: <code>`.
@@ -45,7 +46,12 @@ impl std::error::Error for BusArmError {}
 /// nothing until a connect records a connected client.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct BusArm {
+    /// Status-indicator display name. `status_chip` paints `◉ {display}`.
     connected_client: Option<String>,
+    /// Auth id. [`Self::refuse_act_for_client`] compares this, not the display.
+    connected_client_id: Option<String>,
+    /// Identity JSON path while connected. `poll_connects` refreshes display.
+    identity_file: Option<PathBuf>,
     connected_session: Option<String>,
     /// Two matching Operator presses within the takeover window while armed.
     /// `refuse_act_if_not_armed` then returns `preempted`, not `not_armed`,
@@ -86,6 +92,25 @@ impl BusArm {
     #[allow(dead_code)] // S6 tests and later connect CLI read the client.
     pub(crate) fn connected_client(&self) -> Option<&str> {
         self.connected_client.as_deref()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn connected_client_id(&self) -> Option<&str> {
+        self.connected_client_id.as_deref()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn identity_file(&self) -> Option<&Path> {
+        self.identity_file.as_deref()
+    }
+
+    /// Update the status-indicator display. Auth id and connection stay.
+    pub(crate) fn set_connected_display(&mut self, display_name: &str) {
+        let trimmed = display_name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.connected_client = Some(trimmed.to_owned());
     }
 
     #[allow(dead_code)] // S6 tests read the named session after connect.
@@ -209,6 +234,18 @@ impl BusArm {
         client: &str,
         allow_act: bool,
     ) -> Result<(), BusArmError> {
+        self.connect_identity(session_id, client, client, None, allow_act)
+    }
+
+    /// Connect with a status-indicator display name and optional identity file.
+    pub(crate) fn connect_identity(
+        &mut self,
+        session_id: &str,
+        client_id: &str,
+        display_name: &str,
+        identity_file: Option<PathBuf>,
+        allow_act: bool,
+    ) -> Result<(), BusArmError> {
         self.pending = None;
         if !allow_act {
             self.pulse_dirty = false;
@@ -217,8 +254,16 @@ impl BusArm {
             self.last_activity_at = None;
             return Err(BusArmError::ActDisabled);
         }
+        let display = display_name.trim();
+        let display = if display.is_empty() {
+            client_id
+        } else {
+            display
+        };
         self.connected_session = Some(session_id.to_owned());
-        self.connected_client = Some(client.to_owned());
+        self.connected_client_id = Some(client_id.to_owned());
+        self.connected_client = Some(display.to_owned());
+        self.identity_file = identity_file;
         self.preempted = false;
         self.typed_awaiting_enter = None;
         self.note_activity();
@@ -234,6 +279,8 @@ impl BusArm {
     pub(crate) fn disconnect(&mut self) {
         self.connected_session = None;
         self.connected_client = None;
+        self.connected_client_id = None;
+        self.identity_file = None;
         self.preempted = false;
         self.last_activity_at = None;
         self.pulse_dirty = false;
@@ -259,7 +306,7 @@ impl BusArm {
         if matches!(key.code, KeyCode::Modifier(_)) {
             return false;
         }
-        if self.connected_client.is_none() {
+        if self.connected_client_id.is_none() && self.connected_client.is_none() {
             return false;
         }
         if let Some((code, modifiers, instant)) = self.pending {
@@ -271,6 +318,8 @@ impl BusArm {
                 if elapsed <= OPERATOR_TAKEOVER_WINDOW {
                     self.connected_session = None;
                     self.connected_client = None;
+                    self.connected_client_id = None;
+                    self.identity_file = None;
                     self.preempted = true;
                     self.last_activity_at = None;
                     self.pulse_dirty = false;
@@ -310,7 +359,7 @@ impl BusArm {
     /// Armed means a connected client is recorded.
     #[allow(dead_code)]
     pub(crate) fn is_armed(&self) -> bool {
-        self.connected_client.is_some()
+        self.connected_client_id.is_some() || self.connected_client.is_some()
     }
 
     /// Not connected is `not_armed`. After Operator preemption, `preempted`.
@@ -328,7 +377,7 @@ impl BusArm {
     /// Connect records the client. Wrong client is `not_armed` without dropping the live arm.
     pub(crate) fn refuse_act_for_client(&self, client: &str) -> Result<(), BusArmError> {
         self.refuse_act_if_not_armed()?;
-        if self.connected_client.as_deref() != Some(client) {
+        if self.connected_client_id.as_deref() != Some(client) {
             return Err(BusArmError::NotArmed);
         }
         Ok(())

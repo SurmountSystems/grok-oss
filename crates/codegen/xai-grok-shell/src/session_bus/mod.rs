@@ -7,6 +7,7 @@ pub mod act;
 pub mod act_inbox;
 pub mod approve;
 pub mod audit;
+pub mod client_identity;
 pub mod config;
 pub mod events;
 pub mod frames;
@@ -21,6 +22,10 @@ pub mod owns;
 pub mod resolve;
 pub mod transcript;
 
+pub use client_identity::{
+    ClientIdentity, ClientIdentityCache, IDENTITY_CACHE_MIN_INTERVAL, ResolveClientIdentityRequest,
+    resolve_client_identity,
+};
 pub use ingest::{
     ConsiderLookChange, EmitSessionEnd, consider_look_change, dedupe_key, emit_session_end,
     ingest_dir, maybe_flush_outbox, occupancy_path_is_nested, should_skip_ingest, ssh_argv,

@@ -17,9 +17,12 @@ use xai_grok_shell::session_bus::events::{
     BusWaitError, BusWaitRequest, EventsSinceError, EventsSinceRequest, SubscribeRequest, bus_wait,
     events_since, subscribe,
 };
-use xai_grok_shell::session_bus::frames::{MAX_MESSAGE_BYTES, encode_act_frame};
+use xai_grok_shell::session_bus::frames::{
+    MAX_MESSAGE_BYTES, encode_act_frame, encode_act_frame_labeled,
+};
 use xai_grok_shell::session_bus::listen::{
-    SessionLookState, TranscriptTurn, TurnSummary, send_connect, send_expect, send_look, send_type,
+    SessionLookState, TranscriptTurn, TurnSummary, send_connect_identity, send_expect, send_look,
+    send_type, send_type_labeled,
 };
 use xai_grok_shell::session_bus::look_contract::{
     BgCommandRow, DescendantRow, SubagentsSnapshot, normalize_look_state,
@@ -36,7 +39,8 @@ use xai_grok_shell::session_bus::resolve::{
 };
 use xai_grok_shell::session_bus::transcript::{TranscriptRequest, transcript};
 use xai_grok_shell::session_bus::{
-    OutputFormat, RenderOptions, Verbosity, render_error, render_reply,
+    OutputFormat, RenderOptions, ResolveClientIdentityRequest, Verbosity, render_error,
+    render_reply, resolve_client_identity,
 };
 
 /// Marker: stdout already has TOON `v: 1` / `error:`. Do not print `bus: ...` on stderr.
@@ -210,7 +214,7 @@ fn run_command(command: &BusCommand) -> Result<()> {
     match command {
         BusCommand::Sessions => run_sessions(),
         BusCommand::Look { session, depth } => run_look(session.as_deref(), *depth),
-        BusCommand::Connect { name, client } => run_connect(name, client),
+        BusCommand::Connect { name, client } => run_connect(name, client.as_deref()),
         BusCommand::Disconnect { name, client: _ } => run_disconnect(name),
         BusCommand::Type {
             session,
@@ -574,15 +578,16 @@ fn run_typed_act_fields(
     let (xdg, grok_home) = runtime_paths()?;
     let session_id = resolve_unique_session(&xdg, &grok_home, name)?;
     let origin_id = unique_origin(method);
-    let frame = encode_act_frame(method, client, &origin_id, text);
-    let payload = frame.len().saturating_sub(4);
-    if payload > MAX_MESSAGE_BYTES {
-        return print_err("text_too_large");
-    }
-    match send_type(&xdg, &session_id, method, client, &origin_id, text) {
-        Ok(()) => print_ok_fields(method, Value::Object(extra), 0),
-        Err(err) => print_err(err.code()),
-    }
+    send_typed_act(
+        &xdg,
+        &grok_home,
+        &session_id,
+        method,
+        client,
+        &origin_id,
+        text,
+        extra,
+    )
 }
 
 fn queue_list_fields(app: Option<&crate::app::app_view::AppView>) -> Map<String, Value> {
@@ -916,19 +921,63 @@ fn run_quit_act(name: &str, client: &str, method: &str, text: &str) -> Result<()
 }
 
 fn run_typed_act(name: &str, client: &str, method: &str, text: &str) -> Result<()> {
-    let (xdg, grok_home) = runtime_paths()?;
-    let session_id = resolve_unique_session(&xdg, &grok_home, name)?;
-    let origin_id = unique_origin(method);
-    let frame = encode_act_frame(method, client, &origin_id, text);
+    run_typed_act_fields(name, client, method, text, Map::new())
+}
+
+fn nonempty_client(client: Option<&str>) -> Option<&str> {
+    client.map(str::trim).filter(|value| !value.is_empty())
+}
+
+fn env_lookup(key: &str) -> Option<String> {
+    std::env::var(key).ok()
+}
+
+fn resolved_act_label(client: &str, grok_home: &Path) -> Option<String> {
+    let bus_config = load_bus_config(grok_home);
+    let identity = resolve_client_identity(ResolveClientIdentityRequest {
+        explicit_client: None,
+        grok_home,
+        env: &env_lookup,
+        bus_config: &bus_config,
+    });
+    let display = identity.display_name.trim();
+    if identity.client_id == client && !display.is_empty() && display != client {
+        Some(display.to_owned())
+    } else {
+        None
+    }
+}
+
+fn send_typed_act(
+    xdg: &Path,
+    grok_home: &Path,
+    session_id: &str,
+    method: &str,
+    client: &str,
+    origin_id: &str,
+    text: &str,
+    extra: Map<String, Value>,
+) -> Result<()> {
+    let label = resolved_act_label(client, grok_home);
+    let frame = encode_act_frame_labeled(method, client, origin_id, text, label.as_deref());
     let payload = frame.len().saturating_sub(4);
     if payload > MAX_MESSAGE_BYTES {
         return print_err("text_too_large");
     }
-    // Connect arms that session for that client. Type goes over the live
-    // session socket, same length-prefixed TOON as connect and look. Do not
-    // check a process-local map.
-    match send_type(&xdg, &session_id, method, client, &origin_id, text) {
-        Ok(()) => print_ok_fields(method, json!({}), 0),
+    let sent = match label.as_deref() {
+        Some(label) => send_type_labeled(
+            xdg,
+            session_id,
+            method,
+            client,
+            Some(label),
+            origin_id,
+            text,
+        ),
+        None => send_type(xdg, session_id, method, client, origin_id, text),
+    };
+    match sent {
+        Ok(()) => print_ok_fields(method, Value::Object(extra), 0),
         Err(err) if err.code() == crate::app::bus_adapter::AUTH_EXPIRED => print_err_fields(
             err.code(),
             json!({ "hint": crate::app::bus_adapter::AUTH_EXPIRED_HINT }),
@@ -979,24 +1028,43 @@ fn run_sessions() -> Result<()> {
     print_sessions_ok(&rows)
 }
 
-fn run_connect(name: &str, client: &str) -> Result<()> {
+fn run_connect(name: &str, explicit_client: Option<&str>) -> Result<()> {
     let (xdg, grok_home) = runtime_paths()?;
-    if !load_bus_config(&grok_home).allow_act {
+    let bus_config = load_bus_config(&grok_home);
+    if !bus_config.allow_act {
         return print_err("act_disabled");
     }
     let session_id = resolve_unique_session(&xdg, &grok_home, name)?;
+    let identity = resolve_client_identity(ResolveClientIdentityRequest {
+        explicit_client: nonempty_client(explicit_client),
+        grok_home: &grok_home,
+        env: &env_lookup,
+        bus_config: &bus_config,
+    });
     set_session_act_armed(&session_id, true)?;
-    record_connected_client(&session_id, client);
-    send_connect(&xdg, &session_id, client)
-        .with_context(|| format!("notify live TUI session {session_id} of connect"))?;
+    record_connected_client(&session_id, &identity.client_id);
+    let identity_file = identity
+        .identity_file
+        .as_ref()
+        .and_then(|path| path.to_str());
+    send_connect_identity(
+        &xdg,
+        &session_id,
+        &identity.client_id,
+        Some(identity.display_name.as_str()),
+        identity_file,
+    )
+    .with_context(|| format!("notify live TUI session {session_id} of connect"))?;
     wait_for_session_row_or_fail(
         &xdg,
         &grok_home,
         &session_id,
-        |row| row.act_armed || row.connected_client.as_deref() == Some(client),
+        |row| {
+            row.act_armed || row.connected_client.as_deref() == Some(identity.display_name.as_str())
+        },
         Duration::from_secs(8),
     )?;
-    print_connect_ok(&session_id, client)
+    print_connect_ok(&session_id, &identity.display_name)
 }
 
 fn run_disconnect(name: &str) -> Result<()> {
@@ -2076,7 +2144,7 @@ mod tests {
         let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
         run_command(&BusCommand::Connect {
             name: session_id.clone(),
-            client: CLIENT.to_owned(),
+            client: Some(CLIENT.to_owned()),
         })
         .expect("bus connect by session id");
         assert!(
@@ -2101,7 +2169,7 @@ mod tests {
         let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
         run_command(&BusCommand::Connect {
             name: id_a.clone(),
-            client: CLIENT.to_owned(),
+            client: Some(CLIENT.to_owned()),
         })
         .expect("exact id match always wins and is never ambiguous");
         assert!(
@@ -2149,7 +2217,7 @@ mod tests {
         let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
         run_command(&BusCommand::Connect {
             name: "E2E Probe".to_owned(),
-            client: CLIENT.to_owned(),
+            client: Some(CLIENT.to_owned()),
         })
         .expect("connect by generated_title from summary.json without live_meta title");
         assert!(
@@ -2172,7 +2240,7 @@ mod tests {
         let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
         run_command(&BusCommand::Connect {
             name: session_id.clone(),
-            client: CLIENT.to_owned(),
+            client: Some(CLIENT.to_owned()),
         })
         .expect("bus connect by session id");
         assert!(
@@ -2208,7 +2276,7 @@ mod tests {
         let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
         let err = run_command(&BusCommand::Connect {
             name: DUP_TITLE.to_owned(),
-            client: CLIENT.to_owned(),
+            client: Some(CLIENT.to_owned()),
         })
         .expect_err("an ambiguous title errors and arms nothing");
         let text = err.to_string();
@@ -2262,7 +2330,7 @@ mod tests {
         let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
         let err = run_command(&BusCommand::Connect {
             name: session_id.clone(),
-            client: CLIENT.to_owned(),
+            client: Some(CLIENT.to_owned()),
         })
         .expect_err("bus connect is refused when allow_act is false");
         let text = err.to_string();
@@ -2277,7 +2345,7 @@ mod tests {
         write_bus_config(grok_home.path(), "");
         let err = run_command(&BusCommand::Connect {
             name: session_id.clone(),
-            client: CLIENT.to_owned(),
+            client: Some(CLIENT.to_owned()),
         })
         .expect_err("bus connect is refused when allow_act is missing");
         let text = err.to_string();
@@ -2305,7 +2373,7 @@ mod tests {
         let (result, connect_out) = capture_stdout(|| {
             run_command(&BusCommand::Connect {
                 name: session_id.clone(),
-                client: CLIENT.to_owned(),
+                client: Some(CLIENT.to_owned()),
             })
         });
         result.expect("bus connect with --client");
@@ -2335,7 +2403,7 @@ mod tests {
         let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
         run_command(&BusCommand::Connect {
             name: session_id.clone(),
-            client: CLIENT.to_owned(),
+            client: Some(CLIENT.to_owned()),
         })
         .expect("bus connect before disconnect");
         assert!(
@@ -2381,15 +2449,12 @@ mod tests {
             other => panic!("expected Connect after parse without --client, got {other:?}"),
         };
         assert_eq!(
-            client, ENV_CLIENT,
-            "clap connect without --client reads GROK_BUS_CLIENT"
+            client.as_deref(),
+            None,
+            "clap connect without --client does not bind GROK_BUS_CLIENT"
         );
-        let (result, connect_out) = capture_stdout(|| {
-            run_command(&BusCommand::Connect {
-                name,
-                client: client.clone(),
-            })
-        });
+        let (result, connect_out) =
+            capture_stdout(|| run_command(&BusCommand::Connect { name, client }));
         result.expect("bus connect from GROK_BUS_CLIENT");
         assert!(
             row_armed(xdg.path(), grok_home.path(), &session_id),
@@ -2401,6 +2466,60 @@ mod tests {
             output_records_client(&connect_out, ENV_CLIENT)
                 || output_records_client(&sessions_out, ENV_CLIENT),
             "GROK_BUS_CLIENT is the recorded client, connect stdout {connect_out:?}, sessions stdout {sessions_out:?}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(bus_b1c_cli)]
+    fn bus_connect_cli_accepts_omitted_client_and_resolves_display_name() {
+        let xdg = TempDir::new().expect("xdg runtime dir");
+        let grok_home = TempDir::new().expect("grok home");
+        prepare_runtime(xdg.path(), grok_home.path());
+        fs::write(
+            grok_home.path().join("bus_client.json"),
+            r#"{"client_id":"fixture-bot","display_name":"Fixture Bot"}"#,
+        )
+        .expect("write identity json");
+        let session_id = unique_session_id("omit-client");
+        let _listener =
+            bind_session_socket(l1_bind(xdg.path(), &session_id)).expect("bind session");
+        let _xdg_env = EnvVarGuard::set("XDG_RUNTIME_DIR", xdg.path());
+        let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
+        let _client_env = EnvVarGuard::unset("GROK_BUS_CLIENT");
+        let _bot_env = EnvVarGuard::unset("GROK_BOT_NAME");
+        let _file_env = EnvVarGuard::unset("GROK_BUS_CLIENT_FILE");
+        let parsed = PagerArgs::try_parse_from(["grok-oss", "bus", "connect", session_id.as_str()])
+            .expect("connect without --client parses");
+        let command = match parsed.command {
+            Some(Command::Bus(boxed_bus)) => {
+                let BusArgs { command, .. } = *boxed_bus;
+                command
+            }
+            other => panic!("expected bus connect, got {other:?}"),
+        };
+        let (name, client) = match command {
+            BusCommand::Connect { name, client } => (name, client),
+            other => panic!("expected Connect after parse without --client, got {other:?}"),
+        };
+        assert_eq!(name, session_id);
+        assert_eq!(
+            client.as_deref(),
+            None,
+            "omitted --client stays None after parse"
+        );
+        let (result, connect_out) =
+            capture_stdout(|| run_command(&BusCommand::Connect { name, client: None }));
+        result.expect("connect without --client resolves identity");
+        assert!(
+            row_armed(xdg.path(), grok_home.path(), &session_id),
+            "omitted --client connect still connects the session"
+        );
+        let (sessions_result, sessions_out) = capture_stdout(|| run_command(&BusCommand::Sessions));
+        sessions_result.expect("bus sessions");
+        assert!(
+            output_records_client(&connect_out, "Fixture Bot")
+                || output_records_client(&sessions_out, "Fixture Bot"),
+            "connected_client is the identity display name, connect stdout {connect_out:?}, sessions stdout {sessions_out:?}"
         );
     }
 
@@ -2587,7 +2706,7 @@ mod tests {
         });
         run_command(&BusCommand::Connect {
             name: session_id.clone(),
-            client: CLIENT.to_owned(),
+            client: Some(CLIENT.to_owned()),
         })
         .expect("connect before expect");
         let (result, out) = capture_stdout(|| {
@@ -2673,7 +2792,7 @@ mod tests {
         let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
         run_command(&BusCommand::Connect {
             name: session_id.clone(),
-            client: CLIENT.to_owned(),
+            client: Some(CLIENT.to_owned()),
         })
         .expect("bus connect arms client e2e");
         assert!(
@@ -2709,7 +2828,7 @@ mod tests {
         let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
         let err = run_command(&BusCommand::Connect {
             name: DUP_TITLE.to_owned(),
-            client: CLIENT.to_owned(),
+            client: Some(CLIENT.to_owned()),
         })
         .expect_err("a title that matches more than one session errors");
         let text = err.to_string();
