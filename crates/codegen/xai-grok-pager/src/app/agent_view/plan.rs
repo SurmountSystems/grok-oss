@@ -128,15 +128,10 @@ impl AgentView {
     /// Resolve the absolute path to the plan file for this session.
     fn plan_file_path(&self) -> Option<std::path::PathBuf> {
         let session_id = self.session.session_id.as_ref()?;
-        let cwd_str = self.session.cwd.to_string_lossy().into_owned();
-        let encoded_cwd = urlencoding::encode(&cwd_str);
-        Some(
-            xai_grok_shell::util::grok_home::grok_home()
-                .join("sessions")
-                .join(encoded_cwd.as_ref())
-                .join(session_id.0.as_ref())
-                .join("plan.md"),
-        )
+        let cwd_str = self.session.cwd.to_string_lossy();
+        let session_dir =
+            xai_grok_shell::util::grok_home::sessions_cwd_dir(&cwd_str).join(session_id.0.as_ref());
+        Some(xai_grok_shell::session::plan_file::resolve_session_plan_file(&session_dir))
     }
     /// Whether the current line viewer is showing a plan preview.
     pub(crate) fn is_plan_viewer(&self) -> bool {
@@ -6485,5 +6480,95 @@ mod session_plan_sql_preview_tests {
                 "Isolated Preview must not keep leftover TECH.md; got {painted:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod plan_panel_plan_file_resolve_tests {
+    use crate::app::agent_view::test_agent_view;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime};
+
+    const JSON_ULID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    const NEWER_ULID: &str = "01M9RC9A7JSZTJMY5H34SN6RBA";
+
+    fn set_mtime(path: &Path, newer: bool) {
+        let now = SystemTime::now();
+        let time = if newer {
+            now + Duration::from_secs(2)
+        } else {
+            now - Duration::from_secs(120)
+        };
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open for mtime")
+            .set_modified(time)
+            .expect("set mtime");
+    }
+
+    fn session_dir_for(cwd: &str, session_id: &str) -> PathBuf {
+        xai_grok_shell::util::grok_home::sessions_cwd_dir(cwd).join(session_id)
+    }
+
+    #[serial_test::serial(GROK_HOME)]
+    #[test]
+    fn plan_panel_reads_newer_ulid_when_older_plan_md_exists_without_plan_file() {
+        let home = tempfile::tempdir().expect("home");
+        let _guard = xai_dirs::set_thread_grok_home_for_tests(home.path());
+        let cwd = "/tmp/plan-panel-mtime";
+        let session_id = "plan-panel-mtime";
+        let session_dir = session_dir_for(cwd, session_id);
+        fs::create_dir_all(&session_dir).expect("session dir");
+        let plan_md = session_dir.join("plan.md");
+        let ulid_path = session_dir.join(format!("plan-{NEWER_ULID}.md"));
+        fs::write(&plan_md, "older plan.md\n").expect("plan.md");
+        fs::write(&ulid_path, "newer ulid\n").expect("ulid");
+        set_mtime(&plan_md, false);
+        set_mtime(&ulid_path, true);
+        let agent = test_agent_view(Some(session_id), PathBuf::from(cwd));
+        assert_eq!(agent.plan_file_path(), Some(ulid_path));
+    }
+
+    #[serial_test::serial(GROK_HOME)]
+    #[test]
+    fn plan_panel_reads_ulid_named_in_plan_mode_json() {
+        let home = tempfile::tempdir().expect("home");
+        let _guard = xai_dirs::set_thread_grok_home_for_tests(home.path());
+        let cwd = "/tmp/plan-panel-json";
+        let session_id = "plan-panel-json";
+        let session_dir = session_dir_for(cwd, session_id);
+        fs::create_dir_all(&session_dir).expect("session dir");
+        let plan_md = session_dir.join("plan.md");
+        let ulid_name = format!("plan-{JSON_ULID}.md");
+        let ulid_path = session_dir.join(&ulid_name);
+        fs::write(&ulid_path, "json named ulid\n").expect("ulid");
+        fs::write(&plan_md, "newer plan.md must not beat json\n").expect("plan.md");
+        set_mtime(&ulid_path, false);
+        set_mtime(&plan_md, true);
+        fs::write(
+            session_dir.join("plan_mode.json"),
+            format!(r#"{{"plan_file":"{ulid_name}"}}"#),
+        )
+        .expect("plan_mode.json");
+        let agent = test_agent_view(Some(session_id), PathBuf::from(cwd));
+        assert_eq!(agent.plan_file_path(), Some(ulid_path));
+    }
+
+    #[serial_test::serial(GROK_HOME)]
+    #[test]
+    fn plan_panel_reads_plan_ulid_when_plan_md_is_missing() {
+        let home = tempfile::tempdir().expect("home");
+        let _guard = xai_dirs::set_thread_grok_home_for_tests(home.path());
+        let cwd = "/tmp/plan-panel-missing";
+        let session_id = "plan-panel-missing";
+        let session_dir = session_dir_for(cwd, session_id);
+        fs::create_dir_all(&session_dir).expect("session dir");
+        let ulid_path = session_dir.join(format!("plan-{JSON_ULID}.md"));
+        fs::write(&ulid_path, "only ulid\n").expect("ulid");
+        assert!(!session_dir.join("plan.md").exists());
+        let agent = test_agent_view(Some(session_id), PathBuf::from(cwd));
+        assert_eq!(agent.plan_file_path(), Some(ulid_path));
     }
 }

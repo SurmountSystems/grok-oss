@@ -623,6 +623,7 @@ async fn resume_uses_pre_flush_snapshot_when_disk_was_clobbered() {
                 pending_exit_reminder: false,
                 awaiting_plan_approval: true,
                 plan_decision_resolved: false,
+                plan_file: None,
             });
             let (completion_tx, _completion_rx) = tokio::sync::mpsc::unbounded_channel();
             actor.clone().resume_plan_approval(completion_tx).await;

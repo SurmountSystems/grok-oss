@@ -1080,17 +1080,23 @@ ingest_command = "example-ingest-command"
 refused_sign_in_emails = ["user@example.com", "other@example.com"]
 ```
 
-The elephant uses `ingest_host = "example-host"` and `ingest_command = "example-ingest-command"`. Sending look-state events off the machine is on only when both ingest keys are set and neither is empty after trim. Missing either key, or either value empty after trim, turns sending off.
+`ingest_host` and `ingest_command` are the only ingest settings. Unconfigured means no send. The elephant uses `ingest_host = "example-host"` and `ingest_command = "example-ingest-command"`. Sending is on only when both resolved values are set and neither is empty after trim. Missing either key, or either value empty after trim, turns sending off. `GROK_BUS_INGEST_HOST` and `GROK_BUS_INGEST_COMMAND` override the matching config field when the env value is non-empty after trim. Empty or whitespace env leaves the config field in place.
 
 `refused_sign_in_emails` is a list of strings. Comparison is trimmed and ignores case. An empty or missing list refuses nothing.
 
 Only the live L1 TUI sends ingest events. Nested occupancy whose path contains `/subagents/` sends nothing. In-process nested views send nothing. There is no ingest daemon, no HTTP, no TCP listener, no port forward, no bash wrapper, and no environment-variable secrets.
 
-Events are `plan_ready`, `pending_approval`, `idle`, `session_end`, and `long_thinking`. `plan_ready` fires when look state becomes `plan_ready`. `pending_approval` fires when that field goes from empty to set, or changes to a different item. `idle` fires when look state becomes `idle`. Idle does not fire while descendants or background commands run. `session_end` fires when the L1 unregisters and on a normal grok-oss exit. `long_thinking` fires when look `state` is `thinking`, there has been no tool call, and `state_secs` is past `[bus] long_thinking_secs` (default 600). `long_thinking` never cancels a turn. It never sends a cancel act. `bus cancel` is the cancel path.
+v1 ingest events are `plan_ready`, `idle`, `pending_approval`, and `session_end`. `plan_ready` fires when look state becomes `plan_ready`. `pending_approval` fires when that field goes from empty to set, or changes to a different item. `idle` fires when look state becomes `idle`. Idle does not fire while descendants or background commands run. `session_end` fires when the L1 unregisters and on a normal grok-oss exit.
 
-Each event is one JSON object with fields `v`, `type`, `ts`, `session_id`, `turn_id`, and `summary`.
+Each event is one JSON object per line. v1 fields are `v`, `session_id`, `session_title`, `event`, `state`, `prev_state`, `turn_id`, `plan_path`, `pending_approval`, `ts`, and `dedupe_key`. `v` is 1. Required strings are never JSON null. Empty `plan_path` is omitted. `pending_approval` is omitted when unset. Missing `turn_id` is `-`. `dedupe_key` is `{session_id}:{turn_id}:{event}`. A later `plan_ready` in the same prompt turn uses `turn_id` `prompt_id-rN`.
 
-Queued events live under `$GROK_HOME/bus-ingest/`. Drain uses a file lock. Send retries. A successful ssh drops the event. ssh runs with BatchMode and ConnectTimeout 5 to `ingest_host`, and runs `ingest_command` with no shell.
+```json
+{"v":1,"session_id":"01JFNEWSESSION00000000000000","session_title":"Grok OSS","event":"plan_ready","state":"plan_ready","prev_state":"thinking","turn_id":"01JFTURN00000000000000000000","plan_path":"/tmp/example-plan.md","ts":"2026-12-20T18:00:00Z","dedupe_key":"01JFNEWSESSION00000000000000:01JFTURN00000000000000000000:plan_ready"}
+```
+
+Queued events live under `$GROK_HOME/bus-ingest/`. Drain uses a file lock. ssh uses BatchMode and ConnectTimeout 5 to `ingest_host`, and runs `ingest_command` with no shell. `maybe_flush_outbox` does not block the caller.
+
+The remote answers one positional line per JSON line: `ok <dedupe_key>`, `dup <dedupe_key>`, or `err <reason>`. `ok` and `dup` drop the line. `err relay-unavailable` and `err queue-io` retry. Other `err` reasons drop the line. Historical bad lines (JSON nulls) drop on `err bad-schema` and do not block the rest of the outbox.
 
 Example TOON reply when those flags are still false:
 
@@ -1129,7 +1135,7 @@ connected_client: elephant
 
 The elephant then runs `bus connect NAME --client NAME`. When `--client` is omitted, identity file then `GROK_BUS_CLIENT` fill the client.
 
-The TUI status bar shows a compact agent-magenta modem-light `◉ <client>` while that session is connected. The status indicator tracks a rename of the display name from the identity file or a bus frame `client_label`. Bus reads and acts pulse it for about 500 ms between `◉` and `◎`, then it settles to filled `◉ <client>`.
+The TUI status bar shows a compact magenta status indicator `◉ <client>` while that session is connected. The status indicator tracks a rename of the display name from the identity file or a bus frame `client_label`. Bus reads and acts pulse it for about 500 ms between `◉` and `◎`, then it settles to filled `◉ <client>`.
 
 Pressing the same key twice within 2 seconds takes control back, clears the status bar, and acts then fail with `preempted` until the next connect. No auto re-arm. No immediate re-attach.
 

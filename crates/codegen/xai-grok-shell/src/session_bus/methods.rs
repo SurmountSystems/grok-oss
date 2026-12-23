@@ -183,11 +183,12 @@ pub fn cancel(request: CancelRequest<'_>) -> Result<ActAccepted, CancelError> {
 /// Session plan path and body.
 ///
 /// Walks `$GROK_HOME/sessions/<encoded-cwd>/<session_id>/` as today. Inside
-/// that directory: `plan.md` if that path is a file; else the maximum
-/// `plan-<26 Crockford chars>.md` basename (alphabet
-/// `0123456789ABCDEFGHJKMNPQRSTVWXYZ`); else `plan.md` with an empty body.
-/// Does not mint a ULID. If the chosen path is a file and read fails, the
-/// command fails. Empty body is allowed when no plan file exists.
+/// that directory, [`crate::session::plan_file::resolve_session_plan_file`]:
+/// `plan_mode.json` `plan_file` basename when that path is a file; else the
+/// newest mtime among existing `plan.md` and `plan-<26 Crockford chars>.md`;
+/// else `plan.md` with an empty body. Does not mint a ULID. Does not create
+/// a file. If the chosen path is a file and read fails, the command fails.
+/// Empty body is allowed when no plan file exists.
 pub fn plan(request: LookRequest<'_>) -> (PathBuf, String) {
     let path = session_plan_file_path(request.grok_home, request.session_id);
     let body = match std::fs::read_to_string(&path) {
@@ -212,42 +213,7 @@ fn session_plan_file_path(grok_home: &Path, session_id: &str) -> PathBuf {
 }
 
 fn plan_file_in_session_dir(dir: &Path) -> PathBuf {
-    let plan_md = dir.join("plan.md");
-    if plan_md.is_file() {
-        return plan_md;
-    }
-    let mut newest: Option<String> = None;
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            if !is_plan_ulid_basename(&name) || !entry.path().is_file() {
-                continue;
-            }
-            match &newest {
-                Some(current) if name.as_str() <= current.as_str() => {}
-                _ => newest = Some(name),
-            }
-        }
-    }
-    match newest {
-        Some(name) => dir.join(name),
-        None => plan_md,
-    }
-}
-
-/// Crockford alphabet: 26 chars after `plan-` and before `.md`.
-const PLAN_ULID_CROCKFORD: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-
-fn is_plan_ulid_basename(name: &str) -> bool {
-    let Some(rest) = name
-        .strip_prefix("plan-")
-        .and_then(|s| s.strip_suffix(".md"))
-    else {
-        return false;
-    };
-    rest.len() == 26 && rest.bytes().all(|b| PLAN_ULID_CROCKFORD.contains(&b))
+    crate::session::plan_file::resolve_session_plan_file(dir)
 }
 
 /// Live-socket score. A second process queries the session over its `.sock`.
@@ -696,8 +662,6 @@ mod bus_plan_tests {
     use std::fs;
     use tempfile::TempDir;
 
-    /// Crockford alphabet: 26 chars after `plan-` and before `.md`.
-    const CROCKFORD: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
     const OLDER_ULID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
     const NEWER_ULID: &str = "01M9RC9A7JSZTJMY5H34SN6RBA";
 
@@ -709,17 +673,11 @@ mod bus_plan_tests {
     }
 
     fn is_crockford_ulid(text: &str) -> bool {
-        text.len() == 26 && text.bytes().all(|b| CROCKFORD.contains(&b))
+        crate::session::plan_file::is_crockford_ulid(text)
     }
 
     fn is_plan_ulid_basename(name: &str) -> bool {
-        let Some(rest) = name
-            .strip_prefix("plan-")
-            .and_then(|s| s.strip_suffix(".md"))
-        else {
-            return false;
-        };
-        is_crockford_ulid(rest)
+        crate::session::plan_file::is_plan_ulid_basename(name)
     }
 
     fn plan_ulid_basenames(dir: &Path) -> Vec<String> {
@@ -733,6 +691,29 @@ mod bus_plan_tests {
         }
         names.sort();
         names
+    }
+
+    fn set_mtime(path: &Path, newer: bool) {
+        let now = std::time::SystemTime::now();
+        let time = if newer {
+            now + std::time::Duration::from_secs(2)
+        } else {
+            now - std::time::Duration::from_secs(120)
+        };
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open for mtime")
+            .set_modified(time)
+            .expect("set mtime");
+    }
+
+    fn write_plan_mode_json(dir: &Path, plan_file: &str) {
+        fs::write(
+            dir.join("plan_mode.json"),
+            format!(r#"{{"plan_file":"{plan_file}"}}"#),
+        )
+        .expect("plan_mode.json");
     }
 
     fn plan_fixture() -> PlanFixture {
@@ -793,14 +774,92 @@ mod bus_plan_tests {
         let plan_md = fx.session_dir.join("plan.md");
         let ulid_path = fx.session_dir.join(format!("plan-{NEWER_ULID}.md"));
         fs::write(&plan_md, "legacy plan.md body\n").expect("plan.md");
-        fs::write(&ulid_path, "ulid plan must not win\n").expect("ulid plan");
+        fs::write(&ulid_path, "newer ulid plan body\n").expect("ulid plan");
+        set_mtime(&plan_md, false);
+        set_mtime(&ulid_path, true);
 
         let (path, body) = plan(look_request(&fx));
         assert_eq!(
-            path, plan_md,
-            "when plan.md exists as a file, plan() must use that path even if ULID-named plan-*.md files also exist"
+            path, ulid_path,
+            "when plan.md exists and a ULID plan file is newer, plan() must use the newest mtime"
         );
-        assert_eq!(body, "legacy plan.md body\n");
+        assert_eq!(body, "newer ulid plan body\n");
+    }
+
+    #[test]
+    fn bus_plan_reads_newer_ulid_when_older_plan_md_exists_without_plan_file() {
+        let fx = plan_fixture();
+        let plan_md = fx.session_dir.join("plan.md");
+        let ulid_path = fx.session_dir.join(format!("plan-{NEWER_ULID}.md"));
+        fs::write(&plan_md, "older plan.md body\n").expect("plan.md");
+        fs::write(&ulid_path, "newer ulid plan body\n").expect("ulid plan");
+        set_mtime(&plan_md, false);
+        set_mtime(&ulid_path, true);
+        assert!(
+            !fx.session_dir.join("plan_mode.json").exists(),
+            "fixture must not name a plan_file"
+        );
+
+        let (path, body) = plan(look_request(&fx));
+        assert_eq!(
+            path, ulid_path,
+            "without plan_file in plan_mode.json, the newest mtime among plan.md and plan-<ulid>.md wins"
+        );
+        assert_eq!(body, "newer ulid plan body\n");
+    }
+
+    #[test]
+    fn bus_plan_reads_ulid_named_in_plan_mode_json() {
+        let fx = plan_fixture();
+        let plan_md = fx.session_dir.join("plan.md");
+        let ulid_name = format!("plan-{OLDER_ULID}.md");
+        let ulid_path = fx.session_dir.join(&ulid_name);
+        fs::write(&ulid_path, "json named ulid body\n").expect("ulid plan");
+        fs::write(&plan_md, "newer plan.md must not beat json\n").expect("plan.md");
+        set_mtime(&ulid_path, false);
+        set_mtime(&plan_md, true);
+        write_plan_mode_json(&fx.session_dir, &ulid_name);
+
+        let (path, body) = plan(look_request(&fx));
+        assert_eq!(
+            path, ulid_path,
+            "plan_mode.json plan_file basename must win even when plan.md is newer"
+        );
+        assert_eq!(body, "json named ulid body\n");
+    }
+
+    #[test]
+    fn bus_plan_does_not_mint_a_ulid_when_the_session_dir_is_missing() {
+        let xdg = TempDir::new().expect("xdg");
+        let grok_home = TempDir::new().expect("grok home");
+        let session_id = format!("bus-plan-missing-{}", std::process::id());
+        let sessions = grok_home.path().join("sessions");
+        fs::create_dir_all(&sessions).expect("sessions");
+        let session_dir = sessions.join(&session_id);
+        assert!(
+            !session_dir.exists(),
+            "fixture must not create the session directory"
+        );
+
+        let (path, body) = plan(LookRequest {
+            xdg_runtime_dir: xdg.path(),
+            grok_home: grok_home.path(),
+            session_id: &session_id,
+        });
+
+        assert_eq!(
+            path,
+            session_dir.join("plan.md"),
+            "when the session directory is missing, the chosen path is plan.md"
+        );
+        assert!(
+            body.is_empty(),
+            "empty body is allowed when no plan file exists"
+        );
+        assert!(
+            !session_dir.exists(),
+            "plan() must not create the session directory or mint a ULID"
+        );
     }
 
     #[test]

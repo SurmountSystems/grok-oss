@@ -1,19 +1,20 @@
 //! Remote session-bus ingest: look-change events, outbox, ssh drain.
 //!
-//! Sending is on only when `[bus] ingest_host` and `ingest_command` are both
-//! set after trim. Events are `plan_ready`, `pending_approval`, `idle`, and
-//! `session_end`. Queued JSONL lives under `$GROK_HOME/bus-ingest/` (0600).
+//! Sending is on when resolved ingest host and command are both set (`[bus]`
+//! keys, with non-empty env override). Events are `plan_ready`,
+//! `pending_approval`, `idle`, and `session_end`. Queued JSONL lives under
+//! `$GROK_HOME/bus-ingest/` (0600).
 //! `maybe_flush_outbox` only wakes a dedicated drain thread. That thread owns
 //! ssh, the file lock, and outbox retry. Unit tests inject a transport and
 //! never spawn ssh.
 
-use super::config::load_bus_config;
+use super::config::{load_bus_config, resolved_ingest_host_and_command};
 use super::listen::SessionLookState;
 use super::look_contract::normalize_look_state;
 use fs2::FileExt;
 use serde_json::{Map, Value};
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,9 @@ pub const INGEST_DIR: &str = "bus-ingest";
 const MAX_ATTEMPTS: u32 = 8;
 const BACKOFF_SECS: [u64; 7] = [1, 2, 4, 8, 16, 32, 60];
 const EVENT_V: u32 = 1;
+const MAX_TOKEN_LEN: usize = 128;
+const MAX_TEXT_BYTES: usize = 4096;
+const MAX_LINE_BYTES: usize = 64 * 1024;
 
 /// Inputs for a look-driven ingest decision.
 #[derive(Debug, Clone, Copy)]
@@ -81,10 +85,10 @@ pub fn ssh_argv(host: &str, command: &str) -> Vec<String> {
     ]
 }
 
-/// `{session_id}:{turn_id}:{event}` with an empty turn slot when never had a turn.
+/// `{session_id}:{turn_id}:{event}`. Missing, empty, or invalid turn is `-`.
 #[must_use]
 pub fn dedupe_key(session_id: &str, turn_id: Option<&str>, event: &str) -> String {
-    format!("{}:{}:{event}", session_id, turn_slot(turn_id))
+    format!("{session_id}:{}:{event}", turn_token(turn_id))
 }
 
 /// True when any path component is `subagents` (`/subagents/` occupancy).
@@ -117,16 +121,29 @@ pub fn consider_look_change(req: ConsiderLookChange<'_>) {
     let default = SessionLookState::default();
     let prev = req.previous.unwrap_or(&default);
     for event in events {
-        lines.push(event_line(EventFields {
+        let owned_turn = (event == "plan_ready").then(|| {
+            let prompt = req.turn_id.unwrap_or("");
+            plan_ready_turn_id(
+                prompt,
+                peek_plan_ready_presentation(req.grok_home, req.session_id, prompt),
+            )
+        });
+        let turn_id = owned_turn.as_deref().or(req.turn_id);
+        if let Some(line) = event_line(EventFields {
             session_id: req.session_id,
             session_title: req.session_title,
             event,
             state: &req.next.state,
             prev_state: &prev.state,
-            turn_id: req.turn_id,
+            turn_id,
             plan_path: req.plan_path,
             pending_approval: req.next.pending_approval.as_deref(),
-        }));
+        }) {
+            if event == "plan_ready" {
+                record_plan_ready_queued(req.grok_home, req.session_id, req.turn_id.unwrap_or(""));
+            }
+            lines.push(line);
+        }
     }
     if let Err(err) = enqueue_lines(req.grok_home, &lines) {
         tracing::warn!(error = %err, "session bus ingest outbox write failed");
@@ -143,7 +160,7 @@ pub fn emit_session_end(req: EmitSessionEnd<'_>) {
     ) {
         return;
     }
-    let line = event_line(EventFields {
+    let Some(line) = event_line(EventFields {
         session_id: req.session_id,
         session_title: req.session_title,
         event: "session_end",
@@ -152,7 +169,9 @@ pub fn emit_session_end(req: EmitSessionEnd<'_>) {
         turn_id: req.turn_id,
         plan_path: req.plan_path,
         pending_approval: req.pending_approval,
-    });
+    }) else {
+        return;
+    };
     if let Err(err) = enqueue_lines(req.grok_home, &[line]) {
         tracing::warn!(error = %err, "session bus ingest outbox write failed");
     }
@@ -326,7 +345,20 @@ fn ingest_may_queue(
     if session_id.trim().is_empty() {
         return false;
     }
-    load_bus_config(grok_home).ingest_sending_is_on()
+    let cfg = load_bus_config(grok_home);
+    resolved_ingest_host_and_command(&cfg, &ingest_env).is_some()
+}
+
+fn ingest_env(key: &str) -> Option<String> {
+    #[cfg(test)]
+    {
+        let _ = key;
+        None
+    }
+    #[cfg(not(test))]
+    {
+        std::env::var(key).ok()
+    }
 }
 
 fn look_events(previous: Option<&SessionLookState>, next: &SessionLookState) -> Vec<&'static str> {
@@ -360,22 +392,75 @@ fn pending_item(look: &SessionLookState) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-fn turn_slot(turn_id: Option<&str>) -> &str {
-    turn_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("")
+fn sanitize_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '.' | '_' | '-'))
+        .take(MAX_TOKEN_LEN)
+        .collect()
 }
 
-fn json_opt_str(value: Option<&str>) -> Value {
-    match value.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) => Value::String(s.to_owned()),
-        None => Value::Null,
+fn turn_token(turn_id: Option<&str>) -> String {
+    match turn_id {
+        Some(raw) => {
+            let token = sanitize_token(raw);
+            if token.is_empty() {
+                "-".to_owned()
+            } else {
+                token
+            }
+        }
+        None => "-".to_owned(),
+    }
+}
+
+/// First presentation keeps `prompt_id`. Later presentations append `-r{n}` for n >= 2.
+#[must_use]
+pub fn plan_ready_turn_id(prompt_id: &str, presentation: u32) -> String {
+    if presentation < 2 {
+        return prompt_id.to_owned();
+    }
+    let suffix = format!("-r{presentation}");
+    let max_base = MAX_TOKEN_LEN.saturating_sub(suffix.len());
+    let mut out: String = prompt_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '.' | '_' | '-'))
+        .take(max_base)
+        .collect();
+    out.push_str(&suffix);
+    out
+}
+
+fn strip_control_truncate(raw: &str, max_bytes: usize) -> String {
+    let stripped: String = raw.chars().filter(|c| !c.is_control()).collect();
+    truncate_utf8_bytes(&stripped, max_bytes)
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+fn json_opt_str(value: Option<&str>) -> Option<String> {
+    let stripped: String = value
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped)
     }
 }
 
 fn json_turn_id(turn_id: Option<&str>) -> Value {
-    json_opt_str(turn_id)
+    Value::String(turn_token(turn_id))
 }
 
 fn rfc3339_now() -> String {
@@ -395,29 +480,62 @@ struct EventFields<'a> {
     pending_approval: Option<&'a str>,
 }
 
-fn event_line(fields: EventFields<'_>) -> String {
+fn event_line(fields: EventFields<'_>) -> Option<String> {
+    let session_id = sanitize_token(fields.session_id);
+    if session_id.is_empty() {
+        return None;
+    }
+    if !matches!(
+        fields.event,
+        "plan_ready" | "idle" | "pending_approval" | "session_end"
+    ) {
+        return None;
+    }
+
+    let stripped_title = strip_control_truncate(fields.session_title.unwrap_or(""), MAX_TEXT_BYTES);
+    let session_title = if stripped_title.is_empty() {
+        session_id.clone()
+    } else {
+        stripped_title
+    };
+
+    let stripped_state = strip_control_truncate(fields.state, MAX_TEXT_BYTES);
+    let state = if stripped_state.is_empty() {
+        if fields.event == "session_end" {
+            "ended".to_owned()
+        } else {
+            normalize_look_state(fields.state).to_owned()
+        }
+    } else {
+        stripped_state
+    };
+    let prev_state = strip_control_truncate(fields.prev_state, MAX_TEXT_BYTES);
+
     let mut obj = Map::new();
     obj.insert("v".into(), Value::from(EVENT_V));
-    obj.insert(
-        "session_id".into(),
-        Value::String(fields.session_id.to_owned()),
-    );
-    obj.insert("session_title".into(), json_opt_str(fields.session_title));
+    obj.insert("session_id".into(), Value::String(session_id.clone()));
+    obj.insert("session_title".into(), Value::String(session_title));
     obj.insert("event".into(), Value::String(fields.event.to_owned()));
-    obj.insert("state".into(), json_opt_str(Some(fields.state)));
-    obj.insert("prev_state".into(), json_opt_str(Some(fields.prev_state)));
+    obj.insert("state".into(), Value::String(state));
+    obj.insert("prev_state".into(), Value::String(prev_state));
     obj.insert("turn_id".into(), json_turn_id(fields.turn_id));
-    obj.insert("plan_path".into(), json_opt_str(fields.plan_path));
-    obj.insert(
-        "pending_approval".into(),
-        json_opt_str(fields.pending_approval),
-    );
+    if let Some(plan_path) = json_opt_str(fields.plan_path) {
+        obj.insert("plan_path".into(), Value::String(plan_path));
+    }
+    if let Some(pending) = json_opt_str(fields.pending_approval) {
+        obj.insert("pending_approval".into(), Value::String(pending));
+    }
     obj.insert("ts".into(), Value::String(rfc3339_now()));
     obj.insert(
         "dedupe_key".into(),
-        Value::String(dedupe_key(fields.session_id, fields.turn_id, fields.event)),
+        Value::String(dedupe_key(&session_id, fields.turn_id, fields.event)),
     );
-    Value::Object(obj).to_string()
+    let line = Value::Object(obj).to_string();
+    if line.len() > MAX_LINE_BYTES {
+        None
+    } else {
+        Some(line)
+    }
 }
 
 fn dedupe_key_from_line(line: &str) -> Option<String> {
@@ -541,6 +659,56 @@ fn retry_store() -> &'static Mutex<HashMap<PathBuf, HashMap<String, RetryState>>
     STORE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Process-memory counts keyed by grok home plus `(session_id, prompt_id)`.
+#[derive(Eq, Hash, PartialEq)]
+struct PlanReadyPresentationKey {
+    grok_home: PathBuf,
+    session_id: String,
+    prompt_id: String,
+}
+
+impl PlanReadyPresentationKey {
+    fn new(grok_home: &Path, session_id: &str, prompt_id: &str) -> Self {
+        Self {
+            grok_home: grok_home.to_path_buf(),
+            session_id: session_id.to_owned(),
+            prompt_id: prompt_id.to_owned(),
+        }
+    }
+}
+
+type PlanReadyPresentationCounts = HashMap<PlanReadyPresentationKey, u32>;
+
+fn plan_ready_presentation_counts() -> &'static Mutex<PlanReadyPresentationCounts> {
+    static STORE: OnceLock<Mutex<PlanReadyPresentationCounts>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn peek_plan_ready_presentation(grok_home: &Path, session_id: &str, prompt_id: &str) -> u32 {
+    let store = plan_ready_presentation_counts()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    store
+        .get(&PlanReadyPresentationKey::new(
+            grok_home, session_id, prompt_id,
+        ))
+        .copied()
+        .unwrap_or(0)
+        .saturating_add(1)
+}
+
+fn record_plan_ready_queued(grok_home: &Path, session_id: &str, prompt_id: &str) {
+    let mut store = plan_ready_presentation_counts()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let count = store
+        .entry(PlanReadyPresentationKey::new(
+            grok_home, session_id, prompt_id,
+        ))
+        .or_insert(0);
+    *count = count.saturating_add(1);
+}
+
 fn now_ms() -> u64 {
     let forced = TEST_NOW_MS.with(Cell::get);
     if forced != 0 {
@@ -566,11 +734,9 @@ fn flush_with(grok_home: &Path, transport: &dyn IngestTransport) {
     #[cfg(test)]
     FLUSH_ON_THIS_THREAD.with(|c| c.set(true));
     let cfg = load_bus_config(grok_home);
-    let Some((host, command)) = cfg.ingest_host_and_command() else {
+    let Some((host, command)) = resolved_ingest_host_and_command(&cfg, &ingest_env) else {
         return;
     };
-    let host = host.to_owned();
-    let command = command.to_owned();
     if !ingest_dir(grok_home).is_dir() {
         return;
     }
@@ -613,31 +779,47 @@ fn rewrite_outbox_after_send(grok_home: &Path, due: &[String], now: u64, outcome
     };
     let path = outbox_path(grok_home);
     let current = read_outbox(&path);
-    let due_keys: HashSet<String> = due
+    // stdout is 1-to-1 with due by index, including when exit_code != 0.
+    let dropped_flags = classify_dropped(&outcome.stdout, due);
+    let mut dropped_due: Vec<String> = due
         .iter()
-        .filter_map(|line| dedupe_key_from_line(line))
+        .enumerate()
+        .filter(|(idx, _)| dropped_flags.get(*idx).copied().unwrap_or(false))
+        .map(|(_, line)| line.clone())
+        .collect();
+    let mut retry_due: Vec<String> = due
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !dropped_flags.get(*idx).copied().unwrap_or(false))
+        .map(|(_, line)| line.clone())
         .collect();
     let mut keep = Vec::new();
-    if outcome.exit_code != 0 {
-        keep = current;
-        for line in due {
-            if let Some(key) = dedupe_key_from_line(line) {
+    for line in current {
+        if let Some(idx) = index_of_due_match(&dropped_due, &line) {
+            dropped_due.remove(idx);
+            if let Some(key) = dedupe_key_from_line(&line) {
+                clear_retry(grok_home, &key);
+            }
+            continue;
+        }
+        if let Some(idx) = index_of_due_match(&retry_due, &line) {
+            retry_due.remove(idx);
+            if let Some(key) = dedupe_key_from_line(&line) {
                 mark_failure(grok_home, &key, now);
             }
+            keep.push(line);
+            continue;
         }
-    } else {
-        let dropped = classify_dropped(&outcome.stdout, due);
-        for line in current {
-            match dedupe_key_from_line(&line) {
-                Some(key) if due_keys.contains(&key) && dropped.contains(&key) => {
-                    clear_retry(grok_home, &key);
-                }
-                Some(key) if due_keys.contains(&key) => {
-                    keep.push(line);
-                    mark_failure(grok_home, &key, now);
-                }
-                _ => keep.push(line),
-            }
+        keep.push(line);
+    }
+    for line in dropped_due {
+        if let Some(key) = dedupe_key_from_line(&line) {
+            clear_retry(grok_home, &key);
+        }
+    }
+    for line in retry_due {
+        if let Some(key) = dedupe_key_from_line(&line) {
+            mark_failure(grok_home, &key, now);
         }
     }
     if let Err(err) = write_outbox(&path, &keep) {
@@ -645,54 +827,60 @@ fn rewrite_outbox_after_send(grok_home: &Path, due: &[String], now: u64, outcome
     }
 }
 
-fn classify_dropped(stdout: &str, due: &[String]) -> HashSet<String> {
-    let keys: Vec<String> = due
-        .iter()
-        .filter_map(|line| dedupe_key_from_line(line))
-        .collect();
-    let mut dropped = HashSet::new();
-    for raw in stdout.lines() {
-        let line = raw.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Some((tag, rest)) = split_first(line) else {
-            continue;
-        };
-        match tag {
-            "ok" | "dup" => {
-                if keys.iter().any(|k| k == rest) {
-                    dropped.insert(rest.to_owned());
-                }
-            }
-            "err" => {
-                tracing::warn!(reason = %rest, "session bus ingest err");
-                if let Some(key) = match_err_key(rest, &keys) {
-                    dropped.insert(key);
-                }
-            }
-            _ => {}
-        }
+fn index_of_due_match(candidates: &[String], line: &str) -> Option<usize> {
+    if let Some(idx) = candidates.iter().position(|candidate| candidate == line) {
+        return Some(idx);
     }
-    dropped
+    let line_key = dedupe_key_from_line(line)?;
+    candidates
+        .iter()
+        .position(|candidate| dedupe_key_from_line(candidate).as_deref() == Some(line_key.as_str()))
+}
+
+enum AckAction {
+    Drop,
+    Retry,
+    Unanswered,
+}
+
+fn classify_dropped(stdout: &str, due: &[String]) -> Vec<bool> {
+    let replies: Vec<&str> = stdout.lines().collect();
+    due.iter()
+        .enumerate()
+        .map(|(idx, _)| matches!(ack_action(replies.get(idx).copied()), AckAction::Drop))
+        .collect()
+}
+
+fn ack_action(raw: Option<&str>) -> AckAction {
+    let Some(raw) = raw else {
+        return AckAction::Unanswered;
+    };
+    let line = raw.trim();
+    if line.is_empty() {
+        return AckAction::Unanswered;
+    }
+    let (tag, rest) = match split_first(line) {
+        Some(pair) => pair,
+        None => (line, ""),
+    };
+    match tag {
+        "ok" | "dup" => AckAction::Drop,
+        "err" => {
+            tracing::warn!(reason = %rest, "session bus ingest err");
+            let reason = rest.split_whitespace().next().unwrap_or(rest);
+            if matches!(reason, "relay-unavailable" | "queue-io") {
+                AckAction::Retry
+            } else {
+                AckAction::Drop
+            }
+        }
+        _ => AckAction::Unanswered,
+    }
 }
 
 fn split_first(line: &str) -> Option<(&str, &str)> {
     let (tag, rest) = line.split_once(char::is_whitespace)?;
     Some((tag, rest.trim()))
-}
-
-fn match_err_key(rest: &str, keys: &[String]) -> Option<String> {
-    for key in keys {
-        if rest == key || rest.starts_with(&format!("{key} ")) {
-            return Some(key.clone());
-        }
-    }
-    if keys.len() == 1 {
-        keys.first().cloned()
-    } else {
-        None
-    }
 }
 
 fn mark_failure(grok_home: &Path, key: &str, now: u64) {
@@ -1205,10 +1393,212 @@ mod tests {
             };
         }
         h.flush();
+        assert!(
+            h.outbox_lines().is_empty(),
+            "ok must drop the event even when exit_code is nonzero"
+        );
+    }
+
+    fn set_fixed_reply(h: &Harness, exit: i32, stdout: impl Into<String>) {
+        *h.transport.inner.lock().expect("transport") = ScriptInner {
+            mode: ReplyMode::Fixed {
+                exit,
+                stdout: stdout.into(),
+            },
+            calls: Vec::new(),
+        };
+    }
+
+    fn queue_plan_and_idle(h: &Harness) -> (String, String) {
+        let (prev, next) = thinking_to_plan();
+        h.consider(Some(&prev), &next, false, None);
+        h.consider(Some(&next), &look("idle"), false, None);
+        let lines = h.outbox_lines();
+        assert_eq!(
+            lines.len(),
+            2,
+            "plan_ready then idle must queue two outbox lines"
+        );
+        (lines[0].clone(), lines[1].clone())
+    }
+
+    #[test]
+    fn ingest_positional_ok_and_dup_drop_even_when_exit_nonzero() {
+        let h = Harness::sending_on();
+        let (plan_line, idle_line) = queue_plan_and_idle(&h);
+        let k0 = dedupe_key_from_line(&plan_line).expect("plan key");
+        let k1 = dedupe_key_from_line(&idle_line).expect("idle key");
+        set_fixed_reply(&h, 1, format!("ok {k0}\ndup {k1}"));
+        h.flush();
+        assert!(
+            h.outbox_lines().is_empty(),
+            "ok and dup must drop those due lines even when exit_code is nonzero"
+        );
+        h.flush();
+        assert_eq!(
+            h.transport.call_count(),
+            1,
+            "dropped ok/dup lines must not retry"
+        );
+    }
+
+    #[test]
+    fn ingest_positional_permanent_err_drops_even_when_exit_nonzero_in_multiline_batch() {
+        let h = Harness::sending_on();
+        let (_plan_line, _idle_line) = queue_plan_and_idle(&h);
+        h.emit_end(false, None);
+        let lines = h.outbox_lines();
+        assert_eq!(lines.len(), 3, "plan_ready, idle, and session_end");
+        let k0 = dedupe_key_from_line(&lines[0]).expect("first key");
+        set_fixed_reply(
+            &h,
+            1,
+            format!("ok {k0}\nerr bad-schema\nerr bad-field:session_id"),
+        );
+        h.flush();
+        assert!(
+            h.outbox_lines().is_empty(),
+            "positional permanent err must drop each due line even when exit_code is nonzero"
+        );
+        h.flush();
+        assert_eq!(h.transport.call_count(), 1, "permanent err must not retry");
+    }
+
+    #[test]
+    fn ingest_transient_err_relay_unavailable_retries() {
+        let h = Harness::sending_on();
+        let (prev, next) = thinking_to_plan();
+        h.consider(Some(&prev), &next, false, None);
+        let key = dedupe_key("sess-a", Some("turn-1"), "plan_ready");
+        let _now = set_now_ms(1);
+        set_fixed_reply(&h, 0, "err relay-unavailable");
+        h.flush();
         assert_eq!(
             h.outbox_lines().len(),
             1,
-            "nonzero exit must keep the event even if stdout says ok"
+            "err relay-unavailable must keep the due line"
+        );
+        h.flush();
+        assert_eq!(
+            h.transport.call_count(),
+            1,
+            "backoff must hold a retry of err relay-unavailable"
+        );
+        TEST_NOW_MS.with(|c| c.set(1 + 1_000));
+        h.flush();
+        assert_eq!(
+            h.transport.call_count(),
+            2,
+            "err relay-unavailable must retry after backoff"
+        );
+        assert_eq!(
+            h.outbox_lines().len(),
+            1,
+            "err relay-unavailable must still be in the outbox after retry"
+        );
+        let sent = h.transport.lines();
+        assert!(
+            sent.iter()
+                .any(|line| dedupe_key_from_line(line).as_deref() == Some(key.as_str())),
+            "retry must resend the same event"
+        );
+    }
+
+    #[test]
+    fn ingest_transient_err_queue_io_retries() {
+        let h = Harness::sending_on();
+        let (prev, next) = thinking_to_plan();
+        h.consider(Some(&prev), &next, false, None);
+        let key = dedupe_key("sess-a", Some("turn-1"), "plan_ready");
+        let _now = set_now_ms(1);
+        set_fixed_reply(&h, 0, "err queue-io");
+        h.flush();
+        assert_eq!(
+            h.outbox_lines().len(),
+            1,
+            "err queue-io must keep the due line"
+        );
+        h.flush();
+        assert_eq!(
+            h.transport.call_count(),
+            1,
+            "backoff must hold a retry of err queue-io"
+        );
+        TEST_NOW_MS.with(|c| c.set(1 + 1_000));
+        h.flush();
+        assert_eq!(
+            h.transport.call_count(),
+            2,
+            "err queue-io must retry after backoff"
+        );
+        assert_eq!(
+            h.outbox_lines().len(),
+            1,
+            "err queue-io must still be in the outbox after retry"
+        );
+        let sent = h.transport.lines();
+        assert!(
+            sent.iter()
+                .any(|line| dedupe_key_from_line(line).as_deref() == Some(key.as_str())),
+            "retry must resend the same event"
+        );
+    }
+
+    #[test]
+    fn ingest_poisoned_null_field_line_dropped_on_err_bad_schema() {
+        let h = Harness::sending_on();
+        let poisoned = concat!(
+            r#"{"v":1,"session_id":null,"session_title":"t","event":"idle","#,
+            r#""state":"idle","prev_state":"thinking","turn_id":"turn-1","#,
+            r#""ts":"2026-01-01T00:00:00Z","dedupe_key":null}"#
+        );
+        enqueue_lines(h.home.path(), &[poisoned.to_owned()]).expect("queue poisoned line");
+        assert_eq!(h.outbox_lines(), vec![poisoned]);
+        set_fixed_reply(&h, 0, "err bad-schema");
+        h.flush();
+        assert!(
+            h.outbox_lines().is_empty(),
+            "poisoned null-field line must drop on err bad-schema even without a dedupe_key"
+        );
+        h.flush();
+        assert_eq!(h.transport.call_count(), 1, "err bad-schema must not retry");
+    }
+
+    #[test]
+    fn ingest_truncated_stdout_retries_unanswered_lines() {
+        let h = Harness::sending_on();
+        let (plan_line, idle_line) = queue_plan_and_idle(&h);
+        let k0 = dedupe_key_from_line(&plan_line).expect("plan key");
+        let _now = set_now_ms(1);
+        set_fixed_reply(&h, 1, format!("ok {k0}"));
+        h.flush();
+        assert_eq!(
+            h.outbox_lines(),
+            vec![idle_line.clone()],
+            "unanswered due lines must stay when stdout is shorter than due"
+        );
+        h.flush();
+        assert_eq!(
+            h.transport.call_count(),
+            1,
+            "unanswered line waits for backoff before retry"
+        );
+        TEST_NOW_MS.with(|c| c.set(1 + 1_000));
+        {
+            let mut inner = h.transport.inner.lock().expect("transport");
+            inner.mode = ReplyMode::OkEach;
+        }
+        h.flush();
+        assert_eq!(h.transport.call_count(), 2);
+        assert!(
+            h.outbox_lines().is_empty(),
+            "retry of the unanswered line must drop on ok"
+        );
+        let sent = h.transport.lines();
+        assert_eq!(
+            sent.last(),
+            Some(&idle_line),
+            "second send must be the unanswered idle line"
         );
     }
 
@@ -1255,30 +1645,31 @@ mod tests {
     }
 
     fn assert_plan_json_keys(value: &Value) {
-        let mut keys: Vec<&str> = value
-            .as_object()
-            .expect("ingest object")
-            .keys()
-            .map(String::as_str)
-            .collect();
-        keys.sort_unstable();
-        assert_eq!(
-            keys,
-            [
-                "dedupe_key",
-                "event",
-                "pending_approval",
-                "plan_path",
-                "prev_state",
-                "session_id",
-                "session_title",
-                "state",
-                "ts",
-                "turn_id",
-                "v",
-            ],
-            "plan JSON must be v/session_id/session_title/event/state/prev_state/turn_id/plan_path/pending_approval/ts/dedupe_key, not type/summary"
-        );
+        let obj = value.as_object().expect("ingest object");
+        const REQUIRED: &[&str] = &[
+            "dedupe_key",
+            "event",
+            "prev_state",
+            "session_id",
+            "session_title",
+            "state",
+            "ts",
+            "turn_id",
+            "v",
+        ];
+        const OPTIONAL: &[&str] = &["pending_approval", "plan_path"];
+        for key in obj.keys() {
+            assert!(
+                REQUIRED.contains(&key.as_str()) || OPTIONAL.contains(&key.as_str()),
+                "unknown ingest field {key}"
+            );
+        }
+        for key in REQUIRED {
+            assert!(
+                obj.contains_key(*key),
+                "missing required ingest field {key}"
+            );
+        }
         assert!(value.get("type").is_none());
         assert!(value.get("summary").is_none());
     }
@@ -1368,7 +1759,10 @@ mod tests {
             value.get("plan_path").and_then(Value::as_str),
             Some("/tmp/example-plan.md")
         );
-        assert_eq!(value.get("pending_approval"), Some(&Value::Null));
+        assert!(
+            value.get("pending_approval").is_none(),
+            "omit pending_approval when None"
+        );
         assert_eq!(
             value.get("dedupe_key").and_then(Value::as_str),
             Some("sess-a:turn-1:plan_ready")
@@ -1379,8 +1773,8 @@ mod tests {
         );
         assert_eq!(
             dedupe_key("sess-a", None, "idle"),
-            "sess-a::idle",
-            "empty turn slot when never had a turn"
+            "sess-a:-:idle",
+            "missing turn is session_id:-:event"
         );
         let pair = h.transport.hosts_and_commands();
         assert_eq!(
@@ -1602,6 +1996,112 @@ mod tests {
     }
 
     #[test]
+    fn ingest_second_plan_ready_after_revise_uses_suffixed_turn_id() {
+        let h = Harness::sending_on();
+        let prompt_id = "prompt-revise";
+        let thinking = look("thinking");
+        let ready = look("plan_ready");
+
+        h.consider_with_turn(Some(&thinking), &ready, Some(prompt_id), false, None);
+        h.flush();
+        assert_eq!(h.transport.call_count(), 1);
+        let first = ingest_json_line(&h.transport.lines(), 0);
+        assert_eq!(
+            first.get("event").and_then(Value::as_str),
+            Some("plan_ready")
+        );
+        assert_eq!(
+            first.get("turn_id").and_then(Value::as_str),
+            Some(prompt_id),
+            "first Isolated Preview keeps the unsuffixed prompt id"
+        );
+        assert_eq!(
+            first.get("dedupe_key").and_then(Value::as_str),
+            Some("sess-a:prompt-revise:plan_ready")
+        );
+
+        h.consider_with_turn(Some(&ready), &ready, Some(prompt_id), false, None);
+        h.flush();
+        assert_eq!(
+            h.transport.call_count(),
+            1,
+            "a look that is already plan_ready must not queue again"
+        );
+
+        h.consider_with_turn(Some(&ready), &thinking, Some(prompt_id), false, None);
+        h.consider_with_turn(Some(&thinking), &ready, Some(prompt_id), false, None);
+        h.flush();
+        assert_eq!(h.transport.call_count(), 2);
+        let second = ingest_json_line(&h.transport.lines(), 1);
+        assert_eq!(
+            second.get("event").and_then(Value::as_str),
+            Some("plan_ready")
+        );
+        assert_eq!(
+            second.get("turn_id").and_then(Value::as_str),
+            Some("prompt-revise-r2"),
+            "second Isolated Preview in the same prompt turn suffixes -r2"
+        );
+        assert_eq!(
+            second.get("dedupe_key").and_then(Value::as_str),
+            Some("sess-a:prompt-revise-r2:plan_ready")
+        );
+    }
+
+    #[test]
+    fn ingest_plan_ready_retry_keeps_the_same_turn_id() {
+        let h = Harness::sending_on();
+        let prompt_id = "prompt-retry";
+        let (prev, next) = thinking_to_plan();
+        h.consider_with_turn(Some(&prev), &next, Some(prompt_id), false, None);
+        let key = dedupe_key("sess-a", Some(prompt_id), "plan_ready");
+        let _now = set_now_ms(1);
+        set_fixed_reply(&h, 0, "err relay-unavailable");
+        h.flush();
+        assert_eq!(h.outbox_lines().len(), 1, "retry must keep the queued line");
+        let first = ingest_json_line(&h.transport.lines(), 0);
+        assert_eq!(
+            first.get("turn_id").and_then(Value::as_str),
+            Some(prompt_id)
+        );
+        assert_eq!(
+            first.get("dedupe_key").and_then(Value::as_str),
+            Some(key.as_str())
+        );
+
+        TEST_NOW_MS.with(|c| c.set(1 + 1_000));
+        h.flush();
+        assert_eq!(
+            h.transport.call_count(),
+            2,
+            "second flush resends the same queued line"
+        );
+        let sent = h.transport.lines();
+        let second = ingest_json_line(&sent, 1);
+        assert_eq!(
+            second.get("turn_id").and_then(Value::as_str),
+            Some(prompt_id),
+            "outbox retry must resend the same turn_id, not invent -r3"
+        );
+        assert_eq!(
+            second.get("dedupe_key").and_then(Value::as_str),
+            Some(key.as_str())
+        );
+        assert_eq!(sent[0], sent[1], "retry must resend the same JSON line");
+    }
+
+    #[test]
+    fn plan_ready_turn_id_keeps_first_presentation_and_reserves_suffix() {
+        assert_eq!(plan_ready_turn_id("prompt-a", 0), "prompt-a");
+        assert_eq!(plan_ready_turn_id("prompt-a", 1), "prompt-a");
+        assert_eq!(plan_ready_turn_id("prompt-a", 2), "prompt-a-r2");
+        let long = "a".repeat(128);
+        let suffixed = plan_ready_turn_id(&long, 2);
+        assert!(suffixed.len() <= MAX_TOKEN_LEN);
+        assert!(suffixed.ends_with("-r2"));
+    }
+
+    #[test]
     fn ingest_idle_after_turn_end_uses_last_prompt_id() {
         let h = Harness::sending_on();
         let prev = look("thinking");
@@ -1757,5 +2257,507 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn encoder_fields<'a>(
+        session_id: &'a str,
+        session_title: Option<&'a str>,
+        event: &'a str,
+        state: &'a str,
+        prev_state: &'a str,
+        turn_id: Option<&'a str>,
+        plan_path: Option<&'a str>,
+        pending_approval: Option<&'a str>,
+    ) -> EventFields<'a> {
+        EventFields {
+            session_id,
+            session_title,
+            event,
+            state,
+            prev_state,
+            turn_id,
+            plan_path,
+            pending_approval,
+        }
+    }
+
+    fn parse_event_line(fields: EventFields<'_>) -> Value {
+        let line = event_line(fields).expect("event_line should emit");
+        serde_json::from_str(&line).expect("event_line JSON")
+    }
+
+    #[test]
+    fn ingest_event_line_untitled_falls_back_to_session_id() {
+        let none_title = parse_event_line(encoder_fields(
+            "sess-a",
+            None,
+            "idle",
+            "idle",
+            "thinking",
+            Some("turn-1"),
+            None,
+            None,
+        ));
+        assert_eq!(
+            none_title.get("session_title").and_then(Value::as_str),
+            Some("sess-a"),
+            "missing title falls back to session_id"
+        );
+
+        let empty_title = parse_event_line(encoder_fields(
+            "sess-a",
+            Some(""),
+            "idle",
+            "idle",
+            "thinking",
+            Some("turn-1"),
+            None,
+            None,
+        ));
+        assert_eq!(
+            empty_title.get("session_title").and_then(Value::as_str),
+            Some("sess-a"),
+            "empty title falls back to session_id"
+        );
+
+        let control_title = parse_event_line(encoder_fields(
+            "sess-a",
+            Some("\u{0001}\u{0007}"),
+            "idle",
+            "idle",
+            "thinking",
+            Some("turn-1"),
+            None,
+            None,
+        ));
+        assert_eq!(
+            control_title.get("session_title").and_then(Value::as_str),
+            Some("sess-a"),
+            "control-only title falls back to session_id"
+        );
+    }
+
+    #[test]
+    fn ingest_event_line_prev_state_empty_is_empty_string_not_null() {
+        let value = parse_event_line(encoder_fields(
+            "sess-a",
+            Some("example"),
+            "idle",
+            "idle",
+            "",
+            Some("turn-1"),
+            None,
+            None,
+        ));
+        assert_eq!(
+            value.get("prev_state"),
+            Some(&Value::String(String::new())),
+            "empty prev_state must be JSON string \"\", not null"
+        );
+        assert!(
+            !value.get("prev_state").expect("prev_state").is_null(),
+            "prev_state must not be JSON null"
+        );
+    }
+
+    #[test]
+    fn ingest_event_line_empty_state_falls_back() {
+        let idle = parse_event_line(encoder_fields(
+            "sess-a",
+            Some("example"),
+            "idle",
+            "",
+            "thinking",
+            Some("turn-1"),
+            None,
+            None,
+        ));
+        assert_eq!(
+            idle.get("state").and_then(Value::as_str),
+            Some("idle"),
+            "empty state falls back to normalize_look_state"
+        );
+
+        let control_only = parse_event_line(encoder_fields(
+            "sess-a",
+            Some("example"),
+            "plan_ready",
+            "\n\t",
+            "thinking",
+            Some("turn-1"),
+            None,
+            None,
+        ));
+        assert_eq!(
+            control_only.get("state").and_then(Value::as_str),
+            Some("idle"),
+            "control-only state is empty after strip and falls back"
+        );
+
+        let ended = parse_event_line(encoder_fields(
+            "sess-a",
+            Some("example"),
+            "session_end",
+            "",
+            "idle",
+            Some("turn-1"),
+            None,
+            None,
+        ));
+        assert_eq!(
+            ended.get("state").and_then(Value::as_str),
+            Some("ended"),
+            "empty state on session_end is ended"
+        );
+    }
+
+    #[test]
+    fn ingest_event_line_missing_turn_id_is_dash_and_matches_dedupe_key() {
+        let missing = parse_event_line(encoder_fields(
+            "sess-a",
+            Some("example"),
+            "idle",
+            "idle",
+            "thinking",
+            None,
+            None,
+            None,
+        ));
+        assert_eq!(missing.get("turn_id").and_then(Value::as_str), Some("-"));
+        assert_eq!(
+            missing.get("dedupe_key").and_then(Value::as_str),
+            Some("sess-a:-:idle")
+        );
+        assert_eq!(dedupe_key("sess-a", None, "idle"), "sess-a:-:idle");
+
+        let empty = parse_event_line(encoder_fields(
+            "sess-a",
+            Some("example"),
+            "idle",
+            "idle",
+            "thinking",
+            Some(""),
+            None,
+            None,
+        ));
+        assert_eq!(empty.get("turn_id").and_then(Value::as_str), Some("-"));
+        assert_eq!(
+            empty.get("dedupe_key").and_then(Value::as_str),
+            Some("sess-a:-:idle")
+        );
+        assert_eq!(dedupe_key("sess-a", Some(""), "idle"), "sess-a:-:idle");
+
+        let invalid = parse_event_line(encoder_fields(
+            "sess-a",
+            Some("example"),
+            "idle",
+            "idle",
+            "thinking",
+            Some("!!!"),
+            None,
+            None,
+        ));
+        assert_eq!(invalid.get("turn_id").and_then(Value::as_str), Some("-"));
+        assert_eq!(
+            invalid.get("dedupe_key").and_then(Value::as_str),
+            Some("sess-a:-:idle")
+        );
+
+        let present = parse_event_line(encoder_fields(
+            "sess-a",
+            Some("example"),
+            "idle",
+            "idle",
+            "thinking",
+            Some("turn-1"),
+            None,
+            None,
+        ));
+        assert_eq!(
+            present.get("turn_id").and_then(Value::as_str),
+            Some("turn-1")
+        );
+        assert_eq!(
+            present.get("dedupe_key").and_then(Value::as_str),
+            Some("sess-a:turn-1:idle")
+        );
+    }
+
+    #[test]
+    fn ingest_event_line_omits_empty_plan_path_and_none_pending_approval() {
+        let omitted = parse_event_line(encoder_fields(
+            "sess-a",
+            Some("example"),
+            "idle",
+            "idle",
+            "thinking",
+            Some("turn-1"),
+            None,
+            None,
+        ));
+        assert!(
+            omitted.get("plan_path").is_none(),
+            "omit plan_path when None"
+        );
+        assert!(
+            omitted.get("pending_approval").is_none(),
+            "omit pending_approval when None"
+        );
+
+        let empty = parse_event_line(encoder_fields(
+            "sess-a",
+            Some("example"),
+            "idle",
+            "idle",
+            "thinking",
+            Some("turn-1"),
+            Some(""),
+            Some(""),
+        ));
+        assert!(
+            empty.get("plan_path").is_none(),
+            "omit plan_path when empty after strip"
+        );
+        assert!(
+            empty.get("pending_approval").is_none(),
+            "omit pending_approval when empty after strip"
+        );
+
+        let present = parse_event_line(encoder_fields(
+            "sess-a",
+            Some("example"),
+            "pending_approval",
+            "idle",
+            "thinking",
+            Some("turn-1"),
+            Some("/tmp/example-plan.md"),
+            Some("tool-a"),
+        ));
+        assert_eq!(
+            present.get("plan_path").and_then(Value::as_str),
+            Some("/tmp/example-plan.md")
+        );
+        assert_eq!(
+            present.get("pending_approval").and_then(Value::as_str),
+            Some("tool-a")
+        );
+    }
+
+    #[test]
+    fn ingest_event_line_strips_control_chars() {
+        let value = parse_event_line(encoder_fields(
+            "sess-a",
+            Some("ab\u{0001}c"),
+            "idle",
+            "id\u{0007}le",
+            "th\nink",
+            Some("turn-1"),
+            Some("/tmp/\u{0009}p.md"),
+            Some("tool-\u{0008}a"),
+        ));
+        assert_eq!(
+            value.get("session_title").and_then(Value::as_str),
+            Some("abc")
+        );
+        assert_eq!(value.get("state").and_then(Value::as_str), Some("idle"));
+        assert_eq!(
+            value.get("prev_state").and_then(Value::as_str),
+            Some("think")
+        );
+        assert_eq!(
+            value.get("plan_path").and_then(Value::as_str),
+            Some("/tmp/p.md")
+        );
+        assert_eq!(
+            value.get("pending_approval").and_then(Value::as_str),
+            Some("tool-a")
+        );
+    }
+
+    #[test]
+    fn ingest_event_line_skips_invalid_session_id() {
+        assert!(
+            event_line(encoder_fields(
+                "",
+                Some("example"),
+                "idle",
+                "idle",
+                "thinking",
+                Some("turn-1"),
+                None,
+                None,
+            ))
+            .is_none(),
+            "empty session_id must skip"
+        );
+        assert!(
+            event_line(encoder_fields(
+                "!!!",
+                Some("example"),
+                "idle",
+                "idle",
+                "thinking",
+                Some("turn-1"),
+                None,
+                None,
+            ))
+            .is_none(),
+            "session_id empty after sanitize must skip"
+        );
+        assert!(
+            event_line(encoder_fields(
+                " ",
+                Some("example"),
+                "idle",
+                "idle",
+                "thinking",
+                Some("turn-1"),
+                None,
+                None,
+            ))
+            .is_none(),
+            "whitespace-only session_id must skip"
+        );
+
+        let h = Harness::sending_on();
+        let (prev, next) = thinking_to_plan();
+        consider_look_change(ConsiderLookChange {
+            grok_home: h.home.path(),
+            session_id: "!!!",
+            session_title: Some("example"),
+            turn_id: Some("turn-1"),
+            is_child: false,
+            occupancy_path: None,
+            previous: Some(&prev),
+            next: &next,
+            plan_path: None,
+        });
+        h.flush();
+        assert_eq!(
+            h.transport.call_count(),
+            0,
+            "invalid session_id must not ingest"
+        );
+        assert!(
+            h.outbox_lines().is_empty(),
+            "invalid session_id must not queue"
+        );
+
+        emit_session_end(EmitSessionEnd {
+            grok_home: h.home.path(),
+            session_id: "!!!",
+            session_title: Some("example"),
+            turn_id: Some("turn-1"),
+            is_child: false,
+            occupancy_path: None,
+            state: "idle",
+            prev_state: "plan_ready",
+            plan_path: None,
+            pending_approval: None,
+        });
+        h.flush();
+        assert_eq!(
+            h.transport.call_count(),
+            0,
+            "invalid session_id session_end must not ingest"
+        );
+        assert!(
+            h.outbox_lines().is_empty(),
+            "invalid session_id session_end must not queue"
+        );
+    }
+
+    #[test]
+    fn ingest_event_line_skips_oversize_line() {
+        let huge = "a".repeat(64 * 1024 + 1);
+        assert!(
+            event_line(encoder_fields(
+                "sess-a",
+                Some("example"),
+                "idle",
+                "idle",
+                "thinking",
+                Some("turn-1"),
+                Some(&huge),
+                None,
+            ))
+            .is_none(),
+            "JSON line over 64 KiB must skip"
+        );
+    }
+
+    #[test]
+    fn ingest_event_line_has_no_unknown_fields() {
+        let value = parse_event_line(encoder_fields(
+            "sess-a",
+            Some("example"),
+            "idle",
+            "idle",
+            "thinking",
+            Some("turn-1"),
+            None,
+            None,
+        ));
+        let obj = value.as_object().expect("ingest object");
+        const ALLOWED: &[&str] = &[
+            "dedupe_key",
+            "event",
+            "pending_approval",
+            "plan_path",
+            "prev_state",
+            "session_id",
+            "session_title",
+            "state",
+            "ts",
+            "turn_id",
+            "v",
+        ];
+        for key in obj.keys() {
+            assert!(
+                ALLOWED.contains(&key.as_str()),
+                "unknown ingest field {key}"
+            );
+        }
+        assert!(value.get("type").is_none());
+        assert!(value.get("summary").is_none());
+        assert_eq!(value.get("v").and_then(Value::as_u64), Some(1));
+        assert!(
+            value.get("session_title").and_then(Value::as_str).is_some(),
+            "session_title must be a string, not null"
+        );
+        assert!(
+            value.get("state").and_then(Value::as_str).is_some(),
+            "state must be a string, not null"
+        );
+        assert!(
+            value.get("prev_state").and_then(Value::as_str).is_some(),
+            "prev_state must be a string, not null"
+        );
+        assert!(
+            value.get("turn_id").and_then(Value::as_str).is_some(),
+            "turn_id must be a string, not null"
+        );
+    }
+
+    #[test]
+    fn ingest_event_line_ts_is_utc_z() {
+        let value = parse_event_line(encoder_fields(
+            "sess-a",
+            Some("example"),
+            "idle",
+            "idle",
+            "thinking",
+            Some("turn-1"),
+            None,
+            None,
+        ));
+        let ts = value.get("ts").and_then(Value::as_str).expect("ts string");
+        assert!(ts.ends_with('Z'), "ts must be UTC Z, got {ts}");
+        assert!(
+            !ts.contains('+'),
+            "ts must not use a numeric offset, got {ts}"
+        );
+        ts.parse::<jiff::Timestamp>()
+            .unwrap_or_else(|err| panic!("ts must parse as RFC3339 UTC: {ts}: {err}"));
     }
 }

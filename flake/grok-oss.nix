@@ -120,6 +120,11 @@ let
     export TESSERACT_RS_SKIP_TESSDATA=1
     export TESSERACT_RS_TESSDATA_LANGUAGES=eng
     export TESSERACT_EMBED_LANGUAGES=eng
+    # The sandbox sets HOME=/homeless-shelter, which does not exist, and
+    # xai-grok-tools build.rs installs skill-trees under $HOME. Point HOME
+    # at a writable directory in the build tree.
+    export HOME="$NIX_BUILD_TOP/home"
+    mkdir -p "$HOME"
   '';
 
   # Linux: prefer mold for links inside pure crane builds.
@@ -185,6 +190,55 @@ let
     }
   );
 
+  # Remote 80-core package for surmount-2 (nproc = 80). commonArgs keeps
+  # CARGO_BUILD_JOBS = "2" for the local/GHA package sandbox; only these two
+  # derivations override it. surmount-remote pins them to the remote builder.
+  cargoArtifactsRemote = craneLib.buildDepsOnly (
+    commonArgs
+    // {
+      cargoExtraArgs = "-p xai-grok-pager-bin";
+      pnameSuffix = "-deps-remote";
+      preferLocalBuild = false;
+      requiredSystemFeatures = [
+        "big-parallel"
+        "surmount-remote"
+      ];
+      enableParallelBuilding = true;
+      CARGO_BUILD_JOBS = "80";
+    }
+  );
+
+  grok-oss-remote = craneLib.buildPackage (
+    commonArgs
+    // {
+      cargoArtifacts = cargoArtifactsRemote;
+      cargoExtraArgs = "-p xai-grok-pager-bin";
+      preferLocalBuild = false;
+      requiredSystemFeatures = [
+        "big-parallel"
+        "surmount-remote"
+      ];
+      enableParallelBuilding = true;
+      CARGO_BUILD_JOBS = "80";
+      postInstall = ''
+        if [ ! -f ${tesseractEng}/share/tessdata/eng.traineddata ]; then
+          echo "grok-oss: eng.traineddata missing from the bundled tesseract" >&2
+          exit 1
+        fi
+        wrapProgram $out/bin/grok-oss \
+          --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath buildInputs} \
+          --set GROK_TESSERACT_BIN ${tesseractEng}/bin/tesseract \
+          --set TESSDATA_PREFIX ${tesseractEng}/share/tessdata
+      '';
+      meta = {
+        description = "Unofficial open-source Grok Build coding agent (Surmount fork)";
+        homepage = "https://github.com/SurmountSystems/grok-oss";
+        license = lib.licenses.asl20;
+        mainProgram = "grok-oss";
+      };
+    }
+  );
+
   cargoCheck = craneLib.mkCargoDerivation (
     commonArgs
     // {
@@ -214,6 +268,8 @@ in
     commonArgs
     cargoArtifacts
     grok-oss
+    cargoArtifactsRemote
+    grok-oss-remote
     cargoCheck
     openrouter-credentials
     ;

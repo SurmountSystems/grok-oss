@@ -1,10 +1,17 @@
 //! `[bus]` in `~/.grok/config.toml`. `allow_act`, `allow_approve`,
 //! `allow_plan_approve`, and `readonly` default false.
-//! `refused_sign_in_emails` defaults to an empty vec. Sending is on only
-//! when both ingest keys are Some after trim and neither is empty.
+//! `refused_sign_in_emails` defaults to an empty vec. Config-only sending is
+//! on only when both ingest keys are Some after trim and neither is empty.
+//! `resolved_ingest_host_and_command` merges non-empty trimmed env over those
+//! fields; empty or missing env leaves the config field.
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+
+/// Env key that overrides `[bus] ingest_host` when non-empty after trim.
+pub const GROK_BUS_INGEST_HOST: &str = "GROK_BUS_INGEST_HOST";
+/// Env key that overrides `[bus] ingest_command` when non-empty after trim.
+pub const GROK_BUS_INGEST_COMMAND: &str = "GROK_BUS_INGEST_COMMAND";
 
 /// Session-bus gates. Flags stay false until config sets them true.
 /// `BusConfig` is Clone, not Copy: ingest strings and the refused list.
@@ -50,6 +57,38 @@ impl BusConfig {
         } else {
             Some((host, command))
         }
+    }
+}
+
+fn resolved_ingest_side(
+    config: Option<&str>,
+    env: &dyn Fn(&str) -> Option<String>,
+    env_key: &str,
+) -> String {
+    let from_env = env(env_key)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    if let Some(value) = from_env {
+        value
+    } else {
+        config.unwrap_or("").trim().to_string()
+    }
+}
+
+/// Non-empty trimmed env overrides the matching config field.
+/// Empty or missing env leaves the config field.
+/// Returns None when either host or command is empty after that merge.
+#[must_use]
+pub fn resolved_ingest_host_and_command(
+    cfg: &BusConfig,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<(String, String)> {
+    let host = resolved_ingest_side(cfg.ingest_host.as_deref(), env, GROK_BUS_INGEST_HOST);
+    let command = resolved_ingest_side(cfg.ingest_command.as_deref(), env, GROK_BUS_INGEST_COMMAND);
+    if host.is_empty() || command.is_empty() {
+        None
+    } else {
+        Some((host, command))
     }
 }
 
@@ -143,6 +182,152 @@ mod parse_tests {
         assert_eq!(
             on.ingest_host_and_command(),
             Some(("example-host", "example-ingest-command"))
+        );
+    }
+}
+
+#[cfg(test)]
+mod resolved_ingest_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn env_from(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect();
+        move |key: &str| map.get(key).cloned()
+    }
+
+    #[test]
+    fn resolved_ingest_host_env_overrides_config() {
+        let cfg = parse_bus_config(
+            "[bus]\ningest_host = \"config-host\"\ningest_command = \"config-command\"\n",
+        );
+        let env = env_from(&[(GROK_BUS_INGEST_HOST, "  env-host  ")]);
+        assert_eq!(
+            resolved_ingest_host_and_command(&cfg, &env),
+            Some(("env-host".into(), "config-command".into())),
+            "non-empty trimmed GROK_BUS_INGEST_HOST must override ingest_host"
+        );
+        assert_eq!(
+            cfg.ingest_host_and_command(),
+            Some(("config-host", "config-command")),
+            "config-only ingest_host_and_command must ignore env"
+        );
+    }
+
+    #[test]
+    fn resolved_ingest_command_env_overrides_config() {
+        let cfg = parse_bus_config(
+            "[bus]\ningest_host = \"config-host\"\ningest_command = \"config-command\"\n",
+        );
+        let env = env_from(&[(GROK_BUS_INGEST_COMMAND, "  env-command  ")]);
+        assert_eq!(
+            resolved_ingest_host_and_command(&cfg, &env),
+            Some(("config-host".into(), "env-command".into())),
+            "non-empty trimmed GROK_BUS_INGEST_COMMAND must override ingest_command"
+        );
+        assert_eq!(
+            cfg.ingest_host_and_command(),
+            Some(("config-host", "config-command")),
+            "config-only ingest_host_and_command must ignore env"
+        );
+    }
+
+    #[test]
+    fn resolved_ingest_empty_env_does_not_override() {
+        let cfg = parse_bus_config(
+            "[bus]\ningest_host = \"config-host\"\ningest_command = \"config-command\"\n",
+        );
+        let empty_and_ws =
+            env_from(&[(GROK_BUS_INGEST_HOST, ""), (GROK_BUS_INGEST_COMMAND, "   ")]);
+        assert_eq!(
+            resolved_ingest_host_and_command(&cfg, &empty_and_ws),
+            Some(("config-host".into(), "config-command".into())),
+            "empty or whitespace env must leave the config field"
+        );
+        let missing = env_from(&[]);
+        assert_eq!(
+            resolved_ingest_host_and_command(&cfg, &missing),
+            Some(("config-host".into(), "config-command".into())),
+            "missing env must leave the config field"
+        );
+        assert!(
+            cfg.ingest_sending_is_on(),
+            "config-only sending stays on when both TOML keys are set"
+        );
+    }
+
+    #[test]
+    fn resolved_ingest_off_when_either_side_empty() {
+        let empty = parse_bus_config("[bus]\nallow_act = true\n");
+        let missing = env_from(&[]);
+        assert_eq!(
+            resolved_ingest_host_and_command(&empty, &missing),
+            None,
+            "unconfigured must stay off"
+        );
+        let host_only = parse_bus_config("[bus]\ningest_host = \"config-host\"\n");
+        assert_eq!(
+            resolved_ingest_host_and_command(&host_only, &missing),
+            None,
+            "host without command must stay off"
+        );
+        let command_only = parse_bus_config("[bus]\ningest_command = \"config-command\"\n");
+        assert_eq!(
+            resolved_ingest_host_and_command(&command_only, &missing),
+            None,
+            "command without host must stay off"
+        );
+        let env_host_only = env_from(&[(GROK_BUS_INGEST_HOST, "env-host")]);
+        assert_eq!(
+            resolved_ingest_host_and_command(&empty, &env_host_only),
+            None,
+            "env host without command must stay off"
+        );
+        let env_command_only = env_from(&[(GROK_BUS_INGEST_COMMAND, "env-command")]);
+        assert_eq!(
+            resolved_ingest_host_and_command(&empty, &env_command_only),
+            None,
+            "env command without host must stay off"
+        );
+        let blank_config =
+            parse_bus_config("[bus]\ningest_host = \"  \"\ningest_command = \"config-command\"\n");
+        assert_eq!(
+            resolved_ingest_host_and_command(&blank_config, &missing),
+            None,
+            "whitespace config host must stay off"
+        );
+        assert!(!empty.ingest_sending_is_on());
+        assert!(!host_only.ingest_sending_is_on());
+        assert!(!command_only.ingest_sending_is_on());
+        assert!(!blank_config.ingest_sending_is_on());
+    }
+
+    #[test]
+    fn resolved_ingest_on_when_config_and_env_each_supply_one_side() {
+        let host_from_config = parse_bus_config("[bus]\ningest_host = \"config-host\"\n");
+        let env_command = env_from(&[(GROK_BUS_INGEST_COMMAND, "env-command")]);
+        assert_eq!(
+            resolved_ingest_host_and_command(&host_from_config, &env_command),
+            Some(("config-host".into(), "env-command".into())),
+            "config host plus env command must turn sending on"
+        );
+        let command_from_config = parse_bus_config("[bus]\ningest_command = \"config-command\"\n");
+        let env_host = env_from(&[(GROK_BUS_INGEST_HOST, "env-host")]);
+        assert_eq!(
+            resolved_ingest_host_and_command(&command_from_config, &env_host),
+            Some(("env-host".into(), "config-command".into())),
+            "env host plus config command must turn sending on"
+        );
+        assert!(
+            !host_from_config.ingest_sending_is_on(),
+            "config-only sending stays off when command is missing"
+        );
+        assert!(
+            !command_from_config.ingest_sending_is_on(),
+            "config-only sending stays off when host is missing"
         );
     }
 }

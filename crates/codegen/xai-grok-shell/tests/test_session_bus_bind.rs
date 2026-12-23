@@ -127,6 +127,12 @@ fn session_bus_stale_socket_is_removed_when_lock_can_be_taken() {
         dest.exists(),
         "dropping the leftover listener leaves the sock file"
     );
+    // ext4 hands a freed inode number straight back to the next file created in the
+    // directory, so a replacement socket can carry the stale socket's inode number.
+    // A hard link keeps the stale inode allocated after bind unlinks the stale name.
+    let stale_ref = dir.join("stale-ref.sock");
+    fs::hard_link(&dest, &stale_ref).expect("hard link to the stale socket");
+    assert_eq!(fs::metadata(&stale_ref).expect("stat hard link").nlink(), 2);
     let listener = bind_session_socket(l1_bind(xdg.path(), session_id))
         .expect("stale socket must be removed when the file lock can be taken");
     assert_eq!(listener.socket_path(), dest.as_path());
@@ -135,6 +141,13 @@ fn session_bus_stale_socket_is_removed_when_lock_can_be_taken() {
     assert_ne!(
         new_ino, stale_ino,
         "stale sock inode must be replaced, not reused as a dead file"
+    );
+    assert_eq!(
+        fs::metadata(&stale_ref)
+            .expect("stat hard link after bind")
+            .nlink(),
+        1,
+        "bind must unlink the stale sock name"
     );
 }
 

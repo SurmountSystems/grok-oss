@@ -79,6 +79,7 @@
         {
           inherit (grokOss)
             grok-oss
+            grok-oss-remote
             cargoCheck
             openrouter-credentials
             ;
@@ -115,6 +116,7 @@
           just = p.justPkg;
           inherit (p)
             grok-oss
+            grok-oss-remote
             cargo-mem-guard
             grok-nix-helper
             grok-nix-helper-unwrapped

@@ -1110,9 +1110,10 @@ fn a_top_level_system_directory_is_never_proposed() {
         }),
         violation.proposed
     );
-    // `/etc/hosts`: `/etc` is never proposed, so the one file is
-    let stderr = "bash: /etc/hosts: Operation not permitted\n";
-    let argv = script("echo '127.0.0.1 x' >> /etc/hosts");
+    // `/etc/passwd`: `/etc` is never proposed, so the one file is. /etc/passwd is a regular file on NixOS too,
+    // while /etc/hosts is a symlink there and a symlinked spelling is never proposed.
+    let stderr = "bash: /etc/passwd: Operation not permitted\n";
+    let argv = script("echo '127.0.0.1 x' >> /etc/passwd");
     let violation = decode(DecodeInput {
         argv: &argv,
         ..input(&scratch, &policy, one, stderr)
@@ -1120,13 +1121,13 @@ fn a_top_level_system_directory_is_never_proposed() {
     .unwrap();
     assert_eq!(
         Some(GrantSubject::FsWriteRoot {
-            root: PathBuf::from("/etc/hosts")
+            root: PathBuf::from("/etc/passwd")
         }),
         violation.proposed
     );
     assert_eq!(
         Blocked::FsWrite {
-            path: PathBuf::from("/etc/hosts")
+            path: PathBuf::from("/etc/passwd")
         },
         violation.blocked
     );
