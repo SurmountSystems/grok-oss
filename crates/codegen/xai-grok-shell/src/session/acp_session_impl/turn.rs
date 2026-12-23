@@ -3921,15 +3921,12 @@ impl SessionActor {
             let requested_model =
                 crate::session::telemetry::requested_model_snapshot(request.model.as_deref());
             let model_timer = std::time::Instant::now();
+            let retry_state =
+                self.transient_retry_state(transient_retry_attempts, transient_retry_enabled);
             let model_sampler_outcome = Box::pin(self.run_turn_via_sampler(
                 request.clone(),
                 &mut rate_limit_waits,
-                TransientRetryState {
-                    step_attempts: transient_retry_attempts,
-                    prompt_attempts: self.transient_retries_prompt_total.get(),
-                    episode_start: self.transient_episode_start.get(),
-                    enabled: transient_retry_enabled,
-                },
+                retry_state,
                 salvage.awaiting_continuation(),
                 turn_parked,
             ))
@@ -4007,8 +4004,11 @@ impl SessionActor {
                         self.transient_episode_start
                             .set(Some(tokio::time::Instant::now()));
                     }
-                    let display_max =
-                        transient_display_ceiling(transient_retry_attempts, prompt_total);
+                    let display_max = if retry_state.streamed_output {
+                        xai_grok_sampler::MAX_RETRIES_AFTER_STREAMED_OUTPUT
+                    } else {
+                        transient_display_ceiling(transient_retry_attempts, prompt_total)
+                    };
                     xai_grok_telemetry::unified_log::warn(
                         "shell.turn.transient_retry_backoff",
                         Some(self.session_info.id.0.as_ref()),

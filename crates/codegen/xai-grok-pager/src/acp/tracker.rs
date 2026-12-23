@@ -792,6 +792,69 @@ impl AcpUpdateTracker {
     pub fn set_retry_activity(&mut self, activity: Option<TurnActivity>) {
         self.retry_activity = activity;
     }
+
+    /// `RetryState::Retrying` after thought chunks: abort the live thinking block so the next
+    /// thought opens a new attempt, then pre-create a live `Thinking…` with retry chrome.
+    pub fn abort_thinking_on_retry(
+        &mut self,
+        scrollback: &mut ScrollbackState,
+        activity: &TurnActivity,
+    ) {
+        let TurnActivity::Retrying {
+            attempt,
+            max_retries,
+            reason,
+            error_type,
+        } = activity
+        else {
+            return;
+        };
+        let had_thinking = self.current_thinking.is_some();
+        self.finish_thinking(scrollback, true);
+        if !had_thinking {
+            return;
+        }
+        self.pre_create_thinking(scrollback);
+        self.stamp_thinking_retry_chrome(
+            scrollback,
+            *attempt,
+            *max_retries,
+            reason,
+            error_type.as_deref(),
+        );
+    }
+
+    fn stamp_thinking_retry_chrome(
+        &mut self,
+        scrollback: &mut ScrollbackState,
+        attempt: u32,
+        max_retries: u32,
+        reason: &str,
+        error_type: Option<&str>,
+    ) {
+        let chrome = Some(format!(
+            "Retrying {attempt}/{max_retries}: {}",
+            short_thinking_retry_reason(reason, error_type)
+        ));
+        if self.current_thinking.is_none() {
+            self.pre_create_thinking(scrollback);
+        }
+        if let Some(id) = self.current_thinking
+            && let Some(entry) = scrollback.get_by_id_mut(id)
+            && let RenderBlock::Thinking(t) = &mut entry.block
+        {
+            t.set_retry_chrome(chrome);
+        }
+    }
+
+    fn clear_thinking_retry_chrome(&mut self, scrollback: &mut ScrollbackState) {
+        if let Some(id) = self.current_thinking
+            && let Some(entry) = scrollback.get_by_id_mut(id)
+            && let RenderBlock::Thinking(t) = &mut entry.block
+        {
+            t.set_retry_chrome(None);
+        }
+    }
     /// Record the awaited batch from `HookRunStarted`; the spinner shows it after [`HOOK_REVEAL_DELAY`].
     pub fn set_hooks_running(
         &mut self,
@@ -1141,8 +1204,8 @@ impl AcpUpdateTracker {
                 );
             }
         }
-        if self.retry_activity.is_some() {
-            self.retry_activity = None;
+        if self.retry_activity.take().is_some() {
+            self.clear_thinking_retry_chrome(scrollback);
         }
         if matches!(
             update,
@@ -1275,6 +1338,7 @@ impl AcpUpdateTracker {
         self.last_stream_start_ms = None;
         self.compaction_activity = None;
         self.retry_activity = None;
+        self.clear_thinking_retry_chrome(scrollback);
         self.hooks_running = None;
         self.writing_tool_call = None;
         self.writing_tool_names.clear();
@@ -3653,6 +3717,55 @@ fn make_relative_path(path: &str) -> String {
     }
     path.to_string()
 }
+
+/// Short retry cause for the thinking header. HTTP 500, idle timeout, else a
+/// trimmed reason with URI/IP/key paths dropped.
+fn short_thinking_retry_reason(reason: &str, error_type: Option<&str>) -> String {
+    if crate::app::error_display::parse_http_status(reason) == Some(500) {
+        return "HTTP 500".to_string();
+    }
+    if matches!(
+        crate::app::error_display::wire_error_kind(error_type),
+        Some(crate::app::error_display::WireErrorType::IdleTimeout)
+    ) || reason.to_ascii_lowercase().contains("idle timeout")
+    {
+        return "idle timeout".to_string();
+    }
+    strip_retry_reason_paths(reason)
+}
+
+fn strip_retry_reason_paths(reason: &str) -> String {
+    let line = reason.lines().next().unwrap_or(reason).trim();
+    let mut out = Vec::new();
+    for token in line.split_whitespace() {
+        let t = token.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';' | '[' | ']'));
+        if t.contains("://") || looks_like_ip(t) || looks_like_key_path(t) {
+            continue;
+        }
+        out.push(token.trim_matches(|c: char| matches!(c, '(' | ')')));
+    }
+    let joined = out.join(" ");
+    if joined.is_empty() {
+        "retrying".to_string()
+    } else {
+        joined
+    }
+}
+
+fn looks_like_ip(token: &str) -> bool {
+    let parts: Vec<&str> = token.split('.').collect();
+    parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok())
+}
+
+fn looks_like_key_path(token: &str) -> bool {
+    let t = token.trim_matches(|c: char| matches!(c, '"' | '\'' | '`'));
+    t.contains('/')
+        || t.starts_with("sk-")
+        || t.starts_with("xai-")
+        || t.contains("api_key")
+        || t.contains("apikey")
+}
+
 #[cfg(test)]
 #[path = "tracker_tests.rs"]
 mod tests;

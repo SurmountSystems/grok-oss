@@ -218,15 +218,22 @@ pub fn stream_responses<'a>(
     idle_timeout: Duration,
     doom_loop: Option<crate::doom_loop::DoomLoopSignalCollector>,
 ) -> impl Stream<Item = SamplingEvent> + Send + 'a {
-    stream_responses_tracked(
-        raw_stream,
-        model_metadata,
-        request_id,
-        idle_timeout,
-        doom_loop,
-        Arc::new(AtomicBool::new(false)),
-        FailedResponseCapture::default(),
-    )
+    async_stream::stream! {
+        let mut repetition = super::StreamRepetitionGuard::default();
+        let mut inner = std::pin::pin!(stream_responses_tracked(
+            raw_stream,
+            model_metadata,
+            request_id,
+            idle_timeout,
+            doom_loop,
+            Arc::new(AtomicBool::new(false)),
+            FailedResponseCapture::default(),
+            &mut repetition,
+        ));
+        while let Some(ev) = futures_util::StreamExt::next(&mut inner).await {
+            yield ev;
+        }
+    }
 }
 
 pub(crate) fn stream_responses_tracked<'a>(
@@ -237,6 +244,7 @@ pub(crate) fn stream_responses_tracked<'a>(
     doom_loop: Option<crate::doom_loop::DoomLoopSignalCollector>,
     output_observed: Arc<AtomicBool>,
     failed_response: FailedResponseCapture,
+    repetition: &'a mut super::StreamRepetitionGuard,
 ) -> impl Stream<Item = SamplingEvent> + Send + 'a {
     async_stream::stream! {
         use rs::{ResponseStreamEvent, Status};
@@ -268,7 +276,6 @@ pub(crate) fn stream_responses_tracked<'a>(
         let mut message_chunk_count: u64 = 0;
         let mut first_token_emitted = false;
         let mut reasoning_acc = String::new();
-        let mut repetition = super::StreamRepetitionGuard::default();
         let mut last_content_chunk_at = Instant::now();
         let first_token_budget = super::first_token_wait(idle_timeout);
         let first_token_deadline = Instant::now() + first_token_budget;
@@ -1037,6 +1044,7 @@ mod tests {
             // The collector is armed before the stream runs, so the abort lands on the tool frame
             capture.record_reasoning_delta(0, 0, "reasoning-1".into(), "looping thought");
             let raw = stream::iter(vec![Ok(tool_frame), Ok(completed_event())]).boxed();
+            let mut repetition = crate::stream::StreamRepetitionGuard::default();
             let events = collect(stream_responses_tracked(
                 raw,
                 None,
@@ -1045,6 +1053,7 @@ mod tests {
                 Some(collector),
                 Arc::new(AtomicBool::new(false)),
                 capture.clone(),
+                &mut repetition,
             ))
             .await;
 
@@ -1611,6 +1620,7 @@ mod tests {
                 delta: "no".into(),
             });
         let raw = stream::iter(vec![Ok(refusal), Ok(completed_event())]).boxed();
+        let mut repetition = crate::stream::StreamRepetitionGuard::default();
         let _ = collect(stream_responses_tracked(
             raw,
             None,
@@ -1619,6 +1629,7 @@ mod tests {
             None,
             Arc::clone(&output_observed),
             FailedResponseCapture::default(),
+            &mut repetition,
         ))
         .await;
 

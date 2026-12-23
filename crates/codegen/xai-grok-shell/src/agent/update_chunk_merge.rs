@@ -94,6 +94,21 @@ impl ReplayBuffer {
             .map(|prev| incoming.is_in_timestamp_window(prev, max_duration_ms))
             .unwrap_or(true);
 
+        if retrying_session_notification(&incoming) {
+            match self.pending.take() {
+                Some(pending) => {
+                    self.pending_count = 0;
+                    self.pending_bytes = 0;
+                    return Some((pending, Some(incoming)));
+                }
+                None => {
+                    self.pending_count = 0;
+                    self.pending_bytes = 0;
+                    return Some((incoming, None));
+                }
+            }
+        }
+
         if !session_id_matches {
             // Can't merge; send both chunks immediately to preserve current chunk order
             match self.pending.take() {
@@ -501,6 +516,19 @@ fn same_tool_call(
     }
 }
 
+/// Retrying is a boundary: flush any pending thought so the next attempt is not glued into the same jsonl record.
+fn retrying_session_notification(n: &SessionNotification) -> bool {
+    matches!(
+        n,
+        SessionNotification::Xai(x) if matches!(
+            x.update,
+            crate::extensions::notification::SessionUpdate::RetryState(
+                crate::extensions::notification::RetryState::Retrying { .. }
+            )
+        )
+    )
+}
+
 fn estimate_payload_bytes(n: &SessionNotification) -> u64 {
     match n {
         SessionNotification::Acp(n) => match &n.update {
@@ -543,6 +571,22 @@ mod tests {
         acp::SessionNotification::new(
             acp::SessionId::new(session),
             acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(acp::ContentBlock::Text(
+                acp::TextContent::new(text.to_string()),
+            ))),
+        )
+        .meta(
+            json!({
+                "agentTimestampMs": agent_ts_ms,
+            })
+            .as_object()
+            .cloned(),
+        )
+    }
+
+    fn thought_chunk(session: &str, agent_ts_ms: u64, text: &str) -> acp::SessionNotification {
+        acp::SessionNotification::new(
+            acp::SessionId::new(session),
+            acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(acp::ContentBlock::Text(
                 acp::TextContent::new(text.to_string()),
             ))),
         )
@@ -1087,5 +1131,94 @@ mod tests {
         assert!(matches!(flushed, SessionNotification::Acp(_)));
         assert!(matches!(rest, Some(SessionNotification::Xai(_))));
         assert!(buf.pending.is_none());
+    }
+
+    fn retrying_notification(session_id: &str) -> SessionNotification {
+        SessionNotification::Xai(Box::new(
+            crate::extensions::notification::SessionNotification {
+                session_id: acp::SessionId::new(session_id),
+                update: crate::extensions::notification::SessionUpdate::RetryState(
+                    crate::extensions::notification::RetryState::Retrying {
+                        attempt: 1,
+                        max_retries: 5,
+                        reason: "idle timeout after reasoning".into(),
+                        error_type: Some("idle_timeout".into()),
+                    },
+                ),
+                meta: None,
+            },
+        ))
+    }
+
+    fn notification_jsonl(n: &SessionNotification) -> String {
+        match n {
+            SessionNotification::Acp(inner) => {
+                serde_json::to_string(inner.as_ref()).expect("ACP session notification serializes")
+            }
+            SessionNotification::Xai(inner) => {
+                serde_json::to_string(inner.as_ref()).expect("xAI session notification serializes")
+            }
+        }
+    }
+
+    fn thought_text(n: &SessionNotification) -> Option<String> {
+        let SessionNotification::Acp(n) = n else {
+            return None;
+        };
+        let acp::SessionUpdate::AgentThoughtChunk(chunk) = &n.update else {
+            return None;
+        };
+        let acp::ContentBlock::Text(text) = &chunk.content else {
+            return None;
+        };
+        Some(text.text.clone())
+    }
+
+    #[test]
+    fn retrying_flushes_aborted_thought_without_gluing_jsonl() {
+        let mut buf = ReplayBuffer::new(Some(settings(100, 1_000_000)));
+        let first = thought_chunk("s", 1, "aborted-first-attempt");
+        let retrying = retrying_notification("s");
+        let second = thought_chunk("s", 2, "second-attempt-thought");
+
+        assert!(
+            buf.consume_chunk(first).is_none(),
+            "first thought chunk stays pending"
+        );
+        let (flushed, rest) = buf
+            .consume_chunk(retrying)
+            .expect("Retrying must flush/close the aborted thought, not leave it pending to glue");
+        assert_eq!(
+            thought_text(&flushed).as_deref(),
+            Some("aborted-first-attempt")
+        );
+        assert!(
+            matches!(rest, Some(SessionNotification::Xai(_))),
+            "Retrying must be its own record, not merged into the thought"
+        );
+        assert!(buf.pending.is_none(), "aborted thought must be closed");
+
+        assert!(
+            buf.consume_chunk(second).is_none(),
+            "new thought after Retrying starts a fresh record"
+        );
+        let closed = buf.flush().expect("second thought must flush separately");
+        assert_eq!(
+            thought_text(&closed).as_deref(),
+            Some("second-attempt-thought")
+        );
+
+        let jsonl = [
+            notification_jsonl(&flushed),
+            rest.as_ref().map(notification_jsonl).unwrap_or_default(),
+            notification_jsonl(&closed),
+        ]
+        .join("\n");
+        assert!(
+            !jsonl.contains("aborted-first-attemptsecond-attempt-thought"),
+            "thought chunks across Retrying must not glue into one jsonl blob, got {jsonl}"
+        );
+        assert!(jsonl.contains("aborted-first-attempt"));
+        assert!(jsonl.contains("second-attempt-thought"));
     }
 }

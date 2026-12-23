@@ -219,6 +219,155 @@ fn l3_rows_are_labeled_l3_inside_their_l2() {
     assert_type_contains_layer(&overlay, "L3", "L2", L3);
 }
 
+/// Generic fallback kind `"Subagent"` is omitted from the hierarchy label.
+/// Named persona stays (`L2 Reviewer`, `L3 Implementer`).
+#[test]
+fn subagents_rows_omit_redundant_subagent_word() {
+    let mut agent = make_agent();
+    agent.session.session_id = Some(acp::SessionId::new(L1));
+    agent
+        .subagent_sessions
+        .insert(L2.to_string(), info_at(L2, L1, 1, "coordinator", None));
+    agent
+        .subagent_sessions
+        .insert(L3.to_string(), info_at(L3, L2, 2, "implementer", None));
+    const REVIEWER: &str = "sess-l2-reviewer";
+    agent.subagent_sessions.insert(
+        REVIEWER.to_string(),
+        info_at(REVIEWER, L1, 1, "review work", Some("reviewer")),
+    );
+    const IMPLEMENTER: &str = "sess-l3-implementer";
+    agent.subagent_sessions.insert(
+        IMPLEMENTER.to_string(),
+        info_at(IMPLEMENTER, L2, 2, "write the fix", Some("implementer")),
+    );
+    agent.refresh_subagents_list_from_live_host_tasks();
+
+    let l2_info = agent.subagent_sessions.get(L2).expect("l2");
+    let (l2_kind, _) = format_subagent_hierarchy_label(l2_info);
+    assert_eq!(
+        l2_kind, "L2",
+        "nameless L2 hierarchy kind must be L2; got {l2_kind:?}"
+    );
+    assert!(
+        !l2_kind.contains("Subagent"),
+        "nameless L2 must omit generic Subagent; got {l2_kind:?}"
+    );
+
+    let l3_info = agent.subagent_sessions.get(L3).expect("l3");
+    let (l3_kind, _) = format_subagent_hierarchy_label(l3_info);
+    assert_eq!(
+        l3_kind, "L3",
+        "nameless L3 hierarchy kind must be L3; got {l3_kind:?}"
+    );
+    assert!(
+        !l3_kind.contains("Subagent"),
+        "nameless L3 must omit generic Subagent; got {l3_kind:?}"
+    );
+
+    let reviewer_info = agent.subagent_sessions.get(REVIEWER).expect("reviewer");
+    let (reviewer_kind, _) = format_subagent_hierarchy_label(reviewer_info);
+    assert_eq!(
+        reviewer_kind, "L2 Reviewer",
+        "reviewer persona must stay L2 Reviewer; got {reviewer_kind:?}"
+    );
+
+    let implementer_info = agent
+        .subagent_sessions
+        .get(IMPLEMENTER)
+        .expect("implementer");
+    let (implementer_kind, _) = format_subagent_hierarchy_label(implementer_info);
+    assert_eq!(
+        implementer_kind, "L3 Implementer",
+        "implementer persona must stay L3 Implementer; got {implementer_kind:?}"
+    );
+
+    let l2_dock = agent
+        .dock_type_label(L2)
+        .expect("L2 dock type_label is painted");
+    assert_eq!(
+        l2_dock, "L2",
+        "nameless L2 dock type must be L2; got {l2_dock:?}"
+    );
+    assert!(
+        !l2_dock.contains("Subagent"),
+        "nameless L2 dock must omit Subagent; got {l2_dock:?}"
+    );
+
+    let l2_pane = agent
+        .tasks
+        .listed_agent_type_label(L2)
+        .expect("L2 tasks type_label is painted");
+    assert_eq!(
+        l2_pane, "L2",
+        "nameless L2 pane type must be L2; got {l2_pane:?}"
+    );
+    assert!(
+        !l2_pane.contains("Subagent"),
+        "nameless L2 pane must omit Subagent; got {l2_pane:?}"
+    );
+
+    let reviewer_dock = agent
+        .dock_type_label(REVIEWER)
+        .expect("reviewer dock type_label is painted");
+    assert_eq!(
+        reviewer_dock, "L2 Reviewer",
+        "reviewer dock type must stay L2 Reviewer; got {reviewer_dock:?}"
+    );
+    let reviewer_pane = agent
+        .tasks
+        .listed_agent_type_label(REVIEWER)
+        .expect("reviewer tasks type_label is painted");
+    assert_eq!(
+        reviewer_pane, "L2 Reviewer",
+        "reviewer pane type must stay L2 Reviewer; got {reviewer_pane:?}"
+    );
+
+    agent.tasks.set_overlay_l2_session_id(Some(L2));
+    agent.refresh_subagents_list_from_live_host_tasks();
+
+    let l3_dock = agent
+        .dock_type_label(L3)
+        .expect("L3 dock type_label is painted");
+    assert_eq!(
+        l3_dock, "L3",
+        "nameless L3 dock type must be L3; got {l3_dock:?}"
+    );
+    assert!(
+        !l3_dock.contains("Subagent"),
+        "nameless L3 dock must omit Subagent; got {l3_dock:?}"
+    );
+
+    let l3_pane = agent
+        .tasks
+        .listed_agent_type_label(L3)
+        .expect("L3 tasks type_label is painted");
+    assert_eq!(
+        l3_pane, "L3",
+        "nameless L3 pane type must be L3; got {l3_pane:?}"
+    );
+    assert!(
+        !l3_pane.contains("Subagent"),
+        "nameless L3 pane must omit Subagent; got {l3_pane:?}"
+    );
+
+    let implementer_dock = agent
+        .dock_type_label(IMPLEMENTER)
+        .expect("implementer dock type_label is painted");
+    assert_eq!(
+        implementer_dock, "L3 Implementer",
+        "implementer dock type must stay L3 Implementer; got {implementer_dock:?}"
+    );
+    let implementer_pane = agent
+        .tasks
+        .listed_agent_type_label(IMPLEMENTER)
+        .expect("implementer tasks type_label is painted");
+    assert_eq!(
+        implementer_pane, "L3 Implementer",
+        "implementer pane type must stay L3 Implementer; got {implementer_pane:?}"
+    );
+}
+
 /// L2 coordinator rows and the L2 view title are labeled L2.
 #[test]
 fn l2_rows_and_l2_view_title_are_labeled_l2() {

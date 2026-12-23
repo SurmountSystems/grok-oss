@@ -39,7 +39,7 @@ pub mod types;
 
 // Public re-exports: the API consumers see
 pub use actor::SamplerActor;
-pub use actor::request_task::CompletionResult;
+pub use actor::request_task::{CompletionResult, MAX_RETRIES_AFTER_STREAMED_OUTPUT};
 pub use attribution::{
     Auth401AttributionCallback, BEARER_SUFFIX_LEN, SamplingConsumer, SharedAttributionCallback,
 };

@@ -1152,6 +1152,37 @@ async fn test_idle_timeout_counter() {
     actor_handle.await.unwrap();
 }
 
+/// IdleTimeout 300s: the counter increments and the configured threshold is 300, serialized as camelCase.
+#[tokio::test]
+async fn inference_idle_timeout_signals_count_300s() {
+    let (handle, actor) = SessionSignalsActor::new();
+    let actor_handle = tokio::spawn(actor.run());
+
+    handle.set_tracing_config(300);
+    handle.record_idle_timeout();
+    handle.record_idle_timeout();
+
+    let snap = handle.snapshot().await.unwrap();
+    assert_eq!(snap.inference_idle_timeouts, 2);
+    assert_eq!(snap.inference_idle_timeout_configured_secs, Some(300));
+
+    let json = serde_json::to_value(&snap).expect("SessionSignals serializes");
+    assert_eq!(
+        json.get("inferenceIdleTimeouts").and_then(|v| v.as_u64()),
+        Some(2),
+        "inferenceIdleTimeouts must increment, not stay 0, got {json}"
+    );
+    assert_eq!(
+        json.get("inferenceIdleTimeoutConfiguredSecs")
+            .and_then(|v| v.as_u64()),
+        Some(300),
+        "inferenceIdleTimeoutConfiguredSecs must be 300, got {json}"
+    );
+
+    handle.shutdown();
+    actor_handle.await.unwrap();
+}
+
 #[tokio::test]
 async fn test_doom_loop_recovery_counters() {
     let (handle, actor) = SessionSignalsActor::new();

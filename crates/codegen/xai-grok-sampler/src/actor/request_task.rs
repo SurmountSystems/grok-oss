@@ -29,8 +29,9 @@ use crate::events::{SamplingErrorInfo, SamplingErrorKind, SamplingEvent, StripRe
 use crate::handle::CollectedSamplingResult;
 use crate::metrics::InferenceLatencyStats;
 use crate::retry::{self as retry_mod, RetryDecision, clone_error, resolve_max_retries};
+use crate::stream::chat_completions::stream_chat_completions_with_guard;
+use crate::stream::messages::stream_messages_with_guard;
 use crate::stream::responses::stream_responses_tracked;
-use crate::stream::{stream_chat_completions, stream_messages};
 use crate::types::RequestId;
 
 use grok_rate_limit::{
@@ -124,6 +125,11 @@ fn record_http_429_shared_limit(config: &SamplerConfig, err: &SamplingError) {
 /// Matches the shell's session-level default of 5 minutes.
 /// That is long enough for cold-start reasoning and short enough to detect dead streams before the user gives up.
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
+
+/// After any streamed output, including [`crate::SamplingChannel::Reasoning`],
+/// inner HTTP 500 and idle retries stop at this cap. Pre-output inner budget
+/// may stay at [`crate::retry::DEFAULT_MAX_RETRIES`].
+pub const MAX_RETRIES_AFTER_STREAMED_OUTPUT: u32 = 5;
 
 /// Public result returned by `SamplerHandle::submit_and_collect`.
 pub type CompletionResult = Result<(ConversationResponse, InferenceLatencyStats), SamplingError>;
@@ -223,6 +229,7 @@ pub(crate) async fn run_request_task(
     let doom_max_retries = doom_policy.map_or(0, |p| p.max_retries);
     let mut doom_retry_count: u32 = 0;
     let output_observed = Arc::new(AtomicBool::new(false));
+    let mut repetition = crate::stream::StreamRepetitionGuard::default();
 
     // Memoized-empty primary (real HTTP 402) skips before HTTP so the next
     // request uses the next source. Fail-open printout does not mark. This
@@ -267,16 +274,16 @@ pub(crate) async fn run_request_task(
             &cancel_token,
             doom_check,
             Arc::clone(&output_observed),
+            &mut repetition,
         )
         .instrument(sampling_span.clone())
         .await;
 
-        let effective_max_retries =
-            if retry_policy.retry_only_before_output && output_observed.load(Ordering::Relaxed) {
-                0
-            } else {
-                max_retries
-            };
+        let effective_max_retries = if output_observed.load(Ordering::Relaxed) {
+            max_retries.min(MAX_RETRIES_AFTER_STREAMED_OUTPUT)
+        } else {
+            max_retries
+        };
 
         match outcome {
             AttemptOutcome::Completed {
@@ -926,6 +933,7 @@ async fn run_one_attempt(
     cancel_token: &CancellationToken,
     doom_check: Option<xai_grok_sampling_types::DoomLoopRecoveryPolicy>,
     output_observed: Arc<AtomicBool>,
+    repetition: &mut crate::stream::StreamRepetitionGuard,
 ) -> AttemptOutcome {
     let length_policy = request.length_policy;
     match client.api_backend() {
@@ -936,7 +944,13 @@ async fn run_one_attempt(
                     Err(outcome) => return outcome,
                 };
             let (teed, captured) = tee_errors(raw);
-            let l2 = stream_chat_completions(teed, metadata, request_id.clone(), idle_timeout);
+            let l2 = stream_chat_completions_with_guard(
+                teed,
+                metadata,
+                request_id.clone(),
+                idle_timeout,
+                repetition,
+            );
             drive_l2(
                 l2,
                 request_id,
@@ -980,6 +994,7 @@ async fn run_one_attempt(
                 doom_loop,
                 Arc::clone(&output_observed),
                 failed_response.clone(),
+                repetition,
             );
             drive_l2(
                 l2,
@@ -1003,7 +1018,13 @@ async fn run_one_attempt(
                     Err(outcome) => return outcome,
                 };
             let (teed, captured) = tee_errors(raw);
-            let l2 = stream_messages(teed, metadata, request_id.clone(), idle_timeout);
+            let l2 = stream_messages_with_guard(
+                teed,
+                metadata,
+                request_id.clone(),
+                idle_timeout,
+                repetition,
+            );
             drive_l2(
                 l2,
                 request_id,
@@ -3513,5 +3534,609 @@ mod tests {
                 );
             });
         });
+    }
+
+    /// After a reasoning ChannelToken, stacked retryable HTTP 500s stop at 5
+    /// and emit Failed (not a 16th attempt). Pre-output inner budget may stay 15.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mid_stream_http_500_after_reasoning_stops_at_post_output_cap() {
+        use axum::Router;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::response::sse::{Event, Sse};
+        use axum::routing::post;
+        use std::net::SocketAddr;
+        use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+        use tokio::net::TcpListener;
+        use xai_grok_sampling_types::{
+            ConversationItem, ConversationRequest, SyntheticReason, UserItem,
+        };
+
+        struct MockServer {
+            addr: SocketAddr,
+            shutdown_tx: oneshot::Sender<()>,
+        }
+        impl MockServer {
+            async fn spawn(app: Router) -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+                tokio::spawn(async move {
+                    let _ = axum::serve(listener, app)
+                        .with_graceful_shutdown(async move {
+                            let _ = shutdown_rx.await;
+                        })
+                        .await;
+                });
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Self { addr, shutdown_tx }
+            }
+            fn base_url(&self) -> String {
+                format!("http://{}/v1", self.addr)
+            }
+            fn shutdown(self) {
+                let _ = self.shutdown_tx.send(());
+            }
+        }
+
+        let counter = std::sync::Arc::new(AtomicU32::new(0));
+        let counter_handler = std::sync::Arc::clone(&counter);
+        let (flush_tx, flush_rx) = oneshot::channel::<()>();
+        let mut flush_tx = Some(flush_tx);
+        let flush_rx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(flush_rx)));
+        let flush_rx_handler = std::sync::Arc::clone(&flush_rx);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let counter = std::sync::Arc::clone(&counter_handler);
+                let flush_rx = std::sync::Arc::clone(&flush_rx_handler);
+                async move {
+                    let n = counter.fetch_add(1, AtomicOrdering::SeqCst);
+                    if n == 0 {
+                        let reasoning = Event::default().data(
+                            serde_json::json!({
+                                "id": "chatcmpl-test",
+                                "object": "chat.completion.chunk",
+                                "created": 1234567890,
+                                "model": "test-model",
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": { "role": "assistant", "reasoning_content": "planning" },
+                                    "finish_reason": serde_json::Value::Null
+                                }]
+                            })
+                            .to_string(),
+                        );
+                        Sse::new(async_stream::stream! {
+                            yield Ok::<_, std::io::Error>(reasoning);
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            if let Some(rx) = flush_rx.lock().await.take() {
+                                let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
+                            }
+                            yield Err(std::io::Error::other(
+                                "error: Internal error during token generation",
+                            ));
+                        })
+                        .into_response()
+                    } else {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            [(axum::http::header::RETRY_AFTER, "1")],
+                            "error: Internal error during token generation",
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+        let server = MockServer::spawn(app).await;
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let cfg = SamplerConfig {
+            api_key: Some("test-key".into()),
+            failover_api_keys: Vec::new(),
+            base_url: server.base_url(),
+            model: "test-model".into(),
+            max_completion_tokens: Some(1024),
+            context_window: 128_000,
+            max_retries: Some(15),
+            idle_timeout_secs: Some(30),
+            rate_limit_home: Some(std::env::temp_dir().join(format!(
+                "xai-grok-sampler-346-500-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos()
+            ))),
+            ..Default::default()
+        };
+        let policy = RetryPolicy {
+            max_retries: 15,
+            rate_limit_retry_threshold: 2,
+            retry_only_before_output: false,
+        };
+        let handle = crate::SamplerActor::spawn(cfg, policy, event_tx);
+        handle.submit(
+            crate::RequestId::from("req-346-500-cap"),
+            ConversationRequest {
+                items: vec![ConversationItem::User(UserItem {
+                    content: vec![xai_grok_sampling_types::ContentPart::Text {
+                        text: std::sync::Arc::<str>::from("hi"),
+                    }],
+                    synthetic_reason: SyntheticReason::Human,
+                    ..Default::default()
+                })],
+                ..Default::default()
+            },
+        );
+
+        let mut events = Vec::new();
+        let start = tokio::time::Instant::now();
+        let timeout = Duration::from_secs(45);
+        loop {
+            if start.elapsed() >= timeout {
+                panic!(
+                    "drain timed out after {:?}; got {} events: {events:?}",
+                    timeout,
+                    events.len()
+                );
+            }
+            let remaining = timeout - start.elapsed();
+            match tokio::time::timeout(remaining, event_rx.recv()).await {
+                Ok(Some(ev)) => {
+                    if matches!(
+                        ev,
+                        SamplingEvent::ChannelToken {
+                            channel: crate::SamplingChannel::Reasoning,
+                            ..
+                        }
+                    ) {
+                        if let Some(tx) = flush_tx.take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                    let terminal = matches!(
+                        ev,
+                        SamplingEvent::Completed { .. } | SamplingEvent::Failed { .. }
+                    );
+                    events.push(ev);
+                    if terminal {
+                        break;
+                    }
+                }
+                Ok(None) => panic!("event channel closed before terminal"),
+                Err(_) => panic!(
+                    "drain timed out after {:?}; got {} events: {events:?}",
+                    timeout,
+                    events.len()
+                ),
+            }
+        }
+        server.shutdown();
+
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                SamplingEvent::ChannelToken {
+                    channel: crate::SamplingChannel::Reasoning,
+                    ..
+                }
+            )),
+            "first attempt must emit a reasoning ChannelToken, got {events:?}"
+        );
+        match events.last() {
+            Some(SamplingEvent::Failed { .. }) => {}
+            other => panic!("stacked post-output 500s must emit Failed, got {other:?}"),
+        }
+        for ev in &events {
+            if let SamplingEvent::Retrying {
+                max_retries,
+                attempt,
+                ..
+            } = ev
+            {
+                assert_eq!(
+                    *max_retries, 5,
+                    "Retrying.max_retries after streamed output is 5, got {max_retries} on attempt {attempt}"
+                );
+            }
+        }
+        let hits = counter.load(AtomicOrdering::SeqCst);
+        assert!(
+            hits < 16,
+            "must not run a 16th attempt; post-output cap is 5, pre-output inner budget may stay 15, got {hits}"
+        );
+        assert_eq!(
+            hits, 5,
+            "stacked retryable HTTP 500s after reasoning stop at 5, got {hits}"
+        );
+    }
+
+    /// Repeated reasoning across two attempts of the same request trips the
+    /// same StreamRepetitionGuard. Covers Responses, Messages, and Chat Completions.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_repetition_guard_persists_across_attempts() {
+        use crate::client::ApiBackend;
+        use crate::events::SamplingErrorKind;
+        use axum::Router;
+        use axum::response::IntoResponse;
+        use axum::response::sse::{Event, Sse};
+        use axum::routing::post;
+        use std::net::SocketAddr;
+        use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+        use tokio::net::TcpListener;
+        use xai_grok_sampling_types::{
+            ConversationItem, ConversationRequest, SyntheticReason, UserItem,
+        };
+
+        struct MockServer {
+            addr: SocketAddr,
+            shutdown_tx: oneshot::Sender<()>,
+        }
+        impl MockServer {
+            async fn spawn(app: Router) -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+                tokio::spawn(async move {
+                    let _ = axum::serve(listener, app)
+                        .with_graceful_shutdown(async move {
+                            let _ = shutdown_rx.await;
+                        })
+                        .await;
+                });
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Self { addr, shutdown_tx }
+            }
+            fn base_url(&self) -> String {
+                format!("http://{}/v1", self.addr)
+            }
+            fn shutdown(self) {
+                let _ = self.shutdown_tx.send(());
+            }
+        }
+
+        let looping = format!("{} ", crate::stream::DEST_ENCODER_SKIP_LOOP);
+
+        fn chat_reasoning(text: &str) -> Event {
+            Event::default().data(
+                serde_json::json!({
+                    "id": "chatcmpl-test",
+                    "object": "chat.completion.chunk",
+                    "created": 0,
+                    "model": "test-model",
+                    "choices": [{
+                        "index": 0,
+                        "delta": { "role": "assistant", "reasoning_content": text },
+                        "finish_reason": serde_json::Value::Null
+                    }]
+                })
+                .to_string(),
+            )
+        }
+        fn chat_done(text: &str) -> Vec<Event> {
+            vec![
+                Event::default().data(
+                    serde_json::json!({
+                        "id": "chatcmpl-test",
+                        "object": "chat.completion.chunk",
+                        "created": 0,
+                        "model": "test-model",
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "content": text },
+                            "finish_reason": "stop"
+                        }]
+                    })
+                    .to_string(),
+                ),
+                Event::default().data("[DONE]"),
+            ]
+        }
+        fn responses_reasoning(text: &str, seq: u32) -> Event {
+            Event::default()
+                .event("response.reasoning_summary_text.delta")
+                .data(
+                    serde_json::json!({
+                        "type": "response.reasoning_summary_text.delta",
+                        "delta": text,
+                        "item_id": "reasoning_item_1",
+                        "output_index": 0,
+                        "sequence_number": seq,
+                        "summary_index": 0
+                    })
+                    .to_string(),
+                )
+        }
+        fn responses_completed() -> Event {
+            Event::default().event("response.completed").data(
+                serde_json::json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_test",
+                        "object": "response",
+                        "created_at": 0,
+                        "model": "test-model",
+                        "status": "completed",
+                        "output": [{
+                            "type": "message",
+                            "id": "msg_test",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "ok"}]
+                        }]
+                    }
+                })
+                .to_string(),
+            )
+        }
+        fn messages_thinking_start() -> Vec<Event> {
+            vec![
+                Event::default().event("message_start").data(
+                    serde_json::json!({
+                        "type": "message_start",
+                        "message": {
+                            "id": "msg_1",
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [],
+                            "model": "test-model",
+                            "stop_reason": serde_json::Value::Null,
+                            "stop_sequence": serde_json::Value::Null,
+                            "usage": {"input_tokens": 1, "output_tokens": 1}
+                        }
+                    })
+                    .to_string(),
+                ),
+                Event::default().event("content_block_start").data(
+                    serde_json::json!({
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": {"type": "thinking", "thinking": "", "signature": ""}
+                    })
+                    .to_string(),
+                ),
+            ]
+        }
+        fn messages_thinking_delta(text: &str) -> Event {
+            Event::default().event("content_block_delta").data(
+                serde_json::json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "thinking_delta", "thinking": text}
+                })
+                .to_string(),
+            )
+        }
+        fn messages_complete_ok() -> Vec<Event> {
+            vec![
+                Event::default().event("content_block_stop").data(
+                    serde_json::json!({"type": "content_block_stop", "index": 0}).to_string(),
+                ),
+                Event::default().event("content_block_start").data(
+                    serde_json::json!({
+                        "type": "content_block_start",
+                        "index": 1,
+                        "content_block": {"type": "text", "text": ""}
+                    })
+                    .to_string(),
+                ),
+                Event::default().event("content_block_delta").data(
+                    serde_json::json!({
+                        "type": "content_block_delta",
+                        "index": 1,
+                        "delta": {"type": "text_delta", "text": "ok"}
+                    })
+                    .to_string(),
+                ),
+                Event::default().event("content_block_stop").data(
+                    serde_json::json!({"type": "content_block_stop", "index": 1}).to_string(),
+                ),
+                Event::default().event("message_delta").data(
+                    serde_json::json!({
+                        "type": "message_delta",
+                        "delta": {"stop_reason": "end_turn", "stop_sequence": serde_json::Value::Null},
+                        "usage": {"output_tokens": 2}
+                    })
+                    .to_string(),
+                ),
+                Event::default().event("message_stop").data(
+                    serde_json::json!({"type": "message_stop"}).to_string(),
+                ),
+            ]
+        }
+
+        async fn run_backend(
+            backend: ApiBackend,
+            route: &'static str,
+            looping: &str,
+            attempt_events: impl Fn(u32) -> axum::response::Response + Send + Sync + 'static,
+        ) {
+            let counter = std::sync::Arc::new(AtomicU32::new(0));
+            let counter_handler = std::sync::Arc::clone(&counter);
+            let attempt_events = std::sync::Arc::new(attempt_events);
+            let app = Router::new().route(
+                route,
+                post(move || {
+                    let counter = std::sync::Arc::clone(&counter_handler);
+                    let attempt_events = std::sync::Arc::clone(&attempt_events);
+                    async move {
+                        let n = counter.fetch_add(1, AtomicOrdering::SeqCst);
+                        attempt_events(n)
+                    }
+                }),
+            );
+            let server = MockServer::spawn(app).await;
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+            let mut cfg = SamplerConfig {
+                api_key: Some("test-key".into()),
+                failover_api_keys: Vec::new(),
+                base_url: server.base_url(),
+                model: "test-model".into(),
+                max_completion_tokens: Some(1024),
+                context_window: 128_000,
+                max_retries: Some(3),
+                idle_timeout_secs: Some(30),
+                api_backend: backend.clone(),
+                rate_limit_home: Some(std::env::temp_dir().join(format!(
+                    "xai-grok-sampler-346-guard-{}-{}-{:?}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .expect("clock")
+                        .as_nanos(),
+                    backend
+                ))),
+                ..Default::default()
+            };
+            let _ = cfg.api_backend;
+            cfg.api_backend = backend.clone();
+            let policy = RetryPolicy {
+                max_retries: 3,
+                rate_limit_retry_threshold: 2,
+                retry_only_before_output: false,
+            };
+            let handle = crate::SamplerActor::spawn(cfg, policy, event_tx);
+            handle.submit(
+                crate::RequestId::from("req-346-guard"),
+                ConversationRequest {
+                    items: vec![ConversationItem::User(UserItem {
+                        content: vec![xai_grok_sampling_types::ContentPart::Text {
+                            text: std::sync::Arc::<str>::from("hi"),
+                        }],
+                        synthetic_reason: SyntheticReason::Human,
+                        ..Default::default()
+                    })],
+                    ..Default::default()
+                },
+            );
+            let mut events = Vec::new();
+            let start = tokio::time::Instant::now();
+            let timeout = Duration::from_secs(30);
+            loop {
+                if start.elapsed() >= timeout {
+                    panic!(
+                        "{backend:?} drain timed out; got {} events: {events:?}",
+                        events.len()
+                    );
+                }
+                let remaining = timeout - start.elapsed();
+                match tokio::time::timeout(remaining, event_rx.recv()).await {
+                    Ok(Some(ev)) => {
+                        let terminal = matches!(
+                            ev,
+                            SamplingEvent::Completed { .. } | SamplingEvent::Failed { .. }
+                        );
+                        events.push(ev);
+                        if terminal {
+                            break;
+                        }
+                    }
+                    Ok(None) => panic!("{backend:?} event channel closed before terminal"),
+                    Err(_) => panic!(
+                        "{backend:?} drain timed out; got {} events: {events:?}",
+                        events.len()
+                    ),
+                }
+            }
+            server.shutdown();
+            match events.last() {
+                Some(SamplingEvent::Failed { error, .. }) => {
+                    assert_eq!(
+                        error.kind,
+                        SamplingErrorKind::RepetitiveGeneration,
+                        "{backend:?} same StreamRepetitionGuard must trip across attempts, got {events:?}"
+                    );
+                }
+                other => panic!(
+                    "{backend:?} expected Failed(RepetitiveGeneration) from a persisted guard, got {other:?}; events={events:?}"
+                ),
+            }
+            let _ = looping;
+        }
+
+        let looping_chat = looping.clone();
+        run_backend(
+            ApiBackend::ChatCompletions,
+            "/v1/chat/completions",
+            &looping,
+            {
+                let looping = looping_chat;
+                move |n| {
+                    if n == 0 {
+                        let a = chat_reasoning(&looping);
+                        let b = chat_reasoning(&looping);
+                        Sse::new(async_stream::stream! {
+                            yield Ok::<_, std::io::Error>(a);
+                            yield Ok(b);
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            yield Err(std::io::Error::other("retry attempt"));
+                        })
+                        .into_response()
+                    } else {
+                        let mut evs = vec![chat_reasoning(&looping)];
+                        evs.extend(chat_done("ok"));
+                        Sse::new(futures_util::stream::iter(
+                            evs.into_iter().map(Ok::<_, std::convert::Infallible>),
+                        ))
+                        .into_response()
+                    }
+                }
+            },
+        )
+        .await;
+
+        let looping_resp = looping.clone();
+        run_backend(ApiBackend::Responses, "/v1/responses", &looping, {
+            let looping = looping_resp;
+            move |n| {
+                if n == 0 {
+                    let a = responses_reasoning(&looping, 1);
+                    let b = responses_reasoning(&looping, 2);
+                    Sse::new(async_stream::stream! {
+                        yield Ok::<_, std::io::Error>(a);
+                        yield Ok(b);
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        yield Err(std::io::Error::other("retry attempt"));
+                    })
+                    .into_response()
+                } else {
+                    let evs = vec![responses_reasoning(&looping, 1), responses_completed()];
+                    Sse::new(futures_util::stream::iter(
+                        evs.into_iter().map(Ok::<_, std::convert::Infallible>),
+                    ))
+                    .into_response()
+                }
+            }
+        })
+        .await;
+
+        let looping_msg = looping.clone();
+        run_backend(ApiBackend::Messages, "/v1/messages", &looping, {
+            let looping = looping_msg;
+            move |n| {
+                if n == 0 {
+                    let mut start = messages_thinking_start();
+                    start.push(messages_thinking_delta(&looping));
+                    start.push(messages_thinking_delta(&looping));
+                    Sse::new(async_stream::stream! {
+                        for ev in start {
+                            yield Ok::<_, std::io::Error>(ev);
+                        }
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        yield Err(std::io::Error::other("retry attempt"));
+                    })
+                    .into_response()
+                } else {
+                    let mut evs = messages_thinking_start();
+                    evs.push(messages_thinking_delta(&looping));
+                    evs.extend(messages_complete_ok());
+                    Sse::new(futures_util::stream::iter(
+                        evs.into_iter().map(Ok::<_, std::convert::Infallible>),
+                    ))
+                    .into_response()
+                }
+            }
+        })
+        .await;
     }
 }

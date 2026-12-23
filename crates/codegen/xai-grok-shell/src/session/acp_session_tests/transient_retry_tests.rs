@@ -280,6 +280,105 @@ async fn budgeted_workflow_child_stays_terminal() {
         .await;
 }
 
+/// After streamed reasoning, outer IdleTimeout/Http retries share the post-output cap.
+/// Combined mid-stream retries stop at 5 with a clear error; they cannot start a new inner 15-ladder.
+/// Live capture + Default `TransientRetryState` (same as `process_conversation_turn`); do not inject
+/// `streamed_output` / `mid_stream_retries` by hand.
+#[tokio::test(flavor = "current_thread")]
+async fn outer_idle_timeout_after_reasoning_shares_post_output_retry_cap() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (actor, _rx) = make_actor().await;
+            {
+                let mut cap = actor.streaming_turn_capture.lock();
+                cap.begin_turn(Some("prompt-post-output-cap".to_string()), 1);
+                for i in 0..4 {
+                    cap.start_stream(i as i64);
+                }
+                cap.append(true, "thinking about the fix");
+                assert_eq!(
+                    cap.attempt_count, 4,
+                    "live capture must show 4 inner attempts after streamed reasoning"
+                );
+                assert!(
+                    !cap.reasoning_text.is_empty(),
+                    "live capture must hold streamed reasoning"
+                );
+            }
+            // Same construction as `process_conversation_turn`: Default streamed_output / mid_stream_retries.
+            let state = TransientRetryState {
+                step_attempts: 0,
+                prompt_attempts: actor.transient_retries_prompt_total.get(),
+                episode_start: actor.transient_episode_start.get(),
+                enabled: true,
+                ..Default::default()
+            };
+            assert!(
+                !state.streamed_output && state.mid_stream_retries == 0,
+                "live Default must not inject streamed_output/mid_stream_retries"
+            );
+            let fifth = actor
+                .handle_sampling_failure(
+                    error_of_kind(xai_grok_sampler::SamplingErrorKind::IdleTimeout, None),
+                    0,
+                    state,
+                    false,
+                    TurnParkState::Fresh,
+                )
+                .await;
+            match fifth {
+                Ok(SamplerFailureRecovery::RetryTransient { kind, .. }) => {
+                    assert_eq!(kind, xai_grok_sampler::SamplingErrorKind::IdleTimeout);
+                }
+                Ok(_) => panic!("fifth combined mid-stream retry must still resubmit"),
+                Err(e) => panic!("fifth combined mid-stream retry must not be terminal: {e:?}"),
+            }
+            {
+                let mut cap = actor.streaming_turn_capture.lock();
+                cap.start_stream(4);
+            }
+            let sixth = actor
+                .handle_sampling_failure(
+                    error_of_kind(xai_grok_sampler::SamplingErrorKind::IdleTimeout, None),
+                    0,
+                    state,
+                    false,
+                    TurnParkState::Fresh,
+                )
+                .await;
+            let err = sixth.expect_err(
+                "combined mid-stream retries after streamed reasoning must stop at 5",
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains('5') && (msg.to_ascii_lowercase().contains("retry")
+                    || msg.to_ascii_lowercase().contains("idle")),
+                "terminal error must name the post-output cap of 5, got: {msg}"
+            );
+            // Http and retryable Api share the same cap: a new inner 15-ladder is forbidden.
+            for (kind, status) in [
+                (xai_grok_sampler::SamplingErrorKind::Http, None),
+                (xai_grok_sampler::SamplingErrorKind::Api, Some(503)),
+            ] {
+                let again = actor
+                    .handle_sampling_failure(
+                        error_of_kind(kind, status),
+                        0,
+                        state,
+                        false,
+                        TurnParkState::Fresh,
+                    )
+                    .await;
+                assert!(
+                    again.is_err(),
+                    "{kind:?} after streamed reasoning must share the 5-cap, not start a new inner 15-ladder"
+                );
+            }
+        })
+        .await;
+}
+
 /// Empty responses stay terminal regardless of budget, the invariant the replay-buffer tests also pin for reasoning-only doom loops.
 #[tokio::test(flavor = "current_thread")]
 async fn empty_response_stays_terminal_with_full_budget() {

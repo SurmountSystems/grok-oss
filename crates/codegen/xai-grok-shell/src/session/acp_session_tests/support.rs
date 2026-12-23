@@ -1211,6 +1211,7 @@ pub(crate) fn transient_state(step_attempts: u32, enabled: bool) -> TransientRet
         prompt_attempts: 0,
         episode_start: None,
         enabled,
+        ..Default::default()
     }
 }
 pub(crate) fn ms(n: u64) -> std::time::Duration {

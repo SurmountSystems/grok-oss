@@ -2790,12 +2790,15 @@ pub(super) fn apply_retry_state_with_nested(
             reason,
             error_type,
         } => {
-            session.set_retry_activity(Some(TurnActivity::Retrying {
-                attempt: *attempt,
-                max_retries: *max_retries,
-                reason: reason.clone(),
-                error_type: error_type.clone(),
-            }));
+            session.set_retry_activity_on_scrollback(
+                scrollback,
+                Some(TurnActivity::Retrying {
+                    attempt: *attempt,
+                    max_retries: *max_retries,
+                    reason: reason.clone(),
+                    error_type: error_type.clone(),
+                }),
+            );
             if is_same_send_network_failure(reason) {
                 push_same_send_network_retry_notice_once(scrollback);
             }

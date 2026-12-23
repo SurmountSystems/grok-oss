@@ -1307,10 +1307,15 @@ pub(crate) fn format_subagent_label(info: &SubagentInfo) -> (String, String) {
 
 /// Operator-facing dock kind, tasks type_label, and overlay title.
 /// Layer (`L2` / `L3`) plus persona, role, or tag. Never a session id.
+/// Generic fallback kind `"Subagent"` is omitted; the layer stands alone.
 pub(crate) fn format_subagent_hierarchy_label(info: &SubagentInfo) -> (String, String) {
     let (kind, desc) = format_subagent_label(info);
     let layer = xai_grok_shell::session_bus::descendant_layer(info.attempt.depth);
-    (format!("{layer} {kind}"), desc)
+    if kind.eq_ignore_ascii_case("Subagent") {
+        (layer.to_string(), desc)
+    } else {
+        (format!("{layer} {kind}"), desc)
+    }
 }
 
 /// Subagents list description using the full registry. The current label has

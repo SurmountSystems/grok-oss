@@ -196,8 +196,8 @@ pub enum TaskEntry {
         styled: Line<'static>,
         running: bool,
         started_at: Instant,
-        /// Capitalized persona / role / tag label (e.g. `Reviewer`, `Subagent`).
-        /// Used to order subagents by display label within their group.
+        /// Painted kind (`L2`, `L2 Reviewer`, `L3 Implementer`). Generic `"Subagent"`
+        /// is omitted. Sort uses [`hierarchy_type_sort_key`].
         type_label: String,
     },
     Scheduled {
@@ -224,6 +224,18 @@ pub enum TaskEntry {
         styled: Line<'static>,
     },
 }
+
+/// Nameless rows paint as `L2` / `L3` (generic `"Subagent"` omitted). Sort still
+/// uses `{layer} Subagent` so named personas keep the same lexicographic order
+/// as before that word was dropped from the painted kind.
+fn hierarchy_type_sort_key(type_label: &str) -> std::borrow::Cow<'_, str> {
+    match type_label {
+        "L2" => std::borrow::Cow::Borrowed("L2 Subagent"),
+        "L3" => std::borrow::Cow::Borrowed("L3 Subagent"),
+        other => std::borrow::Cow::Borrowed(other),
+    }
+}
+
 /// Host figure for one Subagents row.
 ///
 /// An L2 row is that L2's own context plus each L3 it spawned, once.
@@ -1171,7 +1183,9 @@ impl TasksPane {
                             started_at: sb,
                             ..
                         },
-                    ) => ta.cmp(tb).then_with(|| sa.cmp(sb)),
+                    ) => hierarchy_type_sort_key(ta)
+                        .cmp(&hierarchy_type_sort_key(tb))
+                        .then_with(|| sa.cmp(sb)),
                     (
                         TaskEntry::Scheduled { started_at: a, .. },
                         TaskEntry::Scheduled { started_at: b, .. },
@@ -3269,8 +3283,8 @@ mod tests {
                 _ => panic!("expected Agent"),
             })
             .collect();
-        // #295: nameless explore/plan rows paint as L2 Subagent.
-        assert_eq!(types, vec!["L2 Subagent", "L2 Subagent"]);
+        // #295: nameless explore/plan rows paint as L2.
+        assert_eq!(types, vec!["L2", "L2"]);
     }
     #[test]
     fn display_label_sort_orders_reviewer_before_subagent() {
@@ -3301,7 +3315,7 @@ mod tests {
             })
             .collect();
         // #295: painted type includes the L2 layer.
-        assert_eq!(vec!["L2 Reviewer", "L2 Subagent"], types);
+        assert_eq!(vec!["L2 Reviewer", "L2"], types);
     }
     #[test]
     fn entry_label_includes_type_badge() {
@@ -3312,8 +3326,8 @@ mod tests {
             _ => panic!("expected Agent variant"),
         };
         assert!(
-            label.starts_with("L2 Subagent "),
-            "label should start with L2 Subagent (#295): {label}",
+            label.starts_with("L2 "),
+            "label should start with L2 (#295): {label}",
         );
     }
     #[test]
@@ -3344,7 +3358,7 @@ mod tests {
             _ => panic!("expected Agent variant"),
         };
         // #295: L1 Subagents rows are L2 coordinators.
-        assert_eq!(label, "L2 Subagent Find API endpoints");
+        assert_eq!(label, "L2 Find API endpoints");
     }
     #[test]
     fn l2_row_shows_live_l3_count_not_specialist_names() {

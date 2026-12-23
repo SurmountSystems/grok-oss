@@ -1157,6 +1157,19 @@ impl AgentSession {
     pub fn set_retry_activity(&mut self, activity: Option<TurnActivity>) {
         self.tracker.set_retry_activity(activity);
     }
+
+    /// `RetryState::Retrying` after thought chunks: abort the live thinking block,
+    /// keep the spinner override, stamp thinking-header retry chrome.
+    pub fn set_retry_activity_on_scrollback(
+        &mut self,
+        scrollback: &mut ScrollbackState,
+        activity: Option<TurnActivity>,
+    ) {
+        if let Some(act) = activity.as_ref() {
+            self.tracker.abort_thinking_on_retry(scrollback, act);
+        }
+        self.set_retry_activity(activity);
+    }
     /// Start a slash command (e.g., /compact).
     pub fn start_command(&mut self, command: AgentCommand) {
         self.state = AgentState::CommandRunning {

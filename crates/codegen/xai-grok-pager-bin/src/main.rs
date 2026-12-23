@@ -3031,7 +3031,7 @@ async fn signal_leaders_to_relaunch(installed_version: &str) {
             })) => {
                 eprintln!("  ↻ Relaunching shared session (leader {from_version} → {to_version})…");
             }
-            Ok(Ok(xai_grok_shell::leader::ControlPayload::RelaunchDeclined { reason })) => {
+            Ok(Ok(xai_grok_shell::leader::ControlPayload::RelaunchDeclined { reason, .. })) => {
                 tracing::debug!(%reason, "Leader declined relaunch");
             }
             Ok(Ok(_)) => {}

@@ -348,6 +348,164 @@
         );
     }
 
+    fn thought_chunk_update(text: &str) -> acp::SessionUpdate {
+        acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(acp::ContentBlock::Text(
+            acp::TextContent::new(text.to_string()),
+        )))
+    }
+
+    fn running_thinking_header(scrollback: &ScrollbackState) -> String {
+        use crate::appearance::AppearanceConfig;
+        use crate::scrollback::block::BlockContent;
+        use crate::scrollback::types::{BlockContext, DisplayMode};
+        for i in 0..scrollback.len() {
+            let Some(entry) = scrollback.get(i) else {
+                continue;
+            };
+            if !entry.is_running {
+                continue;
+            }
+            let RenderBlock::Thinking(t) = &entry.block else {
+                continue;
+            };
+            let output = t.output(&BlockContext {
+                mode: DisplayMode::Collapsed,
+                is_running: true,
+                width: 80,
+                raw: false,
+                max_lines: None,
+                appearance: AppearanceConfig::default(),
+                is_selected: false,
+                cwd: None,
+            });
+            return output
+                .lines
+                .iter()
+                .map(|l| crate::scrollback::types::line_plain_text(&l.content))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        panic!("no running thinking block");
+    }
+
+    #[test]
+    fn retrying_after_thought_chunks_resets_live_thinking_block() {
+        crate::appearance::cache::set_show_thinking_blocks(true);
+        let mut session = make_session(Some("s1"));
+        let mut scrollback = ScrollbackState::new();
+        let first = "first-attempt-thought-UNIQUE-alpha";
+        let second = "second-attempt-thought-UNIQUE-beta";
+        assert!(session.tracker.handle_update(
+            thought_chunk_update(first),
+            &NotificationMeta::default(),
+            &mut scrollback,
+        ));
+        apply_retry_state(
+            &RetryState::Retrying {
+                attempt: 2,
+                max_retries: 5,
+                reason: "API error (status 500 Internal Server Error)".into(),
+                error_type: Some("api".into()),
+            },
+            &mut session,
+            &mut scrollback,
+            false,
+        );
+        assert!(session.tracker.handle_update(
+            thought_chunk_update(second),
+            &NotificationMeta::default(),
+            &mut scrollback,
+        ));
+        let mut live = None;
+        let mut aborted_first = false;
+        for i in 0..scrollback.len() {
+            let Some(entry) = scrollback.get(i) else {
+                continue;
+            };
+            let RenderBlock::Thinking(t) = &entry.block else {
+                continue;
+            };
+            if entry.is_running {
+                live = Some(t.text().to_string());
+            } else if t.is_aborted() {
+                assert!(
+                    t.text().contains(first),
+                    "aborted thinking should keep first-attempt text, got {:?}",
+                    t.text()
+                );
+                assert!(
+                    !t.text().contains(second),
+                    "aborted thinking should not include second-attempt text, got {:?}",
+                    t.text()
+                );
+                aborted_first = true;
+            }
+        }
+        let live = live.expect("live thinking block after retry");
+        assert!(
+            live.contains(second),
+            "live thinking should be the second attempt, got {live:?}"
+        );
+        assert!(
+            !live.contains(first),
+            "live thinking must not keep first-attempt text, got {live:?}"
+        );
+        assert!(aborted_first, "prior thinking block should be mark_aborted()");
+    }
+
+    #[test]
+    fn thinking_header_shows_retrying_attempt_and_reason() {
+        crate::appearance::cache::set_show_thinking_blocks(true);
+        let mut session = make_session(Some("s1"));
+        let mut scrollback = ScrollbackState::new();
+        assert!(session.tracker.handle_update(
+            thought_chunk_update("first-attempt-thought-UNIQUE-alpha"),
+            &NotificationMeta::default(),
+            &mut scrollback,
+        ));
+        apply_retry_state(
+            &RetryState::Retrying {
+                attempt: 2,
+                max_retries: 5,
+                reason: "API error (status 500 Internal Server Error)".into(),
+                error_type: Some("api".into()),
+            },
+            &mut session,
+            &mut scrollback,
+            false,
+        );
+        match session.tracker.activity() {
+            Some(TurnActivity::Retrying { attempt, max_retries, .. }) => {
+                assert_eq!(attempt, 2);
+                assert_eq!(max_retries, 5);
+            }
+            other => panic!("expected Retrying activity, got {other:?}"),
+        }
+        let header = running_thinking_header(&scrollback);
+        assert!(
+            header.contains("Retrying 2/5"),
+            "thinking header should include retry attempt, got {header:?}"
+        );
+        assert!(
+            header.contains("HTTP 500"),
+            "thinking header should include HTTP 500, got {header:?}"
+        );
+        assert!(session.tracker.handle_update(
+            thought_chunk_update("second-attempt-thought-UNIQUE-beta"),
+            &NotificationMeta::default(),
+            &mut scrollback,
+        ));
+        let header = running_thinking_header(&scrollback);
+        assert!(
+            !header.contains("Retrying 2/5"),
+            "retry chrome should clear after the next thought chunk, got {header:?}"
+        );
+        assert!(
+            !header.contains("HTTP 500"),
+            "retry chrome should clear after the next thought chunk, got {header:?}"
+        );
+    }
+
     /// Same send failure must not append a new identical yellow row per attempt.
     /// One notice while retries continue. After they stop, that sentence stays.
     #[test]

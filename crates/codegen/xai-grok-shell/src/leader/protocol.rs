@@ -532,10 +532,18 @@ pub enum ControlPayload {
         from_version: String,
         to_version: String,
         grace_ms: u64,
+        /// Nested ids or an in-flight parent turn. `true` means this leader stays up until idle.
+        #[serde(default)]
+        active_work: bool,
     },
     /// Response to [`ControlCommand::RelaunchForUpdate`] when the leader will not relaunch.
     /// E.g. it is already running `to_version` or newer, or a relaunch is already in progress.
-    RelaunchDeclined { reason: String },
+    RelaunchDeclined {
+        reason: String,
+        /// Same meaning as [`Self::Relaunching::active_work`]. Omitted on older leaders.
+        #[serde(default)]
+        active_work: bool,
+    },
     /// Ack for [`ControlCommand::ApplyIncludedLimits`]. The pin is included limits for `account`.
     IncludedLimitsApplied { account: IncludedLimitsAccount },
     /// Response to [`ControlCommand::GetPoolUsage`]. SuperGrok pool usage
@@ -1283,6 +1291,30 @@ mod tests {
             },
             legacy
         );
+    }
+
+    #[test]
+    fn relaunch_control_payloads_default_active_work_false() {
+        let launching: ControlPayload = serde_json::from_str(
+            r#"{"type":"relaunching","from_version":"0.1.0","to_version":"0.2.0","grace_ms":1000}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            launching,
+            ControlPayload::Relaunching {
+                active_work: false,
+                ..
+            }
+        ));
+        let declined: ControlPayload =
+            serde_json::from_str(r#"{"type":"relaunch_declined","reason":"already"}"#).unwrap();
+        assert!(matches!(
+            declined,
+            ControlPayload::RelaunchDeclined {
+                active_work: false,
+                ..
+            }
+        ));
     }
 
     #[test]

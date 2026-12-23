@@ -4,6 +4,7 @@
 use super::*;
 use crate::session::persistence::{PersistedAgent, PersistenceMsg};
 use xai_grok_login::backend::{ActiveAuthBackend, AuthBackend};
+use xai_grok_sampler::MAX_RETRIES_AFTER_STREAMED_OUTPUT;
 use xai_grok_telemetry::region;
 use xai_grok_telemetry::region::Parent;
 
@@ -35,7 +36,7 @@ pub(super) fn transient_retry_window(idle_timeout: std::time::Duration) -> std::
 
 /// Turn-loop retry state for the transient arm.
 /// The window is evaluated at failure time (`tokio::time::Instant` so paused-clock tests can drive it).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct TransientRetryState {
     /// Resubmits used this sampling step (resets on success/compaction).
     pub(crate) step_attempts: u32,
@@ -44,6 +45,10 @@ pub(crate) struct TransientRetryState {
     /// First transient failure of the current recovery episode (`None` until one happens; cleared on success).
     pub(crate) episode_start: Option<tokio::time::Instant>,
     pub(crate) enabled: bool,
+    /// True once this prompt has streamed reasoning or assistant text.
+    pub(crate) streamed_output: bool,
+    /// Combined inner+outer mid-stream retries after streamed output (5-cap).
+    pub(crate) mid_stream_retries: u32,
 }
 
 /// Ceiling shown to the user (`Retrying (N/M)`): attempts used this step plus whatever further attempts both remaining budgets allow.
@@ -55,10 +60,79 @@ pub(super) fn transient_display_ceiling(step_attempts: u32, prompt_attempts: u32
 }
 
 impl TransientRetryState {
+    fn post_output_cap_exhausted(&self) -> bool {
+        self.streamed_output && self.mid_stream_retries >= MAX_RETRIES_AFTER_STREAMED_OUTPUT
+    }
+
     fn budget_remaining(&self, window: std::time::Duration) -> bool {
+        if !self.episode_start.is_none_or(|s| s.elapsed() < window) {
+            return false;
+        }
+        if self.prompt_attempts >= MAX_TRANSIENT_RETRIES_PER_PROMPT {
+            return false;
+        }
+        if self.streamed_output {
+            return self.mid_stream_retries < MAX_RETRIES_AFTER_STREAMED_OUTPUT;
+        }
         self.step_attempts < MAX_TRANSIENT_TURN_RETRIES
-            && self.prompt_attempts < MAX_TRANSIENT_RETRIES_PER_PROMPT
-            && self.episode_start.is_none_or(|s| s.elapsed() < window)
+    }
+
+    fn overlay_live_streamed(mut self, streamed_output: bool, mid_stream_retries: u32) -> Self {
+        if streamed_output {
+            self.streamed_output = true;
+            self.mid_stream_retries = self.mid_stream_retries.max(mid_stream_retries);
+        }
+        self
+    }
+}
+
+fn capture_slot_has_output(
+    reasoning: &str,
+    response: &str,
+    reasoning_chunks: u32,
+    text_chunks: u32,
+) -> bool {
+    !reasoning.is_empty() || !response.is_empty() || reasoning_chunks > 0 || text_chunks > 0
+}
+
+impl SessionActor {
+    /// Streamed reasoning/text plus inner attempt count from the live capture.
+    /// Combined mid-stream retries share [`MAX_RETRIES_AFTER_STREAMED_OUTPUT`].
+    fn live_streamed_retry_fields(&self) -> (bool, u32) {
+        let cap = self.streaming_turn_capture.lock();
+        let streamed = capture_slot_has_output(
+            &cap.reasoning_text,
+            &cap.response_text,
+            cap.reasoning_chunks,
+            cap.text_chunks,
+        ) || cap.segments.iter().any(|segment| {
+            capture_slot_has_output(
+                &segment.reasoning_text,
+                &segment.response_text,
+                segment.reasoning_chunks,
+                segment.text_chunks,
+            )
+        });
+        let mid_stream_retries = if streamed { cap.attempt_count } else { 0 };
+        (streamed, mid_stream_retries)
+    }
+
+    /// Turn-loop retry state: prompt counters plus live streamed-output tracking.
+    /// Callers must not fill `streamed_output` / `mid_stream_retries` with `Default`.
+    pub(crate) fn transient_retry_state(
+        &self,
+        step_attempts: u32,
+        enabled: bool,
+    ) -> TransientRetryState {
+        let (streamed_output, mid_stream_retries) = self.live_streamed_retry_fields();
+        TransientRetryState {
+            step_attempts,
+            prompt_attempts: self.transient_retries_prompt_total.get(),
+            episode_start: self.transient_episode_start.get(),
+            enabled,
+            streamed_output,
+            mid_stream_retries,
+        }
     }
 }
 
@@ -1660,6 +1734,8 @@ impl SessionActor {
         park: TurnParkState,
     ) -> Result<SamplerFailureRecovery, acp::Error> {
         use xai_grok_sampler::SamplingErrorKind;
+        let (streamed_output, mid_stream_retries) = self.live_streamed_retry_fields();
+        let transient = transient.overlay_live_streamed(streamed_output, mid_stream_retries);
 
         // On an in-flight salvage continuation, a max-tokens failure or a probable context overflow is not terminal.
         // Return before the budgeted-child rewrites so the marker survives for workflow children.
@@ -2104,11 +2180,27 @@ impl SessionActor {
                     "episode_elapsed_ms": transient
                         .episode_start
                         .map_or(0, |s| s.elapsed().as_millis() as u64),
-                    "max_retries":
-                        transient_display_ceiling(transient.step_attempts, transient.prompt_attempts),
+                    "max_retries": if transient.streamed_output {
+                        MAX_RETRIES_AFTER_STREAMED_OUTPUT
+                    } else {
+                        transient_display_ceiling(transient.step_attempts, transient.prompt_attempts)
+                    },
+                    "streamed_output": transient.streamed_output,
+                    "mid_stream_retries": transient.mid_stream_retries,
                 })),
             );
         }
+
+        let detailed_message = if transient.enabled
+            && transient.post_output_cap_exhausted()
+            && transient_retry_eligible(&error)
+        {
+            format!(
+                "{detailed_message} Stopped after {MAX_RETRIES_AFTER_STREAMED_OUTPUT} retries (idle timeout after streamed output)."
+            )
+        } else {
+            detailed_message
+        };
 
         // 5. Idle timeout: record it; the generic notification and the fatal error follow.
         if matches!(error.kind, SamplingErrorKind::IdleTimeout) {

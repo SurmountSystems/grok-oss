@@ -1508,6 +1508,11 @@ const RELAUNCH_TOTAL_GRACE: Duration =
     Duration::from_millis((RELAUNCH_GRACE.as_millis() + RELAUNCH_FLUSH_GRACE.as_millis()) as u64);
 /// Poll cadence while waiting for the agent to go idle during the grace period.
 const RELAUNCH_GRACE_POLL: Duration = Duration::from_millis(100);
+/// Nested ids, an in-flight parent turn, or IPC `agent_busy`.
+fn leader_has_active_work(agent_activity: &AgentActivity, agent_busy: &AtomicBool) -> bool {
+    agent_activity.is_busy() || agent_busy.load(Ordering::Relaxed)
+}
+
 /// Decide whether a [`ControlCommand::RelaunchForUpdate`] is accepted (the synchronous half). Kept separate from starting the drain so the caller can send the `Relaunching` ack BEFORE the leader begins shutting down.
 /// Otherwise an idle leader can race the ack and the client sees a dropped control response.
 /// Declines unless the target is strictly newer (directional guard) and no relaunch is already in progress (idempotent across multiple clients). On accept it sets `relaunching` so duplicate requests are declined.
@@ -1515,33 +1520,39 @@ fn decide_relaunch_for_update(
     control_state: &LeaderServerControlState,
     to_version: String,
     relaunching: &AtomicBool,
+    active_work: bool,
 ) -> Result<ControlPayload, ControlError> {
     let leader_version = control_state.metadata.leader_binary_version.clone();
     if !super::leader_is_older_than(&leader_version, &to_version) {
         debug!(
             from_version = %leader_version,
             to_version = %to_version,
+            active_work,
             "RelaunchForUpdate declined: target is not strictly newer (or unparseable)"
         );
         return Ok(ControlPayload::RelaunchDeclined {
             reason: format!("leader version {leader_version} is not older than {to_version}"),
+            active_work,
         });
     }
     if relaunching.swap(true, Ordering::SeqCst) {
         return Ok(ControlPayload::RelaunchDeclined {
             reason: "a relaunch is already in progress".to_string(),
+            active_work,
         });
     }
     info!(
         from_version = %leader_version,
         to_version = %to_version,
         grace_ms = RELAUNCH_FLUSH_GRACE.as_millis() as u64,
+        active_work,
         "RelaunchForUpdate accepted; draining before relaunch onto new binary"
     );
     Ok(ControlPayload::Relaunching {
         from_version: leader_version,
         to_version,
         grace_ms: RELAUNCH_FLUSH_GRACE.as_millis() as u64,
+        active_work,
     })
 }
 /// Start the bounded-grace drain for an accepted relaunch. Wait up to [`RELAUNCH_GRACE`] for the agent to go idle. Idle checks both `agent_busy` (IPC traffic) and [`AgentActivity::is_busy`] (relay-driven turns, subagents).
@@ -1590,6 +1601,9 @@ fn spawn_relaunch_drain_with_grace(
         let mut logged_nested_hold = false;
         let mut logged_parent_hold = false;
         loop {
+            if !leader_has_active_work(&agent_activity, &agent_busy) {
+                break;
+            }
             if agent_activity.has_live_subagents() {
                 if !logged_nested_hold {
                     info!(
@@ -1597,15 +1611,11 @@ fn spawn_relaunch_drain_with_grace(
                     );
                     logged_nested_hold = true;
                 }
-            } else if agent_busy.load(Ordering::Relaxed) || agent_activity.is_busy() {
-                if !logged_parent_hold {
-                    info!(
-                        "RelaunchForUpdate: parent turn still busy; keeping this leader process (same as TUI disconnect)"
-                    );
-                    logged_parent_hold = true;
-                }
-            } else {
-                break;
+            } else if !logged_parent_hold {
+                info!(
+                    "RelaunchForUpdate: parent turn still busy; keeping this leader process (same as TUI disconnect)"
+                );
+                logged_parent_hold = true;
             }
             tokio::select! {
                 // Another path already triggered shutdown; let it own the exit
@@ -1941,6 +1951,7 @@ pub async fn run_leader_server(
                                         &control_state,
                                         to_version,
                                         &relaunching,
+                                        leader_has_active_work(&agent_activity, &agent_busy),
                                     )
                                 }
                                 ControlCommand::GetPoolUsage { refresh } => {

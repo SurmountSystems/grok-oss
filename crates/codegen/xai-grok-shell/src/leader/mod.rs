@@ -657,7 +657,7 @@ pub async fn signal_leaders_to_relaunch(installed_version: &str) -> Vec<LeaderRe
                 to_version,
                 pid,
             },
-            Ok(Ok(ControlPayload::RelaunchDeclined { reason })) => {
+            Ok(Ok(ControlPayload::RelaunchDeclined { reason, .. })) => {
                 LeaderRelaunchOutcome::Declined { reason, pid }
             }
             Ok(Ok(_)) => LeaderRelaunchOutcome::Skipped {
@@ -1247,27 +1247,48 @@ fn should_evict_conn(conn: &LeaderConnection) -> bool {
         CLIENT_LEADER_VERSION,
     )
 }
+/// Whether a vacate request should proceed to teardown, or the caller should keep this leader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VacateDecision {
+    Proceed,
+    DeferredBusy,
+}
+
+/// Result of [`evict_leader`]: teardown completed, or the older leader stayed because it has active work.
+enum EvictOutcome {
+    Evicted,
+    AdoptedBusy(LeaderConnection),
+}
+
 /// Ask a stale leader to vacate so it releases the file lock: graceful `RelaunchForUpdate` if relaunch-capable (the leader dedupes concurrent requests
 /// and re-checks the directional guard, so this is idempotent and never downgrades), else SIGTERM its pid.
 /// Best-effort and non-waiting; the caller retries the spawn loop, where the replacement is created under the file lock.
-async fn request_leader_vacate(conn: &LeaderConnection, pid: Option<u32>) {
+async fn request_leader_vacate(conn: &LeaderConnection, pid: Option<u32>) -> VacateDecision {
     let leader_version = conn.registration().leader_binary_version.clone();
-    let (method, outcome) = if conn.registration().supports_relaunch() {
-        let outcome = match conn
+    let (method, outcome, decision) = if conn.registration().supports_relaunch() {
+        let (outcome, decision) = match conn
             .send_control(ControlCommand::RelaunchForUpdate {
                 to_version: CLIENT_LEADER_VERSION.to_string(),
             })
             .await
         {
-            Ok(Ok(ControlPayload::Relaunching { .. })) => "accepted",
-            Ok(Ok(ControlPayload::RelaunchDeclined { .. })) => "declined",
-            Ok(Ok(_)) | Ok(Err(_)) => "send_failed",
+            Ok(Ok(ControlPayload::Relaunching {
+                active_work: true, ..
+            })) => ("accepted", VacateDecision::DeferredBusy),
+            Ok(Ok(ControlPayload::RelaunchDeclined {
+                active_work: true, ..
+            })) => ("declined", VacateDecision::DeferredBusy),
+            Ok(Ok(ControlPayload::Relaunching { .. })) => ("accepted", VacateDecision::Proceed),
+            Ok(Ok(ControlPayload::RelaunchDeclined { .. })) => {
+                ("declined", VacateDecision::Proceed)
+            }
+            Ok(Ok(_)) | Ok(Err(_)) => ("send_failed", VacateDecision::Proceed),
             Err(e) => {
                 debug!(error = %e, "Relaunch request to stale leader failed");
-                "send_failed"
+                ("send_failed", VacateDecision::Proceed)
             }
         };
-        ("relaunch", outcome)
+        ("relaunch", outcome, decision)
     } else {
         let outcome = match pid {
             Some(pid) => match crate::util::kill_process_by_pid(pid) {
@@ -1279,7 +1300,7 @@ async fn request_leader_vacate(conn: &LeaderConnection, pid: Option<u32>) {
             },
             None => "signal_failed",
         };
-        ("sigterm", outcome)
+        ("sigterm", outcome, VacateDecision::Proceed)
     };
     xai_grok_telemetry::unified_log::warn(
         "leader.evict.vacate_requested",
@@ -1290,16 +1311,29 @@ async fn request_leader_vacate(conn: &LeaderConnection, pid: Option<u32>) {
             "leader_pid": pid,
             "leader_version": leader_version,
             "client_version": CLIENT_LEADER_VERSION,
+            "deferred_busy": decision == VacateDecision::DeferredBusy,
         })),
     );
+    decision
 }
 /// Evict a below-floor leader that holds the socket but NOT the file lock (the caller
 /// MUST hold the file lock, so this teardown is serialized against other clients).
 /// Signals it to vacate, waits for the pid to exit, then re-sends SIGTERM if it overran the grace window, so the caller can reclaim the socket and respawn.
-async fn evict_leader(conn: LeaderConnection, lock: &LeaderLock) {
+async fn evict_leader(conn: LeaderConnection, lock: &LeaderLock) -> EvictOutcome {
     let pid = lock.read_pid();
     let leader_version = conn.registration().leader_binary_version.clone();
-    request_leader_vacate(&conn, pid).await;
+    if request_leader_vacate(&conn, pid).await == VacateDecision::DeferredBusy {
+        xai_grok_telemetry::unified_log::info(
+            "leader.evict.adopted_busy",
+            None,
+            Some(serde_json::json!({
+                "leader_pid": pid,
+                "leader_version": leader_version,
+                "client_version": CLIENT_LEADER_VERSION,
+            })),
+        );
+        return EvictOutcome::AdoptedBusy(conn);
+    }
     drop(conn);
     let wait_start = std::time::Instant::now();
     let outcome = if let Some(pid) = pid {
@@ -1331,6 +1365,7 @@ async fn evict_leader(conn: LeaderConnection, lock: &LeaderLock) {
             "waited_ms": wait_start.elapsed().as_millis() as u64,
         })),
     );
+    EvictOutcome::Evicted
 }
 /// PID-keyed timer state: the holder PID being timed and when we first saw it live-but-unconnectable.
 type ZombieTimer = Option<(u32, Instant)>;
@@ -1563,6 +1598,15 @@ pub async fn connect_or_spawn(
                         );
                         return Ok(conn);
                     }
+                    if request_leader_vacate(&conn, lock.read_pid()).await
+                        == VacateDecision::DeferredBusy
+                    {
+                        info!(
+                            elapsed_ms = start.elapsed().as_millis() as u64,
+                            "Adopted busy older leader"
+                        );
+                        return Ok(conn);
+                    }
                     drop(conn);
                     replacing_stale = true;
                 }
@@ -1607,8 +1651,24 @@ pub async fn connect_or_spawn(
                         );
                         return Ok(conn);
                     }
-                    evict_leader(conn, &lock).await;
-                    replacing_stale = true;
+                    match evict_leader(conn, &lock).await {
+                        EvictOutcome::AdoptedBusy(conn) => {
+                            if let Err(e) = lock.release() {
+                                warn!(
+                                    error = %e,
+                                    "Failed to release lock after adopting busy older leader"
+                                );
+                            }
+                            info!(
+                                elapsed_ms = start.elapsed().as_millis() as u64,
+                                "Adopted busy older leader under lock"
+                            );
+                            return Ok(conn);
+                        }
+                        EvictOutcome::Evicted => {
+                            replacing_stale = true;
+                        }
+                    }
                 }
                 info!("Acquired lock, spawning leader subprocess");
                 if let Err(e) = lock.release() {
@@ -1677,7 +1737,15 @@ pub async fn connect_or_spawn(
                     );
                     return Ok(conn);
                 }
-                request_leader_vacate(&conn, lock.read_pid()).await;
+                if request_leader_vacate(&conn, lock.read_pid()).await
+                    == VacateDecision::DeferredBusy
+                {
+                    info!(
+                        elapsed_ms = start.elapsed().as_millis() as u64,
+                        "Adopted busy older leader"
+                    );
+                    return Ok(conn);
+                }
                 drop(conn);
                 replacing_stale = true;
                 tokio::time::sleep(SPAWN_POLL_INTERVAL).await;
@@ -1895,7 +1963,7 @@ mod tests {
         }
     }
     use crate::leader::test_support::{
-        FakeLeaderBehavior, FakeVersions, fake_caps, spawn_fake_leader,
+        FakeLeaderBehavior, FakeLeaderHandle, FakeVersions, fake_caps, spawn_fake_leader,
     };
     use tempfile::TempDir;
     const TEST_DEADLINE: Duration = Duration::from_secs(30);
@@ -2402,6 +2470,106 @@ mod tests {
         assert!(!should_evict_conn(&conn));
         fake.cancel();
     }
+
+    fn older_than_client() -> String {
+        let client: semver::Version = CLIENT_LEADER_VERSION.parse().expect("semver");
+        if client.patch > 0 {
+            format!("{}.{}.{}", client.major, client.minor, client.patch - 1)
+        } else if client.minor > 0 {
+            format!("{}.{}.0", client.major, client.minor - 1)
+        } else if client.major > 0 {
+            format!("{}.0.0", client.major - 1)
+        } else {
+            format!("{}.{}.{}-0", client.major, client.minor, client.patch)
+        }
+    }
+
+    async fn evict_with_fake_ack(
+        active_work: bool,
+    ) -> (EvictOutcome, std::time::Duration, FakeLeaderHandle, TempDir) {
+        let temp = TempDir::new().unwrap();
+        let sock_path = temp.path().join("leader.sock");
+        let lock_path = temp.path().join("leader.lock");
+        const DEAD_FAKE_PID: u32 = 4_000_000_000;
+        fs::write(&lock_path, DEAD_FAKE_PID.to_string()).unwrap();
+        let lock = LeaderLock::from_paths(lock_path, sock_path.clone());
+        let older = older_than_client();
+        let fake = spawn_fake_leader(
+            sock_path.clone(),
+            FakeLeaderBehavior::AckRelaunch {
+                versions: FakeVersions {
+                    protocol_version: Some(LEADER_PROTOCOL_VERSION),
+                    binary_version: Some(older.clone()),
+                },
+                caps: fake_caps(true, true),
+                payload: Box::new(ControlPayload::Relaunching {
+                    from_version: older,
+                    to_version: CLIENT_LEADER_VERSION.to_string(),
+                    grace_ms: 0,
+                    active_work,
+                }),
+            },
+        )
+        .await;
+        let conn = connect_to_leader(
+            &sock_path,
+            "test",
+            ClientMode::Stdio,
+            ClientCapabilities::default(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            conn.registration().supports_relaunch(),
+            "fake must advertise relaunch_v1"
+        );
+        let self_pid = std::process::id();
+        assert_ne!(
+            lock.read_pid(),
+            Some(self_pid),
+            "evict_leader must never target this test process"
+        );
+        let start = Instant::now();
+        let outcome = evict_leader(conn, &lock).await;
+        let elapsed = start.elapsed();
+        assert!(
+            crate::util::is_process_alive(self_pid),
+            "evict_leader must not SIGTERM this test process"
+        );
+        (outcome, elapsed, fake, temp)
+    }
+
+    #[tokio::test]
+    async fn evict_leader_adopts_busy_older_leader_without_sigterm() {
+        let (busy_outcome, busy_elapsed, busy_fake, _busy_temp) = evict_with_fake_ack(true).await;
+        match busy_outcome {
+            EvictOutcome::AdoptedBusy(_conn) => {
+                assert!(
+                    busy_elapsed < EVICT_WAIT_TIMEOUT / 2,
+                    "busy adopt must not wait EVICT_WAIT_TIMEOUT, elapsed={busy_elapsed:?}"
+                );
+            }
+            EvictOutcome::Evicted => {
+                panic!("busy older leader reporting active_work must be adopted, not evicted")
+            }
+        }
+        busy_fake.cancel();
+
+        let (idle_outcome, idle_elapsed, idle_fake, _idle_temp) = evict_with_fake_ack(false).await;
+        match idle_outcome {
+            EvictOutcome::Evicted => {
+                assert!(
+                    idle_elapsed < EVICT_WAIT_TIMEOUT / 2,
+                    "idle dead-pid evict must not wait EVICT_WAIT_TIMEOUT, elapsed={idle_elapsed:?}"
+                );
+            }
+            EvictOutcome::AdoptedBusy(_) => {
+                panic!("idle older leader reporting no active_work must still be evicted")
+            }
+        }
+        idle_fake.cancel();
+    }
+
     #[tokio::test]
     async fn spawn_server_and_connect() {
         use protocol::ClientMode;

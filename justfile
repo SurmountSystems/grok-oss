@@ -189,12 +189,26 @@ require_remote_builder:
     if [[ -n "${GROK_NIX_REMOTE_SYSTEM_FEATURES:-}" ]]; then
       feats="${GROK_NIX_REMOTE_SYSTEM_FEATURES}"
     else
-      if ! ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes surmount-1 true >/dev/null 2>&1; then
-        echo "SSH BatchMode to Host surmount-1 failed." >&2
+      builder_field="$(awk '$1 ~ /^ssh-ng:/ { print $1; exit }' "${file}")"
+      builder_field="${builder_field%%\?*}"
+      ssh_spec="${builder_field#ssh-ng://}"
+      if [[ -z "${ssh_spec}" ]]; then
+        echo "The Nix builders file has no ssh-ng destination." >&2
+        echo "just check-remote will not fall back to local Nix store builds." >&2
+        exit 2
+      fi
+      extra_ssh="-o UserKnownHostsFile=${known_hosts} -o StrictHostKeyChecking=yes"
+      if [[ -n "${NIX_SSHOPTS:-}" ]]; then
+        export NIX_SSHOPTS="${NIX_SSHOPTS} ${extra_ssh}"
+      else
+        export NIX_SSHOPTS="${extra_ssh}"
+      fi
+      if ! ssh -o BatchMode=yes -o ConnectTimeout=8 ${NIX_SSHOPTS} "${ssh_spec}" true >/dev/null 2>&1; then
+        echo "SSH BatchMode to the machines-file builder failed." >&2
         echo "just check-remote requires that existing remote builder and will not fall back to local Nix store builds." >&2
         exit 2
       fi
-      if ! nix_cfg="$(ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes surmount-1 'nix config show' 2>/dev/null)"; then
+      if ! nix_cfg="$(ssh -o BatchMode=yes -o ConnectTimeout=8 ${NIX_SSHOPTS} "${ssh_spec}" 'nix config show' 2>/dev/null)"; then
         echo "Could not read the remote builder nix-daemon system-features over SSH BatchMode." >&2
         echo "just check-remote will not start the long quality build until that query works." >&2
         exit 2
@@ -401,7 +415,7 @@ nix_retry +cmd:
               if [[ -z "${host_key}" || "${host_key}" == "-" ]]; then
                 host="$(ssh_ng_host "${uri}")"
                 if ! host_key="$(host_key_b64 "${host}" "${known_hosts}")"; then
-                  echo "==> nix_retry: this account's known_hosts has no host key for the machines-file builder. User ssh to Host surmount-1 is not the nix build SSH path." >&2
+                  echo "==> nix_retry: this account's known_hosts has no host key for the machines-file builder. User ssh to a Host alias is not the machines-file builder SSH path." >&2
                   exit 2
                 fi
               fi
@@ -1104,7 +1118,7 @@ dev-ci:
 test: test-fmt test-clippy test-unit test-doc
     @echo "just test passed"
 
-test-extra: test-clippy-targets test-clippy-all-targets test-ensure-working-nix-path test-nix-retry-smoke test-nix-retry-does-not-require-helper-binary test-nix-retry-hard-remote-miss-fail-fast test-nix-retry-missing-system-features-fail-fast test-nix-retry-rustfmt-diff-fail-fast test-nix-retry-clippy-compile-fail-fast test-nix-retry-linker-sigkill-retries test-nix-retry-locked-lockfile-fail-fast test-nix-retry-fixed-output-hash-mismatch-fail-fast test-nix-retry-nextest-fail-fast test-nix-retry-force-remote-argv-is-nix test-nix-retry-force-remote-ssh-ng-max-connections test-check-remote-builders-file-smoke test-check-remote-cargo-is-remote-nix-derivation test-check-remote-vendor-unpacks-not-blocked-by-max-jobs-zero test-check-remote-uses-builder-cores test-check-remote-outer-recipe-is-nice-19 test-check-remote-clippy-uses-many-workers test-check-remote-deps-omit-git-sha test-check-remote-omits-local-big-parallel test-check-remote-workspace-rustc-not-local-eligible test-check-remote-preflight-same-path-as-nix-ssh test-check-remote-preflight-remote-daemon-features test-test-remote-workspace-rustc-not-local-eligible test-test-remote-requires-filter test-test-remote-filter-skips-helper test-test-remote-package-filter-narrows-run
+test-extra: test-clippy-targets test-clippy-all-targets test-ensure-working-nix-path test-nix-retry-smoke test-nix-retry-does-not-require-helper-binary test-nix-retry-hard-remote-miss-fail-fast test-nix-retry-missing-system-features-fail-fast test-nix-retry-rustfmt-diff-fail-fast test-nix-retry-clippy-compile-fail-fast test-nix-retry-linker-sigkill-retries test-nix-retry-locked-lockfile-fail-fast test-nix-retry-fixed-output-hash-mismatch-fail-fast test-nix-retry-nextest-fail-fast test-nix-retry-force-remote-argv-is-nix test-nix-retry-force-remote-ssh-ng-max-connections test-check-remote-builders-file-smoke test-check-remote-cargo-is-remote-nix-derivation test-check-remote-vendor-unpacks-not-blocked-by-max-jobs-zero test-check-remote-uses-builder-cores test-check-remote-outer-recipe-is-nice-19 test-check-remote-clippy-uses-many-workers test-check-remote-deps-omit-git-sha test-check-remote-omits-local-big-parallel test-check-remote-workspace-rustc-not-local-eligible test-check-remote-preflight-same-path-as-nix-ssh test-check-remote-preflight-remote-daemon-features test-require-remote-builder-ssh-destination-from-machines-file test-test-remote-workspace-rustc-not-local-eligible test-test-remote-requires-filter test-test-remote-filter-skips-helper test-test-remote-package-filter-narrows-run
     @echo "just test-extra passed"
 
 test-fmt:
@@ -1950,6 +1964,103 @@ test-check-remote-preflight-remote-daemon-features:
       exit 1
     fi
     echo "test-check-remote-preflight-remote-daemon-features: ok (inject miss fails; inject with surmount-remote passes; no live SSH)"
+
+test-require-remote-builder-ssh-destination-from-machines-file:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Fake ssh records dest. Real ssh-keygen stays on PATH for host_key_present.
+    tmpdir="$(mktemp -d)"
+    trap 'rm -rf "${tmpdir}"' EXIT
+    machines="${tmpdir}/machines"
+    hosts="${tmpdir}/known_hosts"
+    ssh_log="${tmpdir}/ssh-dest.log"
+    mkdir -p "${tmpdir}/bin"
+    fake_ssh="${tmpdir}/bin/ssh"
+    printf '%s\n' '# ssh-ng://nixbuilder@192.0.2.1 x86_64-linux - 1 1 surmount-remote' >"${machines}"
+    printf '%s\n' 'ssh-ng://nixbuilder@203.0.113.50 x86_64-linux - 1 1 surmount-remote' >>"${machines}"
+    printf '%s\n' '203.0.113.50 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' >"${hosts}"
+    cat >"${fake_ssh}" <<EOS
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dest=""
+    skip=0
+    for a in "\$@"; do
+      if [[ "\${skip}" -eq 1 ]]; then
+        skip=0
+        continue
+      fi
+      case "\${a}" in
+        -o)
+          skip=1
+          continue
+          ;;
+        -*)
+          continue
+          ;;
+        *)
+          dest="\${a}"
+          break
+          ;;
+      esac
+    done
+    printf '%s\n' "\${dest}" >>"${ssh_log}"
+    if [[ "\$*" == *nix\ config\ show* ]]; then
+      printf '%s\n' 'system-features = kvm nixos-test big-parallel surmount-remote'
+      exit 0
+    fi
+    exit 0
+    EOS
+    chmod +x "${fake_ssh}"
+    export PATH="${tmpdir}/bin:${PATH}"
+    unset NIX_SSHOPTS || true
+    set +e
+    out="$(env -u GROK_NIX_REMOTE_SYSTEM_FEATURES -u NIX_SSHOPTS \
+      GROK_NIX_BUILDERS_FILE="${machines}" GROK_NIX_KNOWN_HOSTS="${hosts}" \
+      PATH="${tmpdir}/bin:${PATH}" just require_remote_builder 2>&1)"
+    status=$?
+    set -e
+    if grep -qE 'realizing \.#grok-nix-helper|\.#grok-nix-helper' <<<"${out}"; then
+      echo "test-require-remote-builder-ssh-destination-from-machines-file: require_remote_builder must not nix-build grok-nix-helper:" >&2
+      echo "${out}" >&2
+      exit 1
+    fi
+    if [[ "${status}" -ne 0 ]]; then
+      echo "test-require-remote-builder-ssh-destination-from-machines-file: expected just require_remote_builder to exit 0, got ${status}:" >&2
+      echo "${out}" >&2
+      echo "recorded destinations:" >&2
+      cat "${ssh_log}" >&2 || true
+      exit 1
+    fi
+    if [[ ! -s "${ssh_log}" ]]; then
+      echo "test-require-remote-builder-ssh-destination-from-machines-file: fake ssh recorded no destinations:" >&2
+      echo "${out}" >&2
+      exit 1
+    fi
+    while IFS= read -r dest || [[ -n "${dest}" ]]; do
+      if [[ "${dest}" != "nixbuilder@203.0.113.50" ]]; then
+        echo "test-require-remote-builder-ssh-destination-from-machines-file: recorded destination must be nixbuilder@203.0.113.50, got ${dest}:" >&2
+        echo "${out}" >&2
+        echo "recorded destinations:" >&2
+        cat "${ssh_log}" >&2
+        exit 1
+      fi
+    done <"${ssh_log}"
+    if grep -Fq 'surmount-1' "${ssh_log}"; then
+      echo "test-require-remote-builder-ssh-destination-from-machines-file: recorded destinations must not include surmount-1:" >&2
+      cat "${ssh_log}" >&2
+      exit 1
+    fi
+    if grep -Fq '192.0.2.1' "${ssh_log}"; then
+      echo "test-require-remote-builder-ssh-destination-from-machines-file: recorded destinations must not include the commented-out machines-file destination:" >&2
+      cat "${ssh_log}" >&2
+      exit 1
+    fi
+    if grep -qE 'ssh-ng://|[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|/id_' <<<"${out}"; then
+      echo "test-require-remote-builder-ssh-destination-from-machines-file: must not print IP, machines URI, or key paths:" >&2
+      echo "${out}" >&2
+      exit 1
+    fi
+    echo "test-require-remote-builder-ssh-destination-from-machines-file: ok (active machines-file dest only; comment skipped; no URI/IP)"
 
 test-test-remote-workspace-rustc-not-local-eligible:
     #!/usr/bin/env bash
