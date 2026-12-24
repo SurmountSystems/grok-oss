@@ -101,6 +101,11 @@ fn daemon_tool_table() -> Vec<(&'static str, Value, Class)> {
         ),
         ("update_goal", json!({"completed": true}), Class::Read),
         (
+            "token_report",
+            json!({"jobs":[{"job":"j","estimate_wall_minutes":1.0,"estimate_nested_tokens":1}]}),
+            Class::Read,
+        ),
+        (
             "workflow",
             json!({"source": {"type": "name", "name": "review"}}),
             Class::Tool,
