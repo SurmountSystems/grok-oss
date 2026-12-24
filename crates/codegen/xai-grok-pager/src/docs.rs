@@ -1527,6 +1527,24 @@ mod tests {
              secondary plan; Isolated Preview does not immediately pull up leftover current plan.md"
         );
         assert!(
+            slash
+                .content
+                .contains("does not collapse exclusive covering")
+                && plan
+                    .content
+                    .contains("does not collapse exclusive covering")
+                && slash.content.contains("plan-<ULID>.md")
+                && plan.content.contains("plan-<ULID>.md")
+                && slash
+                    .content
+                    .contains("does not overwrite the first secondary body")
+                && plan
+                    .content
+                    .contains("does not overwrite the first secondary body"),
+            "user-guide must say a second /plan --soft mints plan-<ULID>.md, keeps the first \
+             secondary body, and does not collapse exclusive covering"
+        );
+        assert!(
             slash.content.contains("does not dock leftover primary")
                 && plan.content.contains("does not dock leftover primary"),
             "user-guide must say Isolated Preview does not dock leftover primary plan.md"

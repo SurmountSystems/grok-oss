@@ -2,8 +2,9 @@
 //!
 //! Additive Surmount table (schema v6). Stores Isolated Preview title, body,
 //! dock-open, and comments so `/plan --soft` and present do not require a
-//! markdown write lock on session `plan.md`. This is not the Token Economy
-//! spend ledger. `/spend` still uses schema v1 `local_usage_event`,
+//! markdown write lock on session `plan.md`. Nullable `github_issue` and
+//! `github_pr` are additive schema v9. This is not the Token Economy spend
+//! ledger. `/spend` still uses schema v1 `local_usage_event`,
 //! `remote_meter_sample`, and `reconciliation_run`.
 
 use std::path::Path;
@@ -29,7 +30,8 @@ CREATE TABLE IF NOT EXISTS session_plans (
 "#;
 
 /// One session plan document row. Identity stays `"plan.md"` so
-/// `plan_recorded_choice` still joins.
+/// `plan_recorded_choice` still joins. Concurrent `/plan --soft` rows use
+/// `secondary-plan.md` or `plan-<26 Crockford>.md`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionPlanRow {
     pub session_id: String,
@@ -39,7 +41,18 @@ pub(crate) struct SessionPlanRow {
     pub dock_open: bool,
     pub comments: String,
     pub updated_at: String,
+    pub github_issue: Option<String>,
+    pub github_pr: Option<String>,
 }
+
+/// Additive schema v9: nullable GitHub issue and PR on `session_plans`.
+/// Does not drop v6 columns.
+pub(crate) const SCHEMA_V9: &str = r#"
+ALTER TABLE session_plans ADD COLUMN github_issue TEXT;
+ALTER TABLE session_plans ADD COLUMN github_pr TEXT;
+"#;
+
+const SESSION_PLAN_SELECT: &str = "SELECT session_id, plan_identity, title, body, dock_open, comments, updated_at, github_issue, github_pr FROM session_plans";
 
 /// Apply additive v6 `session_plans` without dropping prior tables.
 pub(crate) fn apply_schema_v6(store: &GrokOssStore) -> Result<()> {
@@ -48,6 +61,51 @@ pub(crate) fn apply_schema_v6(store: &GrokOssStore) -> Result<()> {
         .execute_batch(SCHEMA_V6)
         .context("apply schema v6 session_plans")?;
     Ok(())
+}
+
+/// Apply additive v9 GitHub columns without dropping v6 columns.
+pub(crate) fn apply_schema_v9(store: &GrokOssStore) -> Result<()> {
+    for column in ["github_issue", "github_pr"] {
+        if session_plans_has_column(store, column)? {
+            continue;
+        }
+        let sql = format!("ALTER TABLE session_plans ADD COLUMN {column} TEXT");
+        store
+            .connection()
+            .execute(&sql, [])
+            .with_context(|| format!("apply schema v9 session_plans.{column}"))?;
+    }
+    Ok(())
+}
+
+fn session_plans_has_column(store: &GrokOssStore, name: &str) -> Result<bool> {
+    let mut stmt = store
+        .connection()
+        .prepare("PRAGMA table_info(session_plans)")
+        .context("pragma table_info session_plans")?;
+    let mut rows = stmt.query([]).context("query table_info session_plans")?;
+    while let Some(row) = rows.next().context("table_info row")? {
+        let col: String = row.get(1).context("session_plans column name")?;
+        if col == name {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn map_session_plan_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionPlanRow> {
+    let dock: i64 = row.get(4)?;
+    Ok(SessionPlanRow {
+        session_id: row.get(0)?,
+        plan_identity: row.get(1)?,
+        title: row.get(2)?,
+        body: row.get(3)?,
+        dock_open: dock != 0,
+        comments: row.get(5)?,
+        updated_at: row.get(6)?,
+        github_issue: row.get(7)?,
+        github_pr: row.get(8)?,
+    })
 }
 
 /// Isolated Preview / present: SQL body first, then disk `plan.md`.
@@ -116,7 +174,8 @@ pub fn prefer_sql_plan_body_fail_open(
 
 impl GrokOssStore {
     fn ensure_session_plans_table(&self) -> Result<()> {
-        apply_schema_v6(self)
+        apply_schema_v6(self)?;
+        apply_schema_v9(self)
     }
 
     /// Insert or replace the live plan document.
@@ -161,22 +220,9 @@ impl GrokOssStore {
             let row = self
                 .connection()
                 .query_row(
-                    "SELECT session_id, plan_identity, title, body, dock_open, comments, updated_at
-                     FROM session_plans
-                     WHERE session_id = ?1 AND plan_identity = ?2",
+                    &format!("{SESSION_PLAN_SELECT} WHERE session_id = ?1 AND plan_identity = ?2"),
                     rusqlite::params![key, plan_identity],
-                    |row| {
-                        let dock: i64 = row.get(4)?;
-                        Ok(SessionPlanRow {
-                            session_id: row.get(0)?,
-                            plan_identity: row.get(1)?,
-                            title: row.get(2)?,
-                            body: row.get(3)?,
-                            dock_open: dock != 0,
-                            comments: row.get(5)?,
-                            updated_at: row.get(6)?,
-                        })
-                    },
+                    map_session_plan_row,
                 )
                 .optional()
                 .context("load session_plans")?;
@@ -185,6 +231,28 @@ impl GrokOssStore {
             }
         }
         Ok(None)
+    }
+
+    /// List live plan documents for one session, including GitHub columns.
+    pub(crate) fn list_session_plans(&self, session_id: &str) -> Result<Vec<SessionPlanRow>> {
+        self.ensure_session_plans_table()?;
+        for key in self.grok_oss_session_lookup_keys(session_id) {
+            let mut stmt = self
+                .connection()
+                .prepare(&format!(
+                    "{SESSION_PLAN_SELECT} WHERE session_id = ?1 ORDER BY plan_identity"
+                ))
+                .context("prepare list session_plans")?;
+            let rows = stmt
+                .query_map(rusqlite::params![key], map_session_plan_row)
+                .context("list session_plans")?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .context("list session_plans rows")?;
+            if !rows.is_empty() {
+                return Ok(rows);
+            }
+        }
+        Ok(Vec::new())
     }
 
     /// Isolated Preview / present: non-empty SQL body, if any.

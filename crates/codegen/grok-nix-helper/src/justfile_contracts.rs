@@ -728,6 +728,55 @@ fn check_remote_prints_quality_receipt_on_cache_hit() {
     );
 }
 
+fn assert_install_git_flake_gc_root(install: &str) {
+    assert!(
+        install.contains("require_remote_builder"),
+        "just install must call require_remote_builder:\n{install}"
+    );
+    assert!(
+        install.contains("GROK_NIX_FORCE_REMOTE=1"),
+        "just install must set GROK_NIX_FORCE_REMOTE=1:\n{install}"
+    );
+    assert!(
+        install.contains("GROK_NIX_OUT_LINK"),
+        "just install must set GROK_NIX_OUT_LINK:\n{install}"
+    );
+    assert!(
+        install.contains("nix_retry")
+            && install.contains("git+file://")
+            && install.contains("#grok-oss-remote"),
+        "just install must invoke nix_retry with git+file:// and #grok-oss-remote:\n{install}"
+    );
+    assert!(
+        install.contains("XDG_STATE_HOME") && install.contains(".local/state}/grok-oss"),
+        "just install must pin the GC root under XDG_STATE_HOME / .local/state}}/grok-oss:\n{install}"
+    );
+    assert!(
+        install.contains("grok-oss.prev"),
+        "just install must back up grok-oss.prev:\n{install}"
+    );
+    assert!(
+        install.contains(".grok-oss-wrapped"),
+        "just install must check .grok-oss-wrapped rather than stripping the wrapper:\n{install}"
+    );
+    assert!(
+        !install.contains("strip --strip-unneeded"),
+        "just install must not strip the wrapProgram wrapper:\n{install}"
+    );
+    assert!(
+        !install.contains("cargo build --release"),
+        "just install must not cargo build --release:\n{install}"
+    );
+    assert!(
+        !install.contains("path:"),
+        "just install must not use a path: flake URI:\n{install}"
+    );
+    assert!(
+        !install.contains("?rev="),
+        "just install must not pass ?rev= (that drops dirty staged files):\n{install}"
+    );
+}
+
 #[test]
 fn just_install_does_not_cargo_install_ripgrep() {
     let Some(root) = skip_or_root() else {
@@ -745,18 +794,21 @@ fn just_install_does_not_cargo_install_ripgrep() {
             && !install.contains("target/bundle-rg"),
         "just install must not point GROK_TOOLS_BUNDLE_RG_PATH at a sidecar rg:\n{install}"
     );
-    assert!(
-        install.contains("cargo build --release -p xai-grok-pager-bin"),
-        "just install is cargo build --release of the pager:\n{install}"
-    );
-    assert!(
-        install.contains("nice -n 19") && install.contains("cargo build --release"),
-        "just install nices the cargo build so it yields the machine:\n{install}"
-    );
+    assert_install_git_flake_gc_root(&install);
     assert!(
         !install.contains("github.com/BurntSushi"),
         "just install must not curl GitHub for ripgrep:\n{install}"
     );
+}
+
+#[test]
+fn just_install_uses_git_flake_uri_not_path_and_pins_gc_root() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let install = recipe_body(&just, "install");
+    assert_install_git_flake_gc_root(&install);
 }
 
 #[test]

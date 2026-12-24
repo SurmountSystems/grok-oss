@@ -155,7 +155,7 @@ async fn pooled_turn_reports_all_slots_exhausted() {
 /// Pooled mode with a console key left on the failover list (the old stale
 /// auth.json path) still never sends it.
 #[tokio::test]
-async fn pooled_turn_never_uses_stale_console_api_key() {
+async fn pooled_live_failover_never_uses_stale_console_api_key() {
     let home = isolated_home();
     let mock = MockApi::start().await;
     mock.on_key("tstale-pool-key-1", MockResponse::status(429));

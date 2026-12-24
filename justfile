@@ -443,14 +443,22 @@ nix_retry +cmd:
         --option system-features "kvm nixos-test uid-range"
         --option max-jobs 0
         --cores 64
-        --store "${store_uri}"
       )
+      # GROK_NIX_OUT_LINK: copy into the local store and pin a GC root. Omit --store
+      # and automatic --no-link. Unset keeps --store ssh-ng and nix-build --no-link.
+      if [[ -z "${GROK_NIX_OUT_LINK:-}" ]]; then
+        extra+=(--store "${store_uri}")
+      fi
       # store cat rejects --eval-store. Other commands still pass --eval-store auto.
       if [[ "${2:-}" != "store" ]]; then
         extra+=(--eval-store auto)
       fi
       if [[ "${2:-}" == "build" ]]; then
-        extra+=(--no-link)
+        if [[ -n "${GROK_NIX_OUT_LINK:-}" ]]; then
+          extra+=(--out-link "${GROK_NIX_OUT_LINK}")
+        else
+          extra+=(--no-link)
+        fi
       fi
       extra_ssh="-o UserKnownHostsFile=${known_hosts} -o StrictHostKeyChecking=yes"
       if [[ -n "${NIX_SSHOPTS:-}" ]]; then
@@ -1118,7 +1126,7 @@ dev-ci:
 test: test-fmt test-clippy test-unit test-doc
     @echo "just test passed"
 
-test-extra: test-clippy-targets test-clippy-all-targets test-ensure-working-nix-path test-nix-retry-smoke test-nix-retry-does-not-require-helper-binary test-nix-retry-hard-remote-miss-fail-fast test-nix-retry-missing-system-features-fail-fast test-nix-retry-rustfmt-diff-fail-fast test-nix-retry-clippy-compile-fail-fast test-nix-retry-linker-sigkill-retries test-nix-retry-locked-lockfile-fail-fast test-nix-retry-fixed-output-hash-mismatch-fail-fast test-nix-retry-nextest-fail-fast test-nix-retry-force-remote-argv-is-nix test-nix-retry-force-remote-ssh-ng-max-connections test-check-remote-builders-file-smoke test-check-remote-cargo-is-remote-nix-derivation test-check-remote-vendor-unpacks-not-blocked-by-max-jobs-zero test-check-remote-uses-builder-cores test-check-remote-outer-recipe-is-nice-19 test-check-remote-clippy-uses-many-workers test-check-remote-deps-omit-git-sha test-check-remote-omits-local-big-parallel test-check-remote-workspace-rustc-not-local-eligible test-check-remote-preflight-same-path-as-nix-ssh test-check-remote-preflight-remote-daemon-features test-require-remote-builder-ssh-destination-from-machines-file test-test-remote-workspace-rustc-not-local-eligible test-test-remote-requires-filter test-test-remote-filter-skips-helper test-test-remote-package-filter-narrows-run
+test-extra: test-clippy-targets test-clippy-all-targets test-ensure-working-nix-path test-nix-retry-smoke test-nix-retry-does-not-require-helper-binary test-nix-retry-hard-remote-miss-fail-fast test-nix-retry-missing-system-features-fail-fast test-nix-retry-rustfmt-diff-fail-fast test-nix-retry-clippy-compile-fail-fast test-nix-retry-linker-sigkill-retries test-nix-retry-locked-lockfile-fail-fast test-nix-retry-fixed-output-hash-mismatch-fail-fast test-nix-retry-nextest-fail-fast test-nix-retry-force-remote-argv-is-nix test-nix-retry-force-remote-ssh-ng-max-connections test-nix-retry-out-link-copies-to-local-store test-check-remote-builders-file-smoke test-check-remote-cargo-is-remote-nix-derivation test-check-remote-vendor-unpacks-not-blocked-by-max-jobs-zero test-check-remote-uses-builder-cores test-check-remote-outer-recipe-is-nice-19 test-check-remote-clippy-uses-many-workers test-check-remote-deps-omit-git-sha test-check-remote-omits-local-big-parallel test-check-remote-workspace-rustc-not-local-eligible test-check-remote-preflight-same-path-as-nix-ssh test-check-remote-preflight-remote-daemon-features test-require-remote-builder-ssh-destination-from-machines-file test-test-remote-workspace-rustc-not-local-eligible test-test-remote-requires-filter test-test-remote-filter-skips-helper test-test-remote-package-filter-narrows-run test-install-gate
     @echo "just test-extra passed"
 
 test-fmt:
@@ -3195,6 +3203,106 @@ test-nix-retry-force-remote-ssh-ng-max-connections:
       exit 1
     fi
     echo "test-nix-retry-force-remote-ssh-ng-max-connections: ok (default max-connections=8; --store reuses that URI; host not printed)"
+
+# GROK_NIX_OUT_LINK: force-remote still rewrites builders / max-jobs 0 / fallback
+# false / host keys, but copies the result into the local store and pins --out-link.
+test-nix-retry-out-link-copies-to-local-store:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmpdir="$(mktemp -d)"
+    trap 'rm -rf "${tmpdir}"' EXIT
+    machines="${tmpdir}/machines"
+    hosts="${tmpdir}/known_hosts"
+    argv_dump="${tmpdir}/argv"
+    fake_nix="${tmpdir}/nix"
+    out_link="${tmpdir}/gc-root"
+    ssh-keygen -q -t ed25519 -N "" -f "${tmpdir}/hostkey" -C smoke
+    awk '{print "example.invalid", $1, $2}' "${tmpdir}/hostkey.pub" >"${hosts}"
+    printf '%s\n' 'ssh-ng://probe@example.invalid x86_64-linux - 1 1 big-parallel,surmount-remote' >"${machines}"
+    cat >"${fake_nix}" <<EOS
+    #! /usr/bin/env bash
+    set -euo pipefail
+    printf '%s\n' "\$0" "\$@" >"${argv_dump}"
+    EOS
+    chmod +x "${fake_nix}"
+    export GROK_NIX_FORCE_REMOTE=1
+    export GROK_NIX_OUT_LINK="${out_link}"
+    export GROK_NIX_BUILDERS_FILE="${machines}"
+    export GROK_NIX_KNOWN_HOSTS="${hosts}"
+    export NIX_RETRY_ATTEMPTS=1
+    export NIX_BIN="${fake_nix}"
+    set +e
+    out="$(timeout 8 just nix_retry "${fake_nix}" build -L dummy-attr 2>&1)"
+    status=$?
+    set -e
+    if [[ "${status}" -eq 124 ]]; then
+      echo "test-nix-retry-out-link-copies-to-local-store: still running after 8s." >&2
+      echo "${out}" >&2
+      exit 1
+    fi
+    if [[ "${status}" -ne 0 ]]; then
+      echo "test-nix-retry-out-link-copies-to-local-store: expected the dummy command to exit 0, got ${status}." >&2
+      echo "${out}" >&2
+      exit 1
+    fi
+    show_argv() {
+      awk '
+        $0 == "--store" { print "--store"; getline; print "[redacted]"; next }
+        { print }
+      ' "${argv_dump}" >&2
+    }
+    if [[ ! -s "${argv_dump}" ]]; then
+      echo "test-nix-retry-out-link-copies-to-local-store: dummy nix did not dump argv." >&2
+      echo "${out}" >&2
+      exit 1
+    fi
+    if grep -qx -- '--store' "${argv_dump}"; then
+      echo "test-nix-retry-out-link-copies-to-local-store: GROK_NIX_OUT_LINK must omit --store so nix copies into the local store." >&2
+      show_argv
+      exit 1
+    fi
+    if grep -qx -- '--no-link' "${argv_dump}"; then
+      echo "test-nix-retry-out-link-copies-to-local-store: GROK_NIX_OUT_LINK must omit automatic --no-link." >&2
+      show_argv
+      exit 1
+    fi
+    if ! grep -qx -- '--out-link' "${argv_dump}"; then
+      echo "test-nix-retry-out-link-copies-to-local-store: expected --out-link on the dummy nix argv:" >&2
+      show_argv
+      exit 1
+    fi
+    if ! awk -v want="${out_link}" '
+      $0 == "--out-link" { getline; if ($0 == want) found=1 }
+      END { exit !found }
+    ' "${argv_dump}"; then
+      echo "test-nix-retry-out-link-copies-to-local-store: --out-link value must be GROK_NIX_OUT_LINK." >&2
+      show_argv
+      exit 1
+    fi
+    if ! awk '
+      $0 == "--option" { o=1; next }
+      o && $0 == "max-jobs" { m=1; next }
+      m && $0 == "0" { found=1; exit }
+      { o=0; m=0 }
+      END { exit !found }
+    ' "${argv_dump}"; then
+      echo "test-nix-retry-out-link-copies-to-local-store: expected --option max-jobs 0:" >&2
+      show_argv
+      exit 1
+    fi
+    if ! awk '
+      $0 == "--option" { o=1; next }
+      o && $0 == "fallback" { f=1; next }
+      f && $0 == "false" { found=1; exit }
+      { o=0; f=0 }
+      END { exit !found }
+    ' "${argv_dump}"; then
+      echo "test-nix-retry-out-link-copies-to-local-store: expected --option fallback false:" >&2
+      show_argv
+      exit 1
+    fi
+    echo "test-nix-retry-out-link-copies-to-local-store: ok (--out-link; max-jobs 0; fallback false; no --store; no --no-link)"
+
 # Install only after fmt, clippy, nextest, and doctests pass (#331). Never install over a red run.
 install-gated:
     #!/usr/bin/env bash
@@ -3240,32 +3348,37 @@ install-gated:
 install:
     #!/usr/bin/env bash
     set -euo pipefail
-    # Pin mold. Host rustflags often set -fuse-ld=wild.
-    mkdir -p "${CARGO_HOME:-$HOME/.cargo}/bin"
-    echo "==> nice -n 19 cargo build --release -p xai-grok-pager-bin (no wild linker)"
-    env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
-      RULES_RUST_RUNFILES_WORKSPACE_NAME="${RULES_RUST_RUNFILES_WORKSPACE_NAME:-grok-oss}" \
-      nice -n 19 \
-      cargo build --release -p xai-grok-pager-bin --locked \
-      --config 'build.rustflags=["-C","link-arg=-fuse-ld=mold","-C","force-unwind-tables=yes"]' \
-      --config 'target.x86_64-unknown-linux-gnu.rustflags=["-C","link-arg=-fuse-ld=mold","-C","force-unwind-tables=yes"]' \
-      --config 'target.aarch64-unknown-linux-gnu.rustflags=["-C","link-arg=-fuse-ld=mold","-C","force-unwind-tables=yes"]'
-    echo "==> strip unneeded symbols (install artifact only)"
-    strip --strip-unneeded target/release/grok-oss
+    just require_remote_builder
+    root="{{ justfile_directory() }}"
+    abs="$(cd "${root}" && pwd -P)"
+    export GROK_NIX_FORCE_REMOTE=1
+    export GROK_NIX_OUT_LINK="${XDG_STATE_HOME:-$HOME/.local/state}/grok-oss/grok-oss-remote"
+    mkdir -p "$(dirname -- "${GROK_NIX_OUT_LINK}")"
+    flake_uri="git+file://${abs}#grok-oss-remote"
+    echo "==> nix build ${flake_uri} (remote builder, GC root ${GROK_NIX_OUT_LINK})"
+    just nix_retry nix build -L "${flake_uri}"
+    wrapper="${GROK_NIX_OUT_LINK}/bin/grok-oss"
+    if [[ ! -e "${wrapper}" ]]; then
+      echo "install: missing wrapProgram wrapper at ${wrapper}" >&2
+      exit 1
+    fi
     bin="${CARGO_HOME:-$HOME/.cargo}/bin/grok-oss"
+    mkdir -p "$(dirname -- "${bin}")"
     if [[ -e "${bin}" ]]; then
-      echo "==> backup ${bin} -> ${bin}.prev"
+      echo "==> backup ${bin} -> grok-oss.prev"
       cp -p "${bin}" "${bin}.prev"
     fi
-    echo "==> install -> ${bin}"
-    install -Dm755 target/release/grok-oss "${bin}"
-    # Fish starts at ~/.local/bin. Symlink the installed binary there.
+    echo "==> install wrapProgram wrapper -> ${bin}"
+    install -Dm755 "${wrapper}" "${bin}"
     mkdir -p "${HOME}/.local/bin"
-    ln -sfn "${CARGO_HOME:-$HOME/.cargo}/bin/grok-oss" "${HOME}/.local/bin/grok-oss"
+    ln -sfn "${bin}" "${HOME}/.local/bin/grok-oss"
     echo "==> verify"
-    "${CARGO_HOME:-$HOME/.cargo}/bin/grok-oss" --version
-    file "${CARGO_HOME:-$HOME/.cargo}/bin/grok-oss" | grep -q 'stripped' \
-      || (echo "install: expected stripped binary" >&2; file "${CARGO_HOME:-$HOME/.cargo}/bin/grok-oss" >&2; exit 1)
+    "${bin}" --version
+    # Do not strip the wrapProgram wrapper. file the store ELF only.
+    wrapped="${GROK_NIX_OUT_LINK}/bin/.grok-oss-wrapped"
+    if [[ -e "${wrapped}" ]]; then
+      file "${wrapped}"
+    fi
 
 build-dist:
     # Pin mold. Host rustflags often set -fuse-ld=wild.
@@ -3294,12 +3407,9 @@ install-dist: build-dist
     @test -f "${CARGO_HOME:-$HOME/.cargo}/bin/grok-oss.debug" \
       || (echo "install-dist: missing sidecar grok-oss.debug" >&2; exit 1)
 
-# Strip after copy. Nix may already have stripped the binary.
-install-nix: build
-    mkdir -p "${CARGO_HOME:-$HOME/.cargo}/bin"
-    install -Dm755 ./result/bin/grok-oss "${CARGO_HOME:-$HOME/.cargo}/bin/grok-oss"
-    strip --strip-unneeded "${CARGO_HOME:-$HOME/.cargo}/bin/grok-oss"
-    "${CARGO_HOME:-$HOME/.cargo}/bin/grok-oss" --version
+# Same GC-root wrapProgram wrapper as install. Do not strip the wrapper.
+install-nix:
+    just install
 
 check-limits-first-path:
     #!/usr/bin/env bash
@@ -3432,64 +3542,127 @@ upstream-sync *ARGS:
     just grok_helper sync-upstream {{ ARGS }}
 
 # Contract for #331: install only after every quality check passes, and keep
-# the previous binary. Runs the install recipes from a throwaway copy of the
-# tree with a stub cargo, so the real ~/.cargo/bin/grok-oss is never touched.
+# the previous wrapper. Runs the install recipes from a throwaway copy of the
+# justfile with stub cargo and stub nix, so the real ~/.cargo/bin/grok-oss is
+# never touched.
 test-install-gate:
     #!/usr/bin/env bash
     set -euo pipefail
     root="{{ justfile_directory() }}"
-    built="${root}/target/release/grok-oss"
-    if [[ ! -x "${built}" ]]; then
-      echo "test-install-gate: ${built} is missing; build it with just install first." >&2
-      exit 2
-    fi
     work="$(mktemp -d)"
     trap 'rm -rf "${work}"' EXIT
-    mkdir -p "${work}/tree/target/release" "${work}/stub" "${work}/cargo-home/bin" "${work}/home"
+    mkdir -p "${work}/tree" "${work}/stub" "${work}/cargo-home/bin" "${work}/home" "${work}/state"
     cp "${root}/justfile" "${work}/tree/justfile"
-    cp "${built}" "${work}/tree/target/release/grok-oss"
+    : >"${work}/out"
+    dest="${work}/cargo-home/bin/grok-oss"
+    argv_dump="${work}/nix-argv"
+    machines="${work}/machines"
+    hosts="${work}/known_hosts"
+    ssh-keygen -q -t ed25519 -N "" -f "${work}/hostkey" -C smoke
+    awk '{print "example.invalid", $1, $2}' "${work}/hostkey.pub" >"${hosts}"
+    printf '%s\n' 'ssh-ng://probe@example.invalid x86_64-linux - 1 1 big-parallel,surmount-remote' >"${machines}"
     printf '%s\n' '#!/usr/bin/env bash' 'echo "cargo $*" >>"${STUB_LOG}"' 'for arg in "$@"; do' '  if [[ "${arg}" == "${STUB_FAIL_STEP:-}" ]]; then' '    exit 1' '  fi' 'done' >"${work}/stub/cargo"
     chmod +x "${work}/stub/cargo"
-    dest="${work}/cargo-home/bin/grok-oss"
-    run_recipe() {
-      env PATH="${work}/stub:${PATH}" HOME="${work}/home" CARGO_HOME="${work}/cargo-home" \
-        STUB_LOG="${work}/cargo.log" STUB_FAIL_STEP="${2:-}" \
-        just --justfile "${work}/tree/justfile" --working-directory "${work}/tree" "$1" >"${work}/out" 2>&1
-    }
-    reset_dest() {
-      printf 'previous binary\n' >"${dest}"
-      chmod 755 "${dest}"
-      rm -f "${dest}.prev"
-      : >"${work}/cargo.log"
-    }
+    cat >"${work}/stub/nix" <<EOS
+    #! /usr/bin/env bash
+    set -euo pipefail
+    printf '%s\n' "\$0" "\$@" >"${argv_dump}"
+    out_link=""
+    prev=""
+    for a in "\$@"; do
+      if [[ "\${prev}" == "--out-link" ]]; then
+        out_link="\${a}"
+      fi
+      prev="\${a}"
+    done
+    if [[ -z "\${out_link}" ]]; then
+      exit 0
+    fi
+    mkdir -p "\${out_link}/bin"
+    printf '%s\n' '#!/usr/bin/env bash' 'echo grok-oss-test-wrapper' >"\${out_link}/bin/grok-oss"
+    chmod 755 "\${out_link}/bin/grok-oss"
+    printf '%s\n' 'fake-elf' >"\${out_link}/bin/.grok-oss-wrapped"
+    chmod 755 "\${out_link}/bin/.grok-oss-wrapped"
+    EOS
+    chmod +x "${work}/stub/nix"
     fail() {
       echo "test-install-gate: $*" >&2
       cat "${work}/out" >&2
       exit 1
     }
+    install_body="$(awk '/^install:/{p=1;print;next} p&&/^[A-Za-z0-9_[]/{exit} p' "${work}/tree/justfile")"
+    grep -q 'strip --strip-unneeded' <<<"${install_body}" && fail "install recipe must not strip the wrapProgram wrapper"
+    grep -q 'git+file://' <<<"${install_body}" || fail "install recipe must use git+file://"
+    grep -q 'path:' <<<"${install_body}" && fail "install recipe must not use path:"
+    grep -q 'cargo build --release' <<<"${install_body}" && fail "install recipe must not cargo build --release"
+    nix_body="$(awk '/^install-nix:/{p=1;print;next} p&&/^[A-Za-z0-9_[]/{exit} p' "${work}/tree/justfile")"
+    grep -q 'strip --strip-unneeded' <<<"${nix_body}" && fail "install-nix must not strip the wrapProgram wrapper"
+    grep -q './result' <<<"${nix_body}" && fail "install-nix must not depend on just build ./result"
+    run_recipe() {
+      env PATH="${work}/stub:${PATH}" HOME="${work}/home" CARGO_HOME="${work}/cargo-home" \
+        XDG_STATE_HOME="${work}/state" \
+        STUB_LOG="${work}/cargo.log" STUB_FAIL_STEP="${2:-}" \
+        NIX_BIN="${work}/stub/nix" NIX_RETRY_ATTEMPTS=1 \
+        GROK_NIX_BUILDERS_FILE="${machines}" GROK_NIX_KNOWN_HOSTS="${hosts}" \
+        GROK_NIX_REMOTE_SYSTEM_FEATURES=surmount-remote \
+        just --justfile "${work}/tree/justfile" --working-directory "${work}/tree" "$1" >"${work}/out" 2>&1
+    }
+    reset_dest() {
+      printf 'previous binary\n' >"${dest}"
+      chmod 755 "${dest}"
+      rm -f "${dest}.prev" "${argv_dump}"
+      : >"${work}/cargo.log"
+    }
+    assert_nix_argv() {
+      [[ -s "${argv_dump}" ]] || fail "stub nix did not dump argv"
+      grep -q 'git+file://' "${argv_dump}" || fail "nix argv missing git+file://"
+      grep -q 'grok-oss-remote' "${argv_dump}" || fail "nix argv missing grok-oss-remote"
+      grep -q 'path:' "${argv_dump}" && fail "nix argv must not contain path:"
+      grep -qx -- '--store' "${argv_dump}" && fail "nix argv must not contain --store when GROK_NIX_OUT_LINK is set"
+      grep -qx -- '--no-link' "${argv_dump}" && fail "nix argv must not contain --no-link when GROK_NIX_OUT_LINK is set"
+      grep -qx -- '--out-link' "${argv_dump}" || fail "nix argv missing --out-link"
+      awk '
+        $0 == "--option" { o=1; next }
+        o && $0 == "max-jobs" { m=1; next }
+        m && $0 == "0" { found=1; exit }
+        { o=0; m=0 }
+        END { exit !found }
+      ' "${argv_dump}" || fail "nix argv missing --option max-jobs 0"
+      awk '
+        $0 == "--option" { o=1; next }
+        o && $0 == "fallback" { f=1; next }
+        f && $0 == "false" { found=1; exit }
+        { o=0; f=0 }
+        END { exit !found }
+      ' "${argv_dump}" || fail "nix argv missing --option fallback false"
+    }
 
-    # Red: a failing check stops the recipe before the build and the install.
+    # Red: a failing check stops before nix build and install. Do not treat cargo --release as the install build.
     for step in fmt clippy nextest test; do
       reset_dest
       if run_recipe install-gated "${step}"; then
         fail "install-gated succeeded although cargo ${step} failed"
       fi
-      grep -q -- "--release" "${work}/cargo.log" && fail "cargo ${step} failed, yet the release build ran"
+      [[ ! -s "${argv_dump}" ]] || fail "cargo ${step} failed, yet nix build ran"
       [[ "$(cat "${dest}")" == "previous binary" ]] || fail "cargo ${step} failed, yet ${dest} was replaced"
       [[ ! -e "${dest}.prev" ]] || fail "cargo ${step} failed, yet a backup was written"
     done
 
-    # Green: every check passes, so the old binary is kept as .prev and the new one is installed.
+    # Green: every check passes, so the old wrapper is kept as .prev and the wrapProgram wrapper is installed.
     reset_dest
     run_recipe install-gated || fail "install-gated failed although every check passed"
-    [[ -f "${dest}.prev" ]] || fail "install-gated did not back up the previous binary"
-    [[ "$(cat "${dest}.prev")" == "previous binary" ]] || fail "${dest}.prev is not the previous binary"
+    [[ -f "${dest}.prev" ]] || fail "install-gated did not back up the previous wrapper"
+    [[ "$(cat "${dest}.prev")" == "previous binary" ]] || fail "${dest}.prev is not the previous wrapper"
     [[ "$(stat -c %a "${dest}.prev")" == "755" ]] || fail "${dest}.prev lost the previous permissions"
-    cmp -s "${work}/tree/target/release/grok-oss" "${dest}" || fail "install-gated did not install the built binary"
+    grep -q grok-oss-test-wrapper "${dest}" || fail "install-gated did not install the wrapProgram wrapper"
+    assert_nix_argv
 
-    # Plain just install also keeps the previous binary.
+    # Plain just install also keeps the previous wrapper.
     reset_dest
     run_recipe install || fail "install failed"
-    [[ -f "${dest}.prev" && "$(cat "${dest}.prev")" == "previous binary" ]] || fail "install did not back up the previous binary to ${dest}.prev"
+    [[ -f "${dest}.prev" && "$(cat "${dest}.prev")" == "previous binary" ]] || fail "install did not back up the previous wrapper to ${dest}.prev"
+    [[ "$(stat -c %a "${dest}.prev")" == "755" ]] || fail "install: grok-oss.prev lost the previous permissions"
+    grep -q grok-oss-test-wrapper "${dest}" || fail "install did not install the wrapProgram wrapper"
+    assert_nix_argv
 
-    echo "test-install-gate: ok (a failed fmt, clippy, nextest, or doctest stops before build and install; a green run keeps grok-oss.prev and installs)"
+    echo "test-install-gate: ok (a failed fmt, clippy, nextest, or doctest stops before nix build and install; a green run keeps grok-oss.prev 755 and installs the wrapper)"

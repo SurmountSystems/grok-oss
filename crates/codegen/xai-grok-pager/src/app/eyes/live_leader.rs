@@ -1,11 +1,12 @@
 //! Live L1 look for `grok-oss eyes` over the session bus.
 //!
 //! When an L1 session-bus socket exists, look/expect/score read that bus
-//! snapshot. They do not load `eyes/live.json` as the live L1 source. Type, key,
-//! touch, and scroll call `act::*` when `[bus] allow_act` is true. They fail
-//! closed with `act_disabled` when `allow_act` is false. When no L1 socket
-//! exists, verbs use a labeled PTY simulation at `eyes/session.json`. Look does
-//! not call the model.
+//! snapshot. Screen calls the bus screen client. They do not load
+//! `eyes/live.json` as the live L1 source. Type, key, touch, and scroll call
+//! `act::*` when `[bus] allow_act` is true. They fail closed with `act_disabled`
+//! when `allow_act` is false. When no L1 socket exists, screen fails with
+//! `error: no_session` and does not start a PTY. Other verbs use a labeled PTY
+//! simulation at `eyes/session.json`. Look does not call the model.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,10 +15,11 @@ use super::session::{EyesError, EyesSession, apply};
 use crate::app::cli::EyesCommand;
 use xai_grok_shell::session_bus::act::{self, ActRequest};
 use xai_grok_shell::session_bus::config::load_bus_config;
-use xai_grok_shell::session_bus::listen::SessionLayer;
+use xai_grok_shell::session_bus::listen::{SessionLayer, send_screen_request};
 use xai_grok_shell::session_bus::methods::{
     BusListContext, LookRequest, SessionLookState, bus_sessions, look as bus_look,
 };
+use xai_grok_shell::session_bus::screen::{ScreenRequest, encode_screen_ok_toon};
 
 /// Session kind for a live-leader look (`eyes-live-leader`).
 pub(super) const LIVE_KIND: &str = "eyes-live-leader";
@@ -41,6 +43,16 @@ pub(super) fn run_in_with_probe(
     command: &EyesCommand,
     probe: &mut SpawnProbe,
 ) -> Result<(), EyesError> {
+    if let EyesCommand::Screen { ansi, png } = command {
+        let Some(session_id) = first_l1_session_id(grok_home)? else {
+            return Err(EyesError::new("error: no_session"));
+        };
+        let result = run_bus_screen(&session_id, *ansi, png.as_deref());
+        probe.grok_oss_spawns = probe
+            .grok_oss_spawns
+            .saturating_add(super::session::take_grok_oss_spawns());
+        return result;
+    }
     if let Some((session_id, state)) = live_l1_bus_snapshot(grok_home)? {
         return run_bus_client(grok_home, &session_id, state, command, probe);
     }
@@ -84,6 +96,40 @@ fn live_l1_bus_snapshot(grok_home: &Path) -> Result<Option<(String, SessionLookS
     Ok(None)
 }
 
+/// First live session-bus socket. Screen does not require look state.
+fn first_l1_session_id(grok_home: &Path) -> Result<Option<String>, EyesError> {
+    let Some(xdg) = xdg_runtime_dir() else {
+        return Ok(None);
+    };
+    let rows = bus_sessions(&BusListContext {
+        xdg_runtime_dir: &xdg,
+        grok_home,
+    })
+    .map_err(|err| EyesError::new(format!("eyes bus sessions: {err}")))?;
+    Ok(rows.into_iter().next().map(|row| row.id))
+}
+
+/// Read-only `screen` over the session bus. Does not start a PTY.
+fn run_bus_screen(session_id: &str, ansi: bool, png: Option<&Path>) -> Result<(), EyesError> {
+    let Some(xdg) = xdg_runtime_dir() else {
+        return Err(EyesError::new("error: no_session"));
+    };
+    let request = ScreenRequest {
+        ansi,
+        png: png.map(Path::to_path_buf),
+    };
+    match send_screen_request(&xdg, session_id, &request) {
+        Ok(reply) => {
+            super::emit_eyes_output(&encode_screen_ok_toon(&reply));
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(EyesError::new(format!("error: {err}")))
+        }
+        Err(_) => Err(EyesError::new("error: no_session")),
+    }
+}
+
 fn run_bus_client(
     grok_home: &Path,
     session_id: &str,
@@ -95,6 +141,7 @@ fn run_bus_client(
         EyesCommand::Look | EyesCommand::Expect { .. } | EyesCommand::Score => {
             run_bus_look(state, command)
         }
+        EyesCommand::Screen { ansi, png } => run_bus_screen(session_id, *ansi, png.as_deref()),
         EyesCommand::Type { text } => run_bus_act(grok_home, session_id, "type", &text.join(" ")),
         EyesCommand::Key { key } => run_bus_act(grok_home, session_id, "key", key),
         EyesCommand::Touch { label } => run_bus_act(grok_home, session_id, "touch", label),

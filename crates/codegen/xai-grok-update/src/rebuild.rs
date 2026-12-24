@@ -30,9 +30,6 @@ use serde::{Deserialize, Serialize};
 use xai_grok_active_sessions::{self as active_sessions, ActiveSession};
 use xai_grok_shell::leader::{self, LeaderRelaunchOutcome};
 
-/// Package that produces the `grok-oss` binary.
-const PAGER_BIN_PACKAGE: &str = "xai-grok-pager-bin";
-
 /// Relative path markers that identify this workspace root.
 const JUSTFILE_NAME: &str = "justfile";
 const PAGER_BIN_MANIFEST: &str = "crates/codegen/xai-grok-pager-bin/Cargo.toml";
@@ -94,14 +91,12 @@ pub struct RebuildRelaunchRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallBackend {
     JustInstall,
-    CargoFixedArgv,
 }
 
 impl InstallBackend {
     pub fn label(self) -> &'static str {
         match self {
             Self::JustInstall => "just install",
-            Self::CargoFixedArgv => "cargo build + install (fixed argv)",
         }
     }
 }
@@ -197,6 +192,80 @@ fn git_command(dir: &Path) -> Command {
     cmd
 }
 
+/// Rebuild stash subject. Callers pop only a stash whose message matches this.
+const REBUILD_STASH_MESSAGE: &str = "grok-oss rebuild: compile from staged files";
+
+/// Disable hooks for this process only (`git -c`). Does not write git config.
+fn git_hooks_disabled_config() -> &'static str {
+    #[cfg(windows)]
+    {
+        "core.hooksPath=NUL"
+    }
+    #[cfg(not(windows))]
+    {
+        "core.hooksPath=/dev/null"
+    }
+}
+
+/// Git for stash push, stash pop, and checkout-index. A failing user hook cannot
+/// change those results. Unrelated git (rev-parse) still uses [`git_command`].
+fn git_command_ignoring_hooks(dir: &Path) -> Command {
+    let mut cmd = git_command(dir);
+    cmd.arg("-c").arg(git_hooks_disabled_config());
+    cmd
+}
+
+fn git_stdio_for_error(stdout: &str, stderr: &str) -> String {
+    format!("stdout:\n{stdout}\nstderr:\n{stderr}")
+}
+
+fn stash_head_oid(dir: &Path) -> Option<String> {
+    let output = git_command(dir)
+        .args(["rev-parse", "-q", "--verify", "refs/stash"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let oid = String::from_utf8_lossy(&output.stdout);
+    let oid = oid.trim();
+    if oid.is_empty() {
+        None
+    } else {
+        Some(oid.to_string())
+    }
+}
+
+/// First stash whose subject contains [`REBUILD_STASH_MESSAGE`], e.g. `stash@{0}`.
+fn rebuild_stash_selector(dir: &Path) -> Option<String> {
+    let output = git_command(dir)
+        .args(["stash", "list", "--format=%gd:%gs"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| {
+            let (gd, gs) = line.split_once(':')?;
+            if gs.contains(REBUILD_STASH_MESSAGE) {
+                Some(gd.to_string())
+            } else {
+                None
+            }
+        })
+}
+
+fn pop_rebuild_stash_if_present(dir: &Path) {
+    let Some(selector) = rebuild_stash_selector(dir) else {
+        return;
+    };
+    let _ = git_command_ignoring_hooks(dir)
+        .args(["stash", "pop", &selector])
+        .output();
+}
+
 /// True when `dir` is inside a git work tree.
 pub fn git_work_tree_is_present(dir: &Path) -> bool {
     git_command(dir)
@@ -217,7 +286,7 @@ pub fn export_git_index_to(source_root: &Path, dest: &Path) -> Result<()> {
     if !prefix.ends_with('/') {
         prefix.push('/');
     }
-    let output = git_command(source_root)
+    let output = git_command_ignoring_hooks(source_root)
         .args(["checkout-index", "--all", "--force"])
         .arg(format!("--prefix={prefix}"))
         .output()
@@ -239,14 +308,15 @@ pub fn stash_unstaged_keep_index(source_root: &Path) -> Result<bool> {
     if !git_work_tree_is_present(source_root) {
         return Ok(false);
     }
-    let output = git_command(source_root)
+    let before = stash_head_oid(source_root);
+    let output = git_command_ignoring_hooks(source_root)
         .args([
             "stash",
             "push",
             "--keep-index",
             "--include-untracked",
             "--message",
-            "grok-oss rebuild: compile from staged files",
+            REBUILD_STASH_MESSAGE,
         ])
         .output()
         .with_context(|| format!("git stash push --keep-index in {}", source_root.display()))?;
@@ -255,26 +325,43 @@ pub fn stash_unstaged_keep_index(source_root: &Path) -> Result<bool> {
     if stdout.contains("No local changes to save") || stderr.contains("No local changes to save") {
         return Ok(false);
     }
-    if !output.status.success() {
-        bail!(
-            "git stash push --keep-index failed in {}:\n{stderr}",
-            source_root.display()
-        );
+    let after = stash_head_oid(source_root);
+    let created_new_stash = match (before.as_deref(), after.as_deref()) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(a), Some(b)) => a != b,
+    };
+    let created_rebuild = created_new_stash && rebuild_stash_selector(source_root).is_some();
+    if output.status.success() || created_rebuild {
+        return Ok(true);
     }
-    Ok(true)
+    pop_rebuild_stash_if_present(source_root);
+    bail!(
+        "git stash push --keep-index failed in {}:\n{}",
+        source_root.display(),
+        git_stdio_for_error(&stdout, &stderr)
+    );
 }
 
 /// Restore unstaged files saved by [`stash_unstaged_keep_index`].
 pub fn stash_pop_rebuild_unstaged(source_root: &Path) -> Result<()> {
-    let output = git_command(source_root)
-        .args(["stash", "pop"])
+    let Some(selector) = rebuild_stash_selector(source_root) else {
+        bail!(
+            "git stash pop failed after the staged rebuild compile in {}: no rebuild stash",
+            source_root.display()
+        );
+    };
+    let output = git_command_ignoring_hooks(source_root)
+        .args(["stash", "pop", &selector])
         .output()
         .with_context(|| format!("git stash pop in {}", source_root.display()))?;
     if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
         bail!(
             "git stash pop failed after the staged rebuild compile in {}:\n{}",
             source_root.display(),
-            String::from_utf8_lossy(&output.stderr)
+            git_stdio_for_error(&stdout, &stderr)
         );
     }
     Ok(())
@@ -327,7 +414,7 @@ pub fn pid_is_grok_oss_product(pid: u32) -> bool {
     false
 }
 
-/// Default install destination for `just install` / cargo install path.
+/// Default install destination for `just install`.
 pub fn default_install_path() -> PathBuf {
     let cargo_home = std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
@@ -349,6 +436,26 @@ pub fn just_available() -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+/// Machines file used by remote Nix (`GROK_NIX_BUILDERS_FILE` or `~/.config/nix/machines`).
+fn nix_builders_file() -> PathBuf {
+    match std::env::var_os("GROK_NIX_BUILDERS_FILE") {
+        Some(p) if !p.is_empty() => PathBuf::from(p),
+        _ => {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            home.join(".config/nix/machines")
+        }
+    }
+}
+
+/// True when the machines file has an `ssh-ng://` builder line.
+fn remote_nix_builder_is_configured() -> bool {
+    std::fs::read_to_string(nix_builders_file())
+        .ok()
+        .is_some_and(|body| body.lines().any(|line| line.starts_with("ssh-ng://")))
 }
 
 /// How install child processes attach stdio.
@@ -696,6 +803,11 @@ impl RebuildProgressEngine {
                 self.mark_verify();
                 return true;
             }
+            if just_echo_mentions_nix_or_remote(&lower) {
+                self.mark_install_start("just install");
+                self.set_detail(t.to_string());
+                return true;
+            }
             // Generic stage echo
             self.set_detail(t.to_string());
             return true;
@@ -726,13 +838,26 @@ impl RebuildProgressEngine {
             return true;
         }
 
-        if t.starts_with("Installing ") || t.starts_with("    Building") {
+        if t.starts_with("Installing ")
+            || t.starts_with("    Building")
+            || t.starts_with("building ")
+        {
             self.set_detail(t.to_string());
             return true;
         }
 
         false
     }
+}
+
+/// `just` stage echoes that mention Nix or `grok-oss-remote` are install progress.
+fn just_echo_mentions_nix_or_remote(lower: &str) -> bool {
+    if lower.contains("grok-oss-remote") {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .any(|w| w == "nix" || w.starts_with("nix-"))
 }
 
 /// Strip ANSI CSI/OSC sequences from a byte slice (best-effort, no new dep).
@@ -845,6 +970,7 @@ pub fn is_rebuild_progress_stage_line(sanitized: &str) -> bool {
         || t.starts_with("Error")
         || t.starts_with("Installing ")
         || t.starts_with("    Building")
+        || t.starts_with("building ")
         || (t.starts_with('{')
             && (t.contains("\"compiler-artifact\"") || t.contains("\"build-finished\"")))
 }
@@ -980,8 +1106,9 @@ fn tail_for_error(output: &str, max_lines: usize) -> String {
     lines.get(start..).expect("index out of bounds").join("\n")
 }
 
-/// Run install for `source_root` (blocking). Prefer `just install`; fall back
-/// to fixed cargo argv matching the justfile recipe.
+/// Run install for `source_root` (blocking). Prefer `just install`. When `just`
+/// is missing, return an error that names `just install` (and the remote Nix
+/// builder when one is configured). Never spawn cargo.
 ///
 /// **Never inherits** parent stdio. Use [`run_install_with_progress`] for
 /// structured progress; this wrapper discards mid-build progress.
@@ -996,6 +1123,7 @@ pub fn run_install_with_progress(
     on_progress: &mut dyn FnMut(RebuildProgressEvent),
 ) -> Result<(InstallBackend, PathBuf)> {
     let install_path = default_install_path();
+    let stashed = stash_unstaged_keep_index(source_root)?;
     if let Err(e) = backup_previous_grok_oss_binary(&install_path) {
         tracing::warn!(
             error = %e,
@@ -1003,7 +1131,6 @@ pub fn run_install_with_progress(
             "failed to copy previous grok-oss to the sibling rollback path"
         );
     }
-    let stashed = stash_unstaged_keep_index(source_root)?;
     let result = run_install_with_progress_from_worktree(source_root, &install_path, on_progress);
     if stashed && let Err(e) = stash_pop_rebuild_unstaged(source_root) {
         tracing::warn!(
@@ -1021,96 +1148,38 @@ fn run_install_with_progress_from_worktree(
     install_path: &Path,
     on_progress: &mut dyn FnMut(RebuildProgressEvent),
 ) -> Result<(InstallBackend, PathBuf)> {
-    let mut engine = RebuildProgressEngine::new();
-
-    if just_available() {
-        engine.mark_install_start("just install");
-        on_progress(engine.event());
-        let mut cmd = Command::new("just");
-        cmd.arg("install").current_dir(source_root);
-        let (status, output) = run_command_captured(cmd, "just install", &mut engine, on_progress)?;
-        if !status.success() {
-            let tail = tail_for_error(&output, 40);
+    if !just_available() {
+        if remote_nix_builder_is_configured() {
             bail!(
-                "`just install` failed with status {status} in {}\n{tail}",
+                "`just` is not on PATH. `/rebuild` needs `just install`, which uses the remote Nix builder. \
+                 Do not spawn cargo on this laptop (source {}).",
                 source_root.display()
             );
         }
-        // just install already stripped + installed; nudge bar to install end.
-        engine.mark_verify();
-        on_progress(engine.event());
-        return Ok((InstallBackend::JustInstall, install_path.to_path_buf()));
-    }
-
-    // Match justfile install recipe (no wild linker; release; locked).
-    // JSON message format gives real compiler-artifact counts off the TTY.
-    engine.mark_cargo_start();
-    on_progress(engine.event());
-    let mut cmd = Command::new("cargo");
-    cmd.args([
-        "build",
-        "--release",
-        "-p",
-        PAGER_BIN_PACKAGE,
-        "--locked",
-        "--message-format=json",
-        "--config",
-        "target.x86_64-unknown-linux-gnu.rustflags=[\"-C\",\"force-unwind-tables=yes\"]",
-        "--config",
-        "target.aarch64-unknown-linux-gnu.rustflags=[\"-C\",\"force-unwind-tables=yes\"]",
-    ])
-    .current_dir(source_root);
-    let (status, output) = run_command_captured(
-        cmd,
-        &format!("cargo build --release -p {PAGER_BIN_PACKAGE}"),
-        &mut engine,
-        on_progress,
-    )?;
-    if !status.success() {
-        let tail = tail_for_error(&output, 40);
         bail!(
-            "cargo build --release -p {PAGER_BIN_PACKAGE} failed with status {status} in {}\n{tail}",
+            "`just` is not on PATH. `/rebuild` needs `just install`. \
+             Do not spawn cargo on this laptop (source {}).",
             source_root.display()
         );
     }
-    engine.note_cargo_finished();
+
+    let mut engine = RebuildProgressEngine::new();
+    engine.mark_install_start("just install");
     on_progress(engine.event());
-    let built = source_root.join("target/release/grok-oss");
-    if !built.is_file() {
+    let mut cmd = Command::new("just");
+    cmd.arg("install").current_dir(source_root);
+    let (status, output) = run_command_captured(cmd, "just install", &mut engine, on_progress)?;
+    if !status.success() {
+        let tail = tail_for_error(&output, 40);
         bail!(
-            "expected release binary at {} after cargo build",
-            built.display()
+            "`just install` failed with status {status} in {}\n{tail}",
+            source_root.display()
         );
     }
-    // Best-effort strip (same as just install); ignore strip failures on odd hosts.
-    // Capture stdio so strip never paints the TUI either.
-    engine.mark_strip();
-    on_progress(engine.event());
-    let _ = Command::new("strip")
-        .args(["--strip-unneeded"])
-        .arg(&built)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    if let Some(parent) = install_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create install dir {}", parent.display()))?;
-    }
-    engine.mark_install_bin();
-    on_progress(engine.event());
-    std::fs::copy(&built, install_path)
-        .with_context(|| format!("install {} → {}", built.display(), install_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(install_path)?.permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(install_path, perms)?;
-    }
+    // just install already stripped + installed; nudge bar to install end.
     engine.mark_verify();
     on_progress(engine.event());
-    Ok((InstallBackend::CargoFixedArgv, install_path.to_path_buf()))
+    Ok((InstallBackend::JustInstall, install_path.to_path_buf()))
 }
 
 /// Run `binary --version` and parse an identity string (`0.1.100 (sha)`).
@@ -2281,6 +2350,26 @@ mod tests {
         ));
     }
 
+    /// Contract: Nix `-L` `building ` lines are rebuild progress, same as
+    /// cargo/just markers. `stage_filter_keeps_just_and_cargo_markers` stays.
+    #[test]
+    fn rebuild_progress_keeps_nix_build_stage_lines() {
+        let nix_l = "building '/nix/store/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-grok-oss.drv'";
+        assert!(
+            is_rebuild_progress_stage_line(nix_l),
+            "Nix -L building lines must be rebuild progress: {nix_l}"
+        );
+        let mut eng = RebuildProgressEngine::new();
+        assert!(
+            eng.ingest_line(nix_l),
+            "progress engine must ingest Nix -L building lines"
+        );
+        assert!(
+            eng.ingest_line("==> nix build .#grok-oss-remote"),
+            "just install nix / grok-oss-remote markers must be install progress"
+        );
+    }
+
     /// Contract: every line emitted via the progress path must pass the
     /// stable-height check (what the TUI toast may display).
     #[test]
@@ -2581,6 +2670,155 @@ mod tests {
         git(&["config", "user.name", "Rebuild Test"]);
     }
 
+    fn git_in(root: &Path, args: &[&str]) -> std::process::Output {
+        Command::new("git")
+            .args(["-c", "core.hooksPath=/dev/null"])
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap_or_else(|e| panic!("git {args:?}: {e}"))
+    }
+
+    fn git_in_ok(root: &Path, args: &[&str]) {
+        let out = git_in(root, args);
+        assert!(
+            out.status.success(),
+            "git {args:?} failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn commit_index(root: &Path) {
+        git_in_ok(root, &["config", "commit.gpgsign", "false"]);
+        let out = Command::new("git")
+            .args(["-c", "core.hooksPath=/dev/null"])
+            .env("ALLOW_UNSIGNED_COMMIT", "1")
+            .args(["commit", "-m", "index"])
+            .current_dir(root)
+            .output()
+            .expect("git commit");
+        assert!(
+            out.status.success(),
+            "commit failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn committed_repo_with_unstaged_wip(root: &Path) {
+        init_git_repo(root);
+        fs::write(root.join("src.txt"), b"staged\n").unwrap();
+        git_in_ok(root, &["add", "src.txt"]);
+        commit_index(root);
+        fs::write(root.join("src.txt"), b"unstaged-wip\n").unwrap();
+    }
+
+    fn install_failing_post_checkout_hook(root: &Path) {
+        let hooks = root.join("rebuild-test-hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("post-checkout");
+        fs::write(
+            &hook,
+            "#!/bin/sh\necho rebuild-test-post-checkout-stdout\necho rebuild-test-post-checkout-stderr >&2\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&hook).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&hook, perms).unwrap();
+        }
+        let hooks_abs = dunce::canonicalize(&hooks).unwrap();
+        let hooks_str = hooks_abs.to_str().expect("hooks path utf-8");
+        git_in_ok(root, &["config", "core.hooksPath", hooks_str]);
+    }
+
+    fn stash_list_text(root: &Path) -> String {
+        let out = git_in(root, &["stash", "list"]);
+        assert!(
+            out.status.success(),
+            "git stash list failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    struct CargoHomeGuard {
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl CargoHomeGuard {
+        fn set(path: &Path) -> Self {
+            let prev = std::env::var_os("CARGO_HOME");
+            // SAFETY: tests that construct this guard are `#[serial_test::serial(cargo_home)]`
+            // and restore on Drop.
+            unsafe { std::env::set_var("CARGO_HOME", path) };
+            Self { prev }
+        }
+    }
+
+    impl Drop for CargoHomeGuard {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                // SAFETY: same serial `cargo_home` lock as `set`.
+                Some(prev) => unsafe { std::env::set_var("CARGO_HOME", prev) },
+                None => unsafe { std::env::remove_var("CARGO_HOME") },
+            }
+        }
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let prev = std::env::var_os(key);
+            // SAFETY: tests that construct this guard share `#[serial_test::serial(cargo_home)]`
+            // with CargoHomeGuard and restore on Drop.
+            unsafe { std::env::set_var(key, value) };
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                // SAFETY: same serial `cargo_home` lock as `set`.
+                Some(prev) => unsafe { std::env::set_var(self.key, prev) },
+                None => unsafe { std::env::remove_var(self.key) },
+            }
+        }
+    }
+
+    fn find_on_path(name: &str) -> Option<PathBuf> {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path).find_map(|dir| {
+            let candidate = dir.join(name);
+            candidate.is_file().then_some(candidate)
+        })
+    }
+
+    /// Isolated PATH that still has `git` (stash) but not `just`.
+    fn path_with_git_without_just(bin_dir: &Path) -> std::ffi::OsString {
+        let git = find_on_path("git").expect("git must be on PATH for rebuild stash tests");
+        let dest = bin_dir.join("git");
+        let _ = fs::remove_file(&dest);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&git, &dest).expect("symlink git into isolated PATH");
+        }
+        #[cfg(not(unix))]
+        {
+            fs::copy(&git, &dest).expect("copy git into isolated PATH");
+        }
+        bin_dir.as_os_str().to_os_string()
+    }
+
     /// Contract: unstaged dirty working-tree bytes are not in the staged
     /// compile snapshot. `/rebuild` compiles the git index, not WIP.
     #[test]
@@ -2652,6 +2890,145 @@ mod tests {
         assert_eq!(
             after, "unstaged-wip\n",
             "stash pop must restore unstaged WIP"
+        );
+    }
+
+    /// Operator: `/rebuild` must still stash unstaged WIP when the user's
+    /// `core.hooksPath` `post-checkout` hook exits 1. Fixture-local hook only.
+    #[test]
+    fn rebuild_stash_keep_index_succeeds_when_post_checkout_hook_fails() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        committed_repo_with_unstaged_wip(root);
+        install_failing_post_checkout_hook(root);
+        let stashed = stash_unstaged_keep_index(root)
+            .expect("stash push must succeed when post-checkout exits 1");
+        assert!(stashed, "dirty unstaged file must produce a stash");
+        let during = fs::read_to_string(root.join("src.txt")).expect("during compile");
+        assert_eq!(
+            during, "staged\n",
+            "compile work tree must match the git index, not unstaged WIP"
+        );
+        let list = stash_list_text(root);
+        assert!(
+            list.contains("grok-oss rebuild: compile from staged files"),
+            "rebuild stash must exist for the caller to pop: {list}"
+        );
+        stash_pop_rebuild_unstaged(root).expect("pop rebuild stash");
+        let after = fs::read_to_string(root.join("src.txt")).unwrap();
+        assert_eq!(
+            after, "unstaged-wip\n",
+            "stash pop must restore unstaged WIP"
+        );
+    }
+
+    /// Stash failure must surface stdout and stderr, leave no rebuild stash,
+    /// and must not pop an unrelated Operator stash.
+    #[test]
+    fn rebuild_stash_failure_message_includes_stdout_and_leaves_no_stash() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        committed_repo_with_unstaged_wip(root);
+        git_in_ok(
+            root,
+            &["stash", "push", "--message", "operator unrelated stash"],
+        );
+        fs::write(root.join("src.txt"), b"unstaged-wip\n").unwrap();
+        fs::write(root.join(".git/index.lock"), b"held\n").unwrap();
+        let err = stash_unstaged_keep_index(root).expect_err("index.lock must fail stash push");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("stdout:") && msg.contains("stderr:"),
+            "stash failure must include stdout and stderr, got {msg}"
+        );
+        assert!(
+            msg.contains("index.lock") || msg.contains("Unable to create"),
+            "stash failure must include git stderr, got {msg}"
+        );
+        let _ = fs::remove_file(root.join(".git/index.lock"));
+        let list = stash_list_text(root);
+        assert!(
+            !list.contains("grok-oss rebuild: compile from staged files"),
+            "failed rebuild stash must not remain: {list}"
+        );
+        assert!(
+            list.contains("operator unrelated stash"),
+            "unrelated Operator stash must not be popped: {list}"
+        );
+    }
+
+    /// Failed stash must not rewrite `grok-oss.prev`. Stash first; backup only
+    /// after a successful stash.
+    #[test]
+    #[serial_test::serial(cargo_home)]
+    fn failed_rebuild_stash_does_not_rewrite_previous_binary_backup() {
+        let cargo_home = TempDir::new().unwrap();
+        let bin_dir = cargo_home.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(bin_dir.join("grok-oss"), b"live-bytes").unwrap();
+        let prev_path = bin_dir.join("grok-oss.prev");
+        fs::write(&prev_path, b"old-prev-bytes").unwrap();
+        let _cargo_home = CargoHomeGuard::set(cargo_home.path());
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        committed_repo_with_unstaged_wip(root);
+        fs::write(root.join(".git/index.lock"), b"held\n").unwrap();
+        let err = run_install_with_progress(root, &mut |_| {})
+            .expect_err("stash failure must abort install");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("stash") || msg.contains("index.lock"),
+            "install must fail because stash failed, got {msg}"
+        );
+        let prev = fs::read(&prev_path).expect("prev backup");
+        assert_eq!(
+            prev, b"old-prev-bytes",
+            "failed stash must not rewrite grok-oss.prev"
+        );
+    }
+
+    /// Contract: `/rebuild` never spawns cargo when a remote Nix builder is
+    /// configured and `just` is missing. The error names `just install` and
+    /// the remote Nix builder.
+    #[test]
+    #[serial_test::serial(cargo_home)]
+    fn rebuild_does_not_spawn_cargo_when_remote_builder_configured() {
+        let cargo_home = TempDir::new().unwrap();
+        let _cargo_home = CargoHomeGuard::set(cargo_home.path());
+
+        let machines_dir = TempDir::new().unwrap();
+        let machines = machines_dir.path().join("machines");
+        fs::write(
+            &machines,
+            "ssh-ng://nixbuilder@example.invalid x86_64-linux - 1 1 surmount-remote\n",
+        )
+        .unwrap();
+        let _builders = EnvVarGuard::set("GROK_NIX_BUILDERS_FILE", &machines);
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        committed_repo_with_unstaged_wip(root);
+
+        let path_bin = TempDir::new().unwrap();
+        let isolated_path = path_with_git_without_just(path_bin.path());
+        let _path = EnvVarGuard::set("PATH", &isolated_path);
+
+        let err = run_install_with_progress(root, &mut |_| {})
+            .expect_err("missing just with a remote Nix builder must not spawn cargo");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("just install"),
+            "error must name just install, got {msg}"
+        );
+        let lower = msg.to_ascii_lowercase();
+        assert!(
+            lower.contains("remote") && lower.contains("nix"),
+            "error must name the remote Nix builder, got {msg}"
+        );
+        assert!(
+            !msg.contains("cargo build --release -p xai-grok-pager-bin failed"),
+            "must not spawn cargo; got {msg}"
         );
     }
 

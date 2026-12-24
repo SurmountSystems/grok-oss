@@ -8,6 +8,8 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::acp::tracker::TurnActivity;
@@ -16,7 +18,8 @@ use xai_grok_shell::session_bus::config::load_bus_config;
 use xai_grok_shell::session_bus::listen::{
     AcceptedBus, BindRequest, PendingSocketAct, PendingSocketExpect, SessionLayer, SessionListener,
     SessionLookState, TranscriptTurn, TurnSummary, bind_session_socket, bus_prompt_text,
-    set_session_act_armed, set_session_connected_identity, update_session_connected_label,
+    set_session_act_armed, set_session_connected_identity, set_session_screen_viewport,
+    update_session_connected_label,
 };
 use xai_grok_shell::session_bus::look_contract::clip_last_line;
 use xai_grok_shell::session_bus::{
@@ -132,6 +135,9 @@ pub(crate) fn publish_live_sessions(app: &AppView) {
             IDENTITY_CACHES.with(|caches| {
                 caches.borrow_mut().remove(id);
             });
+            if let Ok(mut presented) = last_presented_map().lock() {
+                presented.remove(id);
+            }
         }
     });
 }
@@ -140,6 +146,199 @@ pub(crate) fn publish_live_sessions(app: &AppView) {
 #[must_use]
 pub(crate) fn has_bound_listeners() -> bool {
     LISTENERS.with(|cell| !cell.borrow().is_empty())
+}
+
+fn last_presented_map() -> &'static Mutex<HashMap<String, Arc<ratatui::buffer::Buffer>>> {
+    static LAST_PRESENTED: OnceLock<Mutex<HashMap<String, Arc<ratatui::buffer::Buffer>>>> =
+        OnceLock::new();
+    LAST_PRESENTED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct ScreenEncodeJob {
+    session_id: String,
+    buffer: Arc<ratatui::buffer::Buffer>,
+}
+
+struct ScreenEncodeQueue {
+    pending: Mutex<Option<ScreenEncodeJob>>,
+    wake: Condvar,
+    started: AtomicBool,
+    /// True from the paint-path enqueue until the worker finishes that snapshot.
+    /// Paint must not clone a 50x120 Buffer or wait on PNG while this is set
+    /// (`GROK_SCROLL_LOG` finalize shares the event loop with G8 midstream).
+    busy: AtomicBool,
+}
+
+fn screen_encode_queue() -> &'static ScreenEncodeQueue {
+    static QUEUE: OnceLock<ScreenEncodeQueue> = OnceLock::new();
+    QUEUE.get_or_init(|| ScreenEncodeQueue {
+        pending: Mutex::new(None),
+        wake: Condvar::new(),
+        started: AtomicBool::new(false),
+        busy: AtomicBool::new(false),
+    })
+}
+
+fn screen_encode_in_flight() -> bool {
+    screen_encode_queue().busy.load(Ordering::Relaxed)
+}
+
+fn screen_encode_worker() {
+    let q = screen_encode_queue();
+    loop {
+        let job = {
+            let mut pending = q
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                if let Some(job) = pending.take() {
+                    break job;
+                }
+                pending = q
+                    .wake
+                    .wait(pending)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        };
+        // Rows first so `bus screen` is not blocked on PNG. PNG of a 50x120
+        // PTY is `encode_ratatui_buffer_as_png` (960x800); that stays here,
+        // never on `app.draw`.
+        set_session_screen_viewport(
+            &job.session_id,
+            super::bus_screen::viewport_from_buffer(job.buffer.as_ref()),
+        );
+        let newer_pending = q
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        if !newer_pending {
+            set_session_screen_viewport(
+                &job.session_id,
+                super::bus_screen::viewport_from_buffer_with_png(job.buffer.as_ref()),
+            );
+        }
+        let still_pending = q
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        if !still_pending {
+            q.busy.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+fn ensure_screen_encode_worker() {
+    let q = screen_encode_queue();
+    if q.started.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    if std::thread::Builder::new()
+        .name("bus-screen-encode".into())
+        .spawn(screen_encode_worker)
+        .is_err()
+    {
+        q.started.store(false, Ordering::Relaxed);
+        q.busy.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Latest Buffer wins. PNG encode stays off the paint loop (G8 midstream finalize).
+fn schedule_screen_encode(session_id: String, buffer: Arc<ratatui::buffer::Buffer>) {
+    if !has_bound_listeners() {
+        return;
+    }
+    ensure_screen_encode_worker();
+    let q = screen_encode_queue();
+    q.busy.store(true, Ordering::Relaxed);
+    {
+        let mut pending = q
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *pending = Some(ScreenEncodeJob { session_id, buffer });
+    }
+    q.wake.notify_one();
+}
+
+fn store_last_presented_buffer(session_id: &str, buffer: Arc<ratatui::buffer::Buffer>) {
+    if session_id.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = last_presented_map().lock() {
+        map.insert(session_id.to_owned(), buffer);
+    }
+}
+
+/// Store a clone of the last presented TUI grid for `bus screen`.
+///
+/// Does not drain acts. Does not grab Wayland/X11.
+/// Encodes PNG on this thread so socket `--png` matches immediately (named tests).
+pub(crate) fn publish_last_presented_buffer(session_id: &str, buffer: &ratatui::buffer::Buffer) {
+    if session_id.is_empty() {
+        return;
+    }
+    store_last_presented_buffer(session_id, Arc::new(buffer.clone()));
+    set_session_screen_viewport(
+        session_id,
+        super::bus_screen::viewport_from_buffer_with_png(buffer),
+    );
+}
+
+/// Last presented grid for `session_id`, if this TUI has painted one.
+#[must_use]
+pub(crate) fn last_presented_buffer_for(session_id: &str) -> Option<ratatui::buffer::Buffer> {
+    last_presented_map()
+        .lock()
+        .ok()?
+        .get(session_id)
+        .map(|buffer| buffer.as_ref().clone())
+}
+
+/// True when this event loop must not clone or store the last presented grid.
+///
+/// G8 midstream `GROK_SCROLL_LOG` finalize shares this loop with the 80ms
+/// gap tick. A streaming turn paints before any wheel event, so
+/// `has_active_stream` is still false. PTY cells have no session-bus
+/// listener (`XDG_RUNTIME_DIR` unset), so encode-in-flight never arms.
+pub(crate) fn last_presented_store_blocked(app: &AppView) -> bool {
+    if !has_bound_listeners() {
+        return true;
+    }
+    if app.scroll_state.has_active_stream() {
+        return true;
+    }
+    if screen_encode_in_flight() {
+        return true;
+    }
+    app.agents
+        .values()
+        .any(|agent| agent.session.state.is_turn_running())
+}
+
+/// Publish the same presented grid under every live L1 session id.
+///
+/// Stores the Buffer after paint. Does not walk cells and does not call
+/// `encode_ratatui_buffer_as_png` on this thread. PNG encode is coalesced on
+/// `bus-screen-encode` so streaming paints cannot starve `GROK_SCROLL_LOG`
+/// finalize (G8 midstream shares this loop with the 80ms scroll tick).
+/// Callers must not evaluate `last_presented_buffer()` until this is false.
+pub(crate) fn publish_last_presented_from_app(app: &AppView, buffer: &ratatui::buffer::Buffer) {
+    if last_presented_store_blocked(app) {
+        return;
+    }
+    let mut stored: Option<Arc<ratatui::buffer::Buffer>> = None;
+    for agent in app.agents.values() {
+        let Some(id) = agent.session.session_id.as_ref() else {
+            continue;
+        };
+        let stored = stored.get_or_insert_with(|| Arc::new(buffer.clone()));
+        let id = id.to_string();
+        store_last_presented_buffer(&id, Arc::clone(stored));
+        schedule_screen_encode(id, Arc::clone(stored));
+    }
 }
 
 enum PendingBus {
@@ -2774,6 +2973,72 @@ mod look_stream_d_activity_tests {
                 .bus_arm
                 .is_armed(),
             "identity rename keeps the connection"
+        );
+    }
+
+    #[test]
+    fn bus_screen_serves_published_last_presented_rows_not_empty_default_viewport() {
+        let armed = arm_listen("screen-pub");
+        let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 24, 3));
+        buffer.set_string(0, 0, "[↗]", ratatui::style::Style::default());
+        buffer.set_string(0, 1, "Isolated Preview", ratatui::style::Style::default());
+        super::publish_last_presented_buffer(&armed.session_id, &buffer);
+        let reply =
+            xai_grok_shell::session_bus::listen::send_screen(armed.xdg.path(), &armed.session_id)
+                .expect("screen.ok from the published last-presented buffer");
+        let joined = reply.rows.join("\n");
+        assert!(
+            !(reply.width == 0 && reply.height == 0 && joined.trim().is_empty()),
+            "empty default viewport is not the served reply when a buffer was published; got {joined:?} {}x{}",
+            reply.width,
+            reply.height
+        );
+        assert!(
+            joined.contains("Isolated Preview"),
+            "rows must come from the published buffer, got {joined:?}"
+        );
+        assert_eq!(reply.width, 24);
+        assert_eq!(reply.height, 3);
+    }
+
+    #[test]
+    fn bus_screen_png_from_published_buffer_matches_tui_screenshot_not_solid_gray() {
+        let armed = arm_listen("screen-png");
+        let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 24, 3));
+        buffer.set_string(0, 0, "[↗]", ratatui::style::Style::default());
+        buffer.set_string(0, 1, "Isolated Preview", ratatui::style::Style::default());
+        super::publish_last_presented_buffer(&armed.session_id, &buffer);
+        let path = std::env::temp_dir().join(format!(
+            "grok-oss-bus-screen-pager-{}-{}.png",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let request = xai_grok_shell::session_bus::screen::ScreenRequest {
+            ansi: false,
+            png: Some(path.clone()),
+        };
+        let reply = xai_grok_shell::session_bus::listen::send_screen_request(
+            armed.xdg.path(),
+            &armed.session_id,
+            &request,
+        )
+        .expect("screen.ok with png from the published buffer");
+        assert_eq!(reply.png.as_deref(), Some(path.as_path()));
+        let written = std::fs::read(&path).expect("read written png");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            written.starts_with(xai_grok_pager_render::tui_screenshot::PNG_MAGIC),
+            "PNG_MAGIC must stay on the socket --png path"
+        );
+        let expected = xai_grok_pager_render::tui_screenshot::encode_ratatui_buffer_as_png(&buffer)
+            .expect("encode published Buffer");
+        assert_eq!(
+            written, expected,
+            "socket --png must write encode_ratatui_buffer_as_png of the published Buffer, not a solid gray dummy"
         );
     }
 }

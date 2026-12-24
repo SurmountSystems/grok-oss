@@ -635,8 +635,10 @@ fn ensure_queued(app: &mut AppView, text: &str) {
 /// if live submit does not yet hold (type-then-enter inject often has neither
 /// hold nor a parked SendPrompt). Then paint the live submit tuple from
 /// `captured` even without a parked effect so `bus_enter_live_submit_holds`
-/// becomes true. Eyes key Enter that did not already hold keeps a pending
-/// copy for `queued_prompts()`. Do not extra-dispatch SendPrompt or DrainQueue.
+/// becomes true, except when the slash ran locally and sent nothing to the
+/// model (no parked SendPrompt / SetModeThenPrompt, session still idle).
+/// Eyes key Enter that did not already hold keeps a pending copy for
+/// `queued_prompts()`. Do not extra-dispatch SendPrompt or DrainQueue.
 fn finish_bus_enter_live_submit(
     app: &mut AppView,
     captured: &str,
@@ -653,7 +655,9 @@ fn finish_bus_enter_live_submit(
     if type_then_enter || !eyes_key_enter {
         clear_composer_after_live_submit(app);
         drop_queued_copies_of(app, captured);
-        if !bus_enter_live_submit_holds(app, captured) {
+        if !bus_enter_live_submit_holds(app, captured)
+            && !bus_enter_local_slash_sent_nothing_to_model(app, captured)
+        {
             paint_bus_enter_live_submit_from_captured(app, captured);
         }
         keep_bus_type_payload_in_live_submit(app, captured);
@@ -697,6 +701,24 @@ fn parked_live_submit_effect(app: &AppView, captured: &str) -> bool {
         }
         _ => false,
     })
+}
+
+/// Composer slash that ran locally (for example `/rebuild`) and parked no
+/// model send. Session stays idle, so do not mint a fake live submit.
+fn bus_enter_local_slash_sent_nothing_to_model(app: &AppView, captured: &str) -> bool {
+    let trimmed = captured.trim();
+    if !trimmed.starts_with('/') {
+        return false;
+    }
+    if parked_live_submit_effect(app, captured) {
+        return false;
+    }
+    let Some(agent) = app.active_agent() else {
+        return false;
+    };
+    agent.session.state.is_idle()
+        && agent.prompt_ack.is_none()
+        && agent.session.current_prompt_id.is_none()
 }
 
 fn drop_queued_copies_of(app: &mut AppView, captured: &str) {

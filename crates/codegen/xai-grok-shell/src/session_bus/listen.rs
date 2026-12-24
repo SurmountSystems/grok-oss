@@ -412,6 +412,8 @@ pub(crate) struct LiveMeta {
     pub binary_built_at: String,
     /// Last 1024 bus events for this live L1. Shared across `LiveMeta` clones.
     pub event_ring: Arc<Mutex<EventRing>>,
+    /// Last presented TUI grid for `kind: screen`. None until the TUI publishes.
+    pub screen_viewport: Option<super::screen::ScreenViewport>,
 }
 
 fn live_map() -> &'static Mutex<HashMap<String, Arc<Mutex<LiveMeta>>>> {
@@ -1382,6 +1384,92 @@ pub fn send_look(xdg_runtime_dir: &Path, session_id: &str) -> io::Result<Session
     }
 }
 
+/// Read screen over the live session socket. Same length-prefixed TOON as look.
+/// The live TUI replies `screen.ok` on this stream. Screen is read-only and does
+/// not need `[bus] allow_act`.
+pub fn send_screen(
+    xdg_runtime_dir: &Path,
+    session_id: &str,
+) -> io::Result<super::screen::ScreenReply> {
+    send_screen_request(
+        xdg_runtime_dir,
+        session_id,
+        &super::screen::ScreenRequest::default(),
+    )
+}
+
+/// Screen with optional ANSI dump and PNG destination.
+pub fn send_screen_request(
+    xdg_runtime_dir: &Path,
+    session_id: &str,
+    request: &super::screen::ScreenRequest,
+) -> io::Result<super::screen::ScreenReply> {
+    #[cfg(not(unix))]
+    {
+        let _ = (xdg_runtime_dir, session_id, request);
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "session bus screen requires a Unix socket",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+        let path = socket_path(xdg_runtime_dir, session_id);
+        let mut stream = UnixStream::connect(&path)?;
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+        // TUI poll_connects runs on the animation tick. Wait for screen.ok.
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        stream.write_all(&super::frames::encode_screen_frame_request(
+            request.ansi,
+            request.png.as_deref(),
+        ))?;
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        loop {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let Some(chunk) = tmp.get(..n) else {
+                        break;
+                    };
+                    buf.extend_from_slice(chunk);
+                    if super::frames::is_screen_ok_frame(&buf) {
+                        let fields = toon_fields_from_frame(&buf).unwrap_or_default();
+                        return Ok(super::screen::screen_reply_from_toon_fields(&fields)
+                            .unwrap_or_default());
+                    }
+                    if let Some(code) = super::frames::act_error_code_from_frame(&buf) {
+                        return Err(io::Error::new(io::ErrorKind::PermissionDenied, code));
+                    }
+                    if buf.len() > super::frames::MAX_MESSAGE_BYTES.saturating_add(4) {
+                        break;
+                    }
+                }
+                Err(err)
+                    if err.kind() == io::ErrorKind::WouldBlock
+                        || err.kind() == io::ErrorKind::TimedOut
+                        || err.kind() == io::ErrorKind::Interrupted =>
+                {
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if super::frames::is_screen_ok_frame(&buf) {
+            let fields = toon_fields_from_frame(&buf).unwrap_or_default();
+            return Ok(super::screen::screen_reply_from_toon_fields(&fields).unwrap_or_default());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "session bus screen reply is not TOON screen.ok",
+        ))
+    }
+}
+
 /// Expect over the live session socket. Second process after connect sends
 /// length-prefixed TOON `kind: expect`. The live TUI replies `expect.ok`.
 pub fn send_expect(
@@ -1574,6 +1662,23 @@ fn write_look_ok(stream: &mut std::os::unix::net::UnixStream, look: Option<&Sess
 }
 
 #[cfg(unix)]
+fn write_screen_ok(
+    stream: &mut std::os::unix::net::UnixStream,
+    session_id: &str,
+    request: &super::screen::ScreenRequest,
+) {
+    let Some(viewport) = snapshot_screen_viewport(session_id) else {
+        write_bus_error(stream, "no_presented");
+        return;
+    };
+    let repo = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    match super::screen::screen_snapshot(&repo, request, &viewport) {
+        Ok(reply) => write_length_prefixed(stream, &super::screen::encode_screen_ok_toon(&reply)),
+        Err(err) => write_bus_error(stream, err.code()),
+    }
+}
+
+#[cfg(unix)]
 fn write_query_ok(stream: &mut std::os::unix::net::UnixStream, meta: Option<&LiveMeta>) {
     write_length_prefixed(stream, &encode_query_ok_payload(meta));
 }
@@ -1649,6 +1754,19 @@ fn snapshot_live_meta(session_id: &str) -> Option<LiveMeta> {
     bound_live_meta(session_id).or_else(|| live_meta(session_id))
 }
 
+/// Store the last presented TUI grid for `kind: screen`. Read-only; does not drain acts.
+pub fn set_session_screen_viewport(session_id: &str, viewport: super::screen::ScreenViewport) {
+    let _ = with_session_meta(session_id, |meta| {
+        meta.screen_viewport = Some(viewport);
+    });
+}
+
+fn snapshot_screen_viewport(session_id: &str) -> Option<super::screen::ScreenViewport> {
+    bound_live_meta(session_id)
+        .and_then(|meta| meta.screen_viewport.clone())
+        .or_else(|| live_meta(session_id).and_then(|meta| meta.screen_viewport.clone()))
+}
+
 #[cfg(unix)]
 fn serve_bound_socket(
     listener: std::os::unix::net::UnixListener,
@@ -1683,6 +1801,7 @@ fn serve_bound_socket(
 #[cfg(unix)]
 fn frame_is_complete_bus(buf: &[u8]) -> bool {
     super::frames::is_look_frame(buf)
+        || super::frames::is_screen_frame(buf)
         || super::frames::is_expect_frame(buf)
         || super::frames::connect_client_from_frame(buf).is_some()
         || super::frames::act_from_frame(buf).is_some()
@@ -1746,6 +1865,12 @@ fn dispatch_complete_frame(
     if super::frames::is_look_frame(buf) {
         let look = snapshot_look_state(session_id);
         write_look_ok(&mut stream, look.as_ref());
+        return Some(AcceptedBus::Read);
+    }
+    if super::frames::is_screen_frame(buf) {
+        let fields = toon_fields_from_frame(buf).unwrap_or_default();
+        let request = super::screen::ScreenRequest::from_toon_fields(&fields);
+        write_screen_ok(&mut stream, session_id, &request);
         return Some(AcceptedBus::Read);
     }
     if frame_kind_is(buf, "disconnect") {
@@ -2054,6 +2179,11 @@ impl SessionListener {
         let _ = with_session_meta(&self.session_id, |meta| {
             meta.look_state = Some(state);
         });
+    }
+
+    /// Last presented grid served by `grok-oss bus screen`.
+    pub fn set_screen_viewport(&mut self, viewport: super::screen::ScreenViewport) {
+        set_session_screen_viewport(&self.session_id, viewport);
     }
 
     /// Full turns served by `grok-oss bus transcript`. Deltas start after the cursor id.

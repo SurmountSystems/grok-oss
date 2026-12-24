@@ -121,6 +121,12 @@ fn try_become_leader(grok_home: &Path) -> bool {
     }
 }
 
+/// Elect one limits leader for `$GROK_HOME` via the exclusive file lock on
+/// `limits_leader.lock`. A second call on the same home follows the same holder.
+pub fn ensure_limits_leader(home: &Path) {
+    let _ = try_become_leader(home);
+}
+
 fn proxy_base() -> String {
     std::env::var("GROK_LIMITS_PROXY_BASE")
         .ok()
@@ -239,7 +245,7 @@ pub fn pool_usage_snapshot_report(grok_home: &Path) -> PoolUsageReport {
     snapshot_report(grok_home)
 }
 
-fn stamp_leader(mut report: PoolUsageReport, grok_home: &Path) -> PoolUsageReport {
+pub(crate) fn stamp_leader(mut report: PoolUsageReport, grok_home: &Path) -> PoolUsageReport {
     let this_process = we_hold_leader_for(grok_home);
     report.leader.this_process = this_process;
     if this_process {
@@ -248,9 +254,8 @@ fn stamp_leader(mut report: PoolUsageReport, grok_home: &Path) -> PoolUsageRepor
         if let Some(since) = hold_since(grok_home) {
             report.leader.since = since;
         }
-    } else if report.leader.pid == std::process::id() {
-        // Built in this process, not served by the leader: never name this
-        // process as someone else's leader (#303).
+    } else {
+        // Followers always name the live lock-file pid, or none when free (#303).
         match leader_from_lock_file(grok_home) {
             Some((pid, since)) => {
                 report.leader.pid = pid;
@@ -1203,5 +1208,107 @@ mod tests {
         let _ = holder.unlock();
         let _ = other.kill();
         let _ = other.wait();
+    }
+
+    #[test]
+    // Grok OSS: #303. stamp_leader must name the lock-file pid when this process
+    // does not hold the file lock, even if the report did not assemble this pid.
+    #[serial_test::serial]
+    fn stamp_leader_names_lock_file_pid_when_this_process_does_not_hold() {
+        if child_kind().is_some() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path();
+        let _env = SharedSnapshotEnvGuard::acquire(home);
+        write_four_pool_accounts(home);
+
+        // Test-only stand-in leader; killed and reaped at the end of this test.
+        #[allow(clippy::disallowed_methods)]
+        let mut other = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("stand-in leader process");
+        let lock_path = home.join(LEADER_LOCK_FILE_NAME);
+        fs::write(&lock_path, format!("{}\n", other.id())).expect("leader pid in lock file");
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("leader lock file");
+        holder
+            .try_lock_exclusive()
+            .expect("hold limits_leader.lock like another process");
+
+        let mut report = build_pool_usage_report(home, Timestamp::now());
+        report.leader.pid = 0;
+        report.leader.this_process = false;
+        report.leader.running = false;
+        assert_ne!(
+            report.leader.pid,
+            std::process::id(),
+            "this test does not use the assemble-this-pid path"
+        );
+
+        let named = stamp_leader(report, home);
+        assert!(!named.leader.this_process);
+        assert_eq!(
+            named.leader.pid,
+            other.id(),
+            "names the pid written in the lock file"
+        );
+        assert!(named.leader.running);
+
+        let _ = holder.unlock();
+        let _ = other.kill();
+        let _ = other.wait();
+    }
+
+    #[test]
+    // Grok OSS: one exclusive file lock holder per GROK_HOME. Two sequential
+    // elections on the same home keep that one holder.
+    #[serial_test::serial]
+    fn ensure_limits_leader_elects_one_holder_among_two_homes_processes() {
+        if child_kind().is_some() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path();
+
+        ensure_limits_leader(home);
+        assert!(
+            we_hold_leader_for(home),
+            "first call holds the limits leader file lock"
+        );
+        let first_pid: u32 = fs::read_to_string(home.join(LEADER_LOCK_FILE_NAME))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        assert_eq!(
+            first_pid,
+            std::process::id(),
+            "first call names this process"
+        );
+
+        ensure_limits_leader(home);
+        assert!(
+            we_hold_leader_for(home),
+            "second call still sees the same holder"
+        );
+        let second_pid: u32 = fs::read_to_string(home.join(LEADER_LOCK_FILE_NAME))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        assert_eq!(second_pid, first_pid, "exactly one holder of the file lock");
+
+        let probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(home.join(LEADER_LOCK_FILE_NAME))
+            .expect("open the limits leader lock file");
+        assert!(
+            probe.try_lock_exclusive().is_err(),
+            "a second handle cannot take the exclusive file lock"
+        );
     }
 }

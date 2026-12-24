@@ -678,6 +678,13 @@ impl Presenter {
                         }
                     }
                     app.draw(terminal);
+                    #[cfg(unix)]
+                    if !crate::app::bus_listen::last_presented_store_blocked(app) {
+                        crate::app::bus_listen::publish_last_presented_from_app(
+                            app,
+                            terminal.last_presented_buffer(),
+                        );
+                    }
                 },
                 || sync.queued(),
             );
@@ -2321,12 +2328,15 @@ pub(crate) async fn run(
                 schedule_tick(&mut animation_tick_at, &app, tick_interval);
             }
 
-            _ = deferred_draw => {
+            _ = deferred_draw, if input_rx.is_empty() => {
                 presenter.draw_scheduled_at = None;
                 presenter.request(false);
             }
 
-            _ = animation_tick => {
+            // G8 midstream: a streaming turn keeps this tick armed. Paint is on
+            // the loop tail. If paint outlasts the interval, a ready tick would
+            // win this biased select forever and never take wheel reports.
+            _ = animation_tick, if input_rx.is_empty() => {
                 animation_tick_at = None;
                 // Lost-cancel recovery
                 if let Some(resends) = dispatch::reconcile_overdue_cancels(&mut app)
@@ -3131,7 +3141,12 @@ pub(crate) async fn run(
                 break;
             }
         }
-        if should_paint_during_live_resize(resize_debounce_at.is_some(), false) {
+        // G8 midstream: skip app.draw while wheels sit in input_rx. join_next
+        // sets dirty and this tail would otherwise spend the 5s finalize wait
+        // inside paint, so the biased select never takes those reports.
+        if should_paint_during_live_resize(resize_debounce_at.is_some(), false)
+            && input_rx.is_empty()
+        {
             presenter.present_if_dirty(&mut app, terminal);
         }
         schedule_tick(&mut animation_tick_at, &app, tick_interval);

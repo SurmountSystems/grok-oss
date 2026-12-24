@@ -1,6 +1,7 @@
 //! Session-bus socket frames: 4-byte big-endian length, then TOON. Validate before field read.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 /// Maximum TOON payload bytes (64 KiB).
 pub const MAX_MESSAGE_BYTES: usize = 65536;
@@ -206,16 +207,59 @@ pub fn encode_look_frame() -> Vec<u8> {
     length_prefixed(b"v: 1\nkind: look\n")
 }
 
+/// Length-prefixed TOON screen request. `bus screen` from a second process.
+#[must_use]
+pub fn encode_screen_frame() -> Vec<u8> {
+    encode_screen_frame_request(false, None)
+}
+
+/// Screen request with optional ANSI dump and PNG destination.
+#[must_use]
+pub fn encode_screen_frame_request(ansi: bool, png: Option<&Path>) -> Vec<u8> {
+    let mut payload = String::from("v: 1\nkind: screen\n");
+    if ansi {
+        payload.push_str("ansi: true\n");
+    }
+    if let Some(path) = png {
+        payload.push_str("png: ");
+        payload.push_str(&toon_line_value(&path.display().to_string()));
+        payload.push('\n');
+    }
+    length_prefixed(payload.as_bytes())
+}
+
 /// True when `bytes` is a complete look request frame.
 #[must_use]
 pub fn is_look_frame(bytes: &[u8]) -> bool {
     frame_kind_is(bytes, "look")
 }
 
+/// True when `bytes` is a complete screen request frame.
+#[must_use]
+pub fn is_screen_frame(bytes: &[u8]) -> bool {
+    frame_kind_is(bytes, "screen")
+}
+
+/// Optional `png:` path from a complete `kind: screen` frame.
+#[must_use]
+pub fn screen_png_from_frame(bytes: &[u8]) -> Option<PathBuf> {
+    let fields = complete_toon_fields(bytes)?;
+    if fields.get("kind").map(String::as_str) != Some("screen") {
+        return None;
+    }
+    optional_toon_field(&fields, "png").map(PathBuf::from)
+}
+
 /// Length-prefixed TOON look success. The live TUI replies on the same stream.
 #[must_use]
 pub fn encode_look_ok_frame() -> Vec<u8> {
     length_prefixed(b"v: 1\nkind: look.ok\n")
+}
+
+/// Length-prefixed TOON screen success. The live TUI replies on the same stream.
+#[must_use]
+pub fn encode_screen_ok_frame() -> Vec<u8> {
+    length_prefixed(b"v: 1\nkind: screen.ok\nok: screen\n")
 }
 
 /// Length-prefixed TOON `kind: expect` with numbered needles.
@@ -265,6 +309,12 @@ pub fn expect_needles_from_frame(bytes: &[u8]) -> Option<Vec<String>> {
 #[must_use]
 pub fn is_look_ok_frame(bytes: &[u8]) -> bool {
     frame_kind_is(bytes, "look.ok")
+}
+
+/// True when `bytes` is a complete screen.ok reply frame.
+#[must_use]
+pub fn is_screen_ok_frame(bytes: &[u8]) -> bool {
+    frame_kind_is(bytes, "screen.ok")
 }
 
 fn is_act_method(kind: &str) -> bool {

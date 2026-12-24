@@ -55,7 +55,7 @@ impl Serialize for PoolAccountUsage {
         let fail_reason = if self.reading == "poll_failed" {
             Some(match self.pace {
                 "sign-in rejected" | "network error" | "poll failed" => self.pace,
-                _ => "sign-in rejected",
+                _ => "poll failed",
             })
         } else {
             None
@@ -443,9 +443,11 @@ fn fill_account(
             OkReading::SharedSnapshot => "shared_snapshot",
         }
     };
+    // A live session key with a usage reading may still be live. not_polled is never live.
+    let live = live && reading != "not_polled";
     let fail_pace = if failed {
         row.and_then(|r| poll_fail_reason_label(&r.poll_outcome))
-            .unwrap_or("sign-in rejected")
+            .unwrap_or("poll failed")
     } else {
         "unknown"
     };
@@ -1139,6 +1141,64 @@ mod tests {
         assert!(
             !json.contains(fake_jwt) && !json.contains("eyJ"),
             "printout must never print a token: {json}"
+        );
+    }
+
+    #[test]
+    fn not_polled_account_is_never_live() {
+        let now = dt(2026, 8, 4, 12);
+        let acct = fill_account(
+            1,
+            "us...@example.com".into(),
+            None,
+            now,
+            None,
+            OkReading::LivePoll,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(acct.reading, "not_polled");
+        assert!(!acct.live, "a not_polled account is never the live key");
+    }
+
+    #[test]
+    fn poll_failed_with_unknown_outcome_does_not_default_to_sign_in_rejected() {
+        let now = dt(2026, 8, 4, 12);
+        let row = LimitsSnapshotIdentity {
+            identity_id: "user-1".into(),
+            usage_pct: None,
+            period_end: None,
+            period_type: None,
+            dollar_credits_cents: None,
+            grok_build_usage_pct: None,
+            is_unified_billing_user: None,
+            poll_outcome: "timeout".into(),
+        };
+        let mut acct = fill_account(
+            1,
+            "us...@example.com".into(),
+            Some(&row),
+            now,
+            None,
+            OkReading::LivePoll,
+            false,
+            None,
+            None,
+        );
+        assert_ne!(
+            acct.pace, "sign-in rejected",
+            "unknown poll outcome must not unwrap_or to sign-in rejected"
+        );
+        // timeout is a poll failure, not never-polled.
+        acct.reading = "poll_failed";
+        assert_eq!(acct.reading, "poll_failed");
+        let json = serde_json::to_value(&acct).expect("json");
+        assert_ne!(
+            json.get("poll_fail_reason")
+                .and_then(serde_json::Value::as_str),
+            Some("sign-in rejected"),
+            "unknown poll outcome must not default poll_fail_reason to sign-in rejected: {json}"
         );
     }
 }

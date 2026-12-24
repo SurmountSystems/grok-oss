@@ -199,17 +199,63 @@ pub fn plan(request: LookRequest<'_>) -> (PathBuf, String) {
     (path, body)
 }
 
-fn session_plan_file_path(grok_home: &Path, session_id: &str) -> PathBuf {
+/// One `session_plans` row for a looked-up session. `github_issue` and
+/// `github_pr` stay `None` until recorded. This does not call `gh`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanInventoryEntry {
+    pub identity: String,
+    pub path: std::path::PathBuf,
+    pub dock_open: bool,
+    pub github_issue: Option<String>,
+    pub github_pr: Option<String>,
+}
+
+/// List `session_plans` rows for the looked-up session, including
+/// `github_issue` and `github_pr` (`None` until recorded). Does not call
+/// `gh`. Does not invent issue numbers. Missing `grok_oss.db` returns an
+/// empty list.
+pub fn plan_inventory(req: LookRequest<'_>) -> Vec<PlanInventoryEntry> {
+    let db = req.grok_home.join(crate::grok_oss::GROK_OSS_DB_FILE);
+    if !db.is_file() {
+        return Vec::new();
+    }
+    let Some(store) = crate::grok_oss::try_open_at(&db) else {
+        return Vec::new();
+    };
+    let Ok(rows) = store.list_session_plans(req.session_id) else {
+        return Vec::new();
+    };
+    let session_dir = session_dir_for(req.grok_home, req.session_id);
+    rows.into_iter()
+        .map(|row| PlanInventoryEntry {
+            path: session_dir.join(&row.plan_identity),
+            identity: row.plan_identity,
+            dock_open: row.dock_open,
+            github_issue: row.github_issue,
+            github_pr: row.github_pr,
+        })
+        .collect()
+}
+
+fn session_dir_for(grok_home: &Path, session_id: &str) -> PathBuf {
     let sessions = grok_home.join("sessions");
     if let Ok(outer) = std::fs::read_dir(&sessions) {
         for cwd_dir in outer.flatten() {
             let dir = cwd_dir.path().join(session_id);
             if dir.is_dir() {
-                return plan_file_in_session_dir(&dir);
+                return dir;
             }
         }
     }
-    sessions.join(session_id).join("plan.md")
+    sessions.join(session_id)
+}
+
+fn session_plan_file_path(grok_home: &Path, session_id: &str) -> PathBuf {
+    let dir = session_dir_for(grok_home, session_id);
+    if dir.is_dir() {
+        return plan_file_in_session_dir(&dir);
+    }
+    dir.join("plan.md")
 }
 
 fn plan_file_in_session_dir(dir: &Path) -> PathBuf {
@@ -887,6 +933,73 @@ mod bus_plan_tests {
         assert!(
             after.is_empty(),
             "plan() must not mint a ULID or create a new plan-<ulid>.md"
+        );
+    }
+
+    /// Named contract: `plan_inventory` lists concurrent `session_plans`
+    /// identities, including `github_issue` and `github_pr` (`None` until
+    /// recorded). Does not call `gh`. Does not invent issue numbers.
+    #[test]
+    fn plan_inventory_lists_concurrent_identities_and_github_fields() {
+        let fx = plan_fixture();
+        let db = fx.grok_home.path().join(crate::grok_oss::GROK_OSS_DB_FILE);
+        let store = crate::grok_oss::open_at(&db).expect("open grok_oss.db");
+        store
+            .upsert_session_plan(
+                &fx.session_id,
+                crate::grok_oss::SESSION_PLAN_IDENTITY,
+                Some("primary"),
+                "# Primary plan\n",
+                false,
+                "[]",
+            )
+            .expect("store primary identity");
+        store
+            .upsert_session_plan(
+                &fx.session_id,
+                crate::grok_oss::SECONDARY_PLAN_IDENTITY,
+                Some("secondary"),
+                "# Secondary Isolated Preview\n",
+                true,
+                "[]",
+            )
+            .expect("store secondary identity");
+        drop(store);
+
+        let entries = plan_inventory(look_request(&fx));
+        let identities: Vec<&str> = entries.iter().map(|e| e.identity.as_str()).collect();
+        assert!(
+            identities.contains(&crate::grok_oss::SESSION_PLAN_IDENTITY)
+                && identities.contains(&crate::grok_oss::SECONDARY_PLAN_IDENTITY),
+            "plan_inventory must return both stored identities; got {identities:?}"
+        );
+        assert_eq!(
+            entries.len(),
+            2,
+            "plan_inventory must list exactly the two stored identities; got {identities:?}"
+        );
+        for entry in &entries {
+            let _issue: &Option<String> = &entry.github_issue;
+            let _pr: &Option<String> = &entry.github_pr;
+            assert!(
+                entry.github_issue.is_none() && entry.github_pr.is_none(),
+                "github_issue and github_pr stay None until recorded; got issue={:?} pr={:?}",
+                entry.github_issue,
+                entry.github_pr
+            );
+            assert!(
+                entry.path.ends_with(&entry.identity),
+                "path must be the session plan file for this identity; got {}",
+                entry.path.display()
+            );
+        }
+        let secondary = entries
+            .iter()
+            .find(|e| e.identity == crate::grok_oss::SECONDARY_PLAN_IDENTITY)
+            .expect("secondary identity");
+        assert!(
+            secondary.dock_open,
+            "secondary Isolated Preview dock_open must round-trip"
         );
     }
 }

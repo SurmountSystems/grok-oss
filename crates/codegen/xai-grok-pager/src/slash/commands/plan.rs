@@ -219,15 +219,18 @@ impl AgentView {
         effects
     }
 
-    /// `/plan --soft [description]` docks Isolated Preview as a secondary
-    /// plan. It does not enter plan mode, does not enqueue that text as a
-    /// Prompt, and does not reset the primary session `plan.md`. Isolated
-    /// Preview must not immediately pull up leftover current `plan.md`.
+    /// `/plan --soft [description]` docks Isolated Preview as a concurrent
+    /// plan. The first `--soft` uses `secondary-plan.md`. A second `--soft`
+    /// while that identity is still in flight mints `plan-<ULID>.md`. It
+    /// does not enter plan mode, does not enqueue that text as a Prompt,
+    /// and does not reset the primary session `plan.md`. Isolated Preview
+    /// must not immediately pull up leftover current `plan.md`. Exclusive
+    /// covering stays covering.
     pub(crate) fn dock_isolated_preview_with_feature(&mut self, feature: Option<String>) {
-        self.isolated_preview_shows_secondary_plan = true;
+        let covering_open = self.exclusive_covering_is_open();
+        let identity = self.choose_soft_plan_identity();
         let feature = feature.filter(|s| !s.trim().is_empty());
-        let secondary =
-            self.session_plan_body_from_identity(xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY);
+        let existing = self.session_plan_body_from_identity(&identity);
         let leftover_primary = |s: &str| {
             s.contains("why the agent stopped")
                 || s.contains("TECH.md")
@@ -239,10 +242,19 @@ impl AgentView {
         let planned = feature.as_deref().map(compose_soft_feature_plan);
         let body = planned
             .clone()
-            .or_else(|| secondary.filter(|s| !leftover_primary(s)))
+            .or_else(|| existing.filter(|s| !leftover_primary(s)))
             .unwrap_or_else(|| {
                 crate::views::plan_approval_view::SECONDARY_PLAN_PLACEHOLDER.to_owned()
             });
+        if covering_open {
+            if feature.is_some() {
+                self.write_session_plan_markdown(&identity, &body);
+                self.persist_session_plan_body_for(&identity, &body);
+            }
+            self.persist_session_plan_dock_open_for(&identity, true);
+            return;
+        }
+        self.isolated_preview_shows_secondary_plan = true;
         self.latest_inline_plan_content = Some(body.clone());
         if let Some(pav) = self.plan_approval_view.as_mut() {
             pav.plan_content = Some(body.clone());
@@ -250,16 +262,12 @@ impl AgentView {
         }
         self.view_plan_requested = true;
         self.snapshot_or_clear_plan_feedback_draft();
-        let title = xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY.to_string();
         if feature.is_some() {
-            self.write_session_plan_markdown(&title, &body);
+            self.write_session_plan_markdown(&identity, &body);
         }
-        self.paint_secondary_isolated_preview(body.clone(), &title);
+        self.paint_secondary_isolated_preview(body.clone(), &identity);
         if feature.is_some() {
-            self.persist_session_plan_body_for(
-                xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY,
-                &body,
-            );
+            self.persist_session_plan_body_for(&identity, &body);
         }
         if let Some(ref mut viewer) = self.line_viewer {
             viewer.fullscreen = false;
@@ -267,7 +275,57 @@ impl AgentView {
         }
         self.restore_plan_feedback_draft_if_composer_lost();
         self.clear_view_plan_request_if_waiter_bound();
-        self.persist_session_plan_dock_open(self.line_viewer.is_some());
+        self.persist_session_plan_dock_open_for(&identity, self.line_viewer.is_some());
+    }
+
+    /// Exclusive covering is fullscreen `PlanPreview`, not Isolated Preview.
+    fn exclusive_covering_is_open(&self) -> bool {
+        self.line_viewer.as_ref().is_some_and(|viewer| {
+            viewer.fullscreen
+                && viewer.kind
+                    == crate::views::file_search::line_viewer::LineViewerKind::PlanPreview
+                && !viewer.is_soft_plan_side_pane()
+        })
+    }
+
+    /// First `/plan --soft` uses `secondary-plan.md`. A later `--soft` while
+    /// that identity is still in flight mints `plan-<ULID>.md`.
+    fn choose_soft_plan_identity(&self) -> String {
+        if self.secondary_soft_plan_in_flight() {
+            format!("plan-{}.md", xai_grok_tools::util::ulid::mint())
+        } else {
+            xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY.to_string()
+        }
+    }
+
+    fn secondary_soft_plan_in_flight(&self) -> bool {
+        if self.isolated_preview_shows_secondary_plan {
+            return true;
+        }
+        if let Some(title) = self
+            .line_viewer
+            .as_ref()
+            .and_then(|viewer| viewer.title_override.as_deref())
+            && (title == xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY
+                || xai_grok_shell::session::plan_file::is_plan_ulid_basename(title))
+        {
+            return true;
+        }
+        self.session_plan_body_from_identity(xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY)
+            .is_some_and(|body| !body.trim().is_empty())
+    }
+
+    fn persist_session_plan_dock_open_for(&self, plan_identity: &str, open: bool) {
+        let Some(sid) = self.session.session_id.as_ref().map(|s| s.0.to_string()) else {
+            return;
+        };
+        let cfg = xai_grok_shell::token_economy::token_economy_from_disk();
+        let Some(store) = xai_grok_shell::grok_oss::try_open_from_token_economy_config(&cfg) else {
+            return;
+        };
+        if let Err(e) = store.set_session_plan_dock_open(&sid, plan_identity, open) {
+            tracing::debug!(error = %e, "session_plans dock_open write failed (fail-open)");
+        }
     }
 
     fn finish_isolated_preview_dock(&mut self) {
@@ -325,7 +383,10 @@ impl AgentView {
     /// Job/State/Operator status recap, is not the document. Repaint the
     /// session plan that `/plan --soft` wrote. Do not write `docs/features`.
     pub(crate) fn restore_soft_feature_plan_over_prompt_or_status(&mut self) {
-        let filename = xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY.to_string();
+        if self.exclusive_covering_is_open() {
+            return;
+        }
+        let filename = self.docked_soft_plan_identity();
         let Some(path) = self.session_plan_markdown_path(&filename) else {
             return;
         };
@@ -347,10 +408,7 @@ impl AgentView {
             pav.has_plan = true;
         }
         self.latest_inline_plan_content = Some(body.clone());
-        self.persist_session_plan_body_for(
-            xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY,
-            &body,
-        );
+        self.persist_session_plan_body_for(&filename, &body);
         self.paint_secondary_isolated_preview(body, &filename);
         if let Some(ref mut viewer) = self.line_viewer {
             viewer.fullscreen = false;
@@ -359,6 +417,17 @@ impl AgentView {
             plan.show_action_buttons = true;
             plan.feedback_active = self.plan_approval_view.is_some();
         }
+    }
+
+    fn docked_soft_plan_identity(&self) -> String {
+        self.line_viewer
+            .as_ref()
+            .and_then(|viewer| viewer.title_override.clone())
+            .filter(|title| {
+                title == xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY
+                    || xai_grok_shell::session::plan_file::is_plan_ulid_basename(title)
+            })
+            .unwrap_or_else(|| xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY.to_string())
     }
 
     fn session_plan_markdown_path(&self, plan_identity: &str) -> Option<std::path::PathBuf> {

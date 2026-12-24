@@ -482,7 +482,7 @@ pub fn apply_limits_pins_to_sampler_config(config: &mut xai_grok_sampler::Sample
         return;
     }
     apply_limits_pins_body(config);
-    inject_pool_into_failover(config, true);
+    inject_pool_then_console_into_failover(config);
 }
 
 fn apply_limits_pins_body(config: &mut xai_grok_sampler::SamplerConfig) {
@@ -1692,6 +1692,12 @@ fn inject_pool_into_failover(config: &mut xai_grok_sampler::SamplerConfig, inclu
     }
 }
 
+/// Put not-limited pool keys, then stored console keys, onto the failover list.
+/// Pooled apply keeps [`inject_pool_into_failover`] with `include_console: false`.
+pub fn inject_pool_then_console_into_failover(config: &mut xai_grok_sampler::SamplerConfig) {
+    inject_pool_into_failover(config, true);
+}
+
 /// Put stored console keys onto the sampler failover list when live failover
 /// has no console candidate, so use-console does not require a prior dual-auth
 /// failover entry.
@@ -2702,6 +2708,41 @@ preferred_method = "api_key"
         );
 
         xai_grok_sampler::clear_all_including_durable();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn inject_pool_then_console_into_failover_orders_pool_keys_then_console() {
+        let home = TempDir::new().expect("temp grok home");
+        let _env = EnvGuard::set("GROK_HOME", home.path());
+        let _force = EnvGuard::set(crate::auth::credentials_store::FORCE_FILE_ENV, "1");
+        let _xai = EnvGuard::unset("XAI_API_KEY");
+        let _legacy = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
+        seed_pool_account(home.path(), "pool-a", "a@example.com", "tok-a");
+        seed_pool_account(home.path(), "pool-b", "b@example.com", "tok-b");
+        let store = crate::auth::credentials_store::CredentialsStore::at_grok_home(home.path());
+        crate::auth::store_console_api_key(&store, "console-key").expect("store console");
+
+        let mut config = dual_auth_sampler("session-jwt-not-pool", "console-key");
+        config.failover_api_keys.clear();
+        inject_pool_then_console_into_failover(&mut config);
+        let keys = &config.failover_api_keys;
+        let pool_a = keys
+            .iter()
+            .position(|k| k == "tok-a")
+            .expect("pool key a is on the failover list");
+        let pool_b = keys
+            .iter()
+            .position(|k| k == "tok-b")
+            .expect("pool key b is on the failover list");
+        let console = keys
+            .iter()
+            .position(|k| k == "console-key")
+            .expect("stored console key is on the failover list");
+        assert!(
+            pool_a < console && pool_b < console,
+            "pool keys come before stored console keys"
+        );
     }
 
     fn seed_personal_and_team_auth(home: &std::path::Path) {

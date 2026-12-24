@@ -2678,8 +2678,9 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
         } else {
             None
         };
-    let _ =
-        xai_grok_login::run_startup_migration_once(&xai_grok_shell::util::grok_home::grok_home());
+    let grok_home = xai_grok_shell::util::grok_home::grok_home();
+    xai_grok_shell::auth::ensure_limits_leader(&grok_home);
+    let _ = xai_grok_login::run_startup_migration_once(&grok_home);
     let result = xai_grok_pager::app::run(args, bg_update_rx).await;
     xai_grok_sandbox::flush();
     match result {

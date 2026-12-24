@@ -24,6 +24,7 @@ pub(crate) mod bus_controls;
 pub(crate) mod bus_listen;
 pub(crate) mod bus_origin;
 pub(crate) mod bus_pulse_paint;
+pub(crate) mod bus_screen;
 pub(crate) mod cancel_latency;
 pub mod cli;
 pub(crate) mod command_catalog;

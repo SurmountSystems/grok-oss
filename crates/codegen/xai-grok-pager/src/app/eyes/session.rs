@@ -568,6 +568,7 @@ fn io_err(path: &Path, error: std::io::Error) -> EyesError {
 pub(super) fn apply(session: &mut EyesSession, command: &EyesCommand) -> Result<String, EyesError> {
     match command {
         EyesCommand::Look => Ok(super::short_toon_look(session)),
+        EyesCommand::Screen { .. } => Err(EyesError::new("error: no_session")),
         EyesCommand::Type { text } => session.type_text(&text.join(" ")),
         EyesCommand::Key { key } => session.press_key(key),
         EyesCommand::Touch { label } => session.touch_label(label),
@@ -1199,6 +1200,22 @@ mod tests {
             "{:?}",
             ambiguous.transcript
         );
+    }
+
+    #[test]
+    fn eyes_screen_apply_is_toon_error_not_implemented_stub() {
+        let mut session = fresh();
+        let error = apply(
+            &mut session,
+            &EyesCommand::Screen {
+                ansi: false,
+                png: None,
+            },
+        )
+        .expect_err("screen over PTY is a TOON error");
+        let text = error.to_string();
+        assert!(text.contains("error:"), "{text}");
+        assert!(!text.contains("screen is not implemented"), "{text}");
     }
 
     #[test]

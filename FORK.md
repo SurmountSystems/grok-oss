@@ -1030,6 +1030,9 @@ Upstream may allow a peer coordinator spawn. Surmount rejects that so an L2 cann
   L1 can spawn a second L2 while the first is still running without
   waiting for the first to exit. Snapshot (`omit` / `0`) is allowed.
   Positive `timeout_ms` remains only when L1 must join.
+  Operator 2026-12-23: a one-hour join on already-running HB-11 L2s
+  left this session looking idle while the L3s were writing. That
+  wait is forbidden. Report nested progress and keep going.
   Upstream L1 turns often sit on a 10-minute wait. Named test:
   `parent_spawn_subagent_second_l2_while_first_still_running_without_wait`
   in `xai-tool-types` (`task.rs`) and `xai-grok-tools`

@@ -20,6 +20,7 @@ pub mod methods;
 mod output;
 pub mod owns;
 pub mod resolve;
+pub mod screen;
 pub mod transcript;
 
 pub use client_identity::{

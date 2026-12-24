@@ -34,6 +34,13 @@ pub(crate) fn paint(app: &mut AppView, terminal: &mut PagerTerminal) {
     }
     let _ = terminal.flush();
     terminal.swap_buffers();
+    #[cfg(unix)]
+    if !crate::app::bus_listen::last_presented_store_blocked(app) {
+        crate::app::bus_listen::publish_last_presented_from_app(
+            app,
+            terminal.last_presented_buffer(),
+        );
+    }
     app.cursor.restore_after_cell_writes(terminal.backend_mut());
 }
 

@@ -111,6 +111,7 @@ pub use included_poll_history::{
     included_debit_unproven, included_poll_history_for, record_included_poll_now,
     record_included_poll_sample,
 };
+pub use limits_leader::ensure_limits_leader;
 pub use limits_leader::limits_leader_report;
 pub use limits_snapshot_hub::{
     LimitsSnapshotDocument, LimitsSnapshotIdentity, LimitsSnapshotManagement, LimitsSnapshotMode,

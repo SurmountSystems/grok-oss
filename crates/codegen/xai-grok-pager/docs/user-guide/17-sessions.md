@@ -344,18 +344,19 @@ grok-oss sessions search "rate limit"
 
 ## grok-oss eyes
 
-`grok-oss eyes` is a short text view of one grok-oss session. It is not a screenshot, and it does not dump every terminal cell.
+`grok-oss eyes` is a short text view of one grok-oss session. `grok-oss eyes look` is not a screenshot, and it does not dump every terminal cell.
 
-Live look and act verbs go over the Session Bus when `[bus] allow_act` is enabled. They do not go over `$GROK_HOME/leader.sock` plus `$GROK_HOME/eyes/live.json`. `grok-oss eyes look` prints a short TOON look of the live session. SuperGrok is a paid product. A look does not spend included SuperGrok period limits.
+Live look and act verbs go over the Session Bus when `[bus] allow_act` is enabled. They do not go over `$GROK_HOME/leader.sock` plus `$GROK_HOME/eyes/live.json`. `grok-oss eyes look` prints a short TOON look of the live session. SuperGrok is a paid product. A look does not spend included SuperGrok period limits. `grok-oss eyes screen` is a Session Bus client when a socket exists. When no socket exists it prints a TOON error. It does not start a PTY simulation.
 
-When no Session Bus socket exists, eyes uses a PTY simulation stored at `$GROK_HOME/eyes/session.json`. That path is a simulation. It is not the Operator's already-open TUI.
+When no Session Bus socket exists, look and the act verbs use a PTY simulation stored at `$GROK_HOME/eyes/session.json`. That path is a simulation. It is not the Operator's already-open TUI. `grok-oss eyes screen` does not use that simulation.
 
-When `[bus] allow_act` is false, type, key, touch, and scroll fail closed. In the PTY simulation, type and key do not reach the TUI except composer text. The first Operator keystroke in the live TUI ends eyes control and focuses the Operator box.
+When `[bus] allow_act` is false, type, key, touch, and scroll fail closed. In the PTY simulation, type and key do not reach the TUI except composer text. The first Operator keystroke in the live TUI ends eyes control and focuses the Operator box. Screen does not need `[bus] allow_act`.
 
-The seven verbs are look, type, key, touch, scroll, expect, and score. Each one prints a short result and exits nonzero on failure.
+The verbs are look, screen, type, key, touch, scroll, expect, and score. Each one prints a short result and exits nonzero on failure.
 
 ```bash
 grok-oss eyes look
+grok-oss eyes screen
 grok-oss eyes type TEXT
 grok-oss eyes type enter
 grok-oss eyes key Enter
@@ -370,7 +371,9 @@ grok-oss eyes expect TEXT
 grok-oss eyes score
 ```
 
-`grok-oss eyes look` prints at most ten lines from that session: status, composer text, whether the composer is focused, whether the focused composer has a caret, each queued prompt, the last few transcript lines, and one plan line when the plan has text. A queued prompt appears. An empty queue stays empty because it is empty.
+`grok-oss eyes look` prints at most ten lines from that session: status, composer text, whether the composer is focused, whether the focused composer has a caret, each queued prompt, the last few transcript lines, and one plan line when the plan has text. A queued prompt appears. An empty queue stays empty because it is empty. Look stays semantic.
+
+`grok-oss eyes screen` is a Session Bus client when a socket exists. It prints a TOON error if not. It does not start a PTY simulation. The reply is the read-only cell grid of the last presented ratatui Buffer (Isolated Preview, overlays, dock, `[↗]`). `--ansi` is SGR. `--png PATH` must be absolute and outside the git working tree. Screen does not need `[bus] allow_act`.
 
 `grok-oss eyes type TEXT` inserts that text and does not press Enter. `grok-oss eyes type enter` inserts the five letters e-n-t-e-r and does not submit. type fails when the composer is not focused or the next look lacks the text. type never activates a binding.
 

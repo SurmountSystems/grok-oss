@@ -36,6 +36,8 @@ const NEWLINE_TYPED: &str = "line1\n\nline2\r\ncol\tcol\\n trailing ";
 /// Composer text for the `/plan` slash live-submit contract. Not `/plan --soft`.
 const PLAN_SLASH: &str = "/plan update the auth gate please";
 const PLAN_DESC: &str = "update the auth gate please";
+/// Local-only slash: `/rebuild` parks `RunRebuild` and must not mint a fake turn.
+const REBUILD_SLASH: &str = "/rebuild";
 
 struct TempDir(PathBuf);
 
@@ -680,6 +682,102 @@ fn bus_type_plan_slash_then_enter_takes_live_submit_not_ack_stall_without_handle
         app.composer_text(),
     );
     assert_bus_enter_submitted_once(&app, PLAN_SLASH, PLAN_DESC);
+}
+
+/// `/rebuild` plus bus Enter must run locally and must not mint a fake model turn.
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_type_rebuild_slash_then_enter_does_not_start_fake_turn() {
+    let home = TempDir::new("rebuild-enter-home");
+    let runtime = TempDir::new("rebuild-enter-run");
+    let state = TempDir::new("rebuild-enter-state");
+    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime.0);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state.0);
+    write_bus_config(&home.0, true);
+    let session_id = unique_session_id("rb");
+    let _listener = bind_l1(&runtime.0, &home.0, &session_id);
+
+    let mut app = test_app_with_agent();
+    arm_app(&mut app, &session_id);
+
+    let type_origin = origin_id(&session_id, "type");
+    act::type_text(act_request(
+        &runtime.0,
+        &home.0,
+        &state.0,
+        &session_id,
+        &type_origin,
+        REBUILD_SLASH,
+    ))
+    .expect("bus type must be accepted when armed");
+    assert!(
+        crate::app::bus_adapter::poll(&mut app),
+        "poll must drain /rebuild into the composer"
+    );
+    assert!(
+        app.composer_text().contains(REBUILD_SLASH),
+        "bus type must land /rebuild in the composer before Enter; composer={:?}",
+        app.composer_text()
+    );
+
+    let key_origin = origin_id(&session_id, "key");
+    act::key(act_request(
+        &runtime.0,
+        &home.0,
+        &state.0,
+        &session_id,
+        &key_origin,
+        "Enter",
+    ))
+    .expect("bus key Enter must be accepted when armed");
+    assert!(
+        crate::app::bus_adapter::poll(&mut app),
+        "poll must drain Enter into the real TUI"
+    );
+
+    let (in_flight, prompt_ack, current_prompt_id, idle) = {
+        let agent = app.active_agent().expect("agent");
+        (
+            agent
+                .session
+                .in_flight_prompt
+                .as_ref()
+                .map(|prompt| prompt.text.clone()),
+            agent.prompt_ack.is_some(),
+            agent.session.current_prompt_id.clone(),
+            agent.session.state.is_idle(),
+        )
+    };
+    let dump = format!(
+        "pending={:?} queued={:?} in_flight={in_flight:?} prompt_ack={prompt_ack} current_prompt_id={current_prompt_id:?} idle={idle} composer={:?}",
+        app.pending_effects,
+        app.queued_prompts(),
+        app.composer_text()
+    );
+    assert!(
+        app.pending_effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunRebuild { .. })),
+        "bus /rebuild Enter must park RunRebuild without applying it; {dump}"
+    );
+    assert!(
+        idle && !prompt_ack && current_prompt_id.is_none(),
+        "bus /rebuild Enter must stay idle with no prompt_ack and no current_prompt_id; {dump}"
+    );
+    assert!(
+        in_flight.is_none(),
+        "bus /rebuild Enter must not leave an in-flight /rebuild prompt; {dump}"
+    );
+    assert!(
+        !live_submit_holds(&app, REBUILD_SLASH),
+        "bus /rebuild Enter must not paint a live submit; {dump}"
+    );
+    assert_eq!(
+        pending_copies(&app, REBUILD_SLASH),
+        0,
+        "bus /rebuild Enter must not leave /rebuild queued; {dump}"
+    );
 }
 
 /// S5: bus touch Revise / Comment / Exit drive the real plan panel.

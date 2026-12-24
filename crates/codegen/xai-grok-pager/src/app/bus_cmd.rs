@@ -30,7 +30,7 @@ use xai_grok_shell::session_bus::look_contract::{
 use xai_grok_shell::session_bus::mcp_serve::{McpServeRequest, start_stdio};
 use xai_grok_shell::session_bus::methods::{
     BusListContext, BusSessionRow, CancelRequest, LookRequest, bus_sessions, cancel, look, plan,
-    score, subagents,
+    plan_inventory, score, subagents,
 };
 use xai_grok_shell::session_bus::owns::{OwnsRequest, owns};
 use xai_grok_shell::session_bus::resolve::{
@@ -141,7 +141,7 @@ fn print_ok(method: &str) -> Result<()> {
     print_ok_fields(method, json!({}), 0)
 }
 
-fn print_ok_fields(method: &str, extra: Value, depth: u32) -> Result<()> {
+pub(crate) fn print_ok_fields(method: &str, extra: Value, depth: u32) -> Result<()> {
     let mut fields = match extra {
         Value::Object(map) => map,
         other => {
@@ -156,7 +156,7 @@ fn print_ok_fields(method: &str, extra: Value, depth: u32) -> Result<()> {
     print_reply(method, Value::Object(fields), depth)
 }
 
-fn print_err(code: &str) -> Result<()> {
+pub(crate) fn print_err(code: &str) -> Result<()> {
     print_err_fields(code, json!({}))
 }
 
@@ -266,6 +266,9 @@ fn run_command(command: &BusCommand) -> Result<()> {
             timeout,
         } => run_wait(session, state.as_deref(), *timeout),
         BusCommand::Plan { session } => run_plan(session),
+        BusCommand::Screen { session, ansi, png } => {
+            super::bus_screen::run_screen(session.as_deref(), *ansi, png.as_deref())
+        }
         BusCommand::Resolve { name } => run_resolve(name),
         BusCommand::Subagents { session, depth } => run_subagents(session, *depth),
         BusCommand::Transcript {
@@ -896,12 +899,32 @@ fn look_state_token(xdg: &Path, grok_home: &Path, session_id: &str) -> Option<St
 fn run_plan(session: &str) -> Result<()> {
     let (xdg, grok_home) = runtime_paths()?;
     let session_id = resolve_unique_session(&xdg, &grok_home, session)?;
-    let (path, body) = plan(LookRequest {
+    let req = LookRequest {
         xdg_runtime_dir: &xdg,
         grok_home: &grok_home,
         session_id: &session_id,
-    });
-    print_ok_fields("plan", json!({ "path": path.display().to_string() }), 0)?;
+    };
+    let (path, body) = plan(req);
+    let plans: Vec<Value> = plan_inventory(req)
+        .into_iter()
+        .map(|entry| {
+            json!({
+                "identity": entry.identity,
+                "path": entry.path.display().to_string(),
+                "dock_open": entry.dock_open,
+                "github_issue": entry.github_issue.unwrap_or_default(),
+                "github_pr": entry.github_pr.unwrap_or_default(),
+            })
+        })
+        .collect();
+    print_ok_fields(
+        "plan",
+        json!({
+            "path": path.display().to_string(),
+            "plans": plans,
+        }),
+        0,
+    )?;
     emit_plan_body(&body)
 }
 
@@ -1008,7 +1031,7 @@ fn run_act(session_id: &str, client: &str) -> Result<()> {
     }
 }
 
-fn runtime_paths() -> Result<(PathBuf, PathBuf)> {
+pub(crate) fn runtime_paths() -> Result<(PathBuf, PathBuf)> {
     let grok_home = xai_grok_config::grok_home();
     let xdg = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -1091,7 +1114,7 @@ fn run_disconnect(name: &str) -> Result<()> {
     )
 }
 
-fn resolve_unique_session(xdg: &Path, grok_home: &Path, name: &str) -> Result<String> {
+pub(crate) fn resolve_unique_session(xdg: &Path, grok_home: &Path, name: &str) -> Result<String> {
     let rows = bus_sessions(&BusListContext {
         xdg_runtime_dir: xdg,
         grok_home,
@@ -1974,6 +1997,11 @@ mod tests {
         stdout
             .lines()
             .any(|line| cells.iter().all(|cell| line.contains(cell)))
+    }
+
+    fn toon_empty_cell(cell: &str) -> bool {
+        let trimmed = cell.trim();
+        trimmed.is_empty() || trimmed == "\"\""
     }
 
     struct NestedLookLive {
@@ -3611,6 +3639,114 @@ mod tests {
         let (result, stderr, panicked) =
             run_with_closed_stdout(|| print_ok_fields("type", serde_json::json!({}), 0));
         assert_closed_stdout_is_clean(result, &stderr, panicked);
+    }
+
+    /// `grok-oss bus plan` prints `plan_inventory` as a `plans` table. Two SQL
+    /// identities, empty github keys. Does not call `gh`.
+    #[test]
+    #[serial_test::serial(bus_b1c_cli)]
+    fn bus_plan_cli_prints_plans_table_from_inventory() {
+        let xdg = TempDir::new().expect("xdg runtime dir");
+        let grok_home = TempDir::new().expect("grok home");
+        prepare_runtime(xdg.path(), grok_home.path());
+        let session_id = unique_session_id("plan-inventory");
+        let _listener =
+            bind_session_socket(l1_bind(xdg.path(), &session_id)).expect("bind session");
+        let db = grok_home
+            .path()
+            .join(xai_grok_shell::grok_oss::GROK_OSS_DB_FILE);
+        let store = xai_grok_shell::grok_oss::open_at(&db).expect("open grok_oss.db");
+        store
+            .upsert_session_plan(
+                &session_id,
+                xai_grok_shell::grok_oss::SESSION_PLAN_IDENTITY,
+                Some("primary"),
+                "# Primary plan\n",
+                false,
+                "[]",
+            )
+            .expect("store primary identity");
+        store
+            .upsert_session_plan(
+                &session_id,
+                xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY,
+                Some("secondary"),
+                "# Secondary Isolated Preview\n",
+                true,
+                "[]",
+            )
+            .expect("store secondary identity");
+        drop(store);
+        let _xdg_env = EnvVarGuard::set("XDG_RUNTIME_DIR", xdg.path());
+        let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
+
+        let (result, stdout) = run_bus_argv(&["grok-oss", "bus", "plan", session_id.as_str()]);
+        result.expect("bus plan");
+
+        let header = stdout
+            .lines()
+            .find(|line| line.trim_start().starts_with("plans["))
+            .unwrap_or("");
+        assert!(
+            header.contains("plans[2]")
+                && header.contains("identity")
+                && header.contains("github_issue")
+                && header.contains("github_pr"),
+            "CLI output must include a plans table with two identities and github_issue / github_pr keys, got {stdout:?}"
+        );
+        let keys: Vec<&str> = header
+            .split_once('{')
+            .and_then(|(_, rest)| rest.split_once('}'))
+            .map(|(inside, _)| inside.split(',').collect())
+            .unwrap_or_default();
+        let issue_i = keys
+            .iter()
+            .position(|key| *key == "github_issue")
+            .expect("github_issue key in plans header");
+        let pr_i = keys
+            .iter()
+            .position(|key| *key == "github_pr")
+            .expect("github_pr key in plans header");
+        let id_i = keys
+            .iter()
+            .position(|key| *key == "identity")
+            .expect("identity key in plans header");
+        let rows: Vec<&str> = stdout
+            .lines()
+            .skip_while(|line| !line.trim_start().starts_with("plans["))
+            .skip(1)
+            .take_while(|line| line.starts_with(' '))
+            .collect();
+        assert_eq!(
+            rows.len(),
+            2,
+            "plans table must have two rows, got {stdout:?}"
+        );
+        let mut identities = Vec::new();
+        for row in &rows {
+            let cells: Vec<&str> = row.trim().split(',').collect();
+            assert_eq!(
+                cells.len(),
+                keys.len(),
+                "row must have a cell per header key, keys={keys:?} row={row:?} stdout={stdout:?}"
+            );
+            let issue = cells.get(issue_i).copied().unwrap_or("missing");
+            let pr = cells.get(pr_i).copied().unwrap_or("missing");
+            assert!(
+                toon_empty_cell(issue) && toon_empty_cell(pr),
+                "github_issue and github_pr must be empty, got issue={issue:?} pr={pr:?} row={row:?} stdout={stdout:?}"
+            );
+            identities.push(cells.get(id_i).copied().unwrap_or("").to_string());
+        }
+        assert!(
+            identities
+                .iter()
+                .any(|id| id == xai_grok_shell::grok_oss::SESSION_PLAN_IDENTITY)
+                && identities
+                    .iter()
+                    .any(|id| id == xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY),
+            "plans table must list both stored identities, got {identities:?} stdout={stdout:?}"
+        );
     }
 
     #[test]

@@ -337,6 +337,17 @@ pub enum BusCommand {
         #[arg(long, default_value_t = 0)]
         depth: u32,
     },
+    /// Print the live TUI as ANSI and/or a PNG. `--format` and `--verbosity` are the bus rest-verb flags.
+    Screen {
+        /// Session id. Optional when exactly one L1 is live.
+        session: Option<String>,
+        /// Print ANSI for the live TUI.
+        #[arg(long)]
+        ansi: bool,
+        /// Write a PNG to this path.
+        #[arg(long, value_name = "PATH")]
+        png: Option<PathBuf>,
+    },
     /// Attach to a named live L1. Connect arms that session for that client. Waits for TUI TOON with act_armed true.
     Connect {
         /// Live L1 name or session id.
@@ -703,6 +714,15 @@ pub enum EyesCommand {
     /// Print at most ten lines from the already-open session when a leader is running.
     /// Otherwise start a pseudoterminal. This does not call the model.
     Look,
+    /// Print the live TUI as ANSI and/or a PNG.
+    Screen {
+        /// Print ANSI for the live TUI.
+        #[arg(long)]
+        ansi: bool,
+        /// Write a PNG to this path.
+        #[arg(long, value_name = "PATH")]
+        png: Option<PathBuf>,
+    },
     /// Insert text into the composer. Does not press Enter.
     Type {
         /// Text to insert. `enter` is the five letters e-n-t-e-r and does not submit.
@@ -2674,10 +2694,39 @@ mod tests {
     }
 
     #[test]
+    fn bus_screen_clap_parses_session_ansi_and_png() {
+        let parsed = PagerArgs::try_parse_from([
+            "grok-oss",
+            "bus",
+            "screen",
+            "SESSION",
+            "--ansi",
+            "--png",
+            "/tmp/grok-oss-screen-test.png",
+        ])
+        .expect("bus screen SESSION --ansi --png PATH must parse");
+        match parsed.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
+                command: BusCommand::Screen { session, ansi, png },
+                ..
+            }) => {
+                assert_eq!(session.as_deref(), Some("SESSION"));
+                assert!(ansi, "expected --ansi");
+                assert_eq!(
+                    png.as_deref(),
+                    Some(std::path::Path::new("/tmp/grok-oss-screen-test.png"))
+                );
+            }
+            other => panic!("expected BusCommand::Screen, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn bus_parses_format_and_verbosity_on_every_verb() {
         let verbs: &[(&str, &[&str])] = &[
             ("sessions", &[]),
             ("look", &["sess"]),
+            ("screen", &["sess"]),
             ("connect", &["sess", "--client", "e2e"]),
             ("disconnect", &["sess"]),
             ("type", &["sess", "hello", "--client", "e2e"]),
