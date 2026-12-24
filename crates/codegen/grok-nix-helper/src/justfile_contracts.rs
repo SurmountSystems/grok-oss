@@ -2239,10 +2239,10 @@ fn grok_oss_remote_skips_check_and_uses_full_remote_codegen() {
     );
     assert!(
         grok.contains("remoteSpeedRustflags")
-            && grok.contains("-C embed-metadata=no")
+            && grok.contains("-C link-arg=-fuse-ld=mold")
             && grok.contains("-C link-arg=-Wl,--threads=80")
-            && grok.contains("-C link-arg=-fuse-ld=mold"),
-        "grok-oss.nix must define remoteSpeedRustflags with mold --threads=80 and embed-metadata=no"
+            && !grok.contains("embed-metadata"),
+        "grok-oss.nix must define remoteSpeedRustflags with mold --threads=80 and must not contain embed-metadata"
     );
     assert!(
         !pkg.contains("doCheck = false"),

@@ -130,11 +130,10 @@ let
   # Linux: prefer mold for links inside pure crane builds.
   moldRustflags = lib.optionalString pkgs.stdenv.hostPlatform.isLinux "-C link-arg=-fuse-ld=mold";
 
-  # 80-core surmount-2 remote package only. mold --threads=80 plus Rust
-  # 1.101.0 -C embed-metadata=no (smaller rlibs, less I/O). Do not put
+  # 80-core surmount-2 remote package only. mold --threads=80. Do not put
   # these on commonArgs: local/GHA keeps CARGO_BUILD_JOBS = "2". Do not
   # recap link jobs to 32.
-  remoteSpeedRustflags = lib.optionalString pkgs.stdenv.hostPlatform.isLinux "-C link-arg=-fuse-ld=mold -C link-arg=-Wl,--threads=80 -C embed-metadata=no";
+  remoteSpeedRustflags = lib.optionalString pkgs.stdenv.hostPlatform.isLinux "-C link-arg=-fuse-ld=mold -C link-arg=-Wl,--threads=80";
 
   commonArgs = {
     inherit src nativeBuildInputs buildInputs;
@@ -208,7 +207,7 @@ let
   # CARGO_BUILD_JOBS = "2" for the local/GHA package sandbox; only these two
   # derivations override it. surmount-remote pins them to the remote builder.
   # Incremental off, 80 codegen units, LTO off, opt-level 3, trim-paths all,
-  # mold --threads=80, and -C embed-metadata=no are on both remote drvs.
+  # and mold --threads=80 are on both remote drvs.
   # Skip crane checkPhase and strip symbols only on grok-oss-remote. Local
   # grok-oss stays default check. CARGO_BUILD_JOBS=80 is at least half of
   # 80 cores; codegen-units, mold threads, and enableParallelBuilding also
