@@ -752,7 +752,7 @@ fn check_remote_prints_quality_receipt_on_cache_hit() {
     );
 }
 
-fn assert_install_git_flake_gc_root(install: &str) {
+fn assert_install_remote_path_flake_gc_root(install: &str) {
     assert!(
         install.contains("require_remote_builder"),
         "just install must call require_remote_builder:\n{install}"
@@ -762,8 +762,8 @@ fn assert_install_git_flake_gc_root(install: &str) {
         "just install must set GROK_NIX_OUT_LINK:\n{install}"
     );
     assert!(
-        install.contains("git+file://") && install.contains("#grok-oss-remote"),
-        "just install must use git+file:// and #grok-oss-remote:\n{install}"
+        install.contains("#grok-oss-remote"),
+        "just install must build #grok-oss-remote:\n{install}"
     );
     assert!(
         install.contains("XDG_STATE_HOME") && install.contains(".local/state}/grok-oss"),
@@ -786,16 +786,36 @@ fn assert_install_git_flake_gc_root(install: &str) {
         "just install must not cargo build --release:\n{install}"
     );
     assert!(
-        !install.contains("path:"),
-        "just install must not use a path: flake URI:\n{install}"
-    );
-    assert!(
         !install.contains("?rev="),
         "just install must not pass ?rev= (that drops dirty staged files):\n{install}"
     );
     assert!(
-        install.contains("grok-oss-install-src"),
-        "just install must rsync into /home/nixbuilder/grok-oss-install-src:\n{install}"
+        install.contains("/home/nixbuilder/grok-oss-src"),
+        "just install must rsync into /home/nixbuilder/grok-oss-src:\n{install}"
+    );
+    assert!(
+        install.contains("path:/home/nixbuilder/grok-oss-src#grok-oss-remote"),
+        "just install must build path:/home/nixbuilder/grok-oss-src#grok-oss-remote:\n{install}"
+    );
+    assert!(
+        install.contains(".grok-git-sha"),
+        "just install must write .grok-git-sha:\n{install}"
+    );
+    assert!(
+        install.contains("git rev-parse --short=12 HEAD"),
+        "just install must stamp .grok-git-sha from git rev-parse --short=12 HEAD:\n{install}"
+    );
+    assert!(
+        !install.contains(".git/"),
+        "just install must not copy .git/:\n{install}"
+    );
+    assert!(
+        !install.contains("grok-oss-install-src"),
+        "just install must not rsync into grok-oss-install-src:\n{install}"
+    );
+    assert!(
+        !install.contains("git+file"),
+        "just install must not use a git+file flake URI:\n{install}"
     );
     assert!(
         install.contains("git ls-files -z --cached --others --exclude-standard"),
@@ -845,7 +865,7 @@ fn just_install_does_not_cargo_install_ripgrep() {
             && !install.contains("target/bundle-rg"),
         "just install must not point GROK_TOOLS_BUNDLE_RG_PATH at a sidecar rg:\n{install}"
     );
-    assert_install_git_flake_gc_root(&install);
+    assert_install_remote_path_flake_gc_root(&install);
     assert!(
         !install.contains("github.com/BurntSushi"),
         "just install must not curl GitHub for ripgrep:\n{install}"
@@ -853,13 +873,13 @@ fn just_install_does_not_cargo_install_ripgrep() {
 }
 
 #[test]
-fn just_install_uses_git_flake_uri_not_path_and_pins_gc_root() {
+fn just_install_builds_remote_path_flake_without_git_and_pins_gc_root() {
     let Some(root) = skip_or_root() else {
         return;
     };
     let just = read(&root, "justfile");
     let install = recipe_body(&just, "install");
-    assert_install_git_flake_gc_root(&install);
+    assert_install_remote_path_flake_gc_root(&install);
 }
 
 #[test]
@@ -889,10 +909,10 @@ fn just_install_builds_on_builder_over_ssh_and_copies_only_the_output() {
         "just install must nix copy --from the builder store:\n{install}"
     );
     assert!(
-        install.contains("grok-oss-install-src"),
-        "just install must rsync into /home/nixbuilder/grok-oss-install-src:\n{install}"
+        install.contains("/home/nixbuilder/grok-oss-src"),
+        "just install must rsync into /home/nixbuilder/grok-oss-src:\n{install}"
     );
-    assert_install_git_flake_gc_root(&install);
+    assert_install_remote_path_flake_gc_root(&install);
 
     assert!(
         install.contains("just require_remote_builder"),
@@ -939,33 +959,61 @@ fn just_install_builds_on_builder_over_ssh_and_copies_only_the_output() {
         "just install must snapshot tracked and untracked files like check-remote:\n{install}"
     );
     assert!(
-        install.contains(r#"${snapshot}/.git"#)
-            && install.contains("rsync -a .git/")
-            && (install.contains(r#"ls -A "${snapshot}/.git""#)
-                || install.contains(r#"find "${snapshot}/.git""#)),
-        "just install must copy .git/ into ${{snapshot}}/.git/ with rsync -a, and use --delete there only if that destination already has files:\n{install}"
+        !install.contains(".git/")
+            && !install.contains("git+file")
+            && !install.contains("grok-oss-install-src"),
+        "just install must not copy .git/, must not use git+file, and must not rsync grok-oss-install-src:\n{install}"
     );
     assert!(
         install.contains(r#"find "$snapshot" -type d -name target"#) && install.contains("exit 2"),
         "just install must exit 2 if the snapshot still contains a directory named target:\n{install}"
     );
     assert!(
-        install.contains("/home/nixbuilder/grok-oss-install-src")
-            && !install_code.contains("/home/nixbuilder/grok-oss-src"),
-        "just install remote_src is /home/nixbuilder/grok-oss-install-src, separate from grok-oss-src:\n{install}"
+        install.contains(r#"${snapshot}/.grok-git-sha"#)
+            && install.contains("git rev-parse --short=12 HEAD")
+            && install.contains("unknown"),
+        "just install must write ${{snapshot}}/.grok-git-sha from git rev-parse --short=12 HEAD, or unknown if that fails:\n{install}"
+    );
+    for line in install.lines() {
+        let t = line.trim();
+        if t.starts_with('#') || !t.contains(".grok-git-sha") {
+            continue;
+        }
+        assert!(
+            t.contains(r#"${snapshot}/.grok-git-sha"#),
+            "just install must write .grok-git-sha only inside the snapshot temp dir:\n{t}"
+        );
+    }
+    let target_at = install
+        .find(r#"find "$snapshot" -type d -name target"#)
+        .expect("just install must name the snapshot target guard");
+    let sha_at = install
+        .find(r#"${snapshot}/.grok-git-sha"#)
+        .expect("just install must write ${snapshot}/.grok-git-sha");
+    let remote_rsync_at = install
+        .find(r#"${ssh_spec}:${remote_src}/"#)
+        .expect("just install must rsync the snapshot to ${ssh_spec}:${remote_src}/");
+    assert!(
+        target_at < sha_at && sha_at < remote_rsync_at,
+        "just install must write ${{snapshot}}/.grok-git-sha after the target guard and before the rsync to ${{remote_src}}:\n{install}"
+    );
+    assert!(
+        install.contains(r#"remote_src="/home/nixbuilder/grok-oss-src""#)
+            && !install.contains("grok-oss-install-src"),
+        "just install remote_src is /home/nixbuilder/grok-oss-src, not grok-oss-install-src:\n{install}"
     );
     assert!(
         install.contains(r#"ssh -o BatchMode=yes ${NIX_SSHOPTS}"#)
             && install.contains("mkdir -p")
             && install.contains("rsync -a --delete --exclude target")
             && install.contains(r#"-e "ssh -o BatchMode=yes ${NIX_SSHOPTS}""#),
-        "just install must ssh mkdir -p then rsync -a --delete --exclude target the snapshot to grok-oss-install-src:\n{install}"
+        "just install must ssh mkdir -p then rsync -a --delete --exclude target the snapshot to grok-oss-src:\n{install}"
     );
     assert!(
         install.contains(
-            r#"nix build --cores $(just builder_cores) --no-link --print-out-paths 'git+file:///home/nixbuilder/grok-oss-install-src#grok-oss-remote'"#
+            r#"nix build --cores $(just builder_cores) --no-link --print-out-paths 'path:/home/nixbuilder/grok-oss-src#grok-oss-remote'"#
         ) && install.contains(r#"ssh -o BatchMode=yes ${NIX_SSHOPTS}"#),
-        "just install must ssh nix build with NIX_SSHOPTS, just builder_cores, --no-link --print-out-paths git+file:///home/nixbuilder/grok-oss-install-src#grok-oss-remote:\n{install}"
+        "just install must ssh nix build with NIX_SSHOPTS, just builder_cores, --no-link --print-out-paths path:/home/nixbuilder/grok-oss-src#grok-oss-remote:\n{install}"
     );
     assert!(
         install.contains("out_path")
@@ -1027,16 +1075,27 @@ fn just_install_builds_on_builder_over_ssh_and_copies_only_the_output() {
     assert!(
         !install_code.contains("cargo build --release")
             && !install_code.contains("strip --strip-unneeded")
-            && !install_code.contains("path:")
             && !install_code.contains("?rev=")
             && !install_code.contains("--option builders")
             && !install_code.contains("--option max-jobs 0")
             && !install_code.contains("--option fallback false"),
-        "just install must not contain path:, ?rev=, cargo build --release, strip --strip-unneeded, --option builders, --option max-jobs 0, or --option fallback false:\n{install}"
+        "just install must not contain ?rev=, cargo build --release, strip --strip-unneeded, --option builders, --option max-jobs 0, or --option fallback false:\n{install}"
     );
+    for line in install.lines() {
+        let t = line.trim();
+        if t.starts_with('#') || !t.contains("path:") {
+            continue;
+        }
+        assert!(
+            t.contains("ssh")
+                && t.contains("nix build")
+                && t.contains("path:/home/nixbuilder/grok-oss-src#grok-oss-remote"),
+            "path: appears only inside the remote ssh nix build line:\n{t}"
+        );
+    }
     assert!(
-        !install.contains("git+file://${abs}"),
-        "just install must build git+file:///home/nixbuilder/grok-oss-install-src#grok-oss-remote, not a laptop path:\n{install}"
+        !install.contains("git+file://${abs}") && !install.contains("git+file"),
+        "just install must not build git+file://${{abs}} and must not use git+file at all:\n{install}"
     );
     for line in install.lines() {
         let t = line.trim();
@@ -1159,6 +1218,26 @@ fn justfile_nix_retry_and_install_have_no_hardcoded_cores_64() {
             && out_link_test.contains("expected --out-link on the dummy nix argv:")
             && out_link_test.contains("--out-link value must be GROK_NIX_OUT_LINK."),
         "test-nix-retry-out-link-copies-to-local-store stays: omit --store, omit automatic --no-link, pass --out-link:\n{out_link_test}"
+    );
+}
+
+#[test]
+fn grok_oss_nix_reads_grok_git_sha_file_when_present() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let grok = read(&root, "flake/grok-oss.nix");
+    assert!(
+        grok.contains(".grok-git-sha"),
+        "flake/grok-oss.nix must read .grok-git-sha when that file is present:\n{grok}"
+    );
+    assert!(
+        grok.contains("builtins.readFile") || grok.contains("lib.strings.trim"),
+        "flake/grok-oss.nix must use builtins.readFile or lib.strings.trim for .grok-git-sha:\n{grok}"
+    );
+    assert!(
+        grok.contains(r#"self.shortRev or self.dirtyShortRev or "unknown""#),
+        "flake/grok-oss.nix must keep the contiguous fallback self.shortRev or self.dirtyShortRev or \"unknown\":\n{grok}"
     );
 }
 

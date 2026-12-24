@@ -153,7 +153,12 @@ let
     # libduckdb-sys names. Empty off Linux so the build script treats them as unset.
     DUCKDB_LIB_DIR = lib.optionalString pkgs.stdenv.hostPlatform.isLinux "${pkgs.duckdb.lib}/lib";
     DUCKDB_INCLUDE_DIR = lib.optionalString pkgs.stdenv.hostPlatform.isLinux "${pkgs.duckdb.dev}/include";
-    GROK_GIT_SHA = self.shortRev or self.dirtyShortRev or "unknown";
+    # path: trees have no git rev. Read the snapshot stamp when present.
+    GROK_GIT_SHA =
+      if builtins.pathExists ../.grok-git-sha then
+        lib.strings.trim (builtins.readFile ../.grok-git-sha)
+      else
+        self.shortRev or self.dirtyShortRev or "unknown";
     # Cap cargo fan-out inside the pure sandbox (free GHA ~16GB).
     CARGO_BUILD_JOBS = "2";
     RUSTFLAGS = moldRustflags;

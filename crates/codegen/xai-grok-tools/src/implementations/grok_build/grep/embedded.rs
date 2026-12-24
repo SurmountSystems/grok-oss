@@ -448,16 +448,24 @@ mod tests {
             "just install must set GROK_NIX_OUT_LINK under XDG_STATE_HOME / .local/state/grok-oss:\n{install}"
         );
         assert!(
-            install.contains("git+file://") && install.contains("#grok-oss-remote"),
-            "just install must use git+file:// and #grok-oss-remote:\n{install}"
+            install.contains("grok-oss-src")
+                && install.contains("path:/home/nixbuilder/grok-oss-src#grok-oss-remote")
+                && install.contains(".grok-git-sha")
+                && install.contains("git rev-parse --short=12 HEAD"),
+            "just install must reuse grok-oss-src, build path:/home/nixbuilder/grok-oss-src#grok-oss-remote, and stamp .grok-git-sha from git rev-parse --short=12 HEAD:\n{install}"
         );
         assert!(
-            install.contains("grok-oss-install-src")
-                && install.contains("git ls-files -z --cached --others --exclude-standard")
+            install.contains("git ls-files -z --cached --others --exclude-standard")
                 && install.contains("nix copy --from")
                 && install.contains("--print-out-paths")
                 && install.contains("nix-store --add-root"),
-            "just install must snapshot into grok-oss-install-src, nix copy --from the builder, --print-out-paths, and nix-store --add-root:\n{install}"
+            "just install must snapshot with git ls-files, nix copy --from the builder, --print-out-paths, and nix-store --add-root:\n{install}"
+        );
+        assert!(
+            !install.contains(".git/")
+                && !install.contains("git+file")
+                && !install.contains("grok-oss-install-src"),
+            "just install must not copy .git/, must not use git+file, and must not rsync grok-oss-install-src:\n{install}"
         );
         assert!(
             install.contains(".grok-oss-wrapped"),
@@ -466,10 +474,6 @@ mod tests {
         assert!(
             !install.contains("cargo build --release"),
             "just install must not cargo build --release:\n{install}"
-        );
-        assert!(
-            !install.contains("path:"),
-            "just install must not use a path: flake URI:\n{install}"
         );
         assert!(
             !install.contains("strip --strip-unneeded"),

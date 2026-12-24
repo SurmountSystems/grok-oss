@@ -3389,17 +3389,12 @@ install:
     trap 'rm -rf "$snapshot"' EXIT
     git ls-files -z --cached --others --exclude-standard \
       | rsync -a --from0 --delete-missing-args --files-from=- ./ "${snapshot}/"
-    if [[ -d .git ]]; then
-      if [[ -d "${snapshot}/.git" ]] && [[ -n "$(ls -A "${snapshot}/.git" 2>/dev/null || true)" ]]; then
-        rsync -a --delete .git/ "${snapshot}/.git/"
-      else
-        rsync -a .git/ "${snapshot}/.git/"
-      fi
-    fi
     if find "$snapshot" -type d -name target -print -quit | grep -q .; then
       echo "just install: snapshot still contains a target directory" >&2
       exit 2
     fi
+    # Write the stamp on every run. check-remote rsync --delete drops it from the builder tree.
+    printf '%s\n' "$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)" >"${snapshot}/.grok-git-sha"
     store_uri="$(awk '$1 ~ /^ssh-ng:/ { print $1; exit }' "${GROK_NIX_BUILDERS_FILE}")"
     ssh_spec="${store_uri#ssh-ng://}"
     ssh_spec="${ssh_spec%%\?*}"
@@ -3407,12 +3402,12 @@ install:
       echo "just install: builders file has no ssh-ng destination" >&2
       exit 2
     fi
-    remote_src="/home/nixbuilder/grok-oss-install-src"
+    remote_src="/home/nixbuilder/grok-oss-src"
     echo "==> just install: rsync filtered source to the builder"
     ssh -o BatchMode=yes ${NIX_SSHOPTS} "${ssh_spec}" "mkdir -p ${remote_src}"
     rsync -a --delete --exclude target -e "ssh -o BatchMode=yes ${NIX_SSHOPTS}" "${snapshot}/" "${ssh_spec}:${remote_src}/"
     echo "==> just install: nix build grok-oss-remote on the builder"
-    build_out="$(ssh -o BatchMode=yes ${NIX_SSHOPTS} "${ssh_spec}" "nix build --cores $(just builder_cores) --no-link --print-out-paths 'git+file:///home/nixbuilder/grok-oss-install-src#grok-oss-remote'")"
+    build_out="$(ssh -o BatchMode=yes ${NIX_SSHOPTS} "${ssh_spec}" "nix build --cores $(just builder_cores) --no-link --print-out-paths 'path:/home/nixbuilder/grok-oss-src#grok-oss-remote'")"
     store_lines="$(printf '%s\n' "${build_out}" | grep -c '^/nix/store/' || true)"
     nonempty="$(printf '%s\n' "${build_out}" | grep -c . || true)"
     if [[ "${store_lines}" != "1" || "${nonempty}" != "1" ]]; then
@@ -3704,10 +3699,12 @@ test-install-gate:
     }
     install_body="$(awk '/^install:/{p=1;print;next} p&&/^[A-Za-z0-9_[]/{exit} p' "${work}/tree/justfile")"
     grep -q 'strip --strip-unneeded' <<<"${install_body}" && fail "install recipe must not strip the wrapProgram wrapper"
-    grep -q 'git+file://' <<<"${install_body}" || fail "install recipe must use git+file://"
-    grep -q 'path:' <<<"${install_body}" && fail "install recipe must not use path:"
+    grep -qF 'path:/home/nixbuilder/grok-oss-src#grok-oss-remote' <<<"${install_body}" || fail "install recipe must build path:/home/nixbuilder/grok-oss-src#grok-oss-remote"
+    grep -qF 'grok-oss-src' <<<"${install_body}" || fail "install recipe must rsync into grok-oss-src"
+    grep -qF '.git/' <<<"${install_body}" && fail "install recipe must not copy .git/"
+    grep -qF 'git+file' <<<"${install_body}" && fail "install recipe must not use git+file"
+    grep -qF 'grok-oss-install-src' <<<"${install_body}" && fail "install recipe must not rsync grok-oss-install-src"
     grep -q 'cargo build --release' <<<"${install_body}" && fail "install recipe must not cargo build --release"
-    grep -q 'grok-oss-install-src' <<<"${install_body}" || fail "install recipe must rsync into grok-oss-install-src"
     grep -q 'git ls-files -z --cached --others --exclude-standard' <<<"${install_body}" || fail "install recipe must snapshot with git ls-files"
     grep -q 'nix copy --from' <<<"${install_body}" || fail "install recipe must nix copy --from"
     grep -q -- '--print-out-paths' <<<"${install_body}" || fail "install recipe must pass --print-out-paths"
@@ -3732,10 +3729,12 @@ test-install-gate:
     }
     assert_nix_argv() {
       [[ -s "${argv_dump}" ]] || fail "stub ssh nix build did not dump argv"
-      grep -q 'git+file://' "${argv_dump}" || fail "nix argv missing git+file://"
+      grep -qF 'path:/home/nixbuilder/grok-oss-src#grok-oss-remote' "${argv_dump}" || fail "nix argv missing path:/home/nixbuilder/grok-oss-src#grok-oss-remote"
+      grep -qF 'grok-oss-src' "${argv_dump}" || fail "nix argv missing grok-oss-src"
       grep -q 'grok-oss-remote' "${argv_dump}" || fail "nix argv missing grok-oss-remote"
-      grep -q 'grok-oss-install-src' "${argv_dump}" || fail "nix argv missing grok-oss-install-src"
-      grep -q 'path:' "${argv_dump}" && fail "nix argv must not contain path:"
+      grep -qF '.git/' "${argv_dump}" && fail "nix argv must not contain .git/"
+      grep -qF 'git+file' "${argv_dump}" && fail "nix argv must not contain git+file"
+      grep -qF 'grok-oss-install-src' "${argv_dump}" && fail "nix argv must not contain grok-oss-install-src"
       grep -q -- '--print-out-paths' "${argv_dump}" || fail "nix argv missing --print-out-paths"
       grep -q -- '--no-link' "${argv_dump}" || fail "nix argv missing --no-link"
       [[ -s "${copy_dump}" ]] || fail "stub nix copy did not dump argv"
