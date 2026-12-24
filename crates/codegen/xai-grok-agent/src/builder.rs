@@ -2268,6 +2268,64 @@ mod tests {
         .map(|definition| definition.function.name)
         .collect()
     }
+    #[tokio::test]
+    async fn l1_default_agent_advertises_token_report() {
+        let agent = build_pager_agent(
+            crate::config::AgentDefinition::default_grok_build(),
+            true,
+            true,
+        )
+        .await;
+        let names: Vec<String> = agent
+            .tool_definitions()
+            .await
+            .into_iter()
+            .map(|definition| definition.function.name)
+            .collect();
+        let count = names.iter().filter(|name| *name == "token_report").count();
+        assert_eq!(
+            count, 1,
+            "L1 default grok-build must advertise token_report exactly once; got {names:?}"
+        );
+    }
+    #[tokio::test]
+    async fn l2_general_purpose_advertises_token_report() {
+        let names =
+            nested_advertised_names(crate::config::AgentDefinition::general_purpose(), true).await;
+        assert!(
+            names.iter().any(|name| name == "token_report"),
+            "L2 general-purpose must advertise token_report; got {names:?}"
+        );
+    }
+    #[tokio::test]
+    async fn l3_general_purpose_advertises_token_report() {
+        let names =
+            nested_advertised_names(crate::config::AgentDefinition::general_purpose(), false).await;
+        assert!(
+            names.iter().any(|name| name == "token_report"),
+            "L3 general-purpose must advertise token_report; got {names:?}"
+        );
+    }
+    #[tokio::test]
+    async fn grok_build_plan_agent_advertises_token_report() {
+        let agent = build_pager_agent(
+            crate::config::AgentDefinition::grok_build_plan(),
+            true,
+            true,
+        )
+        .await;
+        let names: Vec<String> = agent
+            .tool_definitions()
+            .await
+            .into_iter()
+            .map(|definition| definition.function.name)
+            .collect();
+        let count = names.iter().filter(|name| *name == "token_report").count();
+        assert_eq!(
+            count, 1,
+            "grok-build-plan must advertise token_report exactly once; got {names:?}"
+        );
+    }
     /// GitHub #236: an L2 spawned from L1 must advertise native spawn_subagent.
     /// search_tool / use_tool are MCP discovery, not spawn.
     #[tokio::test]

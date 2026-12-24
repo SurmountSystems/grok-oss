@@ -332,6 +332,45 @@ pub(crate) struct OauthReadiness {
     pub(crate) hydrated: bool,
 }
 
+/// rmcp 3.16 records `StoredCredentials.issuer` on every save and discards
+/// older entries that have none. Credentials already on disk from earlier
+/// versions have no issuer; stamp the discovered authorization server so
+/// `initialize_from_store` keeps the tokens and `refresh_token` will refresh.
+async fn record_authorization_server_on_legacy_credentials(
+    server_name: &str,
+    metadata: &AuthorizationMetadata,
+) {
+    let recorded = metadata
+        .issuer
+        .clone()
+        .unwrap_or_else(|| metadata.token_endpoint.clone());
+    if recorded.is_empty() {
+        return;
+    }
+    let name = server_name.to_string();
+    match tokio::task::spawn_blocking(move || {
+        crate::credentials::McpCredentialStore::stamp_missing_issuer_for_server(&name, &recorded)
+    })
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            tracing::warn!(
+                server = server_name,
+                error = %e,
+                "failed to record the authorization server on stored credentials that predate the issuer field"
+            );
+        }
+        Err(e) => {
+            tracing::warn!(
+                server = server_name,
+                error = %e,
+                "failed to record the authorization server on stored credentials that predate the issuer field"
+            );
+        }
+    }
+}
+
 /// The one prelude to `refresh_token`: bounded discovery (degrading to held metadata), then hydrate the oauth client from the store.
 /// The sole caller of `initialize_from_store`; discovery runs at most once per flow.
 pub(crate) async fn ensure_oauth_ready(
@@ -340,6 +379,7 @@ pub(crate) async fn ensure_oauth_ready(
 ) -> OauthReadiness {
     let discovery = match discover_metadata_bounded(mgr).await {
         Ok(metadata) => {
+            record_authorization_server_on_legacy_credentials(server_name, &metadata).await;
             mgr.set_metadata(metadata);
             Ok(())
         }
