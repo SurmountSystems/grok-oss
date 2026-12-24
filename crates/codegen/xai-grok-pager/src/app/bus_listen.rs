@@ -864,7 +864,11 @@ fn look_live_from_agent(agent: &AgentView) -> SubagentsSnapshot {
 }
 
 fn l1_look_state_token(agent: &AgentView, live: &SubagentsSnapshot) -> String {
-    if agent.plan_approval_view.is_some() || agent.is_plan_viewer() {
+    // Unresolved park or Isolated Preview is Plan ready first, even if a
+    // nested L2 is still running. After Approve/Exit, Isolated Preview can
+    // stay mounted; TUI already leaves chrome unarmed
+    // (`should_arm_plan_decision_chrome`, `plan_loop_status_label`).
+    if agent.look_reports_plan_ready() {
         return "plan_ready".into();
     }
     match agent.session.turn_activity() {
@@ -2164,6 +2168,76 @@ mod look_children_running_tests {
         assert_eq!(look.descendants.len(), 1);
         assert_eq!(look.descendants[0].id, "l2-plan");
         assert_eq!(look.descendants[0].state, "idle");
+    }
+
+    fn mount_plan_preview(agent: &mut AgentView) {
+        let mut viewer =
+            crate::views::file_search::line_viewer::LineViewerState::open_markdown_content(
+                "plan.md",
+                "# Plan\n\nDo the thing\n".to_owned(),
+                None,
+            )
+            .expect("plan preview");
+        viewer.kind = crate::views::file_search::line_viewer::LineViewerKind::PlanPreview;
+        agent.line_viewer = Some(viewer);
+        assert!(
+            agent.is_plan_viewer(),
+            "Isolated Preview must be mounted for this contract"
+        );
+    }
+
+    /// After Approve/Exit (`plan_decision_resolved` true), a parked plan view
+    /// can still be mounted. Look must not report `plan_ready`. TUI chrome
+    /// already stays unarmed (`should_arm_plan_decision_chrome`).
+    #[test]
+    fn look_does_not_report_plan_ready_when_plan_decision_resolved_and_plan_view_is_mounted() {
+        let mut l1 = idle_agent(L1);
+        l1.plan_approval_view = Some(make_plan_approval_view_state());
+        l1.plan_decision_resolved = true;
+
+        assert!(l1.plan_approval_view.is_some());
+        assert!(
+            !l1.should_arm_plan_decision_chrome(),
+            "TUI must not arm Plan ready after a resolved decision"
+        );
+        assert_ne!(
+            l1.plan_loop_status_label(),
+            Some(crate::views::plan_approval_view::PLAN_READY_STATUS),
+            "TUI status must not paint Plan ready after a resolved decision"
+        );
+        assert_ne!(
+            look_activity_state(&l1),
+            "plan_ready",
+            "look must not report plan_ready after a resolved decision with the plan view still mounted"
+        );
+        assert_eq!(look_state_from_agent(&l1).state, "idle");
+    }
+
+    /// Isolated Preview after Approve/Exit (`/view-plan`,
+    /// `show_active_resolved_plan_file_if_hidden`) stays mounted with
+    /// `plan_decision_resolved` true. Look must not report `plan_ready`.
+    #[test]
+    fn look_does_not_report_plan_ready_when_plan_decision_resolved_and_plan_preview_is_mounted() {
+        let mut l1 = idle_agent(L1);
+        l1.plan_decision_resolved = true;
+        mount_plan_preview(&mut l1);
+
+        assert!(l1.plan_approval_view.is_none());
+        assert!(
+            !l1.should_arm_plan_decision_chrome(),
+            "TUI must not arm Plan ready for Isolated Preview after a resolved decision"
+        );
+        assert_ne!(
+            l1.plan_loop_status_label(),
+            Some(crate::views::plan_approval_view::PLAN_READY_STATUS),
+            "TUI status must not paint Plan ready for Isolated Preview after a resolved decision"
+        );
+        assert_ne!(
+            look_activity_state(&l1),
+            "plan_ready",
+            "look must not report plan_ready after a resolved decision with Isolated Preview still mounted"
+        );
+        assert_eq!(look_state_from_agent(&l1).state, "idle");
     }
 
     /// finished == true descendants are skipped. L1 is idle.

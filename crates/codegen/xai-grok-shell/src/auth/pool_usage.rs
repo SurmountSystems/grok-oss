@@ -48,6 +48,37 @@ pub struct PoolAccountUsage {
     pub rate_limited_until: Option<Timestamp>,
     /// This account is the live key for this session now.
     pub live: bool,
+    /// `"ok"` | `"refresh_rejected"` | `"refresh_backed_off"`.
+    /// Printed even when [`Self::reading`] is `"shared_snapshot"`.
+    pub refresh_health: &'static str,
+    /// Copied from the pool slot when a refresh block is stored.
+    pub refresh_blocked_until: Option<Timestamp>,
+    /// Copied from the pool slot when a refresh block is stored. Short name, never a token.
+    pub refresh_blocked_reason: Option<String>,
+}
+
+impl Default for PoolAccountUsage {
+    fn default() -> Self {
+        Self {
+            order: 0,
+            account: String::new(),
+            plan: None,
+            period: "unknown",
+            used_pct: None,
+            remaining_pct: None,
+            expected_pct: None,
+            pace: "unknown",
+            pace_points: None,
+            next_reset: None,
+            reading: "not_polled",
+            read_at: None,
+            rate_limited_until: None,
+            live: false,
+            refresh_health: "ok",
+            refresh_blocked_until: None,
+            refresh_blocked_reason: None,
+        }
+    }
 }
 
 impl Serialize for PoolAccountUsage {
@@ -66,7 +97,7 @@ impl Serialize for PoolAccountUsage {
         } else {
             self.pace
         };
-        let mut st = serializer.serialize_struct("PoolAccountUsage", 15)?;
+        let mut st = serializer.serialize_struct("PoolAccountUsage", 18)?;
         st.serialize_field("order", &self.order)?;
         st.serialize_field("account", &self.account)?;
         if let Some(plan) = self.plan.as_deref() {
@@ -100,6 +131,13 @@ impl Serialize for PoolAccountUsage {
             st.serialize_field("rate_limited_until", &v)?;
         }
         st.serialize_field("live", &self.live)?;
+        st.serialize_field("refresh_health", &self.refresh_health)?;
+        if let Some(v) = self.refresh_blocked_until {
+            st.serialize_field("refresh_blocked_until", &v)?;
+        }
+        if let Some(reason) = self.refresh_blocked_reason.as_deref() {
+            st.serialize_field("refresh_blocked_reason", reason)?;
+        }
         st.end()
     }
 }
@@ -122,6 +160,29 @@ pub struct PoolTotalUsage {
     pub earliest_reset: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_reset: Option<Timestamp>,
+    /// Slots whose [`PoolAccountUsage::refresh_health`] is `"ok"`.
+    pub healthy_slots: usize,
+    /// Slots whose stored reason is `"rejected"` and need a new sign-in.
+    pub need_sign_in: usize,
+}
+
+impl Default for PoolTotalUsage {
+    fn default() -> Self {
+        Self {
+            known_accounts: 0,
+            unknown_accounts: 0,
+            distinct_pools: 0,
+            shared_unified_pool: false,
+            used_pct: None,
+            expected_pct: None,
+            pace: "unknown",
+            pace_points: None,
+            earliest_reset: None,
+            latest_reset: None,
+            healthy_slots: 0,
+            need_sign_in: 0,
+        }
+    }
 }
 
 /// Limits-leader identity for this printout. B6 owns election; this does not take that lock.
@@ -373,7 +434,7 @@ fn account_from_pool_slot(
     live: bool,
     plan: Option<String>,
 ) -> PoolAccountUsage {
-    fill_account(
+    let mut acct = fill_account(
         order,
         mask_account_email(&slot.email),
         row,
@@ -383,7 +444,13 @@ fn account_from_pool_slot(
         live,
         slot.reset_time,
         plan,
-    )
+    );
+    let (refresh_health, refresh_blocked_until, refresh_blocked_reason) =
+        refresh_print_from_slot(slot);
+    acct.refresh_health = refresh_health;
+    acct.refresh_blocked_until = refresh_blocked_until;
+    acct.refresh_blocked_reason = refresh_blocked_reason;
+    acct
 }
 
 fn account_from_listing(
@@ -475,6 +542,9 @@ fn fill_account(
             read_at: if row.is_some() { read_at } else { None },
             rate_limited_until,
             live,
+            refresh_health: "ok",
+            refresh_blocked_until: None,
+            refresh_blocked_reason: None,
         };
     }
 
@@ -509,7 +579,31 @@ fn fill_account(
         read_at,
         rate_limited_until,
         live,
+        refresh_health: "ok",
+        refresh_blocked_until: None,
+        refresh_blocked_reason: None,
     }
+}
+
+/// Printout health from the stored refresh block. Does not change `slot_is_dead`.
+fn refresh_print_from_slot(
+    slot: &xai_grok_login::PoolSlot,
+) -> (&'static str, Option<Timestamp>, Option<String>) {
+    if slot.refresh_blocked_reason.as_deref() == Some("rejected") {
+        return (
+            "refresh_rejected",
+            slot.refresh_blocked_until,
+            slot.refresh_blocked_reason.clone(),
+        );
+    }
+    if slot.refresh_blocked_until.is_some() || slot.refresh_blocked_reason.is_some() {
+        return (
+            "refresh_backed_off",
+            slot.refresh_blocked_until,
+            slot.refresh_blocked_reason.clone(),
+        );
+    }
+    ("ok", None, None)
 }
 
 fn poll_fail_reason_label(outcome: &str) -> Option<&'static str> {
@@ -561,6 +655,14 @@ fn totals_from_accounts(
     let known: Vec<&PoolAccountUsage> = accounts.iter().filter(|a| a.used_pct.is_some()).collect();
     let known_accounts = known.len();
     let unknown_accounts = accounts.len().saturating_sub(known_accounts);
+    let healthy_slots = accounts
+        .iter()
+        .filter(|acct| acct.refresh_health == "ok")
+        .count();
+    let need_sign_in = accounts
+        .iter()
+        .filter(|acct| acct.refresh_health == "refresh_rejected")
+        .count();
     if known.is_empty() {
         return PoolTotalUsage {
             known_accounts: 0,
@@ -573,6 +675,8 @@ fn totals_from_accounts(
             pace_points: None,
             earliest_reset: None,
             latest_reset: None,
+            healthy_slots,
+            need_sign_in,
         };
     }
 
@@ -641,6 +745,8 @@ fn totals_from_accounts(
         pace_points,
         earliest_reset,
         latest_reset,
+        healthy_slots,
+        need_sign_in,
     }
 }
 
@@ -1603,5 +1709,152 @@ mod tests {
                 "must not copy a sibling unified percent onto {outcome}"
             );
         }
+    }
+
+    /// Named contract: `grok-oss limits pool` prints refresh health beside a
+    /// shared snapshot reading. A stored `rejected` reason is
+    /// `refresh_rejected` even when `reading` is `shared_snapshot`. The total
+    /// names how many slots are healthy and how many need a new sign-in.
+    #[test]
+    fn limits_pool_shows_rejected_slot_health_beside_shared_snapshot() {
+        let home = tempfile::TempDir::new().expect("temp");
+        let now = dt(2026, 8, 4, 12);
+        let blocked_until = "2026-12-25T00:00:00Z";
+        std::fs::write(
+            home.path().join("supergrok_pool.json"),
+            serde_json::json!({
+                "slots": [
+                    {
+                        "email": "user1@example.com",
+                        "user_id": "user-1",
+                        "order": 1
+                    },
+                    {
+                        "email": "user2@example.com",
+                        "user_id": "user-2",
+                        "order": 2,
+                        "refresh_blocked_until": blocked_until,
+                        "refresh_blocked_reason": "rejected"
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .expect("pool file");
+        write_snap(
+            home.path(),
+            now,
+            vec![
+                identity(
+                    "user-1",
+                    Some(40.0),
+                    Some("2026-08-08T00:00:00Z"),
+                    Some("USAGE_PERIOD_TYPE_WEEKLY"),
+                    None,
+                ),
+                identity(
+                    "user-2",
+                    Some(50.0),
+                    Some("2026-08-08T00:00:00Z"),
+                    Some("USAGE_PERIOD_TYPE_WEEKLY"),
+                    None,
+                ),
+            ],
+        );
+        let report = build_pool_usage_report(home.path(), now);
+        assert_eq!(report.mode, "pooled");
+        assert_eq!(report.accounts.len(), 2);
+        let healthy = report
+            .accounts
+            .iter()
+            .find(|acct| acct.order == 1)
+            .expect("healthy slot");
+        let rejected = report
+            .accounts
+            .iter()
+            .find(|acct| acct.order == 2)
+            .expect("rejected slot");
+        assert_eq!(healthy.reading, "shared_snapshot");
+        assert_eq!(rejected.reading, "shared_snapshot");
+        let json = serde_json::to_value(&report).expect("json");
+        let dumped = json.to_string();
+        assert!(
+            !dumped.contains("eyJ") && !dumped.contains("tok-"),
+            "printout must never print a token: {dumped}"
+        );
+        let accounts = json
+            .get("accounts")
+            .and_then(serde_json::Value::as_array)
+            .expect("accounts");
+        let row_ok = accounts
+            .iter()
+            .find(|row| row.get("order") == Some(&serde_json::json!(1)))
+            .expect("order 1 json");
+        let row_rejected = accounts
+            .iter()
+            .find(|row| row.get("order") == Some(&serde_json::json!(2)))
+            .expect("order 2 json");
+        assert_eq!(
+            row_ok.get("reading").and_then(serde_json::Value::as_str),
+            Some("shared_snapshot")
+        );
+        assert_eq!(
+            row_ok
+                .get("refresh_health")
+                .and_then(serde_json::Value::as_str),
+            Some("ok"),
+            "healthy slot refresh_health: {row_ok}"
+        );
+        assert!(
+            row_ok.get("refresh_blocked_reason").is_none(),
+            "healthy slot must omit refresh_blocked_reason: {row_ok}"
+        );
+        assert!(
+            row_ok.get("refresh_blocked_until").is_none(),
+            "healthy slot must omit refresh_blocked_until: {row_ok}"
+        );
+        assert_eq!(
+            row_rejected
+                .get("reading")
+                .and_then(serde_json::Value::as_str),
+            Some("shared_snapshot"),
+            "rejected slot keeps shared_snapshot reading: {row_rejected}"
+        );
+        assert_eq!(
+            row_rejected
+                .get("refresh_health")
+                .and_then(serde_json::Value::as_str),
+            Some("refresh_rejected"),
+            "rejected slot prints refresh_rejected beside shared_snapshot: {row_rejected}"
+        );
+        assert_eq!(
+            row_rejected
+                .get("refresh_blocked_reason")
+                .and_then(serde_json::Value::as_str),
+            Some("rejected"),
+            "stored block reason prints: {row_rejected}"
+        );
+        assert_eq!(
+            row_rejected
+                .get("refresh_blocked_until")
+                .and_then(serde_json::Value::as_str),
+            Some(blocked_until),
+            "stored block until prints: {row_rejected}"
+        );
+        let total = json.get("total").expect("total");
+        assert_eq!(
+            total
+                .get("healthy_slots")
+                .and_then(serde_json::Value::as_u64),
+            Some(1),
+            "total names how many slots are healthy: {total}"
+        );
+        assert_eq!(
+            total
+                .get("need_sign_in")
+                .and_then(serde_json::Value::as_u64),
+            Some(1),
+            "total names how many slots need a new sign-in: {total}"
+        );
     }
 }

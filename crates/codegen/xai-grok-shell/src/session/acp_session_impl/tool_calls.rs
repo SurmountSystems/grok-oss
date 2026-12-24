@@ -336,14 +336,26 @@ impl PlanApprovalOutcome {
     }
 }
 /// Classify an `ext_method` failure.
-/// Returns `false` when it was delivered but the client went away before answering (quit / disconnect / leader restart).
-/// Any other error (including a non-`acp_send` error) defaults to `false` so the approval is kept pending and never auto-approved.
+/// `true` only when the request was never enqueued (headless / no client wired).
+/// RecvFailed is not this: the peer received the request, then dropped the
+/// response channel. That is still a connected client until a later SendFailed.
+/// Any other error defaults to `false` so the approval is kept pending and never auto-approved.
 fn ext_method_no_client(err: &Error) -> bool {
     matches!(
         xai_acp_lib::acp_channel_failure(err),
         Some(xai_acp_lib::AcpChannelFailure::SendFailed)
     )
 }
+
+/// RecvFailed: send succeeded, then `response_tx` was dropped without a reply.
+/// The ACP gateway is still open. Re-issue the reverse-request; do not treat this as disconnect.
+fn ext_method_recv_failed(err: &Error) -> bool {
+    matches!(
+        xai_acp_lib::acp_channel_failure(err),
+        Some(xai_acp_lib::AcpChannelFailure::RecvFailed)
+    )
+}
+
 /// CONTENT-gated tool bodies for the external stream. Capture-time cap so
 /// multi-MB bodies are not retained; emit still drops them when CONTENT is off.
 fn external_tool_bodies(
@@ -2376,6 +2388,8 @@ impl SessionActor {
                     return Ok(Err(ToolLoop::Continue));
                 }
                 Err(err) => {
+                    // RecvFailed while connected remounts inside request_plan_approval.
+                    // This branch is SendFailed/quit, or RecvFailed followed by SendFailed.
                     if ext_method_no_client(&Error::from(err.clone())) {
                         tracing::debug!(
                             %err,
@@ -2514,32 +2528,52 @@ impl SessionActor {
             !ext_req.session_id.is_empty(),
             "exit_plan_mode reverse-request must carry a non-empty sessionId (design §5.4)"
         );
-        let ext_request = acp::ExtRequest::new(
-            "x.ai/exit_plan_mode",
+        let ext_params: std::sync::Arc<serde_json::value::RawValue> =
             serde_json::value::to_raw_value(&ext_req)
                 .expect("ExitPlanModeExtRequest serialization should not fail")
-                .into(),
-        );
+                .into();
         self.dispatch_permission_prompt_notification("Plan approval requested")
             .await;
         self.plan_mode.lock().set_awaiting_plan_approval(true);
         self.persist_plan_mode_state();
         let clear_awaiting = AwaitingApprovalGuard(self);
-        let resp = {
-            let _pending_guard = crate::session::pending_interaction::PendingInteractionGuard::new(
-                self.pending_interactions.clone(),
-                self.notifications.gateway.clone(),
-                self.session_info.id.clone(),
-                tool_call_id.to_string(),
-                crate::session::pending_interaction::PendingKind::PlanApproval,
-            );
-            self.notifications.gateway.ext_method(ext_request).await
-        };
-        let raw = match resp {
-            Ok(raw) => raw,
-            Err(err) => {
-                clear_awaiting.disarm();
-                return Err(err.into());
+        // RecvFailed means the request was delivered and the response channel
+        // dropped. The gateway is still open: remount a live waiter. SendFailed
+        // after that RecvFailed is the client leaving; keep the last RecvFailed
+        // so prepare_tool_call does not take the headless auto-leave path.
+        let mut last_recv_failed: Option<Error> = None;
+        let raw = loop {
+            let ext_request = acp::ExtRequest::new("x.ai/exit_plan_mode", ext_params.clone());
+            let resp = {
+                let _pending_guard =
+                    crate::session::pending_interaction::PendingInteractionGuard::new(
+                        self.pending_interactions.clone(),
+                        self.notifications.gateway.clone(),
+                        self.session_info.id.clone(),
+                        tool_call_id.to_string(),
+                        crate::session::pending_interaction::PendingKind::PlanApproval,
+                    );
+                self.notifications.gateway.ext_method(ext_request).await
+            };
+            match resp {
+                Ok(raw) => break raw,
+                Err(err) if ext_method_recv_failed(&err) => {
+                    tracing::info!(
+                        %err,
+                        "exit_plan_mode: RecvFailed while the client is still connected; re-issuing live waiter"
+                    );
+                    last_recv_failed = Some(err);
+                    tokio::task::yield_now().await;
+                }
+                Err(err) => {
+                    clear_awaiting.disarm();
+                    if ext_method_no_client(&err)
+                        && let Some(recv_err) = last_recv_failed.take()
+                    {
+                        return Err(recv_err.into());
+                    }
+                    return Err(err.into());
+                }
             }
         };
         Ok(
@@ -4698,8 +4732,9 @@ mod plan_mode_edit_gate_tests {
 #[cfg(test)]
 mod plan_approval_helper_tests {
     use super::{
-        PlanApprovalOutcome, ResumeAction, ext_method_no_client, mid_turn_approved_tool_result,
-        mid_turn_decision, questions_plan_message, resume_action_for, revise_plan_message,
+        PlanApprovalOutcome, ResumeAction, ext_method_no_client, ext_method_recv_failed,
+        mid_turn_approved_tool_result, mid_turn_decision, questions_plan_message,
+        resume_action_for, revise_plan_message,
     };
     use xai_grok_tools::implementations::grok_build::exit_plan_mode::ExitPlanModeExtResponse;
     fn resp(outcome: &str) -> ExitPlanModeExtResponse {
@@ -4740,6 +4775,23 @@ mod plan_approval_helper_tests {
         assert!(!ext_method_no_client(&xai_acp_lib::acp_internal_error(
             "unrelated internal error"
         )));
+    }
+    #[test]
+    fn ext_method_recv_failed_matches_tagged_recv_and_is_not_no_client() {
+        let err = xai_acp_lib::acp_internal_error(
+            "unable to receive 'ext_method' response, channel closed",
+        )
+        .data(serde_json::json!({"xaiAcpChannelFailure": "recv_failed"}));
+        assert!(ext_method_recv_failed(&err));
+        assert!(!ext_method_no_client(&err));
+    }
+    #[test]
+    fn ext_method_no_client_matches_tagged_send_and_is_not_recv() {
+        let err =
+            xai_acp_lib::acp_internal_error("unable to send 'ext_method' request, channel closed")
+                .data(serde_json::json!({"xaiAcpChannelFailure": "send_failed"}));
+        assert!(ext_method_no_client(&err));
+        assert!(!ext_method_recv_failed(&err));
     }
     #[test]
     fn revise_plan_message_includes_feedback_when_present() {

@@ -111,6 +111,36 @@ fn quality_src(root: &Path) -> String {
     s
 }
 
+fn assert_jobs_helper_pins_80(src: &str, where_: &str) {
+    assert!(
+        src.contains("NIX_BUILD_CORES:-80"),
+        "{where_} must default cargoJobs from NIX_BUILD_CORES to 80:\n{src}"
+    );
+    assert!(
+        src.contains("cargoJobs=80"),
+        "{where_} must fall back and pin cargoJobs to 80:\n{src}"
+    );
+    assert!(
+        src.contains("\"$cargoJobs\" -gt 80")
+            || src.contains("cargoJobs\" -gt 80")
+            || src.contains("\"${cargoJobs}\" -gt 80"),
+        "{where_}: when NIX_BUILD_CORES is greater than 80, cargo jobs stay capped at 80:\n{src}"
+    );
+    assert!(
+        src.contains("\"$cargoJobs\" -le 80")
+            || src.contains("cargoJobs\" -le 80")
+            || src.contains("\"${cargoJobs}\" -le 80"),
+        "{where_}: when NIX_BUILD_CORES is 80 or less (including 0, 1, and 2 through 79), cargo jobs must become 80:\n{src}"
+    );
+    assert!(
+        (src.contains("\"$linkJobs\" -gt 80")
+            || src.contains("linkJobs\" -gt 80")
+            || src.contains("\"${linkJobs}\" -gt 80"))
+            && src.contains("linkJobs=80"),
+        "{where_} must cap linkJobs at 80:\n{src}"
+    );
+}
+
 fn quality_gate_build_phase(quality_nix: &str) -> &str {
     let quality_block = quality_nix
         .split("workspace-cargo-quality = craneLib.mkCargoDerivation")
@@ -1546,6 +1576,19 @@ fn workspace_quality_source_matches_just_test() {
         return;
     };
     let quality = quality_src(&root);
+    let quality_nix = read(&root, "flake/workspace-quality.nix");
+    let named_nix = read(&root, "flake/workspace-named-test.nix");
+    let just = read(&root, "justfile");
+    let check_remote = recipe_body(&just, "check-remote");
+    let test_remote = recipe_body(&just, "test-remote");
+    let artifacts_block = quality_nix
+        .split("workspaceCargoArtifacts = craneLib.buildDepsOnly")
+        .nth(1)
+        .unwrap_or("");
+    let quality_block = quality_nix
+        .split("workspace-cargo-quality = craneLib.mkCargoDerivation")
+        .nth(1)
+        .unwrap_or("");
     assert!(
         quality.contains("clippy-driver"),
         "workspace-cargo-quality must lint with clippy-driver"
@@ -1594,12 +1637,40 @@ fn workspace_quality_source_matches_just_test() {
     );
     assert!(
         quality.contains("--build-jobs \"$CARGO_LINK_JOBS\""),
-        "quality nextest compile/link must pass --build-jobs \"$CARGO_LINK_JOBS\" (not 32 parallel mold links)"
+        "quality nextest compile/link must pass --build-jobs \"$CARGO_LINK_JOBS\" (cap 80 parallel mold links)"
     );
-    // link jobs are 32 because the nix-daemon MemoryMax on surmount-1 is 192G.
     assert!(
-        quality.contains("CARGO_LINK_JOBS") && quality.contains("\"$linkJobs\" -gt 32"),
-        "quality must cap CARGO_LINK_JOBS at 32 (nix-daemon MemoryMax on surmount-1 is 192G):\n{quality}"
+        quality_nix.contains("CARGO_BUILD_JOBS = \"80\""),
+        "flake/workspace-quality.nix must set CARGO_BUILD_JOBS = \"80\""
+    );
+    assert!(
+        quality_block.contains("CARGO_BUILD_JOBS = \"80\""),
+        "workspace-cargo-quality must set CARGO_BUILD_JOBS = \"80\""
+    );
+    assert!(
+        artifacts_block.contains("CARGO_BUILD_JOBS = \"80\""),
+        "workspaceCargoArtifacts (quality-deps) must set CARGO_BUILD_JOBS = \"80\""
+    );
+    assert!(
+        named_nix.contains("CARGO_BUILD_JOBS = \"80\""),
+        "flake/workspace-named-test.nix must set CARGO_BUILD_JOBS = \"80\""
+    );
+    assert!(
+        !quality_nix.contains("CARGO_BUILD_JOBS = \"64\""),
+        "flake/workspace-quality.nix must not keep CARGO_BUILD_JOBS = \"64\""
+    );
+    assert!(
+        !named_nix.contains("CARGO_BUILD_JOBS = \"64\""),
+        "flake/workspace-named-test.nix must not keep CARGO_BUILD_JOBS = \"64\""
+    );
+    assert!(
+        !quality.contains("CARGO_BUILD_JOBS = \"32\""),
+        "quality / artifacts / named-test owned by this helper must not keep CARGO_BUILD_JOBS = \"32\""
+    );
+    // link jobs are 80 because the nix-daemon MemoryMax on surmount-1 is 192G.
+    assert!(
+        quality.contains("CARGO_LINK_JOBS") && quality.contains("\"$linkJobs\" -gt 80"),
+        "quality must cap CARGO_LINK_JOBS at 80 (nix-daemon MemoryMax on surmount-1 is 192G):\n{quality}"
     );
     assert!(
         !quality.contains("--no-run"),
@@ -1627,14 +1698,6 @@ fn workspace_quality_source_matches_just_test() {
     assert!(
         quality.contains("surmount-remote"),
         "workspace rustc must require surmount-remote"
-    );
-    assert!(
-        quality.contains("CARGO_BUILD_JOBS = \"64\""),
-        "workspace-cargo-quality must set CARGO_BUILD_JOBS = \"64\""
-    );
-    assert!(
-        !quality.contains("CARGO_BUILD_JOBS = \"32\""),
-        "quality / artifacts / named-test owned by this helper must not keep CARGO_BUILD_JOBS = \"32\""
     );
     assert!(
         quality.contains("CARGO_PROFILE = \"dev\""),
@@ -1678,7 +1741,7 @@ fn workspace_quality_source_matches_just_test() {
     );
     assert!(
         !quality.contains("\"$cargoJobs\" -lt 2") && !quality.contains("cargoJobs\" -lt 2"),
-        "old promotion-only-for-0-or-1 must go; 2 through 63 must not remain cargo jobs"
+        "old promotion-only-for-0-or-1 must go; 2 through 79 must not remain cargo jobs"
     );
     assert!(
         !quality.contains("\"$cargoJobs\" -le 32")
@@ -1688,13 +1751,16 @@ fn workspace_quality_source_matches_just_test() {
         "do not leave a 32 cargo-jobs floor or cap in this helper"
     );
     assert!(
-        quality.contains("\"$cargoJobs\" -le 64") || quality.contains("cargoJobs\" -le 64"),
-        "when NIX_BUILD_CORES is 64 or less (including 0, 1, and 2 through 63), cargo jobs must become 64"
+        quality.contains("\"$cargoJobs\" -le 80") || quality.contains("cargoJobs\" -le 80"),
+        "when NIX_BUILD_CORES is 80 or less (including 0, 1, and 2 through 79), cargo jobs must become 80"
     );
     assert!(
-        quality.contains("\"$cargoJobs\" -gt 64") || quality.contains("cargoJobs\" -gt 64"),
-        "when NIX_BUILD_CORES is greater than 64, cargo jobs stay capped at 64"
+        quality.contains("\"$cargoJobs\" -gt 80") || quality.contains("cargoJobs\" -gt 80"),
+        "when NIX_BUILD_CORES is greater than 80, cargo jobs stay capped at 80"
     );
+    assert_jobs_helper_pins_80(&quality_nix, "workspaceCargoJobsFromCores");
+    assert_jobs_helper_pins_80(&check_remote, "check-remote builder script");
+    assert_jobs_helper_pins_80(&test_remote, "test-remote builder script");
     assert!(
         !quality.contains("-j1") && !quality.contains("--jobs 1"),
         "quality clippy/jobserver must not pass -j1 / --jobs 1"
@@ -1965,7 +2031,7 @@ fn workspace_lockfile_has_no_yanked_aes_chacha20_spin() {
             && !manifest.contains("RustCrypto/stream-ciphers")
             && !manifest.contains("git = \"https://github.com/rustls/rustls\"")
             && !manifest.contains("git = \"https://github.com/yfedoseev/office_oxide\""),
-        "chacha20 0.10.2 and rustls 0.23.47 come from the 7-day index. office_oxide 0.1.17 is the crates.io release named on 2026-11-15, ahead of that delay. None of them is a git pin or a path copy:\n{manifest}"
+        "chacha20 0.10.2 and rustls 0.23.49 come from the crates.io index. office_oxide 0.1.17 is the crates.io release named on 2026-11-15, ahead of that delay. None of them is a git pin or a path copy:\n{manifest}"
     );
     let lock = read(&root, "Cargo.lock");
     for (name, version) in [
@@ -1987,7 +2053,7 @@ fn workspace_lockfile_has_no_yanked_aes_chacha20_spin() {
     let registry = "source = \"registry+https://github.com/rust-lang/crates.io-index\"";
     for (name, version) in [
         ("chacha20", "0.10.2"),
-        ("rustls", "0.23.47"),
+        ("rustls", "0.23.49"),
         ("office_oxide", "0.1.17"),
     ] {
         let pkg = lock.split("[[package]]").find(|pkg| {
@@ -2157,12 +2223,39 @@ fn grok_oss_remote_skips_check_and_uses_full_remote_codegen() {
         "cargoArtifactsRemote must set CARGO_INCREMENTAL = \"0\" and CARGO_PROFILE_RELEASE_CODEGEN_UNITS = \"80\":\n{artifacts_remote}"
     );
     assert!(
+        pkg_remote.contains("CARGO_BUILD_JOBS = \"80\"")
+            && pkg_remote.contains("CARGO_PROFILE_RELEASE_LTO = \"off\"")
+            && pkg_remote.contains("CARGO_PROFILE_RELEASE_OPT_LEVEL = \"3\"")
+            && pkg_remote.contains("CARGO_PROFILE_RELEASE_TRIM_PATHS = \"all\"")
+            && pkg_remote.contains("MOLD_JOBS = \"80\"")
+            && pkg_remote.contains("RUSTFLAGS = remoteSpeedRustflags")
+            && artifacts_remote.contains("CARGO_BUILD_JOBS = \"80\"")
+            && artifacts_remote.contains("CARGO_PROFILE_RELEASE_LTO = \"off\"")
+            && artifacts_remote.contains("CARGO_PROFILE_RELEASE_OPT_LEVEL = \"3\"")
+            && artifacts_remote.contains("CARGO_PROFILE_RELEASE_TRIM_PATHS = \"all\"")
+            && artifacts_remote.contains("MOLD_JOBS = \"80\"")
+            && artifacts_remote.contains("RUSTFLAGS = remoteSpeedRustflags"),
+        "remote drvs must set CARGO_BUILD_JOBS=80, LTO off, opt-level 3, trim-paths all, MOLD_JOBS 80, remoteSpeedRustflags:\npkg_remote:{pkg_remote}\nartifacts_remote:{artifacts_remote}"
+    );
+    assert!(
+        grok.contains("remoteSpeedRustflags")
+            && grok.contains("-C embed-metadata=no")
+            && grok.contains("-C link-arg=-Wl,--threads=80")
+            && grok.contains("-C link-arg=-fuse-ld=mold"),
+        "grok-oss.nix must define remoteSpeedRustflags with mold --threads=80 and embed-metadata=no"
+    );
+    assert!(
         !pkg.contains("doCheck = false"),
         "local grok-oss must not set doCheck = false:\n{pkg}"
     );
     assert!(
         grok.contains("CARGO_BUILD_JOBS = \"2\""),
         "commonArgs / grok-oss must keep CARGO_BUILD_JOBS = \"2\" for the local/GHA package sandbox"
+    );
+    assert!(
+        !pkg.contains("CARGO_BUILD_JOBS = \"80\"")
+            && !artifacts.contains("CARGO_BUILD_JOBS = \"80\""),
+        "local grok-oss and local cargoArtifacts must not set CARGO_BUILD_JOBS = \"80\":\npkg:{pkg}\nartifacts:{artifacts}"
     );
     assert!(
         !artifacts_remote.contains("CARGO_PROFILE_RELEASE_STRIP"),
@@ -2172,15 +2265,17 @@ fn grok_oss_remote_skips_check_and_uses_full_remote_codegen() {
         !pkg.contains("CARGO_INCREMENTAL = \"0\"")
             && !pkg.contains("CARGO_PROFILE_RELEASE_CODEGEN_UNITS = \"80\"")
             && !pkg.contains("CARGO_PROFILE_RELEASE_STRIP = \"symbols\"")
+            && !pkg.contains("RUSTFLAGS = remoteSpeedRustflags")
             && !artifacts.contains("CARGO_INCREMENTAL = \"0\"")
             && !artifacts.contains("CARGO_PROFILE_RELEASE_CODEGEN_UNITS = \"80\"")
-            && !artifacts.contains("CARGO_PROFILE_RELEASE_STRIP = \"symbols\""),
-        "remote codegen and strip env stay off local grok-oss and local cargoArtifacts:\npkg:{pkg}\nartifacts:{artifacts}"
+            && !artifacts.contains("CARGO_PROFILE_RELEASE_STRIP = \"symbols\"")
+            && !artifacts.contains("RUSTFLAGS = remoteSpeedRustflags"),
+        "remote codegen, strip, and remoteSpeedRustflags stay off local grok-oss and local cargoArtifacts:\npkg:{pkg}\nartifacts:{artifacts}"
     );
 }
 
 #[test]
-fn just_install_enables_ssh_compression() {
+fn just_install_does_not_enable_ssh_compression() {
     let Some(root) = skip_or_root() else {
         return;
     };
@@ -2195,12 +2290,12 @@ fn just_install_enables_ssh_compression() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        install_code.lines().any(|line| {
+        !install_code.lines().any(|line| {
             let t = line.trim();
             t.contains("-o Compression=yes")
                 && (t.contains("extra_ssh") || t.contains("NIX_SSHOPTS"))
         }),
-        "just install extra_ssh / NIX_SSHOPTS must enable SSH compression (-o Compression=yes):\n{install}"
+        "just install extra_ssh / NIX_SSHOPTS must not contain -o Compression=yes:\n{install}"
     );
     assert!(
         install.contains(extra_ssh_known_hosts),

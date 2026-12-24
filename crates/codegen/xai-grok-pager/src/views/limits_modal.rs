@@ -1990,6 +1990,9 @@ mod tests {
                     read_at: Some(since),
                     rate_limited_until: None,
                     live: true,
+                    refresh_health: "ok",
+                    refresh_blocked_until: None,
+                    refresh_blocked_reason: None,
                 },
                 xai_grok_shell::auth::PoolAccountUsage {
                     order: 2,
@@ -2006,6 +2009,9 @@ mod tests {
                     read_at: Some(since),
                     rate_limited_until: None,
                     live: false,
+                    refresh_health: "ok",
+                    refresh_blocked_until: None,
+                    refresh_blocked_reason: None,
                 },
             ],
             total: xai_grok_shell::auth::PoolTotalUsage {
@@ -2019,6 +2025,8 @@ mod tests {
                 pace_points: Some(6),
                 earliest_reset: Some(reset1),
                 latest_reset: Some(reset2),
+                healthy_slots: 2,
+                need_sign_in: 0,
             },
             leader: xai_grok_shell::auth::PoolUsageLeader {
                 pid: 1,

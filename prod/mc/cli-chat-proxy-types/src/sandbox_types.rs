@@ -27,204 +27,6 @@ pub struct SandboxForkRequest {
     pub snapshot_bucket: Option<String>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Verify that a user-supplied snapshotBucket is deserialized but
-    /// the handler is expected to ignore it. This test documents the security
-    /// invariant: snapshot_bucket from user input must never control GCS access.
-    #[test]
-    fn test_fork_request_snapshot_bucket_is_ignored_by_convention() {
-        // User sends a malicious bucket name
-        let json = r#"{
-            "sourceSandboxId": "session-123",
-            "copies": 2,
-            "snapshotBucket": "attacker-controlled-bucket"
-        }"#;
-
-        let req: SandboxForkRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.source_sandbox_id, "session-123");
-        assert_eq!(req.copies, Some(2));
-        // Field is deserialized for backwards compat, but the handler MUST NOT use it.
-        assert_eq!(
-            req.snapshot_bucket,
-            Some("attacker-controlled-bucket".to_string())
-        );
-    }
-
-    /// Verify fork request works without snapshot_bucket (the expected path).
-    #[test]
-    fn test_fork_request_without_snapshot_bucket() {
-        let json = r#"{"sourceSandboxId": "session-456"}"#;
-
-        let req: SandboxForkRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.source_sandbox_id, "session-456");
-        assert_eq!(req.copies, None);
-        assert_eq!(req.snapshot_bucket, None);
-    }
-
-    // ====================================================================
-    // SandboxMode enum serde
-    // ====================================================================
-
-    #[test]
-    fn test_sandbox_mode_serializes_as_proto3_string() {
-        assert_eq!(
-            serde_json::to_string(&SandboxMode::WorkspaceServer).unwrap(),
-            r#""SANDBOX_MODE_WORKSPACE_SERVER""#
-        );
-        assert_eq!(
-            serde_json::to_string(&SandboxMode::Invalid).unwrap(),
-            r#""SANDBOX_MODE_INVALID""#
-        );
-    }
-
-    #[test]
-    fn test_sandbox_mode_roundtrip() {
-        for mode in [SandboxMode::Invalid, SandboxMode::WorkspaceServer] {
-            let json = serde_json::to_string(&mode).unwrap();
-            let back: SandboxMode = serde_json::from_str(&json).unwrap();
-            assert_eq!(back, mode);
-        }
-    }
-
-    #[test]
-    fn test_sandbox_mode_default_is_invalid() {
-        assert_eq!(SandboxMode::default(), SandboxMode::Invalid);
-    }
-
-    // ====================================================================
-    // SandboxStartResponse deserialization from realistic proto3 JSON
-    // ====================================================================
-
-    #[test]
-    fn test_start_response_from_proto3_json() {
-        // Realistic JSON using proto3 canonical JSON encoding.
-        // uint64 values like memoryLimitBytes are encoded as strings.
-        let json = r#"{
-            "sandboxId": "sb-abc123",
-            "sessionId": "sess-xyz789",
-            "websocketUrl": "wss://sandbox.example.com/ws",
-            "environment": {
-                "environment": {
-                    "environmentId": "env-001",
-                    "name": "test-env",
-                    "repository": "org/repo",
-                    "requestedMemoryBytes": "17179869184",
-                    "requestedCpus": 4,
-                    "cachingEnabled": true,
-                    "preinstalledPackages": {"python": "3.11"}
-                },
-                "environmentVariables": [
-                    {"key": "FOO", "value": "bar"}
-                ],
-                "secrets": [],
-                "userRole": "ROLE_OWNER"
-            },
-            "directUrls": {"6013": "http://direct.example.com:6013"},
-            "cloudflareUrls": {"443": "https://cf.example.com"},
-            "mode": "SANDBOX_MODE_WORKSPACE_SERVER"
-        }"#;
-
-        let resp: SandboxStartResponse = serde_json::from_str(json).unwrap();
-        assert_eq!(resp.sandbox_id, "sb-abc123");
-        assert_eq!(resp.session_id, "sess-xyz789");
-        assert_eq!(resp.websocket_url, "wss://sandbox.example.com/ws");
-        assert_eq!(resp.mode, Some(SandboxMode::WorkspaceServer));
-
-        // Verify direct_urls / cloudflare_urls maps
-        assert_eq!(
-            resp.direct_urls.get("6013").map(|s| s.as_str()),
-            Some("http://direct.example.com:6013")
-        );
-        assert_eq!(
-            resp.cloudflare_urls.get("443").map(|s| s.as_str()),
-            Some("https://cf.example.com")
-        );
-
-        // Verify nested environment
-        let env_meta = resp.environment.as_ref().unwrap();
-        let env = env_meta.environment.as_ref().unwrap();
-        assert_eq!(env.environment_id.as_deref(), Some("env-001"));
-        assert_eq!(env.name.as_deref(), Some("test-env"));
-        assert_eq!(env.requested_memory_bytes.as_deref(), Some("17179869184"));
-        assert_eq!(env.requested_cpus, Some(4));
-        assert_eq!(env.caching_enabled, Some(true));
-        assert_eq!(
-            env.preinstalled_packages.get("python").map(|s| s.as_str()),
-            Some("3.11")
-        );
-
-        // Verify environment variables
-        assert_eq!(env_meta.environment_variables.len(), 1);
-        assert_eq!(
-            env_meta.environment_variables[0].key.as_deref(),
-            Some("FOO")
-        );
-        assert_eq!(env_meta.user_role.as_deref(), Some("ROLE_OWNER"));
-    }
-
-    /// Verify SandboxStartResponse handles missing optional fields gracefully.
-    #[test]
-    fn test_start_response_minimal_json() {
-        let json = r#"{
-            "sandboxId": "sb-min",
-            "sessionId": "sess-min",
-            "websocketUrl": "wss://example.com"
-        }"#;
-
-        let resp: SandboxStartResponse = serde_json::from_str(json).unwrap();
-        assert_eq!(resp.sandbox_id, "sb-min");
-        assert!(resp.environment.is_none());
-        assert!(resp.direct_urls.is_empty());
-        assert!(resp.cloudflare_urls.is_empty());
-        assert!(resp.mode.is_none());
-    }
-
-    // ====================================================================
-    // SandboxEnvironmentResponse roundtrip
-    // ====================================================================
-
-    #[test]
-    fn test_environment_response_roundtrip() {
-        let resp = SandboxEnvironmentResponse {
-            environment: Some(SandboxEnvironmentWithMetadata {
-                environment: Some(SandboxEnvironment {
-                    environment_id: Some("env-rt".into()),
-                    name: Some("roundtrip".into()),
-                    caching_enabled: Some(false),
-                    preinstalled_packages: HashMap::from([("node".into(), "20".into())]),
-                    ..Default::default()
-                }),
-                environment_variables: vec![SandboxEnvironmentVariable {
-                    key: Some("KEY".into()),
-                    value: Some("VAL".into()),
-                }],
-                secrets: vec![],
-                user_role: Some("ROLE_EDITOR".into()),
-            }),
-        };
-
-        let json = serde_json::to_string(&resp).unwrap();
-        let back: SandboxEnvironmentResponse = serde_json::from_str(&json).unwrap();
-
-        let env = back
-            .environment
-            .as_ref()
-            .unwrap()
-            .environment
-            .as_ref()
-            .unwrap();
-        assert_eq!(env.environment_id.as_deref(), Some("env-rt"));
-        assert_eq!(env.name.as_deref(), Some("roundtrip"));
-        assert_eq!(
-            env.preinstalled_packages.get("node").map(|s| s.as_str()),
-            Some("20")
-        );
-    }
-}
-
 /// Information about a single forked session.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -695,4 +497,202 @@ pub struct SandboxPreinstalledPackage {
 pub struct SandboxListPreinstalledPackagesResponse {
     #[serde(default)]
     pub packages: Vec<SandboxPreinstalledPackage>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verify that a user-supplied snapshotBucket is deserialized but
+    /// the handler is expected to ignore it. This test documents the security
+    /// invariant: snapshot_bucket from user input must never control GCS access.
+    #[test]
+    fn test_fork_request_snapshot_bucket_is_ignored_by_convention() {
+        // User sends a malicious bucket name
+        let json = r#"{
+            "sourceSandboxId": "session-123",
+            "copies": 2,
+            "snapshotBucket": "attacker-controlled-bucket"
+        }"#;
+
+        let req: SandboxForkRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.source_sandbox_id, "session-123");
+        assert_eq!(req.copies, Some(2));
+        // Field is deserialized for backwards compat, but the handler MUST NOT use it.
+        assert_eq!(
+            req.snapshot_bucket,
+            Some("attacker-controlled-bucket".to_string())
+        );
+    }
+
+    /// Verify fork request works without snapshot_bucket (the expected path).
+    #[test]
+    fn test_fork_request_without_snapshot_bucket() {
+        let json = r#"{"sourceSandboxId": "session-456"}"#;
+
+        let req: SandboxForkRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.source_sandbox_id, "session-456");
+        assert_eq!(req.copies, None);
+        assert_eq!(req.snapshot_bucket, None);
+    }
+
+    // ====================================================================
+    // SandboxMode enum serde
+    // ====================================================================
+
+    #[test]
+    fn test_sandbox_mode_serializes_as_proto3_string() {
+        assert_eq!(
+            serde_json::to_string(&SandboxMode::WorkspaceServer).unwrap(),
+            r#""SANDBOX_MODE_WORKSPACE_SERVER""#
+        );
+        assert_eq!(
+            serde_json::to_string(&SandboxMode::Invalid).unwrap(),
+            r#""SANDBOX_MODE_INVALID""#
+        );
+    }
+
+    #[test]
+    fn test_sandbox_mode_roundtrip() {
+        for mode in [SandboxMode::Invalid, SandboxMode::WorkspaceServer] {
+            let json = serde_json::to_string(&mode).unwrap();
+            let back: SandboxMode = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, mode);
+        }
+    }
+
+    #[test]
+    fn test_sandbox_mode_default_is_invalid() {
+        assert_eq!(SandboxMode::default(), SandboxMode::Invalid);
+    }
+
+    // ====================================================================
+    // SandboxStartResponse deserialization from realistic proto3 JSON
+    // ====================================================================
+
+    #[test]
+    fn test_start_response_from_proto3_json() {
+        // Realistic JSON using proto3 canonical JSON encoding.
+        // uint64 values like memoryLimitBytes are encoded as strings.
+        let json = r#"{
+            "sandboxId": "sb-abc123",
+            "sessionId": "sess-xyz789",
+            "websocketUrl": "wss://sandbox.example.com/ws",
+            "environment": {
+                "environment": {
+                    "environmentId": "env-001",
+                    "name": "test-env",
+                    "repository": "org/repo",
+                    "requestedMemoryBytes": "17179869184",
+                    "requestedCpus": 4,
+                    "cachingEnabled": true,
+                    "preinstalledPackages": {"python": "3.11"}
+                },
+                "environmentVariables": [
+                    {"key": "FOO", "value": "bar"}
+                ],
+                "secrets": [],
+                "userRole": "ROLE_OWNER"
+            },
+            "directUrls": {"6013": "http://direct.example.com:6013"},
+            "cloudflareUrls": {"443": "https://cf.example.com"},
+            "mode": "SANDBOX_MODE_WORKSPACE_SERVER"
+        }"#;
+
+        let resp: SandboxStartResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(resp.sandbox_id, "sb-abc123");
+        assert_eq!(resp.session_id, "sess-xyz789");
+        assert_eq!(resp.websocket_url, "wss://sandbox.example.com/ws");
+        assert_eq!(resp.mode, Some(SandboxMode::WorkspaceServer));
+
+        // Verify direct_urls / cloudflare_urls maps
+        assert_eq!(
+            resp.direct_urls.get("6013").map(|s| s.as_str()),
+            Some("http://direct.example.com:6013")
+        );
+        assert_eq!(
+            resp.cloudflare_urls.get("443").map(|s| s.as_str()),
+            Some("https://cf.example.com")
+        );
+
+        // Verify nested environment
+        let env_meta = resp.environment.as_ref().unwrap();
+        let env = env_meta.environment.as_ref().unwrap();
+        assert_eq!(env.environment_id.as_deref(), Some("env-001"));
+        assert_eq!(env.name.as_deref(), Some("test-env"));
+        assert_eq!(env.requested_memory_bytes.as_deref(), Some("17179869184"));
+        assert_eq!(env.requested_cpus, Some(4));
+        assert_eq!(env.caching_enabled, Some(true));
+        assert_eq!(
+            env.preinstalled_packages.get("python").map(|s| s.as_str()),
+            Some("3.11")
+        );
+
+        // Verify environment variables
+        assert_eq!(env_meta.environment_variables.len(), 1);
+        assert_eq!(
+            env_meta.environment_variables[0].key.as_deref(),
+            Some("FOO")
+        );
+        assert_eq!(env_meta.user_role.as_deref(), Some("ROLE_OWNER"));
+    }
+
+    /// Verify SandboxStartResponse handles missing optional fields gracefully.
+    #[test]
+    fn test_start_response_minimal_json() {
+        let json = r#"{
+            "sandboxId": "sb-min",
+            "sessionId": "sess-min",
+            "websocketUrl": "wss://example.com"
+        }"#;
+
+        let resp: SandboxStartResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(resp.sandbox_id, "sb-min");
+        assert!(resp.environment.is_none());
+        assert!(resp.direct_urls.is_empty());
+        assert!(resp.cloudflare_urls.is_empty());
+        assert!(resp.mode.is_none());
+    }
+
+    // ====================================================================
+    // SandboxEnvironmentResponse roundtrip
+    // ====================================================================
+
+    #[test]
+    fn test_environment_response_roundtrip() {
+        let resp = SandboxEnvironmentResponse {
+            environment: Some(SandboxEnvironmentWithMetadata {
+                environment: Some(SandboxEnvironment {
+                    environment_id: Some("env-rt".into()),
+                    name: Some("roundtrip".into()),
+                    caching_enabled: Some(false),
+                    preinstalled_packages: HashMap::from([("node".into(), "20".into())]),
+                    ..Default::default()
+                }),
+                environment_variables: vec![SandboxEnvironmentVariable {
+                    key: Some("KEY".into()),
+                    value: Some("VAL".into()),
+                }],
+                secrets: vec![],
+                user_role: Some("ROLE_EDITOR".into()),
+            }),
+        };
+
+        let json = serde_json::to_string(&resp).unwrap();
+        let back: SandboxEnvironmentResponse = serde_json::from_str(&json).unwrap();
+
+        let env = back
+            .environment
+            .as_ref()
+            .unwrap()
+            .environment
+            .as_ref()
+            .unwrap();
+        assert_eq!(env.environment_id.as_deref(), Some("env-rt"));
+        assert_eq!(env.name.as_deref(), Some("roundtrip"));
+        assert_eq!(
+            env.preinstalled_packages.get("node").map(|s| s.as_str()),
+            Some("20")
+        );
+    }
 }

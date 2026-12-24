@@ -112,7 +112,7 @@ impl RegistrationStore {
             }
             let Some(name) = file_name
                 .strip_suffix(RECORD_SUFFIX)
-                .and_then(|stem| HandlerName::try_from(stem).ok())
+                .and_then(|stem| stem.parse::<HandlerName>().ok())
             else {
                 continue;
             };

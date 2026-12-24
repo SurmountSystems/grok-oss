@@ -271,10 +271,14 @@ pub fn start_http_mtls_collector(
                     .add(ca.expect("parse client CA"))
                     .expect("add client CA");
             }
-            let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
-                .build()
-                .expect("client cert verifier");
-            let mut server_config = rustls::ServerConfig::builder()
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let verifier =
+                WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+                    .build()
+                    .expect("client cert verifier");
+            let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("protocol versions")
                 .with_client_cert_verifier(verifier)
                 .with_single_cert(certs, key)
                 .expect("server TLS config");

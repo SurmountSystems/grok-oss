@@ -5,7 +5,6 @@ use pretty_assertions::assert_eq;
 use super::*;
 use crate::event::Disk;
 use crate::test_support::{far_future, handler_name, spec};
-use crate::token::ReasonToken;
 
 /// The contract's bound on answering past the trigger deadline.
 const DEADLINE_EPSILON: Duration = Duration::from_millis(250);
@@ -35,7 +34,7 @@ impl Harness {
 
     async fn run(&self, argv: &[&str], timeout_ms: Option<u64>, budget: Duration) -> RunOutcome {
         let event = PreStopEvent::new(
-            ReasonToken::try_from("idle_grace").expect("reason"),
+            "idle_grace".parse().expect("reason"),
             Disk::Kept,
             Instant::now() + budget,
         );

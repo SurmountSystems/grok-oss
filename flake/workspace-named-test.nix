@@ -37,7 +37,7 @@ let
         "fortify3"
       ];
       enableParallelBuilding = true;
-      CARGO_BUILD_JOBS = "64";
+      CARGO_BUILD_JOBS = "80";
       CARGO_PROFILE = "dev";
       nativeBuildInputs = nativeBuildInputs ++ [
         pkgs.cargo-nextest

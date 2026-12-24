@@ -23,9 +23,9 @@ impl PermissionPromptOutcome {
     ];
 }
 
-impl TryFrom<&str> for PermissionPromptOutcome {
-    type Error = ();
-    fn try_from(s: &str) -> Result<Self, ()> {
+impl std::str::FromStr for PermissionPromptOutcome {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "allow_once"
             | "allow_always"
@@ -87,9 +87,9 @@ impl PermissionPromptOutcomeDetail {
     ];
 }
 
-impl TryFrom<&str> for PermissionPromptOutcomeDetail {
-    type Error = ();
-    fn try_from(s: &str) -> Result<Self, ()> {
+impl std::str::FromStr for PermissionPromptOutcomeDetail {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(match s {
             "allow_once" => Self::AllowOnce,
             "allow_always" => Self::AllowAlways,
@@ -171,9 +171,9 @@ impl PermissionDecisionReason {
     ];
 }
 
-impl TryFrom<&str> for PermissionDecisionReason {
-    type Error = ();
-    fn try_from(s: &str) -> Result<Self, ()> {
+impl std::str::FromStr for PermissionDecisionReason {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(match s {
             "yolo" => Self::Yolo,
             "policy_allow" => Self::PolicyAllow,
@@ -227,9 +227,9 @@ impl PermissionClassifierSource {
     ];
 }
 
-impl TryFrom<&str> for PermissionClassifierSource {
-    type Error = ();
-    fn try_from(s: &str) -> Result<Self, ()> {
+impl std::str::FromStr for PermissionClassifierSource {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(match s {
             "llm" => Self::Llm,
             "heuristic" => Self::Heuristic,
@@ -254,9 +254,9 @@ impl PermissionClassifierVerdict {
     pub const ALL: &'static [Self] = &[Self::Allow, Self::Block, Self::Unavailable];
 }
 
-impl TryFrom<&str> for PermissionClassifierVerdict {
-    type Error = ();
-    fn try_from(s: &str) -> Result<Self, ()> {
+impl std::str::FromStr for PermissionClassifierVerdict {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(match s {
             "allow" => Self::Allow,
             "block" => Self::Block,
@@ -296,9 +296,9 @@ impl PermissionSecurityFinding {
     ];
 }
 
-impl TryFrom<&str> for PermissionSecurityFinding {
-    type Error = ();
-    fn try_from(s: &str) -> Result<Self, ()> {
+impl std::str::FromStr for PermissionSecurityFinding {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(match s {
             "fail_closed_policy" => Self::FailClosedPolicy,
             "unparseable_shell" => Self::UnparseableShell,
@@ -422,44 +422,22 @@ mod permission_analytics_tests {
         for &variant in PermissionDecisionReason::ALL {
             let wire = serde_json::to_value(variant).unwrap();
             let s = wire.as_str().expect("reason serializes to a string");
-            assert_eq!(
-                PermissionDecisionReason::try_from(s),
-                Ok(variant),
-                "reason {s} must round-trip"
-            );
+            assert_eq!(s.parse(), Ok(variant), "reason {s} must round-trip");
         }
-        assert!(PermissionDecisionReason::try_from("not_a_reason").is_err());
+        assert!("not_a_reason".parse::<PermissionDecisionReason>().is_err());
     }
 
     #[test]
     fn prompt_outcome_normalizes_representative_outcomes() {
         use PermissionPromptOutcome as O;
-        assert_eq!(
-            PermissionPromptOutcome::try_from("allow_once"),
-            Ok(O::Allow)
-        );
-        assert_eq!(
-            PermissionPromptOutcome::try_from("reject_once"),
-            Ok(O::Reject)
-        );
-        assert_eq!(
-            PermissionPromptOutcome::try_from("reject_always_mcp_tool"),
-            Ok(O::Reject)
-        );
-        assert_eq!(
-            PermissionPromptOutcome::try_from("reject_always_domain"),
-            Ok(O::Reject)
-        );
-        assert_eq!(
-            PermissionPromptOutcome::try_from("cancelled"),
-            Ok(O::Cancel)
-        );
-        assert_eq!(
-            PermissionPromptOutcome::try_from("followup"),
-            Ok(O::Followup)
-        );
-        assert_eq!(PermissionPromptOutcome::try_from("error"), Ok(O::Error));
-        assert!(PermissionPromptOutcome::try_from("mystery").is_err());
+        assert_eq!("allow_once".parse(), Ok(O::Allow));
+        assert_eq!("reject_once".parse(), Ok(O::Reject));
+        assert_eq!("reject_always_mcp_tool".parse(), Ok(O::Reject));
+        assert_eq!("reject_always_domain".parse(), Ok(O::Reject));
+        assert_eq!("cancelled".parse(), Ok(O::Cancel));
+        assert_eq!("followup".parse(), Ok(O::Followup));
+        assert_eq!("error".parse(), Ok(O::Error));
+        assert!("mystery".parse::<PermissionPromptOutcome>().is_err());
     }
 
     #[test]
@@ -467,13 +445,9 @@ mod permission_analytics_tests {
         for &variant in PermissionPromptOutcomeDetail::ALL {
             let wire = serde_json::to_value(variant).unwrap();
             let s = wire.as_str().expect("detail serializes to a string");
-            assert_eq!(
-                PermissionPromptOutcomeDetail::try_from(s),
-                Ok(variant),
-                "detail {s} must round-trip"
-            );
+            assert_eq!(s.parse(), Ok(variant), "detail {s} must round-trip");
         }
-        assert!(PermissionPromptOutcomeDetail::try_from("mystery").is_err());
+        assert!("mystery".parse::<PermissionPromptOutcomeDetail>().is_err());
     }
 
     #[test]
@@ -481,21 +455,21 @@ mod permission_analytics_tests {
         for &v in PermissionClassifierSource::ALL {
             let s = serde_json::to_value(v).unwrap();
             let s = s.as_str().unwrap();
-            assert_eq!(PermissionClassifierSource::try_from(s), Ok(v), "{s}");
+            assert_eq!(s.parse(), Ok(v), "{s}");
         }
-        assert!(PermissionClassifierSource::try_from("nope").is_err());
+        assert!("nope".parse::<PermissionClassifierSource>().is_err());
         for &v in PermissionClassifierVerdict::ALL {
             let s = serde_json::to_value(v).unwrap();
             let s = s.as_str().unwrap();
-            assert_eq!(PermissionClassifierVerdict::try_from(s), Ok(v), "{s}");
+            assert_eq!(s.parse(), Ok(v), "{s}");
         }
-        assert!(PermissionClassifierVerdict::try_from("nope").is_err());
+        assert!("nope".parse::<PermissionClassifierVerdict>().is_err());
         for &f in PermissionSecurityFinding::ALL {
             let s = serde_json::to_value(f).unwrap();
             let s = s.as_str().unwrap();
-            assert_eq!(PermissionSecurityFinding::try_from(s), Ok(f), "{s}");
+            assert_eq!(s.parse(), Ok(f), "{s}");
         }
-        assert!(PermissionSecurityFinding::try_from("made_up").is_err());
+        assert!("made_up".parse::<PermissionSecurityFinding>().is_err());
     }
 
     fn kpi_payload(

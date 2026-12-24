@@ -492,13 +492,15 @@ impl SuperGrokPool {
         Ok(slots)
     }
 
-    /// Slots for grok-oss use: skip listed emails. Does not delete or rewrite stored rows.
+    /// Slots for grok-oss use: skip listed emails. Does not delete or rewrite stored rows,
+    /// except to drop a rejected block whose stored access token was issued after the block.
     pub fn load_for_use(&self, refused: &[String]) -> Result<Vec<LoadedPoolAccount>, PoolError> {
         let mut out = Vec::new();
         for slot in self.load_slots()? {
             if email_is_refused(&slot.email, refused) {
                 continue;
             }
+            let slot = self.clear_stale_rejected_block(&slot)?;
             let (key, refresh_token) = self.read_secrets(&slot.user_id)?;
             out.push(LoadedPoolAccount {
                 slot,
@@ -1689,11 +1691,46 @@ pub fn pool_slot_refresh_due_at(user_id: &str, issued: Timestamp, expires: Times
         POOL_REFRESH_AT_FRACTION - POOL_REFRESH_JITTER_FRACTION * slot_jitter_unit(user_id);
     issued + SignedDuration::from_secs_f64(lifetime * fraction)
 }
+/// When the rejected block on `slot` was stored. `refresh_blocked_until` minus
+/// [`POOL_REFRESH_REJECTED_BLOCK`]. None when the slot is not rejected or has
+/// no until time.
+fn rejected_block_started_at(slot: &PoolSlot) -> Option<Timestamp> {
+    if slot.refresh_blocked_reason.as_deref() != Some("rejected") {
+        return None;
+    }
+    let until = slot.refresh_blocked_until?;
+    Some(until - SignedDuration::from_secs(POOL_REFRESH_REJECTED_BLOCK.as_secs() as i64))
+}
+
 /// A slot whose refresh token was rejected; it needs a new sign-in.
+/// Callers that can see stored secrets must clear a stale rejected block first
+/// when the stored access token was issued after the block was set.
 pub fn slot_is_dead(slot: &PoolSlot) -> bool {
     slot.refresh_blocked_reason.as_deref() == Some("rejected")
 }
 impl SuperGrokPool {
+    /// Drop a rejected block when the stored access token was issued after the
+    /// block was set. Block start is `refresh_blocked_until` minus
+    /// [`POOL_REFRESH_REJECTED_BLOCK`]. Returns the slot as stored after any
+    /// clear. `slot_is_dead` still takes only the slot.
+    pub fn clear_stale_rejected_block(&self, slot: &PoolSlot) -> Result<PoolSlot, PoolError> {
+        let Some(start) = rejected_block_started_at(slot) else {
+            return Ok(slot.clone());
+        };
+        let (key, _) = self.read_secrets(&slot.user_id)?;
+        let Some((issued, _)) = pool_token_lifetime(&key) else {
+            return Ok(slot.clone());
+        };
+        if issued <= start {
+            return Ok(slot.clone());
+        }
+        self.clear_refresh_block(&slot.user_id)?;
+        let mut cleared = slot.clone();
+        cleared.refresh_blocked_until = None;
+        cleared.refresh_blocked_reason = None;
+        Ok(cleared)
+    }
+
     /// Refresh every slot that is due, whether or not a session uses it (#328). Each slot is
     /// refreshed under the auth file lock, so one process makes the request and the others
     /// adopt what it persisted.
@@ -1725,6 +1762,7 @@ impl SuperGrokPool {
         else {
             return Ok(SlotRefreshOutcome::NotDue);
         };
+        let slot = self.clear_stale_rejected_block(&slot)?;
         if slot_is_dead(&slot) {
             return Ok(SlotRefreshOutcome::Dead);
         }
@@ -1743,12 +1781,13 @@ impl SuperGrokPool {
         else {
             return Ok(SlotRefreshOutcome::LockBusy);
         };
-        // Re-read under the lock: a sibling may have refreshed while this process waited.
-        let (locked_key, refresh_token) = self.read_secrets(user_id)?;
-        if locked_key != key {
+        // Re-read stored secrets immediately before the exchange: a sibling or a
+        // new sign-in may have written tokens while this process waited.
+        let (exchange_key, exchange_rt) = self.read_secrets(user_id)?;
+        if exchange_key != key {
             return Ok(SlotRefreshOutcome::AdoptedSibling);
         }
-        match refresher.refresh(&slot, refresh_token.as_deref()).await {
+        match refresher.refresh(&slot, exchange_rt.as_deref()).await {
             PoolRefreshResult::Refreshed { key, refresh_token } => {
                 // The new refresh token is written before the access token that uses it.
                 self.refresh_account(user_id, &key, refresh_token.as_deref())?;
@@ -1760,6 +1799,11 @@ impl SuperGrokPool {
                 Ok(SlotRefreshOutcome::Refreshed)
             }
             PoolRefreshResult::Rejected => {
+                let (after_key, after_rt) = self.read_secrets(user_id)?;
+                if after_key != exchange_key || after_rt != exchange_rt {
+                    // Newer stored tokens (a sign-in during this exchange). Keep them.
+                    return Ok(SlotRefreshOutcome::AdoptedSibling);
+                }
                 let until =
                     now + SignedDuration::from_secs(POOL_REFRESH_REJECTED_BLOCK.as_secs() as i64);
                 self.set_refresh_block(user_id, until, "rejected")?;
@@ -1887,7 +1931,8 @@ impl SuperGrokPool {
 #[cfg(test)]
 mod pool_refresh_and_rotation_contract_tests {
     use super::*;
-    use crate::model::AuthMode;
+    use crate::flow::{add_current_login_to_pool, save_completed_login_as_pool};
+    use crate::model::{AuthMode, AuthStore, upsert_supergrok_session};
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1938,6 +1983,7 @@ mod pool_refresh_and_rotation_contract_tests {
         reject: Vec<String>,
         fail: Vec<String>,
         delay: Duration,
+        received: Mutex<Vec<(String, Option<String>)>>,
     }
     impl MockIdp {
         fn new(now: Timestamp) -> Self {
@@ -1948,6 +1994,7 @@ mod pool_refresh_and_rotation_contract_tests {
                 reject: vec![],
                 fail: vec![],
                 delay: Duration::ZERO,
+                received: Mutex::default(),
             }
         }
         fn set_now(&self, now: Timestamp) {
@@ -1966,6 +2013,10 @@ mod pool_refresh_and_rotation_contract_tests {
     impl PoolSlotRefresher for MockIdp {
         async fn refresh(&self, slot: &PoolSlot, refresh_token: Option<&str>) -> PoolRefreshResult {
             self.total.fetch_add(1, Ordering::SeqCst);
+            self.received
+                .lock()
+                .unwrap()
+                .push((slot.user_id.clone(), refresh_token.map(str::to_owned)));
             let n = {
                 let mut calls = self.calls.lock().unwrap();
                 let n = calls.entry(slot.user_id.clone()).or_default();
@@ -2198,6 +2249,254 @@ mod pool_refresh_and_rotation_contract_tests {
         );
     }
 
+    fn sign_in_auth(email: &str, user_id: &str, issued: Timestamp, nonce: &str) -> GrokAuth {
+        GrokAuth {
+            key: jwt(
+                issued,
+                issued + SignedDuration::from_secs(LIFETIME_SECS),
+                nonce,
+            ),
+            auth_mode: AuthMode::Oidc,
+            user_id: user_id.to_owned(),
+            email: Some(email.to_owned()),
+            refresh_token: Some(format!("rt-{nonce}")),
+            ..GrokAuth::test_default()
+        }
+    }
+
+    fn slot_named(pool: &SuperGrokPool, user_id: &str) -> PoolSlot {
+        pool.load_slots()
+            .unwrap()
+            .into_iter()
+            .find(|slot| slot.user_id == user_id)
+            .expect("slot is stored")
+    }
+
+    fn write_single_login(home: &std::path::Path, auth: &GrokAuth) {
+        let mut map = AuthStore::new();
+        upsert_supergrok_session(&mut map, "https://auth.x.ai", auth.clone());
+        std::fs::write(
+            home.join("auth.json"),
+            serde_json::to_string_pretty(&map).expect("serialize auth.json"),
+        )
+        .expect("seed auth.json");
+    }
+
+    /// A rejected slot that is signed in again is not dead. `login --pool`,
+    /// `pool add-current-login`, and `add_account` each clear the block. A
+    /// Rejected reply that used an older refresh token must not store
+    /// `rejected` after those newer tokens are stored.
+    #[tokio::test]
+    async fn pool_slot_rejected_then_signed_in_again_is_not_dead_and_late_rejection_does_not_block_it()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let pool = SuperGrokPool::open(home);
+        let t0 = Timestamp::now();
+        seed(&pool, 1, t0);
+        let due = t0 + SignedDuration::from_secs(LIFETIME_SECS * 85 / 100);
+        let mut idp = MockIdp::new(due);
+        idp.reject = vec!["slot-0".into()];
+        pool.refresh_due_slots(due, &idp).await.unwrap();
+        assert!(
+            slot_is_dead(&slot_named(&pool, "slot-0")),
+            "the first rejection marks the slot dead"
+        );
+
+        pool.add_account(
+            &sign_in_auth("slot0@example.com", "slot-0", due, "add-account"),
+            &[],
+        )
+        .unwrap();
+        assert!(
+            !slot_is_dead(&slot_named(&pool, "slot-0")),
+            "add_account must clear the rejected block"
+        );
+
+        pool.set_refresh_block(
+            "slot-0",
+            due + SignedDuration::from_secs(POOL_REFRESH_REJECTED_BLOCK.as_secs() as i64),
+            "rejected",
+        )
+        .unwrap();
+        save_completed_login_as_pool(
+            home,
+            &sign_in_auth("slot0@example.com", "slot-0", due, "login-pool"),
+            &[],
+        )
+        .unwrap();
+        assert!(
+            !slot_is_dead(&slot_named(&pool, "slot-0")),
+            "login --pool must clear the rejected block for the same account"
+        );
+
+        pool.set_refresh_block(
+            "slot-0",
+            due + SignedDuration::from_secs(POOL_REFRESH_REJECTED_BLOCK.as_secs() as i64),
+            "rejected",
+        )
+        .unwrap();
+        let copied = sign_in_auth("slot0@example.com", "slot-0", due, "add-current");
+        write_single_login(home, &copied);
+        add_current_login_to_pool(home, &[]).unwrap();
+        assert!(
+            !slot_is_dead(&slot_named(&pool, "slot-0")),
+            "pool add-current-login must clear the rejected block for the same account"
+        );
+        assert_eq!(
+            pool.read_secrets("slot-0").unwrap().1.as_deref(),
+            Some("rt-add-current")
+        );
+
+        // Tokens that are still due, so the pass starts an exchange of this
+        // refresh token; the sign-in during the delay replaces it.
+        pool.add_account(
+            &sign_in_auth("slot0@example.com", "slot-0", t0, "due-again"),
+            &[],
+        )
+        .unwrap();
+
+        let mut late = MockIdp::new(due);
+        late.reject = vec!["slot-0".into()];
+        late.delay = Duration::from_millis(400);
+        let late = std::sync::Arc::new(late);
+        let racing = SuperGrokPool::open(home);
+        let racing_idp = late.clone();
+        let handle = tokio::spawn(async move {
+            racing
+                .refresh_due_slots(due, racing_idp.as_ref())
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let signed_in_again = sign_in_auth(
+            "slot0@example.com",
+            "slot-0",
+            due + SignedDuration::from_secs(1),
+            "after-late",
+        );
+        pool.add_account(&signed_in_again, &[]).unwrap();
+        let outcomes = handle.await.unwrap();
+        assert_eq!(
+            pool.read_secrets("slot-0").unwrap().1.as_deref(),
+            Some("rt-after-late"),
+            "newer stored tokens stay after a late Rejected reply"
+        );
+        assert!(
+            !slot_is_dead(&slot_named(&pool, "slot-0")),
+            "a late Rejected reply must not mark the signed-in slot dead"
+        );
+        assert!(
+            slot_named(&pool, "slot-0").refresh_blocked_reason.is_none(),
+            "a late Rejected reply must not store a rejected block after a new sign-in"
+        );
+        assert_ne!(
+            outcomes[0].1,
+            SlotRefreshOutcome::Dead,
+            "the pass must not report Dead after the stored refresh token changed: {outcomes:?}"
+        );
+    }
+
+    /// Fake refresher for the limits-leader proactive pass: every due slot that
+    /// a session is not using is refreshed with the refresh token stored at
+    /// exchange time, including a slot whose rejected block is older than its
+    /// stored access token.
+    struct RecordingRefresher {
+        now: Timestamp,
+        received: Mutex<Vec<(String, Option<String>)>>,
+    }
+    #[async_trait::async_trait]
+    impl PoolSlotRefresher for RecordingRefresher {
+        async fn refresh(&self, slot: &PoolSlot, refresh_token: Option<&str>) -> PoolRefreshResult {
+            self.received
+                .lock()
+                .unwrap()
+                .push((slot.user_id.clone(), refresh_token.map(str::to_owned)));
+            PoolRefreshResult::Refreshed {
+                key: jwt(
+                    self.now,
+                    self.now + SignedDuration::from_secs(LIFETIME_SECS),
+                    &format!("{}-out", slot.user_id),
+                ),
+                refresh_token: Some(format!("rt-{}-out", slot.user_id)),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn limits_leader_proactive_pass_refreshes_every_non_live_due_slot_with_fresh_stored_token()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = SuperGrokPool::open(dir.path());
+        let t0 = Timestamp::now();
+        seed(&pool, 3, t0);
+        let issued = t0 + SignedDuration::from_secs(1);
+        for i in 1..=2 {
+            let user = format!("slot-{i}");
+            pool.refresh_account(
+                &user,
+                &jwt(
+                    issued,
+                    issued + SignedDuration::from_secs(LIFETIME_SECS),
+                    &format!("s{i}-fresh"),
+                ),
+                Some(&format!("rt-{i}-fresh")),
+            )
+            .unwrap();
+            pool.set_refresh_block(
+                &user,
+                t0 + SignedDuration::from_secs(POOL_REFRESH_REJECTED_BLOCK.as_secs() as i64),
+                "rejected",
+            )
+            .unwrap();
+            assert!(
+                slot_is_dead(&slot_named(&pool, &user)),
+                "{user} still has a rejected block so slot_is_dead is true until the pass"
+            );
+        }
+        let due = issued + SignedDuration::from_secs(LIFETIME_SECS * 85 / 100);
+        let refresher = RecordingRefresher {
+            now: due,
+            received: Mutex::default(),
+        };
+        let outcomes: HashMap<String, SlotRefreshOutcome> = pool
+            .refresh_due_slots(due, &refresher)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(
+            outcomes["slot-0"],
+            SlotRefreshOutcome::Refreshed,
+            "the live due slot is still refreshed"
+        );
+        assert_eq!(
+            outcomes["slot-1"],
+            SlotRefreshOutcome::Refreshed,
+            "a non-live due slot with a newer stored token is refreshed, not skipped as Dead"
+        );
+        assert_eq!(
+            outcomes["slot-2"],
+            SlotRefreshOutcome::Refreshed,
+            "every non-live due slot is refreshed"
+        );
+        let received = refresher.received.lock().unwrap().clone();
+        assert!(
+            received
+                .iter()
+                .any(|(user, token)| user == "slot-1" && token.as_deref() == Some("rt-1-fresh")),
+            "slot-1 must exchange the stored refresh token, got {received:?}"
+        );
+        assert!(
+            received
+                .iter()
+                .any(|(user, token)| user == "slot-2" && token.as_deref() == Some("rt-2-fresh")),
+            "slot-2 must exchange the stored refresh token, got {received:?}"
+        );
+        assert!(!slot_is_dead(&slot_named(&pool, "slot-1")));
+        assert!(!slot_is_dead(&slot_named(&pool, "slot-2")));
+    }
+
     fn first_picks(pool: &SuperGrokPool, turns: usize, now: Timestamp) -> HashMap<String, usize> {
         let mut counts = HashMap::new();
         for _ in 0..turns {
@@ -2267,8 +2566,12 @@ mod pool_refresh_and_rotation_contract_tests {
         seed(&pool, 4, now);
         pool.observe_limited("slot-1", now + SignedDuration::from_secs(3600))
             .unwrap();
-        pool.set_refresh_block("slot-2", now + SignedDuration::from_secs(3600), "rejected")
-            .unwrap();
+        pool.set_refresh_block(
+            "slot-2",
+            now + SignedDuration::from_secs(POOL_REFRESH_REJECTED_BLOCK.as_secs() as i64),
+            "rejected",
+        )
+        .unwrap();
         let counts = first_picks(&pool, 10, now);
         assert_eq!(counts.get("slot-0"), Some(&5));
         assert_eq!(counts.get("slot-3"), Some(&5));

@@ -28,11 +28,8 @@ pub(crate) struct ManagerPermissionAnalytics {
 
 /// Map a manager string through a closed telemetry enum.
 /// Unknown values are dropped with a fixed local diagnostic category and never exported.
-fn try_enum<T>(field: &'static str, raw: &str) -> Option<T>
-where
-    for<'a> T: TryFrom<&'a str>,
-{
-    match T::try_from(raw) {
+fn try_enum<T: std::str::FromStr>(field: &'static str, raw: &str) -> Option<T> {
+    match raw.parse() {
         Ok(v) => Some(v),
         Err(_) => {
             tracing::debug!(
@@ -51,7 +48,7 @@ where
 fn convert_findings(tokens: &[String]) -> Option<Vec<PermissionSecurityFinding>> {
     let mut out = Vec::with_capacity(tokens.len());
     for token in tokens {
-        match PermissionSecurityFinding::try_from(token.as_str()) {
+        match token.parse() {
             Ok(finding) => out.push(finding),
             Err(_) => {
                 tracing::debug!(
@@ -513,7 +510,7 @@ mod permission_analytics_tests {
         use std::collections::BTreeSet;
         for r in reasons::ALL {
             assert!(
-                PermissionDecisionReason::try_from(*r).is_ok(),
+                r.parse::<PermissionDecisionReason>().is_ok(),
                 "manager reason {r} is not mapped by PermissionDecisionReason"
             );
         }
@@ -573,7 +570,7 @@ mod permission_analytics_tests {
         for kind in PromptOutcomeKind::ALL {
             let wire = kind.wire_str();
             assert!(
-                PermissionPromptOutcome::try_from(wire).is_ok(),
+                wire.parse::<PermissionPromptOutcome>().is_ok(),
                 "manager prompt outcome {wire} is not mapped by PermissionPromptOutcome"
             );
         }
@@ -748,7 +745,7 @@ mod permission_analytics_tests {
         let json = serde_json::to_string(first).unwrap();
         assert!(!json.contains("$X") && !json.contains("bash -c"));
         assert_eq!(
-            events::PermissionDecisionReason::try_from("auto_denial_limit"),
+            "auto_denial_limit".parse(),
             Ok(PermissionDecisionReason::AutoDenialLimit)
         );
         assert_eq!(first.prompt_outcome, Some(PermissionPromptOutcome::Reject));

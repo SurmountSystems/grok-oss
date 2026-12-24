@@ -97,35 +97,6 @@ pub struct InputPolicy {
     pub shutdown: ShutdownPolicy,
 }
 
-#[cfg(test)]
-mod policy_tests {
-    use super::{AnalyticsClass, InputAuthority};
-
-    #[test]
-    fn authority_predicates_cover_every_variant() {
-        let cases = [
-            (InputAuthority::HumanIntent, true),
-            (InputAuthority::ModelAuthoredUntrusted, false),
-            (InputAuthority::RuntimeControl, false),
-        ];
-        for (authority, human_intent) in cases {
-            assert_eq!(authority.is_human_intent(), human_intent, "{authority:?}");
-        }
-    }
-
-    #[test]
-    fn analytics_predicate_covers_every_variant() {
-        let cases = [
-            (AnalyticsClass::HumanPrompt, true),
-            (AnalyticsClass::AgentMessage, false),
-            (AnalyticsClass::RuntimeWake, false),
-        ];
-        for (analytics, human_prompt) in cases {
-            assert_eq!(analytics.is_human_prompt(), human_prompt, "{analytics:?}");
-        }
-    }
-}
-
 /// Input supplied when the host starts a turn.
 pub struct TurnStartInput {
     /// True when the harness produced the turn (auto-wake, drain, cron, continuation), not the user.
@@ -179,4 +150,33 @@ pub trait TurnLifecycleContributor: Send + Sync {
     async fn on_turn_abort(&self, _input: &TurnAbortInput) {}
 
     async fn on_turn_error(&self, _input: &TurnErrorInput<'_>) {}
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::{AnalyticsClass, InputAuthority};
+
+    #[test]
+    fn authority_predicates_cover_every_variant() {
+        let cases = [
+            (InputAuthority::HumanIntent, true),
+            (InputAuthority::ModelAuthoredUntrusted, false),
+            (InputAuthority::RuntimeControl, false),
+        ];
+        for (authority, human_intent) in cases {
+            assert_eq!(authority.is_human_intent(), human_intent, "{authority:?}");
+        }
+    }
+
+    #[test]
+    fn analytics_predicate_covers_every_variant() {
+        let cases = [
+            (AnalyticsClass::HumanPrompt, true),
+            (AnalyticsClass::AgentMessage, false),
+            (AnalyticsClass::RuntimeWake, false),
+        ];
+        for (analytics, human_prompt) in cases {
+            assert_eq!(analytics.is_human_prompt(), human_prompt, "{analytics:?}");
+        }
+    }
 }

@@ -90,7 +90,7 @@ tracing-subscriber = { workspace = true, features = [
     "time",
 ] }
 obfstr = { workspace = true }
-tokio-util = { workspace = true, features = ["compat", "rt"] }
+tokio-util = { workspace = true, features = ["compat", "rt", "io"] }
 tokio-retry = { workspace = true }
 uuid = { workspace = true, features = ["v4", "v5", "v7"] }
 ulid = { workspace = true }

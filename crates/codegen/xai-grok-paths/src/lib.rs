@@ -295,10 +295,10 @@ impl ToAbsPath for &RelPathBuf {
     }
 }
 
-impl TryFrom<&str> for RelPathBuf {
-    type Error = RelPathError;
+impl std::str::FromStr for RelPathBuf {
+    type Err = RelPathError;
 
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::new(PathBuf::from(s))
     }
 }
@@ -454,8 +454,8 @@ mod tests {
         let rel_str: String = rel.clone().into();
         assert_eq!(rel_str, "src/main.rs");
 
-        // TryFrom String
-        let rel_from_str: RelPathBuf = "src/main.rs".try_into().unwrap();
+        // FromStr
+        let rel_from_str: RelPathBuf = "src/main.rs".parse().unwrap();
         assert_eq!(rel_from_str, rel);
     }
 

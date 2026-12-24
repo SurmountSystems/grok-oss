@@ -978,6 +978,16 @@ impl AgentView {
         !self.plan_decision_resolved && self.plan_approval_view.is_some()
     }
 
+    /// Look reports `plan_ready` only while a parked decision or Isolated
+    /// Preview is still unresolved. After Approve/Exit, Isolated Preview can
+    /// stay mounted (`/view-plan`, `show_active_resolved_plan_file_if_hidden`);
+    /// look must not treat that as Plan ready. TUI chrome uses
+    /// [`Self::should_arm_plan_decision_chrome`] (park only) and
+    /// [`Self::plan_loop_status_label`] (None when `plan_decision_resolved`).
+    pub(crate) fn look_reports_plan_ready(&self) -> bool {
+        !self.plan_decision_resolved && (self.plan_approval_view.is_some() || self.is_plan_viewer())
+    }
+
     /// Plan chrome is on only while plan mode is on and a preview or park is open.
     /// Closed Isolated Preview after Exit must not stay `plan`.
     pub(super) fn composer_plan_flag_visible(&self) -> bool {

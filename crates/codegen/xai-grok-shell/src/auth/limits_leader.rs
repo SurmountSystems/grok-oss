@@ -452,6 +452,14 @@ fn intern_reading(raw: &str) -> &'static str {
     }
 }
 
+fn intern_refresh_health(raw: &str) -> &'static str {
+    match raw {
+        "refresh_rejected" => "refresh_rejected",
+        "refresh_backed_off" => "refresh_backed_off",
+        _ => "ok",
+    }
+}
+
 fn intern_mode(raw: &str) -> &'static str {
     if raw == "pooled" {
         "pooled"
@@ -496,6 +504,18 @@ fn account_from_json(value: &serde_json::Value) -> Option<PoolAccountUsage> {
         read_at: obj.get("read_at").and_then(parse_ts),
         rate_limited_until: obj.get("rate_limited_until").and_then(parse_ts),
         live: obj.get("live").and_then(|v| v.as_bool()).unwrap_or(false),
+        refresh_health: intern_refresh_health(
+            obj.get("refresh_health")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+        ),
+        refresh_blocked_until: obj.get("refresh_blocked_until").and_then(parse_ts),
+        refresh_blocked_reason: obj
+            .get("refresh_blocked_reason")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
     })
 }
 
@@ -549,6 +569,14 @@ fn report_from_bytes(buf: &[u8]) -> Option<PoolUsageReport> {
         pace_points: total_value.get("pace_points").and_then(|v| v.as_i64()),
         earliest_reset: total_value.get("earliest_reset").and_then(parse_ts),
         latest_reset: total_value.get("latest_reset").and_then(parse_ts),
+        healthy_slots: total_value
+            .get("healthy_slots")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize,
+        need_sign_in: total_value
+            .get("need_sign_in")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize,
     };
     let leader_pid = leader_value
         .get("pid")
@@ -657,32 +685,55 @@ fn ensure_pool_refresh_worker(grok_home: &Path) {
     let home = grok_home.to_path_buf();
     runtime.spawn(async move {
         while we_hold_leader_for(&home) {
-            let pool = xai_grok_login::SuperGrokPool::open(&home);
-            // #330: the proactive pass sends each exchange through the pool leader too.
-            let refresher = xai_grok_login::RoutedPoolSlotRefresher(
-                crate::extensions::billing::pool_refresh_router(&home),
-            );
-            match pool.refresh_due_slots(Timestamp::now(), &refresher).await {
-                Ok(outcomes) => {
-                    let refreshed = outcomes
-                        .iter()
-                        .filter(|(_, o)| *o == xai_grok_login::SlotRefreshOutcome::Refreshed)
-                        .count();
-                    if refreshed > 0 {
-                        tracing::info!(
-                            refreshed,
-                            "limits leader: refreshed pool slots before expiry"
-                        );
-                    }
-                }
-                Err(err) => tracing::warn!(%err, "limits leader: pool refresh pass failed"),
-            }
+            run_leader_pool_refresh_pass(&home).await;
             tokio::time::sleep(POOL_REFRESH_TICK).await;
         }
         if let Ok(mut workers) = pool_refresh_workers().lock() {
             workers.remove(&home);
         }
     });
+}
+
+/// One proactive pass: refresh every due pool slot (live or not). Each slot
+/// order and outcome is logged so the next check can read it from
+/// `$GROK_HOME/logs/unified.jsonl`. Tests still use temp homes.
+pub(crate) async fn run_leader_pool_refresh_pass(home: &Path) {
+    let pool = xai_grok_login::SuperGrokPool::open(home);
+    // #330: the proactive pass sends each exchange through the pool leader too.
+    let refresher = xai_grok_login::RoutedPoolSlotRefresher(
+        crate::extensions::billing::pool_refresh_router(home),
+    );
+    match pool.refresh_due_slots(Timestamp::now(), &refresher).await {
+        Ok(outcomes) => {
+            let slots = pool.load_slots().unwrap_or_default();
+            let slot_outcomes: Vec<serde_json::Value> = outcomes
+                .iter()
+                .filter_map(|(user_id, outcome)| {
+                    let order = slots.iter().find(|row| row.user_id == *user_id)?.order;
+                    Some(serde_json::json!({
+                        "order": order,
+                        "outcome": format!("{outcome:?}"),
+                    }))
+                })
+                .collect();
+            xai_grok_telemetry::unified_log::info(
+                "limits leader: pool refresh pass",
+                None,
+                Some(serde_json::json!({ "slots": slot_outcomes })),
+            );
+            let refreshed = outcomes
+                .iter()
+                .filter(|(_, o)| *o == xai_grok_login::SlotRefreshOutcome::Refreshed)
+                .count();
+            if refreshed > 0 {
+                tracing::info!(
+                    refreshed,
+                    "limits leader: refreshed pool slots before expiry"
+                );
+            }
+        }
+        Err(err) => tracing::warn!(%err, "limits leader: pool refresh pass failed"),
+    }
 }
 
 #[cfg(test)]

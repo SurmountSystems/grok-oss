@@ -731,20 +731,20 @@ check-remote:
 	unset OPENROUTER_API_KEY
 	mkdir -p frontend/apps/grok-desktop/scripts
 	cp -f crates/codegen/xai-grok-pager/scripts/install.sh frontend/apps/grok-desktop/scripts/install.sh
-	cargoJobs="${NIX_BUILD_CORES:-64}"
+	cargoJobs="${NIX_BUILD_CORES:-80}"
 	case "${cargoJobs}" in
-	  "" | *[!0-9]*) cargoJobs=64 ;;
+	  "" | *[!0-9]*) cargoJobs=80 ;;
 	esac
-	if [ "${cargoJobs}" -gt 64 ]; then
-	  cargoJobs=64
+	if [ "$cargoJobs" -gt 80 ]; then
+	  cargoJobs=80
 	fi
-	if [ "${cargoJobs}" -le 64 ]; then
-	  cargoJobs=64
+	if [ "$cargoJobs" -le 80 ]; then
+	  cargoJobs=80
 	fi
 	export CARGO_BUILD_JOBS="${cargoJobs}"
 	linkJobs="${CARGO_BUILD_JOBS}"
-	if [ "${linkJobs}" -gt 32 ]; then
-	  linkJobs=32
+	if [ "$linkJobs" -gt 80 ]; then
+	  linkJobs=80
 	fi
 	export CARGO_LINK_JOBS="${linkJobs}"
 	export CARGO_PROFILE=dev
@@ -990,20 +990,20 @@ test-remote *args: require_system
 	unset OPENROUTER_API_KEY
 	mkdir -p frontend/apps/grok-desktop/scripts
 	cp -f crates/codegen/xai-grok-pager/scripts/install.sh frontend/apps/grok-desktop/scripts/install.sh
-	cargoJobs="${NIX_BUILD_CORES:-64}"
+	cargoJobs="${NIX_BUILD_CORES:-80}"
 	case "${cargoJobs}" in
-	  "" | *[!0-9]*) cargoJobs=64 ;;
+	  "" | *[!0-9]*) cargoJobs=80 ;;
 	esac
-	if [ "${cargoJobs}" -gt 64 ]; then
-	  cargoJobs=64
+	if [ "$cargoJobs" -gt 80 ]; then
+	  cargoJobs=80
 	fi
-	if [ "${cargoJobs}" -le 64 ]; then
-	  cargoJobs=64
+	if [ "$cargoJobs" -le 80 ]; then
+	  cargoJobs=80
 	fi
 	export CARGO_BUILD_JOBS="${cargoJobs}"
 	linkJobs="${CARGO_BUILD_JOBS}"
-	if [ "${linkJobs}" -gt 32 ]; then
-	  linkJobs=32
+	if [ "$linkJobs" -gt 80 ]; then
+	  linkJobs=80
 	fi
 	export CARGO_LINK_JOBS="${linkJobs}"
 	export CARGO_PROFILE=dev
@@ -1329,8 +1329,9 @@ test-check-remote-uses-builder-cores:
       p && $0 ~ /workspace-cargo-quality = craneLib.mkCargoDerivation/ { exit }
       p { print }
     ' "${quality_nix}")"
-    if ! grep -q 'CARGO_BUILD_JOBS = "64"' <<<"${quality}"; then
-      echo "test-check-remote-uses-builder-cores: workspace-cargo-quality must set CARGO_BUILD_JOBS = \"64\" (not inherit 2 from commonArgs)." >&2
+    named_nix="${root}/flake/workspace-named-test.nix"
+    if ! grep -q 'CARGO_BUILD_JOBS = "80"' <<<"${quality}"; then
+      echo "test-check-remote-uses-builder-cores: workspace-cargo-quality must set CARGO_BUILD_JOBS = \"80\" (not inherit 2 from commonArgs)." >&2
       echo "${quality}" >&2
       exit 1
     fi
@@ -1341,9 +1342,17 @@ test-check-remote-uses-builder-cores:
       echo "${jobs_helper}" >&2
       exit 1
     fi
-    if ! grep -q 'CARGO_BUILD_JOBS = "64"' <<<"${artifacts}"; then
-      echo "test-check-remote-uses-builder-cores: workspaceCargoArtifacts must set CARGO_BUILD_JOBS = \"64\"." >&2
+    if ! grep -q 'CARGO_BUILD_JOBS = "80"' <<<"${artifacts}"; then
+      echo "test-check-remote-uses-builder-cores: workspaceCargoArtifacts must set CARGO_BUILD_JOBS = \"80\"." >&2
       echo "${artifacts}" >&2
+      exit 1
+    fi
+    if ! grep -q 'CARGO_BUILD_JOBS = "80"' "${named_nix}"; then
+      echo "test-check-remote-uses-builder-cores: workspace-cargo-named-test must set CARGO_BUILD_JOBS = \"80\"." >&2
+      exit 1
+    fi
+    if grep -q 'CARGO_BUILD_JOBS = "64"' "${quality_nix}" || grep -q 'CARGO_BUILD_JOBS = "64"' "${named_nix}"; then
+      echo "test-check-remote-uses-builder-cores: workspace-quality and workspace-named-test must not keep CARGO_BUILD_JOBS = \"64\"." >&2
       exit 1
     fi
     if ! grep -q 'enableParallelBuilding = true' <<<"${quality}"; then
@@ -1395,7 +1404,7 @@ test-check-remote-uses-builder-cores:
       exit 1
     fi
     if ! grep -q 'NIX_BUILD_CORES' <<<"${jobs_helper}"; then
-      echo "test-check-remote-uses-builder-cores: cargo --jobs must be taken from NIX_BUILD_CORES (then 64 from --cores 64)." >&2
+      echo "test-check-remote-uses-builder-cores: cargo --jobs must be taken from NIX_BUILD_CORES (then 80 from --cores 80)." >&2
       echo "${jobs_helper}" >&2
       exit 1
     fi
@@ -1412,8 +1421,8 @@ test-check-remote-uses-builder-cores:
     fi
     sys="$(just current_system)"
     jobs="$(nix eval --raw ".#packages.${sys}.workspace-cargo-quality.CARGO_BUILD_JOBS")"
-    if [[ "${jobs}" != "64" ]]; then
-      echo "test-check-remote-uses-builder-cores: expected CARGO_BUILD_JOBS=64 on workspace-cargo-quality, got ${jobs}" >&2
+    if [[ "${jobs}" != "80" ]]; then
+      echo "test-check-remote-uses-builder-cores: expected CARGO_BUILD_JOBS=80 on workspace-cargo-quality, got ${jobs}" >&2
       exit 1
     fi
     profile="$(nix eval --raw ".#packages.${sys}.workspace-cargo-quality.CARGO_PROFILE")"
@@ -1424,7 +1433,7 @@ test-check-remote-uses-builder-cores:
     # Check the instantiated buildPhase. A source grep can miss the jobserver.
     phase="$(nix eval --raw ".#packages.${sys}.workspace-cargo-quality.buildPhase")"
     if ! grep -qE -- 'check --profile "\$CARGO_PROFILE" --jobs "\$CARGO_BUILD_JOBS"' <<<"${phase}"; then
-      echo "test-check-remote-uses-builder-cores: instantiated buildPhase must pass cargo check --jobs from CARGO_BUILD_JOBS (jobs 64 from NIX_BUILD_CORES) for workspace clippy." >&2
+      echo "test-check-remote-uses-builder-cores: instantiated buildPhase must pass cargo check --jobs from CARGO_BUILD_JOBS (jobs 80 from NIX_BUILD_CORES) for workspace clippy." >&2
       echo "${phase}" >&2
       exit 1
     fi
@@ -1477,7 +1486,7 @@ test-check-remote-uses-builder-cores:
       exit 1
     fi
     if grep -qE 'cargoJobs" -lt 2|"\$cargoJobs" -lt 2' <<<"${phase}${jobs_helper}"; then
-      echo "test-check-remote-uses-builder-cores: old promotion-only-for-0-or-1 must go; 2 through 63 must not remain cargo jobs." >&2
+      echo "test-check-remote-uses-builder-cores: old promotion-only-for-0-or-1 must go; 2 through 79 must not remain cargo jobs." >&2
       echo "${jobs_helper}" >&2
       echo "${phase}" >&2
       exit 1
@@ -1488,10 +1497,92 @@ test-check-remote-uses-builder-cores:
       echo "${phase}" >&2
       exit 1
     fi
-    if ! grep -qE 'cargoJobs" -le 64|"\$cargoJobs" -le 64' <<<"${phase}${jobs_helper}"; then
-      echo "test-check-remote-uses-builder-cores: when NIX_BUILD_CORES is 64 or less (including 0, 1, and 2 through 63), cargo jobs must become 64." >&2
+    if ! grep -qE 'cargoJobs" -le 80|"\$cargoJobs" -le 80' <<<"${phase}${jobs_helper}"; then
+      echo "test-check-remote-uses-builder-cores: when NIX_BUILD_CORES is 80 or less (including 0, 1, and 2 through 79), cargo jobs must become 80." >&2
       echo "${jobs_helper}" >&2
       echo "${phase}" >&2
+      exit 1
+    fi
+    if ! grep -qE 'cargoJobs" -gt 80|"\$cargoJobs" -gt 80' <<<"${phase}${jobs_helper}"; then
+      echo "test-check-remote-uses-builder-cores: when NIX_BUILD_CORES is greater than 80, cargo jobs stay capped at 80." >&2
+      echo "${jobs_helper}" >&2
+      echo "${phase}" >&2
+      exit 1
+    fi
+    if ! grep -qE 'linkJobs" -gt 80|"\$linkJobs" -gt 80' <<<"${phase}${jobs_helper}"; then
+      echo "test-check-remote-uses-builder-cores: quality helper must cap linkJobs at 80." >&2
+      echo "${jobs_helper}" >&2
+      echo "${phase}" >&2
+      exit 1
+    fi
+    if ! grep -q 'linkJobs=80' <<<"${jobs_helper}"; then
+      echo "test-check-remote-uses-builder-cores: quality helper must set linkJobs=80 at the cap." >&2
+      echo "${jobs_helper}" >&2
+      exit 1
+    fi
+    if ! grep -q 'NIX_BUILD_CORES:-80' <<<"${jobs_helper}"; then
+      echo "test-check-remote-uses-builder-cores: quality helper must default cargoJobs from NIX_BUILD_CORES to 80." >&2
+      echo "${jobs_helper}" >&2
+      exit 1
+    fi
+    check_remote="$(awk '
+      $0 ~ /^check-remote:/ { p=1 }
+      p && $0 ~ /^[a-zA-Z0-9_.-]+[ \t]*:/ && $0 !~ /^check-remote:/ { exit }
+      p { print }
+    ' "${justfile}")"
+    test_remote="$(awk '
+      $0 ~ /^test-remote / { p=1 }
+      p && $0 ~ /^[a-zA-Z0-9_.-]+[ \t]*:/ && $0 !~ /^test-remote / { exit }
+      p { print }
+    ' "${justfile}")"
+    if ! grep -q 'NIX_BUILD_CORES:-80' <<<"${check_remote}"; then
+      echo "test-check-remote-uses-builder-cores: check-remote builder script must default cargoJobs from NIX_BUILD_CORES to 80." >&2
+      echo "${check_remote}" >&2
+      exit 1
+    fi
+    if ! grep -qE 'cargoJobs" -gt 80|"\$cargoJobs" -gt 80' <<<"${check_remote}"; then
+      echo "test-check-remote-uses-builder-cores: check-remote builder script must cap cargo jobs at 80." >&2
+      echo "${check_remote}" >&2
+      exit 1
+    fi
+    if ! grep -qE 'cargoJobs" -le 80|"\$cargoJobs" -le 80' <<<"${check_remote}"; then
+      echo "test-check-remote-uses-builder-cores: check-remote builder script must floor cargo jobs at 80." >&2
+      echo "${check_remote}" >&2
+      exit 1
+    fi
+    if ! grep -q 'cargoJobs=80' <<<"${check_remote}"; then
+      echo "test-check-remote-uses-builder-cores: check-remote builder script must fall back and pin cargoJobs to 80." >&2
+      echo "${check_remote}" >&2
+      exit 1
+    fi
+    if ! grep -qE 'linkJobs" -gt 80|"\$linkJobs" -gt 80' <<<"${check_remote}" || ! grep -q 'linkJobs=80' <<<"${check_remote}"; then
+      echo "test-check-remote-uses-builder-cores: check-remote builder script must cap linkJobs at 80." >&2
+      echo "${check_remote}" >&2
+      exit 1
+    fi
+    if ! grep -q 'NIX_BUILD_CORES:-80' <<<"${test_remote}"; then
+      echo "test-check-remote-uses-builder-cores: test-remote builder script must default cargoJobs from NIX_BUILD_CORES to 80." >&2
+      echo "${test_remote}" >&2
+      exit 1
+    fi
+    if ! grep -qE 'cargoJobs" -gt 80|"\$cargoJobs" -gt 80' <<<"${test_remote}"; then
+      echo "test-check-remote-uses-builder-cores: test-remote builder script must cap cargo jobs at 80." >&2
+      echo "${test_remote}" >&2
+      exit 1
+    fi
+    if ! grep -qE 'cargoJobs" -le 80|"\$cargoJobs" -le 80' <<<"${test_remote}"; then
+      echo "test-check-remote-uses-builder-cores: test-remote builder script must floor cargo jobs at 80." >&2
+      echo "${test_remote}" >&2
+      exit 1
+    fi
+    if ! grep -q 'cargoJobs=80' <<<"${test_remote}"; then
+      echo "test-check-remote-uses-builder-cores: test-remote builder script must fall back and pin cargoJobs to 80." >&2
+      echo "${test_remote}" >&2
+      exit 1
+    fi
+    if ! grep -qE 'linkJobs" -gt 80|"\$linkJobs" -gt 80' <<<"${test_remote}" || ! grep -q 'linkJobs=80' <<<"${test_remote}"; then
+      echo "test-check-remote-uses-builder-cores: test-remote builder script must cap linkJobs at 80." >&2
+      echo "${test_remote}" >&2
       exit 1
     fi
     if ! grep -q 'nice -n 19' <<<"${jobs_helper}" || ! grep -q 'env -u MAKEFLAGS -u MFLAGS -u CARGO_MAKEFLAGS nice -n 19' <<<"${jobs_helper}"; then
@@ -1504,7 +1595,7 @@ test-check-remote-uses-builder-cores:
       echo "${phase}" >&2
       exit 1
     fi
-    echo "test-check-remote-uses-builder-cores: ok (--cores 64; workspace cargo jobs 64 from cores on argv; nice -n 19; CARGO_PROFILE=dev; package sandbox still 2)"
+    echo "test-check-remote-uses-builder-cores: ok (--cores 80; workspace cargo jobs 80 from cores on argv; nice -n 19; CARGO_PROFILE=dev; package sandbox still 2)"
 
 # 0016 Clause 4.10: the long-build job itself runs at nice 19, including
 # outer rsync/ssh/quality launch, not only inner cargo fmt/nextest.
@@ -1580,7 +1671,7 @@ test-check-remote-clippy-uses-many-workers:
       exit 1
     fi
     if ! grep -qE -- 'make -j"\$CARGO_BUILD_JOBS"' <<<"${jobs_helper}"; then
-      echo "test-check-remote-clippy-uses-many-workers: jobserver helper must run make -j\"\$CARGO_BUILD_JOBS\" (jobs 64 from cores)." >&2
+      echo "test-check-remote-clippy-uses-many-workers: jobserver helper must run make -j\"\$CARGO_BUILD_JOBS\" (jobs 80 from cores)." >&2
       echo "${jobs_helper}" >&2
       exit 1
     fi
@@ -3380,7 +3471,6 @@ install:
     export GROK_NIX_BUILDERS_FILE="${GROK_NIX_BUILDERS_FILE:-$HOME/.config/nix/machines}"
     known_hosts="${GROK_NIX_KNOWN_HOSTS:-$HOME/.ssh/known_hosts}"
     extra_ssh="-o UserKnownHostsFile=${known_hosts} -o StrictHostKeyChecking=yes"
-    extra_ssh="${extra_ssh} -o Compression=yes"
     if [[ -n "${NIX_SSHOPTS:-}" ]]; then
       export NIX_SSHOPTS="${NIX_SSHOPTS} ${extra_ssh}"
     else

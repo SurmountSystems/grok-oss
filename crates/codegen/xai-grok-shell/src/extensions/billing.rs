@@ -670,7 +670,10 @@ where
 ///
 /// A failed refresh stores a block on the slot (in the shared pool store, so
 /// every session agrees) and logs the reason once. Until it passes, this
-/// returns `BackedOff` without any request. New tokens clear the block.
+/// returns `BackedOff` without any request. New tokens clear the block. A
+/// rejected block whose stored access token was issued after the block was
+/// set is cleared before the dead check. A Rejected reply does not store a
+/// block when stored secrets changed during this exchange.
 pub(crate) async fn refresh_pool_slot_with_backoff(
     pool: &xai_grok_login::SuperGrokPool,
     slot: &xai_grok_login::PoolSlot,
@@ -678,7 +681,24 @@ pub(crate) async fn refresh_pool_slot_with_backoff(
     refresh_token: Option<&str>,
     now: jiff::Timestamp,
 ) -> PoolSlotRefresh {
-    if let Some(until) = slot.refresh_blocked_until
+    let live_slot = pool
+        .load_slots()
+        .ok()
+        .and_then(|slots| slots.into_iter().find(|row| row.user_id == slot.user_id));
+    let slot = live_slot.as_ref().unwrap_or(slot);
+    let stored = loaded_pool_account(pool, &slot.user_id);
+    let started_key = stored
+        .as_ref()
+        .map(|account| account.key.clone())
+        .unwrap_or_else(|| key.to_owned());
+    let started_refresh = stored
+        .as_ref()
+        .and_then(|account| account.refresh_token.clone())
+        .or_else(|| refresh_token.map(str::to_owned));
+
+    if rejected_block_is_stale(slot, &started_key) {
+        let _ = pool.clear_refresh_block(&slot.user_id);
+    } else if let Some(until) = slot.refresh_blocked_until
         && until > now
     {
         return PoolSlotRefresh::BackedOff {
@@ -687,14 +707,13 @@ pub(crate) async fn refresh_pool_slot_with_backoff(
     }
     // #330: the exchange goes through the pool leader (one refresh per token); a follower never calls the auth server.
     // The leader sends the slot's stored refresh token, so the caller's copy is not used here.
-    let _ = refresh_token;
     let home = pool
         .path()
         .parent()
         .map(std::path::Path::to_path_buf)
         .unwrap_or_default();
     let outcome = match pool_refresh_router(&home)
-        .refresh_slot(&slot.user_id, key)
+        .refresh_slot(&slot.user_id, &started_key)
         .await
     {
         xai_grok_login::RoutedPoolRefresh::Refreshed { key, refresh_token } => {
@@ -718,6 +737,19 @@ pub(crate) async fn refresh_pool_slot_with_backoff(
         PoolSlotRefresh::Refreshed { .. } | PoolSlotRefresh::BackedOff { .. } => None,
     };
     if let Some(wait) = backoff {
+        if matches!(outcome, PoolSlotRefresh::Rejected)
+            && let Some((new_key, new_refresh)) = stored_secrets_changed_since(
+                pool,
+                &slot.user_id,
+                &started_key,
+                started_refresh.as_deref(),
+            )
+        {
+            return PoolSlotRefresh::Refreshed {
+                key: new_key,
+                refresh_token: new_refresh,
+            };
+        }
         let reason = outcome.log_name();
         let until = now + jiff::SignedDuration::from_secs(wait.as_secs() as i64);
         if pool.set_refresh_block(&slot.user_id, until, reason).is_ok() {
@@ -782,6 +814,49 @@ fn refresh_block_reason(stored: Option<&str>) -> &'static str {
         Some("missing_sign_in_details") => "missing_sign_in_details",
         _ => "rejected",
     }
+}
+
+fn loaded_pool_account(
+    pool: &xai_grok_login::SuperGrokPool,
+    user_id: &str,
+) -> Option<xai_grok_login::LoadedPoolAccount> {
+    pool.load_for_use(&[])
+        .ok()?
+        .into_iter()
+        .find(|account| account.slot.user_id == user_id)
+}
+
+fn stored_secrets_changed_since(
+    pool: &xai_grok_login::SuperGrokPool,
+    user_id: &str,
+    started_key: &str,
+    started_refresh: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    let current = loaded_pool_account(pool, user_id)?;
+    let started_refresh = started_refresh.map(str::to_owned);
+    if current.key != started_key || current.refresh_token != started_refresh {
+        Some((current.key, current.refresh_token))
+    } else {
+        None
+    }
+}
+
+/// True when a rejected block is stale: the stored access token was issued
+/// after the block was set. Block start is `refresh_blocked_until` minus the
+/// rejected-block duration (same 6 hours as `REFRESH_BACKOFF_REAUTH`).
+fn rejected_block_is_stale(slot: &xai_grok_login::PoolSlot, key: &str) -> bool {
+    if slot.refresh_blocked_reason.as_deref() != Some("rejected") {
+        return false;
+    }
+    let Some(until) = slot.refresh_blocked_until else {
+        return false;
+    };
+    let Some((issued, _)) = xai_grok_login::pool::pool_token_lifetime(key) else {
+        return false;
+    };
+    let block_start =
+        until - jiff::SignedDuration::from_secs(REFRESH_BACKOFF_REAUTH.as_secs() as i64);
+    issued > block_start
 }
 
 /// Refresh one pool slot's tokens with its own refresh token.
@@ -2106,24 +2181,47 @@ impl xai_grok_login::PoolSlotRefresher for LeaderPoolRefresher {
         slot: &xai_grok_login::PoolSlot,
         refresh_token: Option<&str>,
     ) -> xai_grok_login::PoolRefreshResult {
-        let key = self
+        let live_slot = self
             .pool
-            .load_for_use(&[])
+            .load_slots()
             .ok()
-            .and_then(|accounts| {
-                accounts
-                    .into_iter()
-                    .find(|account| account.slot.user_id == slot.user_id)
-            })
-            .map(|account| account.key)
+            .and_then(|slots| slots.into_iter().find(|row| row.user_id == slot.user_id));
+        let slot = live_slot.as_ref().unwrap_or(slot);
+        let stored = loaded_pool_account(&self.pool, &slot.user_id);
+        let key = stored
+            .as_ref()
+            .map(|account| account.key.clone())
             .unwrap_or_default();
-        match refresh_pool_slot_token(&slot.user_id, &key, refresh_token, slot.sign_in.as_ref())
-            .await
+        let started_refresh = stored
+            .as_ref()
+            .and_then(|account| account.refresh_token.clone())
+            .or_else(|| refresh_token.map(str::to_owned));
+        match refresh_pool_slot_token(
+            &slot.user_id,
+            &key,
+            started_refresh.as_deref(),
+            slot.sign_in.as_ref(),
+        )
+        .await
         {
             PoolSlotRefresh::Refreshed { key, refresh_token } => {
                 xai_grok_login::PoolRefreshResult::Refreshed { key, refresh_token }
             }
-            PoolSlotRefresh::Rejected => xai_grok_login::PoolRefreshResult::Rejected,
+            PoolSlotRefresh::Rejected => {
+                if let Some((new_key, new_refresh)) = stored_secrets_changed_since(
+                    &self.pool,
+                    &slot.user_id,
+                    &key,
+                    started_refresh.as_deref(),
+                ) {
+                    xai_grok_login::PoolRefreshResult::Refreshed {
+                        key: new_key,
+                        refresh_token: new_refresh,
+                    }
+                } else {
+                    xai_grok_login::PoolRefreshResult::Rejected
+                }
+            }
             outcome @ (PoolSlotRefresh::NoRefreshToken | PoolSlotRefresh::MissingSignInDetails) => {
                 xai_grok_login::PoolRefreshResult::Failed {
                     retry_after: Some(LEADER_REFRESH_NEEDS_SIGN_IN_RETRY),
@@ -3643,6 +3741,67 @@ mod tests {
         (issuer, bodies)
     }
 
+    /// Local identity provider that holds the token request until `release` is
+    /// set, then answers invalid_grant. Used to race a new sign-in against an
+    /// in-flight limits-poll refresh.
+    async fn delayed_rejecting_idp(
+        release: tokio::sync::watch::Receiver<bool>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let bodies_for_handler = std::sync::Arc::clone(&bodies);
+        let oidc_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("local oidc listener");
+        let issuer = format!(
+            "http://127.0.0.1:{}",
+            oidc_listener.local_addr().expect("oidc port").port()
+        );
+        let issuer_disc = issuer.clone();
+        let oidc = axum::Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                axum::routing::get(move || {
+                    let iss = issuer_disc.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "authorization_endpoint": format!("{iss}/authorize"),
+                            "token_endpoint": format!("{iss}/token"),
+                            "jwks_uri": format!("{iss}/jwks"),
+                            "id_token_signing_alg_values_supported": ["RS256"],
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/token",
+                axum::routing::post(move |body: String| {
+                    let bodies = std::sync::Arc::clone(&bodies_for_handler);
+                    let mut release = release.clone();
+                    async move {
+                        bodies.lock().expect("token bodies").push(body);
+                        while !*release.borrow() {
+                            if release.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                        (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            axum::Json(serde_json::json!({
+                                "error": "invalid_grant",
+                                "error_description": "refresh token revoked"
+                            })),
+                        )
+                    }
+                }),
+            );
+        tokio::spawn(async move {
+            axum::serve(oidc_listener, oidc)
+                .await
+                .expect("local oidc server");
+        });
+        (issuer, bodies)
+    }
+
     fn slot_sign_in(
         issuer: &str,
         principal_type: Option<&str>,
@@ -3968,6 +4127,137 @@ mod tests {
             bodies.lock().expect("bodies").len(),
             2,
             "retried after the cooldown"
+        );
+    }
+
+    /// Grok OSS: a limits-poll refresh already in flight must not store a
+    /// rejected block on a slot that was signed in again while that exchange
+    /// ran. The newer stored tokens stay, and the slot stays usable.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // SharedSnapshotEnvGuard serializes GROK_HOME.
+    #[serial_test::serial]
+    async fn limits_pool_poll_late_rejection_after_new_sign_in_does_not_block_slot() {
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let (issuer, bodies) = delayed_rejecting_idp(release_rx).await;
+        let home = tempfile::TempDir::new().expect("temp home");
+        let _guard = crate::auth::limits_snapshot_hub::SharedSnapshotEnvGuard::acquire(home.path());
+        let _force = xai_grok_test_support::EnvGuard::set(
+            crate::auth::credentials_store::FORCE_FILE_ENV,
+            "1",
+        );
+        let pool = xai_grok_login::SuperGrokPool::open(home.path());
+        let now_secs = jiff::Timestamp::now().as_second();
+        let old_key = unsigned_jwt(serde_json::json!({
+            "iss": issuer,
+            "azp": "pool-slot-client",
+            "iat": now_secs - 4000,
+            "exp": now_secs + 2000,
+        }));
+        let new_key = unsigned_jwt(serde_json::json!({
+            "iss": issuer,
+            "azp": "pool-slot-client",
+            "iat": now_secs,
+            "exp": now_secs + 7200,
+        }));
+        pool.add_account(
+            &GrokAuth {
+                key: old_key.clone(),
+                user_id: "poll-late-user".into(),
+                email: Some("poll-late@example.com".into()),
+                refresh_token: Some("old-poll-refresh".into()),
+                oidc_issuer: Some(issuer.clone()),
+                oidc_client_id: Some("pool-slot-client".into()),
+                ..Default::default()
+            },
+            &[],
+        )
+        .expect("seed slot");
+        let slot = pool.load_slots().expect("slots").remove(0);
+
+        let poll_fut = {
+            let pool_refresh = xai_grok_login::SuperGrokPool::open(home.path());
+            let slot = slot.clone();
+            let refresh_key = old_key.clone();
+            poll_one_pool_slot(
+                "poll-late-user",
+                &old_key,
+                |_token: String| async {
+                    Err::<BillingConfigResponse, String>("billing status: 401".to_owned())
+                },
+                move || {
+                    let pool_refresh = pool_refresh;
+                    let slot = slot;
+                    let refresh_key = refresh_key;
+                    async move {
+                        refresh_pool_slot_with_backoff(
+                            &pool_refresh,
+                            &slot,
+                            &refresh_key,
+                            Some("old-poll-refresh"),
+                            jiff::Timestamp::now(),
+                        )
+                        .await
+                    }
+                },
+            )
+        };
+        let sign_in_fut = async {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+            loop {
+                if !bodies.lock().expect("bodies").is_empty() {
+                    break;
+                }
+                if tokio::time::Instant::now() > deadline {
+                    panic!("the identity provider did not receive the in-flight refresh");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            pool.add_account(
+                &GrokAuth {
+                    key: new_key.clone(),
+                    user_id: "poll-late-user".into(),
+                    email: Some("poll-late@example.com".into()),
+                    refresh_token: Some("new-poll-refresh".into()),
+                    oidc_issuer: Some(issuer.clone()),
+                    oidc_client_id: Some("pool-slot-client".into()),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .expect("new sign-in");
+            let _ = release_tx.send(true);
+        };
+        let (_polled, _) = tokio::join!(poll_fut, sign_in_fut);
+
+        let after = pool.load_slots().expect("slots").remove(0);
+        let loaded = pool
+            .load_for_use(&[])
+            .expect("loaded")
+            .into_iter()
+            .find(|account| account.slot.user_id == "poll-late-user")
+            .expect("signed-in slot");
+        assert!(
+            after.refresh_blocked_reason.is_none(),
+            "a late rejection must not store a rejected block after a new sign-in"
+        );
+        assert!(
+            after.refresh_blocked_until.is_none(),
+            "a late rejection must not store a refresh block after a new sign-in"
+        );
+        assert!(
+            !xai_grok_login::pool::slot_is_dead(&after),
+            "the slot stays usable after a new sign-in"
+        );
+        assert_eq!(loaded.key, new_key, "the newer access token stays stored");
+        assert_eq!(
+            loaded.refresh_token.as_deref(),
+            Some("new-poll-refresh"),
+            "the newer refresh token stays stored"
+        );
+        assert_eq!(
+            bodies.lock().expect("bodies").len(),
+            1,
+            "the in-flight refresh used the older token once"
         );
     }
 

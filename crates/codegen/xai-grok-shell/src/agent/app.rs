@@ -11,10 +11,11 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, simplex};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::{Mutex as TokioMutex, mpsc};
 use tokio::time::Duration;
 use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
+use tokio_util::io::simplex;
 use tracing::{debug, info, warn};
 use xai_acp_lib::{
     AcpAgentGatewayReceiver as GatewayReceiver, AcpAgentGatewaySender as GatewaySender,
@@ -255,7 +256,7 @@ pub async fn run_stdio_agent(
     let _total_timer = crate::instrumentation_timer!("startup.stdio_agent_total");
     let outgoing = tokio::io::stdout().compat_write();
     let mut agent_config = agent_config.clone();
-    let (acp_incoming_rx, acp_incoming_tx) = simplex(MAX_BUFFER_SIZE);
+    let (acp_incoming_tx, acp_incoming_rx) = simplex::new(MAX_BUFFER_SIZE);
     let incoming = acp_incoming_rx.compat();
     let acp_incoming_tx = Arc::new(TokioMutex::new(acp_incoming_tx));
     let stdin_tx = acp_incoming_tx.clone();
@@ -415,8 +416,8 @@ pub async fn run_headless(
     .flatten();
     tracing::info!("Prefetched models: {:?}", prefetched_models);
     let (ws_to_agent_tx, mut ws_to_agent_rx) = mpsc::unbounded_channel::<String>();
-    let (acp_incoming_rx, acp_incoming_tx) = simplex(MAX_BUFFER_SIZE);
-    let (acp_outgoing_rx, acp_outgoing_tx) = simplex(MAX_BUFFER_SIZE);
+    let (acp_incoming_tx, acp_incoming_rx) = simplex::new(MAX_BUFFER_SIZE);
+    let (acp_outgoing_tx, acp_outgoing_rx) = simplex::new(MAX_BUFFER_SIZE);
     let incoming = acp_incoming_rx.compat();
     let outgoing = acp_outgoing_tx.compat_write();
     let acp_incoming_tx = Arc::new(TokioMutex::new(acp_incoming_tx));
@@ -806,8 +807,8 @@ pub async fn run_leader(
     let (ipc_to_agent_tx, mut ipc_to_agent_rx) = mpsc::unbounded_channel::<String>();
     let (agent_to_ipc_tx, agent_to_ipc_rx) = mpsc::unbounded_channel::<String>();
     let (ws_to_agent_tx, mut ws_to_agent_rx) = mpsc::unbounded_channel::<String>();
-    let (acp_incoming_rx, acp_incoming_tx) = simplex(MAX_BUFFER_SIZE);
-    let (acp_outgoing_rx, acp_outgoing_tx) = simplex(MAX_BUFFER_SIZE);
+    let (acp_incoming_tx, acp_incoming_rx) = simplex::new(MAX_BUFFER_SIZE);
+    let (acp_outgoing_tx, acp_outgoing_rx) = simplex::new(MAX_BUFFER_SIZE);
     let incoming = acp_incoming_rx.compat();
     let outgoing = acp_outgoing_tx.compat_write();
     let acp_incoming_tx = Arc::new(TokioMutex::new(acp_incoming_tx));

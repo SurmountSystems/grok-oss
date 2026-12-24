@@ -10,7 +10,7 @@ use crate::broker::{LifecycleBroker, LifecycleConfig};
 use crate::event::{Disk, HandlerFuture, HandlerOutcome, PreStopEvent, PreStopHandler};
 use crate::exec_spec::ExecSpec;
 use crate::persist::BootId;
-use crate::token::{HandlerName, ReasonToken};
+use crate::token::HandlerName;
 use crate::trigger::TriggerRequest;
 use crate::wire::HandlerSpecWire;
 
@@ -77,7 +77,7 @@ pub(crate) fn far_future() -> tokio::time::Instant {
 }
 
 pub(crate) fn handler_name(name: &str) -> HandlerName {
-    HandlerName::try_from(name).expect("handler name")
+    name.parse().expect("handler name")
 }
 
 pub(crate) fn spec(argv: &[&str], timeout_ms: Option<u64>) -> ExecSpec {
@@ -91,7 +91,7 @@ pub(crate) fn spec(argv: &[&str], timeout_ms: Option<u64>) -> ExecSpec {
 
 pub(crate) fn request(reason: &str, disk: Disk, deadline_ms: u64) -> TriggerRequest {
     TriggerRequest {
-        reason: ReasonToken::try_from(reason).expect("reason"),
+        reason: reason.parse().expect("reason"),
         disk,
         budget: Duration::from_millis(deadline_ms),
     }

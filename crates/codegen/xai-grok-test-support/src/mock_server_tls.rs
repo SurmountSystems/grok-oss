@@ -81,6 +81,9 @@ fn generate_tls_material() -> anyhow::Result<(rustls::ServerConfig, String)> {
     // aws-lc-rs except Windows ARM64, where jitterentropy overflows the stack (GB-5593).
     // A native harness must not crash in the mock before the child under test is spawned.
     let provider = if cfg!(all(windows, target_arch = "aarch64")) {
+        // rustls 0.23.48 deprecates ring::default_provider (no post-quantum groups).
+        // Windows ARM64 still needs ring: aws-lc-rs jitterentropy overflows the stack there.
+        #[allow(deprecated)]
         rustls::crypto::ring::default_provider()
     } else {
         rustls::crypto::aws_lc_rs::default_provider()

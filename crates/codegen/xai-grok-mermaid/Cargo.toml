@@ -9,7 +9,7 @@ description = "Render Mermaid diagram source to a rasterized PNG behind a swappa
 # SVG -> PNG rasterization. `resvg` re-exports the matching `usvg` (0.47) and
 # `tiny_skia`; we deliberately use `resvg::usvg` rather than the workspace
 # `usvg` (0.45.1) so `resvg::render` typechecks against the tree we parse.
-resvg = { workspace = true }
+resvg = { workspace = true, features = ["fontdb"] }
 tiny-skia = { workspace = true }
 fontdb = { workspace = true }
 thiserror = { workspace = true }

@@ -1144,6 +1144,7 @@ impl Drop for ParkedGuard<'_> {
 #[cfg(test)]
 mod tests {
     use std::future::Future;
+    use std::pin::pin;
     use std::task::{Context, Poll};
 
     use super::*;
@@ -1153,7 +1154,7 @@ mod tests {
         let gate = Arc::new(CompletionGate::default());
         let hold = ArmedReplyHold::arm(Arc::clone(&gate));
         let conversation = ConversationId::nth(1);
-        let mut wait = Box::pin(gate.wait_if_held(Some(conversation)));
+        let mut wait = pin!(gate.wait_if_held(Some(conversation)));
         let mut cx = Context::from_waker(std::task::Waker::noop());
         assert!(matches!(wait.as_mut().poll(&mut cx), Poll::Pending));
         hold.release();
@@ -1164,7 +1165,7 @@ mod tests {
     async fn dropping_a_reply_hold_lets_the_next_request_through() {
         let gate = Arc::new(CompletionGate::default());
         let hold = ArmedReplyHold::arm(Arc::clone(&gate));
-        let mut wait = Box::pin(gate.wait_if_held(Some(ConversationId::nth(1))));
+        let mut wait = pin!(gate.wait_if_held(Some(ConversationId::nth(1))));
         let mut cx = Context::from_waker(std::task::Waker::noop());
         assert!(matches!(wait.as_mut().poll(&mut cx), Poll::Pending));
         drop(hold);

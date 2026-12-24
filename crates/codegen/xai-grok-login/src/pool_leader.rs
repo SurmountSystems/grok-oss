@@ -299,6 +299,13 @@ impl PoolRefreshRouter {
         }) else {
             return reply("failed", None);
         };
+        // Re-read stored secrets immediately before the exchange.
+        let Ok((stored_key, refresh_token)) = pool.read_secrets(&request.user_id) else {
+            return reply("failed", None);
+        };
+        if key_hash(&stored_key) != request.held_key_hash {
+            return reply("refreshed", None);
+        }
         match self
             .refresher
             .refresh(&slot, refresh_token.as_deref())
@@ -328,7 +335,16 @@ impl PoolRefreshRouter {
                     }
                 }
             }
-            PoolRefreshResult::Rejected => reply("rejected", None),
+            PoolRefreshResult::Rejected => {
+                let Ok((after_key, after_rt)) = pool.read_secrets(&request.user_id) else {
+                    return reply("rejected", None);
+                };
+                if after_key != stored_key || after_rt != refresh_token {
+                    // Newer stored tokens (a sign-in during this exchange). Keep them.
+                    return reply("refreshed", None);
+                }
+                reply("rejected", None)
+            }
             PoolRefreshResult::Failed {
                 retry_after,
                 reason,

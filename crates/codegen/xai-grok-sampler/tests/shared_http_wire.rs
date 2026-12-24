@@ -261,10 +261,14 @@ async fn start_mtls_server(tls: &TestTlsMaterial, state: Arc<TestTlsServerState>
             .add(ca.expect("parse client CA"))
             .expect("add client CA");
     }
-    let client_verifier = WebPkiClientVerifier::builder(Arc::new(client_roots))
-        .build()
-        .expect("build client certificate verifier");
-    let mut server_config = rustls::ServerConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let client_verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), Arc::clone(&provider))
+            .build()
+            .expect("build client certificate verifier");
+    let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
         .with_client_cert_verifier(client_verifier)
         .with_single_cert(certs, key)
         .expect("build server TLS config");

@@ -24,11 +24,12 @@ use axum::{
     routing::get,
 };
 use futures::{SinkExt, StreamExt};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, simplex};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::time::Duration;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+use tokio_util::io::simplex;
 use tracing::{info, warn};
 
 use agent_client_protocol::ByteStreams;
@@ -535,8 +536,8 @@ fn setup_acp_connection(
         to_ws_tx,
     } = channels;
 
-    let (agent_read_rx, mut agent_read_tx) = simplex(MAX_BUFFER_SIZE);
-    let (agent_write_rx, agent_write_tx) = simplex(MAX_BUFFER_SIZE);
+    let (mut agent_read_tx, agent_read_rx) = simplex::new(MAX_BUFFER_SIZE);
+    let (agent_write_tx, agent_write_rx) = simplex::new(MAX_BUFFER_SIZE);
 
     let incoming = agent_read_rx.compat();
     let outgoing = agent_write_tx.compat_write();

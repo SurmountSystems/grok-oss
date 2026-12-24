@@ -130,6 +130,12 @@ let
   # Linux: prefer mold for links inside pure crane builds.
   moldRustflags = lib.optionalString pkgs.stdenv.hostPlatform.isLinux "-C link-arg=-fuse-ld=mold";
 
+  # 80-core surmount-2 remote package only. mold --threads=80 plus Rust
+  # 1.101.0 -C embed-metadata=no (smaller rlibs, less I/O). Do not put
+  # these on commonArgs: local/GHA keeps CARGO_BUILD_JOBS = "2". Do not
+  # recap link jobs to 32.
+  remoteSpeedRustflags = lib.optionalString pkgs.stdenv.hostPlatform.isLinux "-C link-arg=-fuse-ld=mold -C link-arg=-Wl,--threads=80 -C embed-metadata=no";
+
   commonArgs = {
     inherit src nativeBuildInputs buildInputs;
     strictDeps = true;
@@ -201,9 +207,12 @@ let
   # Remote 80-core package for surmount-2 (nproc = 80). commonArgs keeps
   # CARGO_BUILD_JOBS = "2" for the local/GHA package sandbox; only these two
   # derivations override it. surmount-remote pins them to the remote builder.
-  # Incremental off and 80 codegen units are on both remote drvs. Skip
-  # crane checkPhase and strip symbols only on grok-oss-remote. Local
-  # grok-oss stays default check.
+  # Incremental off, 80 codegen units, LTO off, opt-level 3, trim-paths all,
+  # mold --threads=80, and -C embed-metadata=no are on both remote drvs.
+  # Skip crane checkPhase and strip symbols only on grok-oss-remote. Local
+  # grok-oss stays default check. CARGO_BUILD_JOBS=80 is at least half of
+  # 80 cores; codegen-units, mold threads, and enableParallelBuilding also
+  # fan out. One-core utilization on this builder is a failure mode.
   cargoArtifactsRemote = craneLib.buildDepsOnly (
     (lib.removeAttrs commonArgs [ "GROK_GIT_SHA" ])
     // {
@@ -218,6 +227,12 @@ let
       CARGO_BUILD_JOBS = "80";
       CARGO_INCREMENTAL = "0";
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "80";
+      CARGO_PROFILE_RELEASE_LTO = "off";
+      CARGO_PROFILE_RELEASE_OPT_LEVEL = "3";
+      CARGO_PROFILE_RELEASE_INCREMENTAL = "false";
+      CARGO_PROFILE_RELEASE_TRIM_PATHS = "all";
+      MOLD_JOBS = "80";
+      RUSTFLAGS = remoteSpeedRustflags;
     }
   );
 
@@ -236,7 +251,13 @@ let
       doCheck = false;
       CARGO_INCREMENTAL = "0";
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "80";
+      CARGO_PROFILE_RELEASE_LTO = "off";
+      CARGO_PROFILE_RELEASE_OPT_LEVEL = "3";
+      CARGO_PROFILE_RELEASE_INCREMENTAL = "false";
+      CARGO_PROFILE_RELEASE_TRIM_PATHS = "all";
       CARGO_PROFILE_RELEASE_STRIP = "symbols";
+      MOLD_JOBS = "80";
+      RUSTFLAGS = remoteSpeedRustflags;
       postInstall = ''
         if [ ! -f ${tesseractEng}/share/tessdata/eng.traineddata ]; then
           echo "grok-oss: eng.traineddata missing from the bundled tesseract" >&2

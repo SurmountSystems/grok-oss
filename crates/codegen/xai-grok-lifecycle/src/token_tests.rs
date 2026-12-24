@@ -11,7 +11,7 @@ fn handler_name_follows_the_contract_pattern() {
         "9lives",
         longest.as_str(),
     ] {
-        assert!(HandlerName::try_from(accepted).is_ok(), "{accepted:?}");
+        assert!(accepted.parse::<HandlerName>().is_ok(), "{accepted:?}");
     }
     let too_long = "a".repeat(49);
     for rejected in [
@@ -28,7 +28,7 @@ fn handler_name_follows_the_contract_pattern() {
     ] {
         assert!(
             matches!(
-                HandlerName::try_from(rejected),
+                rejected.parse::<HandlerName>(),
                 Err(LifecycleError::InvalidHandlerName)
             ),
             "{rejected:?}"
@@ -48,7 +48,7 @@ fn reason_follows_the_contract_pattern() {
         "a1",
         longest.as_str(),
     ] {
-        assert!(ReasonToken::try_from(accepted).is_ok(), "{accepted:?}");
+        assert!(accepted.parse::<ReasonToken>().is_ok(), "{accepted:?}");
     }
     let too_long = "a".repeat(33);
     for rejected in [
@@ -62,7 +62,7 @@ fn reason_follows_the_contract_pattern() {
     ] {
         assert!(
             matches!(
-                ReasonToken::try_from(rejected),
+                rejected.parse::<ReasonToken>(),
                 Err(LifecycleError::InvalidReason)
             ),
             "{rejected:?}"
