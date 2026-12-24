@@ -164,8 +164,11 @@ let
     RUSTFLAGS = moldRustflags;
   };
 
+  # Deps stubs do not need the pager build-id. GROK_GIT_SHA from
+  # dirtyShortRev would bust this drv on any dirty tree. grok-oss and
+  # grok-oss-remote keep it (pager build.rs).
   cargoArtifacts = craneLib.buildDepsOnly (
-    commonArgs
+    (lib.removeAttrs commonArgs [ "GROK_GIT_SHA" ])
     // {
       cargoExtraArgs = "-p xai-grok-pager-bin";
     }
@@ -198,8 +201,11 @@ let
   # Remote 80-core package for surmount-2 (nproc = 80). commonArgs keeps
   # CARGO_BUILD_JOBS = "2" for the local/GHA package sandbox; only these two
   # derivations override it. surmount-remote pins them to the remote builder.
+  # Incremental off and 80 codegen units are on both remote drvs. Skip
+  # crane checkPhase and strip symbols only on grok-oss-remote. Local
+  # grok-oss stays default check.
   cargoArtifactsRemote = craneLib.buildDepsOnly (
-    commonArgs
+    (lib.removeAttrs commonArgs [ "GROK_GIT_SHA" ])
     // {
       cargoExtraArgs = "-p xai-grok-pager-bin";
       pnameSuffix = "-deps-remote";
@@ -210,6 +216,8 @@ let
       ];
       enableParallelBuilding = true;
       CARGO_BUILD_JOBS = "80";
+      CARGO_INCREMENTAL = "0";
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "80";
     }
   );
 
@@ -225,6 +233,10 @@ let
       ];
       enableParallelBuilding = true;
       CARGO_BUILD_JOBS = "80";
+      doCheck = false;
+      CARGO_INCREMENTAL = "0";
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "80";
+      CARGO_PROFILE_RELEASE_STRIP = "symbols";
       postInstall = ''
         if [ ! -f ${tesseractEng}/share/tessdata/eng.traineddata ]; then
           echo "grok-oss: eng.traineddata missing from the bundled tesseract" >&2

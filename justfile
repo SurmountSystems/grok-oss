@@ -3380,6 +3380,7 @@ install:
     export GROK_NIX_BUILDERS_FILE="${GROK_NIX_BUILDERS_FILE:-$HOME/.config/nix/machines}"
     known_hosts="${GROK_NIX_KNOWN_HOSTS:-$HOME/.ssh/known_hosts}"
     extra_ssh="-o UserKnownHostsFile=${known_hosts} -o StrictHostKeyChecking=yes"
+    extra_ssh="${extra_ssh} -o Compression=yes"
     if [[ -n "${NIX_SSHOPTS:-}" ]]; then
       export NIX_SSHOPTS="${NIX_SSHOPTS} ${extra_ssh}"
     else

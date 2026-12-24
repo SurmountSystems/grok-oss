@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use xai_grok_sampling_types::error::strip_api_error_status_prefix;
 use xai_grok_sampling_types::{
     ApiErrorCode, ConversationResponse, EmptyResponseContext, ResponseModelMetadata, SamplingError,
     SentCredential,
@@ -272,7 +273,13 @@ impl std::str::FromStr for SamplingErrorKind {
 impl From<&SamplingError> for SamplingErrorInfo {
     fn from(err: &SamplingError) -> Self {
         let is_retryable = err.is_retryable();
-        let message = err.to_string();
+        // Api: store the stripped message field, not Display. Display prepends the status prefix.
+        let message = match err {
+            SamplingError::Api { message, .. } => {
+                strip_api_error_status_prefix(message).to_string()
+            }
+            _ => err.to_string(),
+        };
 
         let (kind, status_code, retry_after_secs, model_metadata) = match err {
             SamplingError::Auth { .. } => (SamplingErrorKind::Auth, None, None, None),
@@ -572,6 +579,57 @@ mod tests {
         assert_eq!(info.kind, SamplingErrorKind::IdleTimeout);
         assert!(!info.is_retryable);
         assert!(info.message.contains("300s"));
+    }
+
+    #[test]
+    fn sampling_error_info_api_message_is_unwrapped_body() {
+        use xai_grok_sampling_types::error::strip_api_error_status_prefix;
+
+        let body = "Internal error during token generation";
+        let err = SamplingError::Api {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: body.into(),
+            model_metadata: None,
+            retry_after_secs: None,
+            should_retry: None,
+            error_code: None,
+        };
+        let rendered = err.to_string();
+        assert_eq!(
+            rendered,
+            "API error (status 500 Internal Server Error): Internal error during token generation",
+            "SamplingError::Api Display still prepends the status prefix"
+        );
+        let info = SamplingErrorInfo::from(&err);
+        let unwrapped = strip_api_error_status_prefix(&rendered);
+        assert_eq!(info.message, unwrapped);
+        assert_eq!(info.message, body);
+        assert!(
+            !info.message.contains("API error (status"),
+            "stored Api message must be the unwrapped body, not a second API {{status}}: wrap; got {:?}",
+            info.message
+        );
+
+        // A body that already carries the Display wrap is stored once (strip the field, not Display).
+        let already_wrapped = SamplingError::Api {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: rendered.clone(),
+            model_metadata: None,
+            retry_after_secs: None,
+            should_retry: None,
+            error_code: None,
+        };
+        let wrapped_info = SamplingErrorInfo::from(&already_wrapped);
+        assert_eq!(
+            wrapped_info.message,
+            strip_api_error_status_prefix(&rendered)
+        );
+        assert_eq!(wrapped_info.message, body);
+        assert!(
+            !wrapped_info.message.contains("API error (status"),
+            "already-wrapped Api body must store the inner body once; got {:?}",
+            wrapped_info.message
+        );
     }
 
     #[test]

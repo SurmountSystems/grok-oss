@@ -25,7 +25,8 @@ use serde::Serialize;
 use tracing::Instrument;
 
 use xai_grok_sampling_types::error::{
-    parse_error_code, try_parse_stream_error, user_facing_api_error_message,
+    parse_error_code, strip_api_error_status_prefix, try_parse_stream_error,
+    user_facing_api_error_message,
 };
 use xai_grok_sampling_types::{
     ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ConversationRequest,
@@ -2389,13 +2390,14 @@ where
 }
 
 /// Rebuild `Api` from stream-collected info, preserving status, `Retry-After`, and `x-should-retry` (kind is lost on this path).
+/// Strip a stored Display wrap so `SamplingError::Api` Display prepends the status prefix once.
 fn stream_collect_error(info: SamplingErrorInfo) -> SamplingError {
     SamplingError::Api {
         status: info
             .status_code
             .and_then(|c| reqwest::StatusCode::from_u16(c).ok())
             .unwrap_or(reqwest::StatusCode::INTERNAL_SERVER_ERROR),
-        message: info.message,
+        message: strip_api_error_status_prefix(&info.message).to_string(),
         model_metadata: info.model_metadata,
         retry_after_secs: info.retry_after_secs,
         should_retry: info.should_retry,
@@ -2495,6 +2497,54 @@ mod tests {
                 Some(false),
                 Some(ApiErrorCode::InvalidImage)
             ),
+        );
+    }
+
+    #[test]
+    fn stream_collect_error_does_not_double_wrap_api_status_prefix() {
+        let body = "Internal error during token generation";
+        let original = SamplingError::Api {
+            status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            message: body.into(),
+            model_metadata: None,
+            retry_after_secs: None,
+            should_retry: Some(true),
+            error_code: None,
+        };
+        let original_display = original.to_string();
+        assert_eq!(
+            original_display,
+            "API error (status 500 Internal Server Error): Internal error during token generation",
+            "SamplingError::Api Display still prepends the status prefix once"
+        );
+        assert_eq!(
+            original_display.matches("API error (status").count(),
+            1,
+            "SamplingError::Api Display must keep a single status prefix: {original_display}"
+        );
+
+        let info = SamplingErrorInfo::from(&original);
+        let stored_body = info.message.clone();
+        let rebuilt = stream_collect_error(info);
+        let SamplingError::Api { message, .. } = &rebuilt else {
+            panic!("expected Api");
+        };
+        assert_eq!(
+            message.as_str(),
+            stored_body.as_str(),
+            "stream_collect_error rebuilds SamplingError::Api from the stored body"
+        );
+
+        let rendered = rebuilt.to_string();
+        assert_eq!(
+            rendered.matches("API error (status").count(),
+            1,
+            "after collect, Display must contain the status prefix exactly once; got {rendered:?}"
+        );
+        assert_eq!(rendered, original_display);
+        assert_eq!(
+            rendered,
+            "API error (status 500 Internal Server Error): Internal error during token generation"
         );
     }
 

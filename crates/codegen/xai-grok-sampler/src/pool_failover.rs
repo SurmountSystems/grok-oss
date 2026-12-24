@@ -1,9 +1,9 @@
 //! Live failover between SuperGrok pool slots (Grok OSS: pooled mode).
 //!
 //! In pooled mode every pool slot is a peer: there is no primary. When a
-//! live request on a pool slot gets an HTTP 429, a credential rejection
-//! (401, or 403/400 with credential-rejected wording) or an exhausted limit,
-//! this module:
+//! live request on a pool slot gets an HTTP 429, an HTTP 500, a credential
+//! rejection (401, or 403/400 with credential-rejected wording) or an
+//! exhausted limit, this module:
 //!
 //! 1. refreshes that slot once (credential rejection only, when the caller
 //!    wired [SamplerConfig::pool_token_refresher]) and retries on it;
@@ -31,6 +31,8 @@ pub const RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
 pub const AUTH_REJECTED_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 /// Cooldown after a pool slot's limit is used up.
 pub const EXHAUSTED_COOLDOWN: Duration = Duration::from_secs(60 * 60);
+/// Cooldown after an HTTP 500 on a pool slot.
+pub const SERVER_ERROR_COOLDOWN: Duration = Duration::from_secs(30);
 /// A slot is refreshed at most once in this window.
 pub const REFRESH_ONCE_WINDOW: Duration = Duration::from_secs(10 * 60);
 
@@ -40,6 +42,7 @@ pub enum PoolFailure {
     RateLimited,
     AuthRejected,
     Exhausted,
+    ServerError,
 }
 
 impl PoolFailure {
@@ -48,6 +51,7 @@ impl PoolFailure {
             Self::RateLimited => "rate_limited",
             Self::AuthRejected => "auth_rejected",
             Self::Exhausted => "exhausted",
+            Self::ServerError => "server_error",
         }
     }
 }
@@ -106,6 +110,11 @@ pub fn classify_pool_failure(err: &SamplingError) -> Option<PoolFailure> {
         Some(PoolFailure::RateLimited)
     } else if err.is_auth_error() {
         Some(PoolFailure::AuthRejected)
+    } else if matches!(
+        err,
+        SamplingError::Api { status, .. } if status.as_u16() == 500
+    ) {
+        Some(PoolFailure::ServerError)
     } else {
         None
     }
@@ -209,6 +218,7 @@ fn cooldown_for(failure: PoolFailure, err: &SamplingError) -> Duration {
         },
         PoolFailure::AuthRejected => AUTH_REJECTED_COOLDOWN,
         PoolFailure::Exhausted => EXHAUSTED_COOLDOWN,
+        PoolFailure::ServerError => SERVER_ERROR_COOLDOWN,
     }
 }
 
@@ -466,13 +476,16 @@ mod tests {
         );
     }
 
-    /// A server error is not a pool failure: the old retry path handles it.
+    /// Grok OSS: pooled HTTP 500 is ServerError. It rotates to the next
+    /// healthy slot instead of staying on the old same-slot retry path.
     #[tokio::test]
-    async fn pooled_server_error_is_left_to_the_old_retry_path() {
+    async fn pooled_http_500_rotates_instead_of_the_old_retry_path() {
+        let err = api_err(500, "boom");
+        assert_eq!(classify_pool_failure(&err), Some(PoolFailure::ServerError));
         let mut config = pooled_config("server-error", 2);
-        let step = handle_pooled_failure(&mut config, &api_err(500, "boom")).await;
-        assert_eq!(step, PooledStep::NotPooled);
-        assert_eq!(config.api_key.as_deref(), Some("server-error-pool-key-1"));
+        let step = handle_pooled_failure(&mut config, &err).await;
+        assert!(matches!(step, PooledStep::Retry { .. }), "got {step:?}");
+        assert_eq!(config.api_key.as_deref(), Some("server-error-pool-key-2"));
     }
 
     /// Grok OSS: a slot another session marked unhealthy in the shared pool
@@ -524,5 +537,96 @@ mod tests {
         let step = handle_pooled_failure(&mut config, &api_err(429, "rate limited")).await;
         assert!(matches!(step, PooledStep::Retry { .. }), "got {step:?}");
         assert_eq!(config.api_key.as_deref(), Some("pool-order-pool-key-1"));
+    }
+
+    /// Grok OSS: HTTP 500 on a pooled request rotates to the next healthy
+    /// pool slot with a 30s cooldown. HTTP 429, 401, exhausted, and 502 are
+    /// not this class.
+    #[tokio::test]
+    async fn pooled_http_500_rotates_to_next_healthy_slot() {
+        assert_eq!(SERVER_ERROR_COOLDOWN, Duration::from_secs(30));
+        assert_eq!(PoolFailure::ServerError.as_str(), "server_error");
+        let err_500 = api_err(500, "internal server error");
+        assert_eq!(
+            classify_pool_failure(&err_500),
+            Some(PoolFailure::ServerError)
+        );
+        assert_ne!(
+            classify_pool_failure(&api_err(429, "rate limited")),
+            Some(PoolFailure::ServerError)
+        );
+        assert_ne!(
+            classify_pool_failure(&api_err(401, "unauthorized")),
+            Some(PoolFailure::ServerError)
+        );
+        assert_ne!(
+            classify_pool_failure(&api_err(402, "credits exhausted")),
+            Some(PoolFailure::ServerError)
+        );
+        assert_ne!(
+            classify_pool_failure(&api_err(502, "bad gateway")),
+            Some(PoolFailure::ServerError)
+        );
+
+        let mut config = pooled_config("http-500-rotate", 2);
+        let step = handle_pooled_failure(&mut config, &err_500).await;
+        let PooledStep::Retry { reason } = step else {
+            panic!("expected Retry to the next healthy slot, got {step:?}");
+        };
+        assert!(
+            reason.contains("pool slot 1") && reason.contains("trying pool slot 2"),
+            "{reason}"
+        );
+        assert!(reason.contains("server error"), "{reason}");
+        assert_eq!(
+            config.api_key.as_deref(),
+            Some("http-500-rotate-pool-key-2")
+        );
+    }
+
+    /// Grok OSS: when every pool slot is cooling after HTTP 500, the step is
+    /// AllSlotsOut with the existing clear message and no key.
+    #[tokio::test]
+    async fn pooled_http_500_all_slots_cooling_is_all_slots_out() {
+        let mut config = pooled_config("http-500-all-out", 2);
+        let err = api_err(500, "internal server error");
+        let step = handle_pooled_failure(&mut config, &err).await;
+        assert!(matches!(step, PooledStep::Retry { .. }), "got {step:?}");
+        assert_eq!(
+            config.api_key.as_deref(),
+            Some("http-500-all-out-pool-key-2")
+        );
+        let step = handle_pooled_failure(&mut config, &err).await;
+        let PooledStep::AllSlotsOut { message } = step else {
+            panic!("expected AllSlotsOut, got {step:?}");
+        };
+        assert!(
+            message.starts_with("Every pool slot is out (2 of 2"),
+            "{message}"
+        );
+        assert!(message.contains("last: server error"), "{message}");
+        assert!(message.contains("grok-oss login --pool"), "{message}");
+        assert!(!message.contains("pool-key"), "no key in the message");
+        assert_eq!(SERVER_ERROR_COOLDOWN, Duration::from_secs(30));
+    }
+
+    /// Grok OSS: HTTP 500 with an empty auth_pool stays NotPooled; the live
+    /// key does not rotate.
+    #[tokio::test]
+    async fn unpooled_http_500_is_not_pooled() {
+        let err = api_err(500, "internal server error");
+        assert_eq!(classify_pool_failure(&err), Some(PoolFailure::ServerError));
+        let mut config =
+            SamplerConfig::test_defaults("http://example-host.invalid/unpooled-500/v1");
+        config.api_key = Some("unpooled-500-key".into());
+        config.failover_api_keys = vec!["unpooled-500-failover".into()];
+        assert!(config.auth_pool.is_empty());
+        let before = (config.api_key.clone(), config.failover_api_keys.clone());
+        let step = handle_pooled_failure(&mut config, &err).await;
+        assert_eq!(step, PooledStep::NotPooled);
+        assert_eq!(
+            (config.api_key.clone(), config.failover_api_keys.clone()),
+            before
+        );
     }
 }

@@ -263,6 +263,14 @@ pub(crate) async fn run_request_task(
             handle_cancellation(&event_tx, &request_id, &mut completion);
             return request_id;
         }
+        let (pool_slot, slots) = pooled_slot_trace_fields(&config);
+        tracing::debug!(
+            target: crate::sampling_log::TARGET,
+            attempt = retry_count + doom_retry_count + 1,
+            pool_slot,
+            slots,
+            "sampling attempt"
+        );
         // Once the resample budget is spent, the attempt runs with the abort disarmed so it can complete and be accepted as-is
         let doom_check = doom_policy.filter(|_| doom_retry_count < doom_max_retries);
         let outcome = run_one_attempt(
@@ -1384,6 +1392,32 @@ fn with_backoff_hint(reason: String, backoff: Option<Duration>) -> String {
     }
 }
 
+/// 1-based live slot in `auth_pool`, plus pool length. Both `None` when
+/// unpooled or when the live key is not a pool slot. Slot numbers only.
+fn pooled_slot_trace_fields(config: &SamplerConfig) -> (Option<u32>, Option<u32>) {
+    let active = config.api_key.as_deref().unwrap_or("").trim();
+    let idx = config
+        .auth_pool
+        .iter()
+        .position(|entry| !active.is_empty() && entry.api_key.trim() == active);
+    match idx {
+        Some(i) => (Some((i + 1) as u32), Some(config.auth_pool.len() as u32)),
+        None => (None, None),
+    }
+}
+
+fn log_retrying_trace(err: &SamplingError, reason: &str, attempt: u32, config: &SamplerConfig) {
+    let (pool_slot, slots) = pooled_slot_trace_fields(config);
+    tracing::debug!(
+        full_error = %err,
+        footer_reason = %reason,
+        attempt,
+        pool_slot,
+        slots,
+        "emitting Retrying status"
+    );
+}
+
 fn emit_retrying(
     event_tx: &mpsc::UnboundedSender<SamplingEvent>,
     request_id: &RequestId,
@@ -1412,12 +1446,7 @@ fn emit_retrying(
     } else {
         reason = with_backoff_hint(reason, backoff);
     }
-    tracing::debug!(
-        full_error = %err,
-        footer_reason = %reason,
-        attempt,
-        "emitting Retrying status"
-    );
+    log_retrying_trace(err, &reason, attempt, config);
     emit_retrying_reason(event_tx, request_id, attempt, max_retries, &info, reason);
 }
 
@@ -1428,10 +1457,11 @@ fn emit_retrying_with_reason(
     attempt: u32,
     max_retries: u32,
     err: &SamplingError,
-    _config: &SamplerConfig,
+    config: &SamplerConfig,
     reason: String,
 ) {
     let info = SamplingErrorInfo::from(err);
+    log_retrying_trace(err, &reason, attempt, config);
     emit_retrying_reason(event_tx, request_id, attempt, max_retries, &info, reason);
 }
 
@@ -2192,6 +2222,160 @@ mod tests {
         assert_eq!(retry_count, 1);
         retry_count += 1; // second failure
         assert_eq!(retry_count, 2);
+    }
+
+    /// Retry and attempt traces record 1-based `pool_slot` and `slots` when
+    /// pooled. Unpooled omits a slot number. Never keys, tokens, or emails.
+    #[test]
+    fn retrying_log_includes_1_based_pool_slot() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use tracing::field::{Field, Visit};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Metadata, Subscriber};
+
+        struct Fields(BTreeMap<String, String>);
+
+        impl Visit for Fields {
+            fn record_i64(&mut self, field: &Field, value: i64) {
+                self.0.insert(field.name().to_string(), value.to_string());
+            }
+            fn record_u64(&mut self, field: &Field, value: u64) {
+                self.0.insert(field.name().to_string(), value.to_string());
+            }
+            fn record_str(&mut self, field: &Field, value: &str) {
+                self.0.insert(field.name().to_string(), value.to_string());
+            }
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0
+                    .insert(field.name().to_string(), format!("{value:?}"));
+            }
+        }
+
+        struct Capture {
+            events: Mutex<Vec<BTreeMap<String, String>>>,
+            next_id: AtomicU64,
+        }
+
+        impl Capture {
+            fn new() -> Self {
+                Self {
+                    events: Mutex::new(Vec::new()),
+                    next_id: AtomicU64::new(1),
+                }
+            }
+        }
+
+        impl Subscriber for Capture {
+            fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &Attributes<'_>) -> Id {
+                Id::from_u64(self.next_id.fetch_add(1, Ordering::Relaxed))
+            }
+            fn record(&self, _span: &Id, _values: &Record<'_>) {}
+            fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut fields = Fields(BTreeMap::new());
+                event.record(&mut fields);
+                self.events.lock().unwrap().push(fields.0);
+            }
+            fn enter(&self, _span: &Id) {}
+            fn exit(&self, _span: &Id) {}
+        }
+
+        fn pool_entry(api_key: &str, user_id: &str) -> crate::auth::AuthEntry {
+            crate::auth::AuthEntry {
+                email: String::new(),
+                api_key: api_key.to_string(),
+                user_id: user_id.to_string(),
+            }
+        }
+
+        fn retrying_fields(config: &SamplerConfig) -> BTreeMap<String, String> {
+            let capture = Arc::new(Capture::new());
+            tracing::subscriber::with_default(capture.clone(), || {
+                let (event_tx, _event_rx) = mpsc::unbounded_channel();
+                let err = SamplingError::EventStreamError("retry me".into());
+                emit_retrying(
+                    &event_tx,
+                    &RequestId::from("pool-slot-log"),
+                    1,
+                    3,
+                    &err,
+                    config,
+                    None,
+                );
+            });
+            capture
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|fields| {
+                    fields.get("message").map(String::as_str) == Some("emitting Retrying status")
+                })
+                .cloned()
+                .expect("retrying log event")
+        }
+
+        fn assert_no_secrets(fields: &BTreeMap<String, String>, forbidden: &[&str]) {
+            let dump = fields
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            for needle in forbidden {
+                assert!(
+                    !dump.contains(needle),
+                    "retrying log must not contain {needle:?}: {dump}"
+                );
+            }
+            assert!(
+                !dump.contains('@'),
+                "retrying log must not contain an email: {dump}"
+            );
+        }
+
+        let mut pooled = SamplerConfig::test_defaults("http://127.0.0.1/v1");
+        pooled.api_key = Some("pool-slot-b".into());
+        pooled.auth_pool = vec![
+            pool_entry("pool-slot-a", "pool-user-a"),
+            pool_entry("pool-slot-b", "pool-user-b"),
+            pool_entry("pool-slot-c", "pool-user-c"),
+        ];
+        let pooled_fields = retrying_fields(&pooled);
+        assert_eq!(
+            pooled_fields.get("pool_slot").map(String::as_str),
+            Some("2"),
+            "pooled retrying log records 1-based pool_slot, got {pooled_fields:?}"
+        );
+        assert_eq!(
+            pooled_fields.get("slots").map(String::as_str),
+            Some("3"),
+            "pooled retrying log records slots, got {pooled_fields:?}"
+        );
+        assert_no_secrets(
+            &pooled_fields,
+            &[
+                "pool-slot-a",
+                "pool-slot-b",
+                "pool-slot-c",
+                "pool-user-a",
+                "pool-user-b",
+                "pool-user-c",
+            ],
+        );
+
+        let mut unpooled = SamplerConfig::test_defaults("http://127.0.0.1/v1");
+        unpooled.api_key = Some("solo-slot".into());
+        let unpooled_fields = retrying_fields(&unpooled);
+        assert!(
+            unpooled_fields.get("pool_slot").is_none(),
+            "unpooled omits a slot number, got {unpooled_fields:?}"
+        );
+        assert_no_secrets(&unpooled_fields, &["solo-slot"]);
     }
 
     #[tokio::test(start_paused = true)]

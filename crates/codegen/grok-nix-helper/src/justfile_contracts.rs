@@ -2081,6 +2081,145 @@ fn workspace_artifacts_drop_git_sha_quality_keeps_it() {
     );
 }
 
+/// One `name =` let-binding. A later sibling is not part of this block.
+fn split_named_block<'a>(src: &'a str, start: &str) -> &'a str {
+    let Some(after) = src.split(start).nth(1) else {
+        return "";
+    };
+    let mut offset = 0;
+    for (i, line) in after.lines().enumerate() {
+        if i > 0 {
+            if let Some(rest) = line.strip_prefix("  ") {
+                if !rest.starts_with(' ') {
+                    if let Some((name, _)) = rest.split_once(" = ") {
+                        if !name.is_empty()
+                            && name
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                        {
+                            return &after[..offset];
+                        }
+                    }
+                }
+            }
+        }
+        offset += line.len();
+        if offset < after.len() {
+            offset += 1;
+        }
+    }
+    after
+}
+
+#[test]
+fn cargo_artifacts_and_remote_drop_git_sha_packages_keep_it() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let grok = read(&root, "flake/grok-oss.nix");
+    let drop_sha = "lib.removeAttrs commonArgs [ \"GROK_GIT_SHA\" ]";
+    let artifacts = split_named_block(&grok, "cargoArtifacts = craneLib.buildDepsOnly");
+    let artifacts_remote =
+        split_named_block(&grok, "cargoArtifactsRemote = craneLib.buildDepsOnly");
+    let pkg = split_named_block(&grok, "grok-oss = craneLib.buildPackage");
+    let pkg_remote = split_named_block(&grok, "grok-oss-remote = craneLib.buildPackage");
+    assert!(
+        artifacts.contains(drop_sha) && artifacts_remote.contains(drop_sha),
+        "cargoArtifacts and cargoArtifactsRemote must drop GROK_GIT_SHA via lib.removeAttrs commonArgs [ \"GROK_GIT_SHA\" ]:\nartifacts:{artifacts}\nremote:{artifacts_remote}"
+    );
+    assert!(
+        !pkg.contains("removeAttrs commonArgs") && !pkg_remote.contains("removeAttrs commonArgs"),
+        "grok-oss and grok-oss-remote keep GROK_GIT_SHA and must not removeAttrs commonArgs:\npkg:{pkg}\nremote:{pkg_remote}"
+    );
+}
+
+#[test]
+fn grok_oss_remote_skips_check_and_uses_full_remote_codegen() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let grok = read(&root, "flake/grok-oss.nix");
+    let pkg_remote = split_named_block(&grok, "grok-oss-remote = craneLib.buildPackage");
+    let artifacts_remote =
+        split_named_block(&grok, "cargoArtifactsRemote = craneLib.buildDepsOnly");
+    let pkg = split_named_block(&grok, "grok-oss = craneLib.buildPackage");
+    let artifacts = split_named_block(&grok, "cargoArtifacts = craneLib.buildDepsOnly");
+    assert!(
+        pkg_remote.contains("doCheck = false")
+            && pkg_remote.contains("CARGO_INCREMENTAL = \"0\"")
+            && pkg_remote.contains("CARGO_PROFILE_RELEASE_CODEGEN_UNITS = \"80\"")
+            && pkg_remote.contains("CARGO_PROFILE_RELEASE_STRIP = \"symbols\""),
+        "grok-oss-remote must set doCheck = false, CARGO_INCREMENTAL = \"0\", CARGO_PROFILE_RELEASE_CODEGEN_UNITS = \"80\", and CARGO_PROFILE_RELEASE_STRIP = \"symbols\":\n{pkg_remote}"
+    );
+    assert!(
+        artifacts_remote.contains("CARGO_INCREMENTAL = \"0\"")
+            && artifacts_remote.contains("CARGO_PROFILE_RELEASE_CODEGEN_UNITS = \"80\""),
+        "cargoArtifactsRemote must set CARGO_INCREMENTAL = \"0\" and CARGO_PROFILE_RELEASE_CODEGEN_UNITS = \"80\":\n{artifacts_remote}"
+    );
+    assert!(
+        !pkg.contains("doCheck = false"),
+        "local grok-oss must not set doCheck = false:\n{pkg}"
+    );
+    assert!(
+        grok.contains("CARGO_BUILD_JOBS = \"2\""),
+        "commonArgs / grok-oss must keep CARGO_BUILD_JOBS = \"2\" for the local/GHA package sandbox"
+    );
+    assert!(
+        !artifacts_remote.contains("CARGO_PROFILE_RELEASE_STRIP"),
+        "CARGO_PROFILE_RELEASE_STRIP = \"symbols\" is grok-oss-remote only:\n{artifacts_remote}"
+    );
+    assert!(
+        !pkg.contains("CARGO_INCREMENTAL = \"0\"")
+            && !pkg.contains("CARGO_PROFILE_RELEASE_CODEGEN_UNITS = \"80\"")
+            && !pkg.contains("CARGO_PROFILE_RELEASE_STRIP = \"symbols\"")
+            && !artifacts.contains("CARGO_INCREMENTAL = \"0\"")
+            && !artifacts.contains("CARGO_PROFILE_RELEASE_CODEGEN_UNITS = \"80\"")
+            && !artifacts.contains("CARGO_PROFILE_RELEASE_STRIP = \"symbols\""),
+        "remote codegen and strip env stay off local grok-oss and local cargoArtifacts:\npkg:{pkg}\nartifacts:{artifacts}"
+    );
+}
+
+#[test]
+fn just_install_enables_ssh_compression() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let install = recipe_body(&just, "install");
+    let remote = recipe_body(&just, "check-remote");
+    let extra_ssh_known_hosts =
+        r#"extra_ssh="-o UserKnownHostsFile=${known_hosts} -o StrictHostKeyChecking=yes""#;
+    let install_code: String = install
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        install_code.lines().any(|line| {
+            let t = line.trim();
+            t.contains("-o Compression=yes")
+                && (t.contains("extra_ssh") || t.contains("NIX_SSHOPTS"))
+        }),
+        "just install extra_ssh / NIX_SSHOPTS must enable SSH compression (-o Compression=yes):\n{install}"
+    );
+    assert!(
+        install.contains(extra_ssh_known_hosts),
+        "just install must keep extra_ssh=\"-o UserKnownHostsFile=${{known_hosts}} -o StrictHostKeyChecking=yes\":\n{install}"
+    );
+    assert!(
+        install.contains("nix copy --from")
+            && install.contains("--no-check-sigs")
+            && install.contains("nix-store --add-root")
+            && install.contains("grok-oss.prev")
+            && install.contains("wrapProgram"),
+        "just install must keep nix copy --from, --no-check-sigs, nix-store --add-root, grok-oss.prev, and wrapProgram:\n{install}"
+    );
+    assert!(
+        remote.contains(extra_ssh_known_hosts) && !remote.contains("Compression=yes"),
+        "check-remote extra_ssh stays known_hosts and StrictHostKeyChecking only:\n{remote}"
+    );
+}
+
 #[test]
 fn named_remote_cargo_source_contracts() {
     let Some(root) = skip_or_root() else {

@@ -2079,6 +2079,10 @@ mod prompt_context_persistence_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/turn/rate_limit_backoff_tests.rs"]
 mod rate_limit_backoff_tests;
+/// Nested reconstruct inherit pool, post-output cap API suffix, and 1-based pool_slot logs.
+#[cfg(test)]
+#[path = "acp_session_tests/turn/reconstruct_pool_suffix_tests.rs"]
+mod reconstruct_pool_suffix_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/turn/sampling_trace_tests.rs"]
 mod sampling_trace_tests;

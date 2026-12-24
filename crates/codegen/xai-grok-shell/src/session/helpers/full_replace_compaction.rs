@@ -17,7 +17,8 @@ use xai_grok_compaction::{
     FullReplaceObserver, LlmCompactionOutput,
 };
 use xai_grok_sampler::SamplerConfig as SamplingConfig;
-use xai_grok_sampling_types::{ConversationItem, HostedTool, ToolSpec};
+use xai_grok_sampler::pool_failover::{PoolFailure, PooledStep};
+use xai_grok_sampling_types::{ConversationItem, HostedTool, ReasoningEffort, ToolSpec};
 use xai_grok_telemetry::events::{CompactionRetryDegraded, CompactionTrigger};
 
 use xai_chat_state::compaction_utils::{
@@ -108,6 +109,18 @@ impl ShellCompactionSampler {
     pub(crate) fn take_last_attempted_items(&self) -> Option<Vec<ConversationItem>> {
         self.state.lock().unwrap().last_attempted_items.take()
     }
+
+    /// Test-visible live compact `reasoning_effort` (session Mutex).
+    #[cfg(test)]
+    pub(crate) fn test_reasoning_effort(&self) -> Option<xai_grok_sampling_types::ReasoningEffort> {
+        self.sampling_config.lock().unwrap().reasoning_effort
+    }
+
+    /// Test-visible live compact `api_key` after pooled hop (session Mutex).
+    #[cfg(test)]
+    pub(crate) fn test_api_key(&self) -> Option<String> {
+        self.sampling_config.lock().unwrap().api_key.clone()
+    }
 }
 
 #[async_trait]
@@ -142,38 +155,33 @@ impl CompactionSampler for ShellCompactionSampler {
             .generate(chat_history, client.clone(), &sampling_config)
             .await
         {
-            Ok(output) => Ok(self.stash_success(output)),
-            Err(failure) if compact_failure_is_credit(&failure) => {
+            Ok(output) => {
+                self.maybe_step_down_after_empty(output.content.chars().count() as u64, None);
+                Ok(self.stash_success(output))
+            }
+            Err(failure) => {
+                log_compact_attempt(
+                    "compact attempt failure",
+                    &self.session_id,
+                    &sampling_config,
+                );
+                self.maybe_step_down_after_empty(0, Some(&failure));
                 let mut cfg = sampling_config;
                 let mut hopped = client;
-                match xai_grok_sampler::rotate_sampling_client_after_credit_exhaust(
-                    &mut cfg,
-                    &mut hopped,
-                ) {
-                    Some(reason) => {
-                        tracing::info!(
-                            hop = %reason,
-                            "compaction sampler hopped after credit/payment-required response"
-                        );
-                        *self.client.lock().unwrap() = hopped.clone();
-                        *self.sampling_config.lock().unwrap() = cfg.clone();
-                        let retry_history = build_compaction_chat_history(
-                            turns.to_vec(),
-                            self.user_context.as_deref(),
-                            self.use_short_prompt,
-                            cfg.max_request_bytes,
-                            self.compaction_tool_tokens,
-                        );
-                        self.state.lock().unwrap().record_attempt(&retry_history);
-                        match self.generate(retry_history, hopped, &cfg).await {
-                            Ok(output) => Ok(self.stash_success(output)),
-                            Err(second) => Err(compact_failure_to_sample_error(second)),
-                        }
+                let next = if let Some(fresh) = self.try_pool_hop(&mut cfg, &failure).await {
+                    Some(fresh)
+                } else if self.try_credit_hop(&mut cfg, &mut hopped, &failure) {
+                    Some(hopped)
+                } else {
+                    None
+                };
+                match next {
+                    Some(next_client) => {
+                        self.retry_compact_generate(turns, &cfg, next_client).await
                     }
                     None => Err(compact_failure_to_sample_error(failure)),
                 }
             }
-            Err(failure) => Err(compact_failure_to_sample_error(failure)),
         }
     }
 }
@@ -194,6 +202,7 @@ impl ShellCompactionSampler {
         client: OaiCompatClient,
         sampling_config: &SamplingConfig,
     ) -> Result<CompactOutput, CompactFailure> {
+        log_compact_attempt("compact attempt start", &self.session_id, sampling_config);
         generate_session_compact(
             chat_history,
             self.compaction_tool_tokens,
@@ -209,6 +218,111 @@ impl ShellCompactionSampler {
         )
         .await
     }
+
+    async fn retry_compact_generate(
+        &self,
+        turns: &[ConversationItem],
+        cfg: &SamplingConfig,
+        client: OaiCompatClient,
+    ) -> Result<LlmCompactionOutput, CompactionSampleError> {
+        let retry_history = build_compaction_chat_history(
+            turns.to_vec(),
+            self.user_context.as_deref(),
+            self.use_short_prompt,
+            cfg.max_request_bytes,
+            self.compaction_tool_tokens,
+        );
+        self.state.lock().unwrap().record_attempt(&retry_history);
+        match self.generate(retry_history, client, cfg).await {
+            Ok(output) => {
+                self.maybe_step_down_after_empty(output.content.chars().count() as u64, None);
+                Ok(self.stash_success(output))
+            }
+            Err(second) => {
+                log_compact_attempt("compact attempt failure", &self.session_id, cfg);
+                self.maybe_step_down_after_empty(0, Some(&second));
+                Err(compact_failure_to_sample_error(second))
+            }
+        }
+    }
+
+    /// HTTP 500 (`ServerError`), 429 (`RateLimited`), and 401 (`AuthRejected`).
+    /// HTTP 502 is not hop-eligible. 402 stays on credit rotate.
+    async fn try_pool_hop(
+        &self,
+        cfg: &mut SamplingConfig,
+        failure: &CompactFailure,
+    ) -> Option<OaiCompatClient> {
+        let err = compact_failure_to_pool_sampling_error(failure)?;
+        match xai_grok_sampler::pool_failover::classify_pool_failure(&err) {
+            Some(PoolFailure::ServerError)
+            | Some(PoolFailure::RateLimited)
+            | Some(PoolFailure::AuthRejected) => {}
+            _ => return None,
+        }
+        match xai_grok_sampler::pool_failover::handle_pooled_failure(cfg, &err).await {
+            PooledStep::Retry { reason } => {
+                match xai_grok_sampler::SamplingClient::new(cfg.clone()) {
+                    Ok(fresh) => {
+                        tracing::info!(
+                            hop = %reason,
+                            "compaction sampler hopped after pooled failure"
+                        );
+                        *self.client.lock().unwrap() = fresh.clone();
+                        *self.sampling_config.lock().unwrap() = cfg.clone();
+                        log_compact_hop(&self.session_id, cfg);
+                        Some(fresh)
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "failed to rebuild sampling client after compact pool hop"
+                        );
+                        None
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn try_credit_hop(
+        &self,
+        cfg: &mut SamplingConfig,
+        client: &mut OaiCompatClient,
+        failure: &CompactFailure,
+    ) -> bool {
+        if !compact_failure_is_credit(failure) {
+            return false;
+        }
+        match xai_grok_sampler::rotate_sampling_client_after_credit_exhaust(cfg, client) {
+            Some(reason) => {
+                tracing::info!(
+                    hop = %reason,
+                    "compaction sampler hopped after credit/payment-required response"
+                );
+                *self.client.lock().unwrap() = client.clone();
+                *self.sampling_config.lock().unwrap() = cfg.clone();
+                log_compact_hop(&self.session_id, cfg);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Empty compact (`summary_chars == 0`) with a wall-clock runaway steps
+    /// `Max -> Xhigh -> High -> Medium -> Low`. `Low`, `Minimal`, and `None` stay.
+    fn maybe_step_down_after_empty(&self, summary_chars: u64, failure: Option<&CompactFailure>) {
+        if summary_chars != 0 {
+            return;
+        }
+        let runaway = failure.is_some_and(compact_failure_is_runaway);
+        if !runaway && self.wall_clock_budget_secs == 0 {
+            return;
+        }
+        let mut cfg = self.sampling_config.lock().unwrap();
+        cfg.reasoning_effort = step_down_reasoning_effort(cfg.reasoning_effort);
+    }
 }
 
 fn compact_failure_is_credit(failure: &CompactFailure) -> bool {
@@ -222,6 +336,112 @@ fn compact_failure_is_credit(failure: &CompactFailure) -> bool {
             xai_grok_sampling_types::is_credit_exhausted_compact_wrap(&acp_error_message(err))
         }
     }
+}
+
+fn compact_failure_message(failure: &CompactFailure) -> Option<String> {
+    match failure {
+        CompactFailure::Cancelled => None,
+        CompactFailure::Overflow(err)
+        | CompactFailure::Deterministic(err)
+        | CompactFailure::Transient(err) => Some(acp_error_message(err)),
+    }
+}
+
+fn compact_failure_is_runaway(failure: &CompactFailure) -> bool {
+    compact_failure_message(failure).is_some_and(|msg| {
+        msg.contains("runaway generation") || msg.contains("exceeded wall-clock budget")
+    })
+}
+
+/// Reconstruct a `SamplingError` so `classify_pool_failure` can see 500/429/401.
+/// HTTP 502 parses as 502 and is not hop-eligible.
+fn compact_failure_to_pool_sampling_error(
+    failure: &CompactFailure,
+) -> Option<crate::sampling::SamplingError> {
+    let message = compact_failure_message(failure)?;
+    let code = compact_wrap_http_status(&message)?;
+    let status = reqwest::StatusCode::from_u16(code).ok()?;
+    Some(crate::sampling::SamplingError::Api {
+        status,
+        message,
+        model_metadata: None,
+        retry_after_secs: None,
+        should_retry: None,
+        error_code: None,
+    })
+}
+
+fn compact_wrap_http_status(message: &str) -> Option<u16> {
+    let lower = message.to_ascii_lowercase();
+    for needle in ["status ", "unauthorized (", "http "] {
+        if let Some(idx) = lower.find(needle)
+            && let Some(code) = lower
+                .get(idx + needle.len()..)
+                .and_then(leading_http_status)
+        {
+            return Some(code);
+        }
+    }
+    None
+}
+
+fn leading_http_status(s: &str) -> Option<u16> {
+    let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let code = s.get(..end)?.parse::<u16>().ok()?;
+    (400..600).contains(&code).then_some(code)
+}
+
+fn step_down_reasoning_effort(effort: Option<ReasoningEffort>) -> Option<ReasoningEffort> {
+    match effort {
+        Some(ReasoningEffort::Max) => Some(ReasoningEffort::Xhigh),
+        Some(ReasoningEffort::Xhigh) => Some(ReasoningEffort::High),
+        Some(ReasoningEffort::High) => Some(ReasoningEffort::Medium),
+        Some(ReasoningEffort::Medium) => Some(ReasoningEffort::Low),
+        other => other,
+    }
+}
+
+fn compact_pool_log_ctx(config: &SamplingConfig) -> serde_json::Value {
+    let active = config.api_key.as_deref().unwrap_or("").trim();
+    let slots = config.auth_pool.len() as u64;
+    let pool_slot = config
+        .auth_pool
+        .iter()
+        .position(|entry| !active.is_empty() && entry.api_key.trim() == active)
+        .map(|i| (i + 1) as u64);
+    match pool_slot {
+        Some(pool_slot) => serde_json::json!({
+            "pool_slot": pool_slot,
+            "slots": slots,
+        }),
+        None => serde_json::json!({ "slots": slots }),
+    }
+}
+
+fn compact_hop_log_ctx(config: &SamplingConfig) -> serde_json::Value {
+    let mut ctx = compact_pool_log_ctx(config);
+    if let Some(obj) = ctx.as_object_mut()
+        && let Some(slot) = obj.get("pool_slot").cloned()
+    {
+        obj.insert("to_slot".into(), slot);
+    }
+    ctx
+}
+
+fn log_compact_attempt(msg: &str, session_id: &acp::SessionId, config: &SamplingConfig) {
+    xai_grok_telemetry::unified_log::info(
+        msg,
+        Some(session_id.0.as_ref()),
+        Some(compact_pool_log_ctx(config)),
+    );
+}
+
+fn log_compact_hop(session_id: &acp::SessionId, config: &SamplingConfig) {
+    xai_grok_telemetry::unified_log::info(
+        "compact hop",
+        Some(session_id.0.as_ref()),
+        Some(compact_hop_log_ctx(config)),
+    );
 }
 
 /// Map grok-build's [`CompactFailure`] onto the shared engine's [`CompactionSampleError`].
