@@ -2855,6 +2855,21 @@ pub(super) fn handle_prompt_response(
             if let Some(p) = pending_adoption {
                 agent.discard_pending_adoption_updates(&p.prompt_id);
             }
+            // Kind prompt stays queued across reconnect. After this skip, a
+            // command row still drains: PromptResponse already left L1 idle.
+            let command_ready = agent
+                .session
+                .pending_prompts
+                .front()
+                .is_some_and(|row| row.kind == crate::app::agent::QueueEntryKind::Command);
+            if command_ready {
+                let drain = maybe_drain_queue(agent, &mut app.pending_image_notices);
+                persist_pending_prompts(agent);
+                let page_flip_entry = drain.page_flip_entry;
+                let effects = drain.effects;
+                note_peek_page_flip(app, agent_id, page_flip_entry);
+                return effects;
+            }
             return vec![];
         }
 
@@ -2979,6 +2994,7 @@ pub(super) fn handle_prompt_response(
             }
         }
         let drain = maybe_drain_queue(agent, &mut app.pending_image_notices);
+        persist_pending_prompts(agent);
         let page_flip_entry = adopted_page_flip.or(drain.page_flip_entry);
         let mut effects = drain.effects;
         if reauth_prompted {

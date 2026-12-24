@@ -1123,6 +1123,8 @@ pub async fn fetch_supergrok_credits_snapshot_document(
     }
     doc.management = crate::auth::fetch_management_into_snapshot().await;
     record_personal_credits_post_on_the_personal_row(grok_home, &mut doc, None).await;
+    // Persist matching unified percents on the next snapshot write.
+    crate::auth::copy_matching_unified_included_percent(&mut doc);
     doc
 }
 

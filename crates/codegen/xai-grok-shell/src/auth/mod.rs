@@ -21,6 +21,8 @@ mod limits_leader;
 pub mod limits_pins;
 pub mod limits_snapshot_hub;
 mod pool_usage;
+mod unified_included_percent;
+pub use unified_included_percent::copy_matching_unified_included_percent;
 pub use detected_plan::detect_plan;
 pub(crate) mod manager;
 // The login crate owns this model. Do not add a second copy under shell.

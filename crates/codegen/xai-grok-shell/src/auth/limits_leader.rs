@@ -122,9 +122,14 @@ fn try_become_leader(grok_home: &Path) -> bool {
 }
 
 /// Elect one limits leader for `$GROK_HOME` via the exclusive file lock on
-/// `limits_leader.lock`. A second call on the same home follows the same holder.
+/// `limits_leader.lock`. A successful election installs the pool ask handler
+/// and binds `limits_billing_ask.sock`. A second call on the same home follows
+/// the same holder.
 pub fn ensure_limits_leader(home: &Path) {
-    let _ = try_become_leader(home);
+    if try_become_leader(home) {
+        install_handler_for(home.to_path_buf());
+        let _ = ensure_limits_billing_ask_socket(home);
+    }
 }
 
 fn proxy_base() -> String {
@@ -366,24 +371,36 @@ fn ensure_poll_worker() {
     if slot.is_some() {
         return;
     }
+    // The ask-socket accept loop is a std thread. A worker spawned on the
+    // caller's runtime would stall when that runtime is not polling.
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return;
+    };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PollReq>();
     *slot = Some(tx);
     drop(slot);
-    tokio::spawn(async move {
-        while let Some(first) = rx.recv().await {
-            let mut refresh = first.refresh;
-            let home = first.home.clone();
-            let mut batch = vec![first];
-            while let Ok(more) = rx.try_recv() {
-                refresh |= more.refresh;
-                batch.push(more);
-            }
-            let report = single_flight_poll(&home, refresh).await;
-            for req in batch {
-                let _ = req.reply.send(report.clone());
-            }
-        }
-    });
+    let _ = std::thread::Builder::new()
+        .name("limits-pool-poll".into())
+        .spawn(move || {
+            rt.block_on(async move {
+                while let Some(first) = rx.recv().await {
+                    let mut refresh = first.refresh;
+                    let home = first.home.clone();
+                    let mut batch = vec![first];
+                    while let Ok(more) = rx.try_recv() {
+                        refresh |= more.refresh;
+                        batch.push(more);
+                    }
+                    let report = single_flight_poll(&home, refresh).await;
+                    for req in batch {
+                        let _ = req.reply.send(report.clone());
+                    }
+                }
+            });
+        });
 }
 
 fn ask_poll_worker(grok_home: &Path, refresh: bool) -> Option<PoolUsageReport> {
@@ -930,6 +947,122 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    // Grok OSS: a follower ForceRefresh while the live leader holds
+    // limits_leader.lock must poll (snapshot older than 60 seconds), persist a
+    // newer fetchedAtUnixMs, and return kind supergrok_pool_usage. The asking
+    // process must not take the file lock. Empty-body connect still returns a
+    // LimitsSnapshotDocument so old binaries still parse identities.
+    async fn follower_force_refresh_while_leader_holds_the_file_lock_polls_and_persists_snapshot() {
+        if let Some(kind) = child_kind() {
+            run_child_body(&kind).await;
+            return;
+        }
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path();
+        let _env = SharedSnapshotEnvGuard::acquire(home);
+        write_four_pool_accounts(home);
+
+        let first = limits_leader_report(home, false).await;
+        assert!(
+            first.printout_not_billing_truth,
+            "grok-oss limits output is a client printout, not xAI billing truth"
+        );
+        assert_eq!(first.accounts.len(), 4);
+        assert_eq!(hit_count(home), 4, "leader polls each pool account once");
+        assert!(
+            we_hold_leader_for(home),
+            "this process is the limits leader holding the file lock"
+        );
+
+        let mut doc = read_limits_snapshot_file(home).expect("snapshot after first poll");
+        let aged_at = now_unix_ms().saturating_sub(70_000);
+        doc.fetched_at_unix_ms = aged_at;
+        write_limits_snapshot_file(home, &doc)
+            .expect("age snapshot past the 60-second ForceRefresh skip");
+
+        let child = spawn_child(
+            home,
+            "auth::limits_leader::tests::follower_force_refresh_while_leader_holds_the_file_lock_polls_and_persists_snapshot",
+            "refresh",
+        );
+        assert_child_ok(&child, "follower ForceRefresh");
+
+        let child_pid: u32 = fs::read_to_string(home.join("child_pid"))
+            .expect("child pid")
+            .trim()
+            .parse()
+            .expect("pid");
+        let lock_pid: u32 = fs::read_to_string(home.join(LEADER_LOCK_FILE_NAME))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        assert_ne!(
+            lock_pid, child_pid,
+            "the asking process must not take the limits leader file lock"
+        );
+        assert_eq!(
+            lock_pid,
+            std::process::id(),
+            "the live leader still holds the file lock"
+        );
+
+        let child_raw = fs::read_to_string(home.join("child_report.json")).expect("child report");
+        let child_json: serde_json::Value =
+            serde_json::from_str(&child_raw).expect("child report json");
+        assert_eq!(
+            child_json.get("kind").and_then(|v| v.as_str()),
+            Some("supergrok_pool_usage"),
+            "follower ForceRefresh must return kind supergrok_pool_usage: {child_raw}"
+        );
+        assert_eq!(
+            child_json
+                .get("printout_not_billing_truth")
+                .and_then(|v| v.as_bool()),
+            Some(true),
+            "grok-oss limits output is a client printout, not xAI billing truth"
+        );
+        assert_eq!(
+            child_json
+                .pointer("/leader/this_process")
+                .and_then(|v| v.as_bool()),
+            Some(false),
+            "follower report must not name the asking process as the limits leader: {child_raw}"
+        );
+
+        assert_eq!(
+            hit_count(home),
+            8,
+            "follower ForceRefresh while the leader holds the file lock must poll every pool account again"
+        );
+        let after = read_limits_snapshot_file(home).expect("snapshot after follower refresh");
+        assert!(
+            after.fetched_at_unix_ms > aged_at,
+            "follower ForceRefresh must persist a newer fetchedAtUnixMs; aged {aged_at}, now {}",
+            after.fetched_at_unix_ms
+        );
+
+        let mut stream = UnixStream::connect(ask_socket_path(home)).expect("empty-body ask socket");
+        stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        let mut buf = String::new();
+        Read::read_to_string(&mut stream, &mut buf).expect("empty-body document read");
+        let empty_doc: LimitsSnapshotDocument = serde_json::from_str(buf.trim())
+            .expect("empty-body connect still returns a LimitsSnapshotDocument");
+        assert!(
+            !empty_doc.identities.is_empty(),
+            "empty-body connect must still return identities: {buf}"
+        );
+        assert!(
+            buf.contains("user-1")
+                || empty_doc
+                    .identities
+                    .iter()
+                    .any(|row| row.identity_id == "user-1"),
+            "empty-body payload: {buf}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn leader_keeps_limits_snapshot_json_fresh_for_old_binaries() {
         if child_kind().is_some() {
             return;
@@ -1309,6 +1442,146 @@ mod tests {
         assert!(
             probe.try_lock_exclusive().is_err(),
             "a second handle cannot take the exclusive file lock"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    // Grok OSS: ensure_limits_leader must bind limits_billing_ask.sock and
+    // serve pool usage without limits_leader_report. grok-oss limits output
+    // is a client printout, not xAI billing truth. Age fetchedAtUnixMs past
+    // 60 seconds between get and ForceRefresh so the 60-second skip stays.
+    fn ensure_limits_leader_binds_ask_socket_and_serves_pool_usage_without_limits_leader_report() {
+        if child_kind().is_some() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path();
+        let _env = SharedSnapshotEnvGuard::acquire(home);
+        write_four_pool_accounts(home);
+
+        ensure_limits_leader(home);
+        assert!(
+            we_hold_leader_for(home),
+            "ensure_limits_leader holds the limits leader file lock"
+        );
+        let lock_pid: u32 = fs::read_to_string(home.join(LEADER_LOCK_FILE_NAME))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        assert_eq!(
+            lock_pid,
+            std::process::id(),
+            "lock file names this process as the limits leader"
+        );
+
+        let sock = ask_socket_path(home);
+        let mut get_stream = UnixStream::connect(&sock).expect(
+            "ensure_limits_leader must bind limits_billing_ask.sock without limits_leader_report",
+        );
+        get_stream.set_read_timeout(Some(GET_TIMEOUT)).ok();
+        get_stream.set_write_timeout(Some(GET_TIMEOUT)).ok();
+        get_stream
+            .write_all(b"{\"get\":\"pool_usage\"}\n")
+            .expect("write get pool_usage");
+        let _ = get_stream.shutdown(std::net::Shutdown::Write);
+        let mut get_buf = Vec::new();
+        get_stream.read_to_end(&mut get_buf).expect("read get");
+        let get_report = report_from_bytes(&get_buf).unwrap_or_else(|| {
+            panic!(
+                "get pool_usage must parse PoolUsageReport: {}",
+                String::from_utf8_lossy(&get_buf)
+            )
+        });
+        assert_eq!(get_report.kind, "supergrok_pool_usage");
+        assert!(
+            get_report.printout_not_billing_truth,
+            "grok-oss limits output is a client printout, not xAI billing truth"
+        );
+        assert_eq!(get_report.accounts.len(), 4);
+        assert!(
+            !get_report.total.shared_unified_pool,
+            "four mock accounts do not share one SuperGrok pool"
+        );
+        assert_eq!(
+            hit_count(home),
+            4,
+            "get with an empty snapshot polls four accounts"
+        );
+        assert_eq!(
+            lock_pid,
+            std::process::id(),
+            "the UnixStream get path must not take the limits leader file lock"
+        );
+
+        let mut aged = read_limits_snapshot_file(home).expect("snapshot after get");
+        let aged_at = now_unix_ms().saturating_sub(70_000);
+        aged.fetched_at_unix_ms = aged_at;
+        write_limits_snapshot_file(home, &aged)
+            .expect("age snapshot past the 60-second ForceRefresh skip");
+
+        let mut refresh_stream = UnixStream::connect(&sock).expect("ask socket refresh");
+        refresh_stream.set_read_timeout(Some(REFRESH_TIMEOUT)).ok();
+        refresh_stream.set_write_timeout(Some(GET_TIMEOUT)).ok();
+        refresh_stream
+            .write_all(b"{\"refresh\":true}\n")
+            .expect("write refresh");
+        let _ = refresh_stream.shutdown(std::net::Shutdown::Write);
+        let mut refresh_buf = Vec::new();
+        refresh_stream
+            .read_to_end(&mut refresh_buf)
+            .expect("read refresh");
+        let refresh_report = report_from_bytes(&refresh_buf).unwrap_or_else(|| {
+            panic!(
+                "refresh must parse PoolUsageReport: {}",
+                String::from_utf8_lossy(&refresh_buf)
+            )
+        });
+        assert_eq!(refresh_report.kind, "supergrok_pool_usage");
+        assert!(
+            refresh_report.printout_not_billing_truth,
+            "grok-oss limits output is a client printout, not xAI billing truth"
+        );
+        assert_eq!(refresh_report.accounts.len(), 4);
+        assert!(
+            !refresh_report.total.shared_unified_pool,
+            "four mock accounts do not share one SuperGrok pool"
+        );
+        let after = read_limits_snapshot_file(home).expect("snapshot after refresh");
+        assert!(
+            after.fetched_at_unix_ms > aged_at,
+            "ForceRefresh must persist a newer fetchedAtUnixMs; aged {aged_at}, now {}",
+            after.fetched_at_unix_ms
+        );
+        assert_eq!(
+            hit_count(home),
+            8,
+            "get with empty snapshot polls four accounts, ForceRefresh polls four more"
+        );
+        assert!(
+            we_hold_leader_for(home),
+            "this process still holds the limits leader file lock after ask connects"
+        );
+
+        let mut empty_stream = UnixStream::connect(&sock).expect("empty-body ask socket");
+        empty_stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .ok();
+        let mut empty_buf = String::new();
+        Read::read_to_string(&mut empty_stream, &mut empty_buf).expect("empty-body document read");
+        let empty_doc: LimitsSnapshotDocument = serde_json::from_str(empty_buf.trim())
+            .expect("empty-body connect still returns a LimitsSnapshotDocument");
+        assert!(
+            !empty_doc.identities.is_empty(),
+            "empty-body connect must still return identities: {empty_buf}"
+        );
+        assert!(
+            empty_buf.contains("user-1")
+                || empty_doc
+                    .identities
+                    .iter()
+                    .any(|row| row.identity_id == "user-1"),
+            "empty-body payload: {empty_buf}"
         );
     }
 }

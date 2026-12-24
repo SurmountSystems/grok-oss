@@ -551,6 +551,14 @@ fn live_ask_socket() -> &'static std::sync::Mutex<Option<LiveAskSocket>> {
     SLOT.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+type LimitsPoolAskHandler = std::sync::Arc<dyn Fn(bool) -> Vec<u8> + Send + Sync>;
+
+fn limits_pool_ask_handler() -> &'static std::sync::Mutex<Option<LimitsPoolAskHandler>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<LimitsPoolAskHandler>>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
 /// Pool-usage JSON handler for `$GROK_HOME/limits_billing_ask.sock`.
 ///
 /// The limits leader installs this so `{"get":"pool_usage"}` returns
@@ -559,24 +567,100 @@ fn live_ask_socket() -> &'static std::sync::Mutex<Option<LiveAskSocket>> {
 pub fn install_limits_pool_ask_handler(
     handler: std::sync::Arc<dyn Fn(bool) -> Vec<u8> + Send + Sync>,
 ) {
-    let _ = handler;
+    if let Ok(mut slot) = limits_pool_ask_handler().lock() {
+        *slot = Some(handler);
+    }
+}
+
+/// Old binaries connect and read with no body. A long read would hang them.
+const LIMITS_ASK_READ_TIMEOUT: Duration = Duration::from_millis(100);
+const LIMITS_ASK_READ_MAX: usize = 4096;
+
+fn read_limits_ask_request(stream: &mut std::os::unix::net::UnixStream) -> Vec<u8> {
+    let _ = stream.set_read_timeout(Some(LIMITS_ASK_READ_TIMEOUT));
+    let mut req = Vec::new();
+    let mut buf = [0u8; 256];
+    loop {
+        if req.len() >= LIMITS_ASK_READ_MAX {
+            break;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Some(chunk) = buf.get(..n) {
+                    req.extend_from_slice(chunk);
+                }
+                if req.contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    req
+}
+
+/// `Some(true)` is ForceRefresh. `Some(false)` is get pool_usage. `None` is
+/// empty or unparsed so old binaries still receive the snapshot document.
+fn limits_ask_refresh_flag(req: &[u8]) -> Option<bool> {
+    let body = std::str::from_utf8(req).ok()?.trim();
+    if body.is_empty() {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    if value.get("refresh").and_then(|v| v.as_bool()) == Some(true) {
+        return Some(true);
+    }
+    if value.get("get").and_then(|v| v.as_str()) == Some("pool_usage") {
+        return Some(false);
+    }
+    None
+}
+
+fn snapshot_doc_bytes(doc: &std::sync::Mutex<LimitsSnapshotDocument>) -> Vec<u8> {
+    doc.lock()
+        .ok()
+        .and_then(|current| serde_json::to_vec(&*current).ok())
+        .unwrap_or_else(|| b"{}".to_vec())
+}
+
+fn reply_for_limits_ask(req: &[u8], doc: &std::sync::Mutex<LimitsSnapshotDocument>) -> Vec<u8> {
+    let Some(refresh) = limits_ask_refresh_flag(req) else {
+        return snapshot_doc_bytes(doc);
+    };
+    let handler = limits_pool_ask_handler()
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    match handler {
+        Some(handler) => {
+            let bytes = handler(refresh);
+            if bytes.is_empty() {
+                snapshot_doc_bytes(doc)
+            } else {
+                bytes
+            }
+        }
+        None => snapshot_doc_bytes(doc),
+    }
 }
 
 /// Bind `$GROK_HOME/limits_billing_ask.sock` when this process is the limits
-/// leader. Mode 0600. Does not use `leader.sock`.
+/// leader. Serves the last snapshot on disk, or an empty document when none
+/// exists. Does not write a snapshot file. Mode 0600. Does not use `leader.sock`.
 pub fn ensure_limits_billing_ask_socket(home: &Path) -> io::Result<()> {
-    let path = home.join("limits_billing_ask.sock");
-    if path.exists() {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    let doc = read_limits_snapshot_file(home)
+        .unwrap_or_else(|| LimitsSnapshotDocument::empty(now_unix_ms()));
+    publish_limits_billing_ask_socket(home, &doc)
 }
 
 /// Publish the last details on `$GROK_HOME/limits_billing_ask.sock`.
 ///
 /// Not `leader.sock`. The listener stays up after this call returns so another
-/// process can ask. Answering does not call the billing API.
+/// process can ask. `{"refresh":true}` and `{"get":"pool_usage"}` call the
+/// installed pool handler. Empty or unparsed bodies write this snapshot
+/// document so old binaries still parse identities.
 fn publish_limits_billing_ask_socket(home: &Path, doc: &LimitsSnapshotDocument) -> io::Result<()> {
     use std::io::Write;
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -630,11 +714,9 @@ fn publish_limits_billing_ask_socket(home: &Path, doc: &LimitsSnapshotDocument) 
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_nonblocking(false);
-                    if let Ok(current) = doc_thread.lock() {
-                        if let Ok(bytes) = serde_json::to_vec(&*current) {
-                            let _ = stream.write_all(&bytes);
-                        }
-                    }
+                    let req = read_limits_ask_request(&mut stream);
+                    let bytes = reply_for_limits_ask(&req, &doc_thread);
+                    let _ = stream.write_all(&bytes);
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(20));

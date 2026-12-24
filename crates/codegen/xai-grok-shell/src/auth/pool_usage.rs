@@ -9,6 +9,7 @@ use std::path::Path;
 use jiff::Timestamp;
 use serde::Serialize;
 
+use super::copy_matching_unified_included_percent;
 use super::limits_snapshot_hub::{
     LimitsSnapshotDocument, LimitsSnapshotIdentity, LimitsSnapshotMode, LimitsSnapshotRole,
     POLL_OUTCOME_AUTH, POLL_OUTCOME_NETWORK, POLL_OUTCOME_OK, POLL_OUTCOME_OTHER,
@@ -235,7 +236,11 @@ fn assemble_pool_usage_report(
     now: Timestamp,
     ok_reading: OkReading,
 ) -> PoolUsageReport {
-    let snapshot = read_limits_snapshot_file(grok_home);
+    let mut snapshot = read_limits_snapshot_file(grok_home);
+    // In-memory sibling copy for today's printout. Do not write the snapshot here.
+    if let Some(doc) = snapshot.as_mut() {
+        copy_matching_unified_included_percent(doc);
+    }
     let read_at = snapshot
         .as_ref()
         .and_then(|doc| Timestamp::from_millisecond(doc.fetched_at_unix_ms as i64).ok());
@@ -433,9 +438,11 @@ fn fill_account(
     let next_reset = row.and_then(|r| r.period_end.as_deref().and_then(parse_reset));
     let used_pct = row.and_then(|r| r.usage_pct).filter(|pct| pct.is_finite());
     let failed = row.is_some_and(|r| poll_failed(&r.poll_outcome) && used_pct.is_none());
+    // An ok poll without a percent is still a poll. Do not print not_polled.
+    let ok_poll = row.is_some_and(|r| r.poll_outcome == POLL_OUTCOME_OK);
     let reading = if failed {
         "poll_failed"
-    } else if used_pct.is_none() {
+    } else if used_pct.is_none() && !ok_poll {
         "not_polled"
     } else {
         match ok_reading {
@@ -1200,5 +1207,401 @@ mod tests {
             Some("sign-in rejected"),
             "unknown poll outcome must not default poll_fail_reason to sign-in rejected: {json}"
         );
+    }
+
+    /// Snapshot row with an explicit poll outcome. SuperGrok dollar credits stay
+    /// on `dollar_credits_cents` and are never a token.
+    fn snap_identity(
+        id: &str,
+        used: Option<f64>,
+        period_end: Option<&str>,
+        period_type: Option<&str>,
+        unified: Option<bool>,
+        dollar_credits_cents: Option<i64>,
+        poll_outcome: &str,
+    ) -> LimitsSnapshotIdentity {
+        LimitsSnapshotIdentity {
+            identity_id: id.into(),
+            usage_pct: used,
+            period_end: period_end.map(str::to_owned),
+            period_type: period_type.map(str::to_owned),
+            dollar_credits_cents,
+            grok_build_usage_pct: None,
+            is_unified_billing_user: unified,
+            poll_outcome: poll_outcome.into(),
+        }
+    }
+
+    fn assert_ok_poll_reading(reading: &str) {
+        assert_ne!(
+            reading, "not_polled",
+            "ok poll must not print reading not_polled"
+        );
+        assert!(
+            reading == "shared_snapshot" || reading == "live_poll",
+            "ok poll must print shared_snapshot or live_poll, got {reading}"
+        );
+    }
+
+    #[test]
+    fn ok_poll_without_usage_pct_is_not_not_polled() {
+        let now = dt(2026, 12, 20, 12);
+        let ok_row = snap_identity(
+            "user-1",
+            None,
+            Some("2026-12-24T19:43:00.522+00:00"),
+            Some("USAGE_PERIOD_TYPE_WEEKLY"),
+            Some(true),
+            Some(8635),
+            POLL_OUTCOME_OK,
+        );
+        for ok_reading in [OkReading::SharedSnapshot, OkReading::LivePoll] {
+            let acct = fill_account(
+                1,
+                "us...@example.com".into(),
+                Some(&ok_row),
+                now,
+                None,
+                ok_reading,
+                true,
+                None,
+                None,
+            );
+            assert_ok_poll_reading(acct.reading);
+        }
+
+        for outcome in [
+            POLL_OUTCOME_AUTH,
+            POLL_OUTCOME_REAUTH,
+            POLL_OUTCOME_NETWORK,
+            POLL_OUTCOME_OTHER,
+        ] {
+            let row = snap_identity("user-1", None, None, None, None, None, outcome);
+            let acct = fill_account(
+                1,
+                "us...@example.com".into(),
+                Some(&row),
+                now,
+                None,
+                OkReading::SharedSnapshot,
+                false,
+                None,
+                None,
+            );
+            assert_eq!(
+                acct.reading, "poll_failed",
+                "poll_failed with no percent stays poll_failed, outcome {outcome}"
+            );
+        }
+
+        let empty_row = snap_identity("user-1", None, None, None, None, None, "");
+        let empty_acct = fill_account(
+            1,
+            "us...@example.com".into(),
+            Some(&empty_row),
+            now,
+            None,
+            OkReading::SharedSnapshot,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(
+            empty_acct.reading, "not_polled",
+            "empty poll_outcome with no percent stays not_polled"
+        );
+        assert!(!empty_acct.live, "not_polled is never the live key");
+
+        let missing = fill_account(
+            1,
+            "us...@example.com".into(),
+            None,
+            now,
+            None,
+            OkReading::LivePoll,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(missing.reading, "not_polled");
+        assert!(!missing.live, "not_polled is never the live key");
+
+        let home = tempfile::TempDir::new().expect("temp");
+        write_pool(home.path(), &[("user1@example.com", "user-1", 1)]);
+        write_snap(home.path(), now, vec![ok_row]);
+        let report = build_pool_usage_report(home.path(), now);
+        assert_eq!(report.accounts.len(), 1);
+        assert_ok_poll_reading(report.accounts[0].reading);
+    }
+
+    #[test]
+    fn ok_unified_sibling_without_usage_pct_takes_matching_unified_percent() {
+        let home = tempfile::TempDir::new().expect("temp");
+        write_pool(
+            home.path(),
+            &[
+                ("user1@example.com", "user-1", 1),
+                ("user2@example.com", "user-2", 2),
+                ("user3@example.com", "user-3", 3),
+            ],
+        );
+        let now = dt(2026, 12, 20, 12);
+        let period_end = "2026-12-24T19:43:00.522+00:00";
+        let weekly = Some("USAGE_PERIOD_TYPE_WEEKLY");
+        write_snap(
+            home.path(),
+            now,
+            vec![
+                snap_identity(
+                    "user-1",
+                    None,
+                    Some(period_end),
+                    weekly,
+                    Some(true),
+                    Some(8635),
+                    POLL_OUTCOME_OK,
+                ),
+                snap_identity(
+                    "user-2",
+                    Some(68.0),
+                    Some(period_end),
+                    weekly,
+                    Some(true),
+                    Some(8635),
+                    POLL_OUTCOME_OK,
+                ),
+                snap_identity(
+                    "user-3",
+                    None,
+                    Some(period_end),
+                    weekly,
+                    Some(true),
+                    Some(8635),
+                    POLL_OUTCOME_OK,
+                ),
+            ],
+        );
+        let report = build_pool_usage_report(home.path(), now);
+        assert_eq!(report.accounts.len(), 3);
+        for acct in &report.accounts {
+            assert_ne!(
+                acct.used_pct,
+                Some(0.0),
+                "must not invent 0% for order {}",
+                acct.order
+            );
+            assert_eq!(
+                acct.used_pct,
+                Some(68.0),
+                "matching unified sibling copy: order {} used_pct",
+                acct.order
+            );
+            assert_eq!(
+                acct.remaining_pct,
+                Some(32),
+                "matching unified sibling copy: order {} remaining_pct",
+                acct.order
+            );
+            assert_ok_poll_reading(acct.reading);
+        }
+        let json = serde_json::to_string(&report).expect("json");
+        assert!(
+            !json.contains("shared_unified_supergrok_pool"),
+            "matching nextReset is not proof the accounts share a pool: {json}"
+        );
+
+        let disagree = tempfile::TempDir::new().expect("temp");
+        write_pool(
+            disagree.path(),
+            &[
+                ("user1@example.com", "user-1", 1),
+                ("user2@example.com", "user-2", 2),
+                ("user3@example.com", "user-3", 3),
+            ],
+        );
+        write_snap(
+            disagree.path(),
+            now,
+            vec![
+                snap_identity(
+                    "user-1",
+                    Some(68.0),
+                    Some(period_end),
+                    weekly,
+                    Some(true),
+                    Some(8635),
+                    POLL_OUTCOME_OK,
+                ),
+                snap_identity(
+                    "user-2",
+                    Some(70.0),
+                    Some(period_end),
+                    weekly,
+                    Some(true),
+                    Some(8635),
+                    POLL_OUTCOME_OK,
+                ),
+                snap_identity(
+                    "user-3",
+                    None,
+                    Some(period_end),
+                    weekly,
+                    Some(true),
+                    Some(8635),
+                    POLL_OUTCOME_OK,
+                ),
+            ],
+        );
+        let disagree_report = build_pool_usage_report(disagree.path(), now);
+        let dest = disagree_report
+            .accounts
+            .iter()
+            .find(|acct| acct.order == 3)
+            .expect("dest without usage_pct");
+        assert_eq!(
+            dest.used_pct, None,
+            "two disagreeing source percents must copy none"
+        );
+        assert_ne!(dest.used_pct, Some(0.0), "must not invent 0%");
+        assert_ok_poll_reading(dest.reading);
+    }
+
+    #[test]
+    fn reauth_row_does_not_take_sibling_unified_percent() {
+        let home = tempfile::TempDir::new().expect("temp");
+        write_pool(
+            home.path(),
+            &[
+                ("user1@example.com", "user-1", 1),
+                ("user2@example.com", "user-2", 2),
+                ("user3@example.com", "user-3", 3),
+                ("user4@example.com", "user-4", 4),
+            ],
+        );
+        let now = dt(2026, 12, 20, 12);
+        let period_end = "2026-12-24T19:43:00.522+00:00";
+        let weekly = Some("USAGE_PERIOD_TYPE_WEEKLY");
+        write_snap(
+            home.path(),
+            now,
+            vec![
+                snap_identity(
+                    "user-1",
+                    None,
+                    Some(period_end),
+                    weekly,
+                    Some(true),
+                    Some(8635),
+                    POLL_OUTCOME_OK,
+                ),
+                snap_identity(
+                    "user-2",
+                    Some(68.0),
+                    Some(period_end),
+                    weekly,
+                    Some(true),
+                    Some(8635),
+                    POLL_OUTCOME_OK,
+                ),
+                snap_identity(
+                    "user-3",
+                    None,
+                    Some(period_end),
+                    weekly,
+                    Some(true),
+                    Some(8635),
+                    POLL_OUTCOME_OK,
+                ),
+                snap_identity(
+                    "user-4",
+                    None,
+                    Some(period_end),
+                    weekly,
+                    Some(true),
+                    Some(8635),
+                    POLL_OUTCOME_REAUTH,
+                ),
+            ],
+        );
+        let report = build_pool_usage_report(home.path(), now);
+        assert_eq!(report.accounts.len(), 4);
+        for order in [1_u32, 2, 3] {
+            let ok_slot = report
+                .accounts
+                .iter()
+                .find(|acct| acct.order == order)
+                .unwrap_or_else(|| panic!("ok slot {order}"));
+            assert_eq!(
+                ok_slot.used_pct,
+                Some(68.0),
+                "ok unified sibling at order {order} takes the matching percent"
+            );
+            assert_ok_poll_reading(ok_slot.reading);
+        }
+        let reauth = report
+            .accounts
+            .iter()
+            .find(|acct| acct.order == 4)
+            .expect("slot 4 reauth");
+        assert_eq!(reauth.reading, "poll_failed");
+        assert_eq!(reauth.used_pct, None);
+        assert_ne!(
+            reauth.used_pct,
+            Some(68.0),
+            "reauth must not take a sibling unified percent"
+        );
+        let json = serde_json::to_value(reauth).expect("json");
+        assert_eq!(
+            json.get("poll_fail_reason")
+                .and_then(serde_json::Value::as_str),
+            Some("sign-in rejected"),
+            "reauth printout stays sign-in rejected: {json}"
+        );
+
+        for outcome in [POLL_OUTCOME_AUTH, POLL_OUTCOME_NETWORK, POLL_OUTCOME_OTHER] {
+            let fail_home = tempfile::TempDir::new().expect("temp");
+            write_pool(
+                fail_home.path(),
+                &[
+                    ("user1@example.com", "user-1", 1),
+                    ("user2@example.com", "user-2", 2),
+                ],
+            );
+            write_snap(
+                fail_home.path(),
+                now,
+                vec![
+                    snap_identity(
+                        "user-1",
+                        Some(68.0),
+                        Some(period_end),
+                        weekly,
+                        Some(true),
+                        Some(8635),
+                        POLL_OUTCOME_OK,
+                    ),
+                    snap_identity(
+                        "user-2",
+                        None,
+                        Some(period_end),
+                        weekly,
+                        Some(true),
+                        Some(8635),
+                        outcome,
+                    ),
+                ],
+            );
+            let fail_report = build_pool_usage_report(fail_home.path(), now);
+            let dest = fail_report
+                .accounts
+                .iter()
+                .find(|acct| acct.order == 2)
+                .expect("failed dest");
+            assert_eq!(dest.reading, "poll_failed", "must not copy onto {outcome}");
+            assert_eq!(
+                dest.used_pct, None,
+                "must not copy a sibling unified percent onto {outcome}"
+            );
+        }
     }
 }

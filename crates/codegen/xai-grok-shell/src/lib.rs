@@ -58,6 +58,9 @@ pub mod auth {
     pub mod limits_snapshot_hub;
     #[path = "pool_usage.rs"]
     pub mod pool_usage;
+    #[path = "unified_included_percent.rs"]
+    mod unified_included_percent;
+    pub use unified_included_percent::copy_matching_unified_included_percent;
     #[path = "supergrok_identity_rank.rs"]
     pub mod supergrok_identity_rank;
     #[path = "xai_management.rs"]

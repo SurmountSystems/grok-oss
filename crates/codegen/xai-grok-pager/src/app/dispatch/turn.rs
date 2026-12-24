@@ -9,6 +9,7 @@ use crate::app::agent::{AgentId, AgentSession};
 use crate::app::agent_view::{ActivePane, AgentView};
 use crate::app::app_view::{ActiveView, AppView};
 use crate::app::cancel_latency::{CancelOrigin, TurnEnd};
+use crate::scrollback::EntryId;
 use crate::scrollback::blocks::SessionEvent;
 use crate::scrollback::state::ScrollbackState;
 use std::time::Instant;
@@ -148,12 +149,15 @@ pub(super) fn dispatch_cancel_turn(app: &mut AppView) -> Vec<Effect> {
             finish_user_cancel_retry(agent);
             return vec![effect];
         }
-        return cancel_agent_turn(
+        let mut overlay_notices = Vec::new();
+        let (effects, _page_flip) = cancel_agent_turn(
             agent,
             /* cancel_rewind_enabled */ false,
             /* cancel_subagents */ true,
             CancelOrigin::UserGesture,
+            &mut overlay_notices,
         );
+        return effects;
     }
     // Focused running subagent with no child view (no overlay to cancel through): kill is the same action as the row's kill button
     let focused_subagent_kill = app.agents.get(&id).and_then(|agent| {
@@ -339,15 +343,20 @@ pub(super) fn do_cancel_turn_for(
     cancel_subagents: bool,
     cancel_rewind_enabled: bool,
 ) -> Vec<Effect> {
-    let Some(agent) = app.agents.get_mut(&id) else {
-        return vec![];
+    let (effects, page_flip) = {
+        let Some(agent) = app.agents.get_mut(&id) else {
+            return vec![];
+        };
+        cancel_agent_turn(
+            agent,
+            cancel_rewind_enabled,
+            cancel_subagents,
+            CancelOrigin::UserGesture,
+            &mut app.pending_image_notices,
+        )
     };
-    cancel_agent_turn(
-        agent,
-        cancel_rewind_enabled,
-        cancel_subagents,
-        CancelOrigin::UserGesture,
-    )
+    note_peek_page_flip(app, id, page_flip);
+    effects
 }
 
 pub(super) fn do_cancel_turn(
@@ -359,10 +368,20 @@ pub(super) fn do_cancel_turn(
         return vec![];
     };
     let cancel_rewind_enabled = app.cancel_rewind_enabled;
-    let Some(agent) = app.agents.get_mut(&id) else {
-        return vec![];
+    let (effects, page_flip) = {
+        let Some(agent) = app.agents.get_mut(&id) else {
+            return vec![];
+        };
+        cancel_agent_turn(
+            agent,
+            cancel_rewind_enabled,
+            cancel_subagents,
+            origin,
+            &mut app.pending_image_notices,
+        )
     };
-    cancel_agent_turn(agent, cancel_rewind_enabled, cancel_subagents, origin)
+    note_peek_page_flip(app, id, page_flip);
+    effects
 }
 
 fn cancel_agent_turn(
@@ -370,35 +389,42 @@ fn cancel_agent_turn(
     cancel_rewind_enabled: bool,
     cancel_subagents: bool,
     origin: CancelOrigin,
-) -> Vec<Effect> {
+    notices: &mut Vec<String>,
+) -> (Vec<Effect>, Option<EntryId>) {
     if agent.session.state.is_compact_running() {
         agent.cancel_and_arm(CancellationScope::Compaction, origin);
         agent.cancel_turn_view = None;
         agent.cancel_turn_buttons.clear();
         drain_permission_queue(agent);
         let Some(session_id) = agent.session.session_id.clone() else {
-            return vec![];
+            return (vec![], None);
         };
         agent.clear_send_now_expectation();
-        return vec![emit_cancel_turn(
-            agent,
-            session_id,
-            cancel_subagents,
-            /* rewind_prompt_id */ None,
-        )];
+        return (
+            vec![emit_cancel_turn(
+                agent,
+                session_id,
+                cancel_subagents,
+                /* rewind_prompt_id */ None,
+            )],
+            None,
+        );
     }
     if agent.running_wake_turn.is_some() {
         let Some(session_id) = agent.session.session_id.clone() else {
-            return vec![];
+            return (vec![], None);
         };
         agent.clear_send_now_expectation();
         agent.mark_wake_cancel_sent();
-        return vec![emit_cancel_turn(
-            agent,
-            session_id,
-            cancel_subagents,
-            /* rewind_prompt_id */ None,
-        )];
+        return (
+            vec![emit_cancel_turn(
+                agent,
+                session_id,
+                cancel_subagents,
+                /* rewind_prompt_id */ None,
+            )],
+            None,
+        );
     }
     // Dead park: a local idle decision, or an in-turn park whose waiter is
     // gone. Finish Idle. Do not CancelTurn or write a rebuild-flush WAL.
@@ -416,10 +442,11 @@ fn cancel_agent_turn(
         agent.session.finish_turn(&mut agent.scrollback);
         agent.mark_turn_finished(TurnEnd::Completed);
         agent.clear_send_now_expectation();
-        return vec![];
+        let drain = maybe_drain_queue(agent, notices);
+        return (drain.effects, drain.page_flip_entry);
     }
     if !agent.session.state.is_turn_running() {
-        return vec![];
+        return (vec![], None);
     }
     // The UI then looks like the user never hit Send
     // Minimal mode prints each committed block once into the terminal's native scrollback, and that print can't be "un-printed"
@@ -459,7 +486,7 @@ fn cancel_agent_turn(
     agent.dismiss_in_turn_plan_review();
 
     let Some(session_id) = agent.session.session_id.clone() else {
-        return vec![];
+        return (vec![], None);
     };
 
     // Explicit user cancel supersedes any pending send-now expectation (its marker renders).
@@ -468,12 +495,15 @@ fn cancel_agent_turn(
     // On an interactive cancel we only tear down the running turn and let the agent promote the FRONT queued prompt as the next turn
     // We do NOT pull any queued prompt back into the input or predict the new queue order client-side
     // `rewinding` mirrors the local rewind on the wire so the shell trims its stored copy too
-    vec![emit_cancel_turn(
-        agent,
-        session_id,
-        cancel_subagents,
-        if rewinding { rewind_prompt_id } else { None },
-    )]
+    (
+        vec![emit_cancel_turn(
+            agent,
+            session_id,
+            cancel_subagents,
+            if rewinding { rewind_prompt_id } else { None },
+        )],
+        None,
+    )
 }
 
 /// Turn-end view teardown shared by every path that ends a turn: timing marker, stale permission

@@ -14,6 +14,7 @@ mod permissions;
 mod prompt;
 mod prompt_ack;
 mod queue_release;
+mod queued_compact_drain;
 mod rewind;
 mod router;
 mod running;
