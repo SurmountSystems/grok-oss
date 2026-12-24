@@ -3113,12 +3113,15 @@ impl SessionActor {
         xai_grok_telemetry::unified_log::info(
             "shell.turn.inference_start",
             Some(self.session_info.id.0.as_ref()),
-            Some(serde_json::json!({
-                "loop_index": loop_index,
-                "elapsed_since_turn_start_ms": conv_turn_start.elapsed().as_millis() as u64,
-                // Nonzero means this submission is a transient resubmit
-                "transient_retry_attempts": transient_retry_attempts,
-            })),
+            Some(
+                self.with_pooled_slot_log_ctx(serde_json::json!({
+                    "loop_index": loop_index,
+                    "elapsed_since_turn_start_ms": conv_turn_start.elapsed().as_millis() as u64,
+                    // Nonzero means this submission is a transient resubmit
+                    "transient_retry_attempts": transient_retry_attempts,
+                }))
+                .await,
+            ),
         );
         Ok(ModelSamplePrep::Ready {
             request: Box::new(request),

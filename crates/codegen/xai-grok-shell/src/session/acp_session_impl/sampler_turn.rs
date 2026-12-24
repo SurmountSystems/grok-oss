@@ -1043,6 +1043,9 @@ impl SessionActor {
             ranked_auto_home.as_deref(),
             recovered_bearer.as_deref().and(live_sampler_jwt.as_deref()),
         );
+        if self.startup_hints.is_subagent {
+            self.inherit_pool_snapshot.apply_to(&mut sampling);
+        }
         if sampling
             .api_key
             .as_ref()
@@ -1072,6 +1075,44 @@ impl SessionActor {
             );
         }
         sampling
+    }
+
+    /// 1-based live slot in `auth_pool`, plus pool length. Slot numbers only.
+    pub(crate) fn pooled_slot_log_fields(
+        config: &xai_grok_sampler::SamplerConfig,
+    ) -> (Option<u64>, u64) {
+        let slots = config.auth_pool.len() as u64;
+        let active = config.api_key.as_deref().unwrap_or("").trim();
+        let pool_slot = config
+            .auth_pool
+            .iter()
+            .position(|entry| !active.is_empty() && entry.api_key.trim() == active)
+            .map(|i| i as u64 + 1);
+        (pool_slot, slots)
+    }
+
+    /// Merge 1-based `pool_slot` and `slots` into a unified_log context. Never keys or emails.
+    pub(crate) fn merge_pooled_slot_log_ctx(
+        mut ctx: serde_json::Value,
+        config: &xai_grok_sampler::SamplerConfig,
+    ) -> serde_json::Value {
+        let (pool_slot, slots) = Self::pooled_slot_log_fields(config);
+        if let Some(obj) = ctx.as_object_mut() {
+            if let Some(slot) = pool_slot {
+                obj.insert("pool_slot".into(), serde_json::json!(slot));
+            }
+            obj.insert("slots".into(), serde_json::json!(slots));
+        }
+        ctx
+    }
+
+    /// Reconstruct without credential refresh, then stamp pool_slot onto a log context.
+    pub(crate) async fn with_pooled_slot_log_ctx(
+        &self,
+        ctx: serde_json::Value,
+    ) -> serde_json::Value {
+        let config = self.reconstruct_sampling_config(false).await;
+        Self::merge_pooled_slot_log_ctx(ctx, &config)
     }
 
     /// Install the auto-mode permission classifier with a live LLM side-query.
@@ -2195,8 +2236,17 @@ impl SessionActor {
             && transient.post_output_cap_exhausted()
             && transient_retry_eligible(&error)
         {
+            let suffix = match error.kind {
+                SamplingErrorKind::IdleTimeout => "idle timeout after streamed output".to_string(),
+                _ => match error.status_code {
+                    Some(status) => {
+                        format!("HTTP status {status}, error.kind {}", error.kind.as_ref())
+                    }
+                    None => format!("error.kind {}", error.kind.as_ref()),
+                },
+            };
             format!(
-                "{detailed_message} Stopped after {MAX_RETRIES_AFTER_STREAMED_OUTPUT} retries (idle timeout after streamed output)."
+                "{detailed_message} Stopped after {MAX_RETRIES_AFTER_STREAMED_OUTPUT} retries ({suffix})."
             )
         } else {
             detailed_message

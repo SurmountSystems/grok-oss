@@ -127,8 +127,9 @@ fn record_http_429_shared_limit(config: &SamplerConfig, err: &SamplingError) {
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
 
 /// After any streamed output, including [`crate::SamplingChannel::Reasoning`],
-/// inner HTTP 500 and idle retries stop at this cap. Pre-output inner budget
-/// may stay at [`crate::retry::DEFAULT_MAX_RETRIES`].
+/// idle retries stop at this cap. HTTP 500 uses
+/// [`crate::retry::DEFAULT_TRANSPORT_MAX_RETRIES`] even when this cap is larger.
+/// Pre-output inner budget may stay at [`crate::retry::DEFAULT_MAX_RETRIES`].
 pub const MAX_RETRIES_AFTER_STREAMED_OUTPUT: u32 = 5;
 
 /// Public result returned by `SamplerHandle::submit_and_collect`.
@@ -2372,7 +2373,7 @@ mod tests {
         unpooled.api_key = Some("solo-slot".into());
         let unpooled_fields = retrying_fields(&unpooled);
         assert!(
-            unpooled_fields.get("pool_slot").is_none(),
+            !unpooled_fields.contains_key("pool_slot"),
             "unpooled omits a slot number, got {unpooled_fields:?}"
         );
         assert_no_secrets(&unpooled_fields, &["solo-slot"]);
@@ -3720,10 +3721,12 @@ mod tests {
         });
     }
 
-    /// After a reasoning ChannelToken, stacked retryable HTTP 500s stop at 5
-    /// and emit Failed (not a 16th attempt). Pre-output inner budget may stay 15.
+    /// After a reasoning ChannelToken, stacked retryable HTTP 500s stop at
+    /// [`crate::retry::DEFAULT_TRANSPORT_MAX_RETRIES`] and emit Failed (not a
+    /// 16th attempt). Pre-output inner budget may stay 15.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn mid_stream_http_500_after_reasoning_stops_at_post_output_cap() {
+    async fn mid_stream_http_500_after_reasoning_stops_at_transport_cap() {
+        use crate::retry::DEFAULT_TRANSPORT_MAX_RETRIES;
         use axum::Router;
         use axum::http::StatusCode;
         use axum::response::IntoResponse;
@@ -3920,19 +3923,19 @@ mod tests {
             } = ev
             {
                 assert_eq!(
-                    *max_retries, 5,
-                    "Retrying.max_retries after streamed output is 5, got {max_retries} on attempt {attempt}"
+                    *max_retries, MAX_RETRIES_AFTER_STREAMED_OUTPUT,
+                    "Retrying.max_retries after streamed output is {MAX_RETRIES_AFTER_STREAMED_OUTPUT} (idle/non-500 post-output budget), got {max_retries} on attempt {attempt}"
                 );
             }
         }
         let hits = counter.load(AtomicOrdering::SeqCst);
         assert!(
             hits < 16,
-            "must not run a 16th attempt; post-output cap is 5, pre-output inner budget may stay 15, got {hits}"
+            "must not run a 16th attempt; HTTP 500 after reasoning caps at DEFAULT_TRANSPORT_MAX_RETRIES ({DEFAULT_TRANSPORT_MAX_RETRIES}), pre-output inner budget may stay 15, got {hits}"
         );
         assert_eq!(
-            hits, 5,
-            "stacked retryable HTTP 500s after reasoning stop at 5, got {hits}"
+            hits, DEFAULT_TRANSPORT_MAX_RETRIES,
+            "stacked retryable HTTP 500s after reasoning stop at DEFAULT_TRANSPORT_MAX_RETRIES ({DEFAULT_TRANSPORT_MAX_RETRIES}), got {hits}"
         );
     }
 

@@ -1187,7 +1187,43 @@ pub(crate) struct SessionActor {
     /// Last live-orphan disk scan.
     /// SessionActor is `!Send`, so a `Cell` is enough to throttle mid-turn ticks without a lock.
     pub(crate) last_live_orphan_reconcile: std::cell::Cell<Option<std::time::Instant>>,
+    /// Nested spawn inherit: reconstruct copies these after zeros. Ranked auto home stays off.
+    pub(crate) inherit_pool_snapshot: InheritPoolSnapshot,
 }
+
+/// Nested spawn inherit pool. Reconstruct copies these after zeros.
+#[derive(Clone, Default)]
+pub(crate) struct InheritPoolSnapshot {
+    pub auth_pool: Vec<xai_grok_sampler::auth::AuthEntry>,
+    pub pool_token_refresher: Option<xai_grok_sampler::pool_failover::SharedPoolTokenRefresher>,
+    pub pool_event_observer: Option<xai_grok_sampler::pool_failover::SharedPoolEventObserver>,
+    pub pool_health_probe: Option<xai_grok_sampler::pool_failover::SharedPoolHealthProbe>,
+    pub pool_headroom_order: Option<xai_grok_sampler::pool_failover::SharedPoolHeadroomOrder>,
+    pub pool_limited_wait_observer: Option<xai_grok_sampler::auth::SharedPoolLimitedWaitObserver>,
+}
+
+impl InheritPoolSnapshot {
+    pub(crate) fn from_sampler_config(config: &xai_grok_sampler::SamplerConfig) -> Self {
+        Self {
+            auth_pool: config.auth_pool.clone(),
+            pool_token_refresher: config.pool_token_refresher.clone(),
+            pool_event_observer: config.pool_event_observer.clone(),
+            pool_health_probe: config.pool_health_probe.clone(),
+            pool_headroom_order: config.pool_headroom_order.clone(),
+            pool_limited_wait_observer: config.pool_limited_wait_observer.clone(),
+        }
+    }
+
+    pub(crate) fn apply_to(&self, config: &mut xai_grok_sampler::SamplerConfig) {
+        config.auth_pool = self.auth_pool.clone();
+        config.pool_token_refresher = self.pool_token_refresher.clone();
+        config.pool_event_observer = self.pool_event_observer.clone();
+        config.pool_health_probe = self.pool_health_probe.clone();
+        config.pool_headroom_order = self.pool_headroom_order.clone();
+        config.pool_limited_wait_observer = self.pool_limited_wait_observer.clone();
+    }
+}
+
 /// Template for building trace configs on synthetic auto-wake turns.
 /// Captured from the first real user prompt's `TraceExportConfig`.
 /// Synthetic turns can then upload artifacts to the same GCS bucket using the same upload method (direct / proxy).
@@ -1197,6 +1233,11 @@ pub(crate) struct TraceConfigTemplate {
     pub(crate) upload_method: crate::session::repo_changes::UploadMethod,
 }
 impl SessionActor {
+    /// Nested spawn: keep inherit pool after reconstruct zeros.
+    pub(crate) fn store_spawn_inherit_pool(&mut self, config: &xai_grok_sampler::SamplerConfig) {
+        self.inherit_pool_snapshot = InheritPoolSnapshot::from_sampler_config(config);
+    }
+
     fn signals_handle(&self) -> SessionSignalsHandle {
         self.feedback_manager.signals_handle()
     }

@@ -301,10 +301,11 @@ async fn nested_reconstruct_keeps_auth_pool_and_pool_hooks() {
                 });
             actor.startup_hints.is_subagent = true;
             actor.sampler_handle = handle;
-            // Inherit snapshot is the SamplerActor spawn config (same clone as
-            // `agent/subagent/mod.rs`). Reconstruct zeros `auth_pool` and the
-            // pool hooks, then apply_reconstruct_turn_credentials_keeping_recovered
+            // Nested spawn snapshots the SamplerActor spawn config (same clone
+            // as `agent/subagent/mod.rs`). Reconstruct zeros `auth_pool` and
+            // the pool hooks, then apply_reconstruct_turn_credentials_keeping_recovered
             // with ranked_auto_home off. Pins on empty GROK_HOME must not refill.
+            actor.store_spawn_inherit_pool(&inherit);
             let mut after_zeros = inherit.clone();
             after_zeros.auth_pool.clear();
             after_zeros.pool_token_refresher = None;
