@@ -240,6 +240,22 @@ require_remote_builder:
     echo "==> just check-remote: source is rsynced to /home/nixbuilder/grok-oss-src. Incremental cargo output stays at /home/nixbuilder/grok-oss-target on that machine."
     echo "==> just check-remote: this recipe does not upload a cargo target directory and does not realize the quality derivation."
 
+# Column 4 of the first ssh-ng:// machines line (max-jobs). No hardcoded 64.
+[private]
+builder_cores:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    file="${GROK_NIX_BUILDERS_FILE:-${HOME:-}/.config/nix/machines}"
+    cores=""
+    if [[ -f "${file}" ]]; then
+      cores="$(awk '$1 ~ /^ssh-ng:/ { print $4; exit }' "${file}")"
+    fi
+    if [[ ! "${cores}" =~ ^[1-9][0-9]*$ ]]; then
+      echo "builder_cores: the first ssh-ng line in the machines file has no positive integer in column 4 (max-jobs)." >&2
+      exit 2
+    fi
+    printf '%s\n' "${cores}"
+
 # Argv exec. Do not route through the helper. Do not set -- over the command.
 # Retry ld returned 137. Fail fast on SSH and on a real compile error.
 [private]
@@ -442,8 +458,8 @@ nix_retry +cmd:
         --option fallback false
         --option system-features "kvm nixos-test uid-range"
         --option max-jobs 0
-        --cores 64
       )
+      extra+=(--cores "$(just builder_cores)")
       # GROK_NIX_OUT_LINK: copy into the local store and pin a GC root. Omit --store
       # and automatic --no-link. Unset keeps --store ssh-ng and nix-build --no-link.
       if [[ -z "${GROK_NIX_OUT_LINK:-}" ]]; then
@@ -1282,8 +1298,18 @@ test-check-remote-uses-builder-cores:
       p && $0 ~ /^[a-zA-Z0-9_.-]+[ \t]*:/ { exit }
       p { print }
     ' "${justfile}")"
-    if ! grep -qE -- '--cores[[:space:]]+64' <<<"${retry_body}"; then
-      echo "test-check-remote-uses-builder-cores: GROK_NIX_FORCE_REMOTE / nix_retry must pass --cores 64 so one workspace rustc is not 8-wide." >&2
+    if grep -qE -- '--cores[[:space:]]+64' <<<"${retry_body}"; then
+      echo "test-check-remote-uses-builder-cores: nix_retry must not hardcode --cores 64; use just builder_cores (machines file column 4)." >&2
+      echo "${retry_body}" >&2
+      exit 1
+    fi
+    if ! grep -qF 'extra+=(--cores "$(just builder_cores)")' <<<"${retry_body}"; then
+      echo "test-check-remote-uses-builder-cores: nix_retry must extra+=(--cores \"\$(just builder_cores)\")." >&2
+      echo "${retry_body}" >&2
+      exit 1
+    fi
+    if ! grep -q 'just builder_cores' <<<"${retry_body}"; then
+      echo "test-check-remote-uses-builder-cores: nix_retry must call just builder_cores." >&2
       echo "${retry_body}" >&2
       exit 1
     fi
@@ -3349,14 +3375,64 @@ install:
     #!/usr/bin/env bash
     set -euo pipefail
     just require_remote_builder
-    root="{{ justfile_directory() }}"
-    abs="$(cd "${root}" && pwd -P)"
-    export GROK_NIX_FORCE_REMOTE=1
     export GROK_NIX_OUT_LINK="${XDG_STATE_HOME:-$HOME/.local/state}/grok-oss/grok-oss-remote"
     mkdir -p "$(dirname -- "${GROK_NIX_OUT_LINK}")"
-    flake_uri="git+file://${abs}#grok-oss-remote"
-    echo "==> nix build ${flake_uri} (remote builder, GC root ${GROK_NIX_OUT_LINK})"
-    just nix_retry nix build -L "${flake_uri}"
+    export GROK_NIX_BUILDERS_FILE="${GROK_NIX_BUILDERS_FILE:-$HOME/.config/nix/machines}"
+    known_hosts="${GROK_NIX_KNOWN_HOSTS:-$HOME/.ssh/known_hosts}"
+    extra_ssh="-o UserKnownHostsFile=${known_hosts} -o StrictHostKeyChecking=yes"
+    if [[ -n "${NIX_SSHOPTS:-}" ]]; then
+      export NIX_SSHOPTS="${NIX_SSHOPTS} ${extra_ssh}"
+    else
+      export NIX_SSHOPTS="${extra_ssh}"
+    fi
+    snapshot="$(mktemp -d "${TMPDIR:-/tmp}/grok-oss-install-source.XXXXXX")"
+    trap 'rm -rf "$snapshot"' EXIT
+    git ls-files -z --cached --others --exclude-standard \
+      | rsync -a --from0 --delete-missing-args --files-from=- ./ "${snapshot}/"
+    if [[ -d .git ]]; then
+      if [[ -d "${snapshot}/.git" ]] && [[ -n "$(ls -A "${snapshot}/.git" 2>/dev/null || true)" ]]; then
+        rsync -a --delete .git/ "${snapshot}/.git/"
+      else
+        rsync -a .git/ "${snapshot}/.git/"
+      fi
+    fi
+    if find "$snapshot" -type d -name target -print -quit | grep -q .; then
+      echo "just install: snapshot still contains a target directory" >&2
+      exit 2
+    fi
+    store_uri="$(awk '$1 ~ /^ssh-ng:/ { print $1; exit }' "${GROK_NIX_BUILDERS_FILE}")"
+    ssh_spec="${store_uri#ssh-ng://}"
+    ssh_spec="${ssh_spec%%\?*}"
+    if [[ -z "${ssh_spec}" || -z "${store_uri}" || "${store_uri}" != ssh-ng://* ]]; then
+      echo "just install: builders file has no ssh-ng destination" >&2
+      exit 2
+    fi
+    remote_src="/home/nixbuilder/grok-oss-install-src"
+    echo "==> just install: rsync filtered source to the builder"
+    ssh -o BatchMode=yes ${NIX_SSHOPTS} "${ssh_spec}" "mkdir -p ${remote_src}"
+    rsync -a --delete --exclude target -e "ssh -o BatchMode=yes ${NIX_SSHOPTS}" "${snapshot}/" "${ssh_spec}:${remote_src}/"
+    echo "==> just install: nix build grok-oss-remote on the builder"
+    build_out="$(ssh -o BatchMode=yes ${NIX_SSHOPTS} "${ssh_spec}" "nix build --cores $(just builder_cores) --no-link --print-out-paths 'git+file:///home/nixbuilder/grok-oss-install-src#grok-oss-remote'")"
+    store_lines="$(printf '%s\n' "${build_out}" | grep -c '^/nix/store/' || true)"
+    nonempty="$(printf '%s\n' "${build_out}" | grep -c . || true)"
+    if [[ "${store_lines}" != "1" || "${nonempty}" != "1" ]]; then
+      echo "just install: remote nix build must print exactly one /nix/store output path" >&2
+      exit 1
+    fi
+    out_path="$(printf '%s\n' "${build_out}" | grep '^/nix/store/')"
+    echo "==> just install: nix copy from the builder store"
+    copy_err="$(mktemp)"
+    if ! nix copy --from "${store_uri}" "${out_path}" 2>"${copy_err}"; then
+      if grep -qi 'signature' "${copy_err}"; then
+        nix copy --from "${store_uri}" --no-check-sigs "${out_path}"
+      else
+        cat "${copy_err}" >&2
+        rm -f "${copy_err}"
+        exit 1
+      fi
+    fi
+    rm -f "${copy_err}"
+    nix-store --add-root "${GROK_NIX_OUT_LINK}" --realise "${out_path}"
     wrapper="${GROK_NIX_OUT_LINK}/bin/grok-oss"
     if [[ ! -e "${wrapper}" ]]; then
       echo "install: missing wrapProgram wrapper at ${wrapper}" >&2
@@ -3374,7 +3450,6 @@ install:
     ln -sfn "${bin}" "${HOME}/.local/bin/grok-oss"
     echo "==> verify"
     "${bin}" --version
-    # Do not strip the wrapProgram wrapper. file the store ELF only.
     wrapped="${GROK_NIX_OUT_LINK}/bin/.grok-oss-wrapped"
     if [[ -e "${wrapped}" ]]; then
       file "${wrapped}"
@@ -3553,9 +3628,14 @@ test-install-gate:
     trap 'rm -rf "${work}"' EXIT
     mkdir -p "${work}/tree" "${work}/stub" "${work}/cargo-home/bin" "${work}/home" "${work}/state"
     cp "${root}/justfile" "${work}/tree/justfile"
+    git -C "${work}/tree" init -q
+    git -C "${work}/tree" add justfile
     : >"${work}/out"
     dest="${work}/cargo-home/bin/grok-oss"
     argv_dump="${work}/nix-argv"
+    copy_dump="${work}/nix-copy-argv"
+    store_dump="${work}/nix-store-argv"
+    rsync_dump="${work}/rsync-argv"
     machines="${work}/machines"
     hosts="${work}/known_hosts"
     ssh-keygen -q -t ed25519 -N "" -f "${work}/hostkey" -C smoke
@@ -3563,28 +3643,60 @@ test-install-gate:
     printf '%s\n' 'ssh-ng://probe@example.invalid x86_64-linux - 1 1 big-parallel,surmount-remote' >"${machines}"
     printf '%s\n' '#!/usr/bin/env bash' 'echo "cargo $*" >>"${STUB_LOG}"' 'for arg in "$@"; do' '  if [[ "${arg}" == "${STUB_FAIL_STEP:-}" ]]; then' '    exit 1' '  fi' 'done' >"${work}/stub/cargo"
     chmod +x "${work}/stub/cargo"
+    cat >"${work}/stub/rsync" <<EOS
+    #! /usr/bin/env bash
+    set -euo pipefail
+    printf '%s\n' "rsync \$*" >>"${rsync_dump}"
+    for a in "\$@"; do
+      if [[ "\${a}" == "--files-from=-" ]]; then
+        cat >/dev/null
+        break
+      fi
+    done
+    exit 0
+    EOS
+    chmod +x "${work}/stub/rsync"
+    cat >"${work}/stub/ssh" <<EOS
+    #! /usr/bin/env bash
+    set -euo pipefail
+    remote_cmd="\${@: -1}"
+    if [[ "\${remote_cmd}" == nix\ build* ]] || [[ "\${remote_cmd}" == *print-out-paths* ]]; then
+      printf '%s\n' "\$0" "\$@" >"${argv_dump}"
+      echo "/nix/store/00000000000000000000000000000000-grok-oss-remote"
+      exit 0
+    fi
+    exit 0
+    EOS
+    chmod +x "${work}/stub/ssh"
     cat >"${work}/stub/nix" <<EOS
     #! /usr/bin/env bash
     set -euo pipefail
-    printf '%s\n' "\$0" "\$@" >"${argv_dump}"
-    out_link=""
+    printf '%s\n' "\$0" "\$@" >"${copy_dump}"
+    exit 0
+    EOS
+    chmod +x "${work}/stub/nix"
+    cat >"${work}/stub/nix-store" <<EOS
+    #! /usr/bin/env bash
+    set -euo pipefail
+    printf '%s\n' "\$0" "\$@" >"${store_dump}"
+    root=""
     prev=""
     for a in "\$@"; do
-      if [[ "\${prev}" == "--out-link" ]]; then
-        out_link="\${a}"
+      if [[ "\${prev}" == "--add-root" ]]; then
+        root="\${a}"
       fi
       prev="\${a}"
     done
-    if [[ -z "\${out_link}" ]]; then
+    if [[ -z "\${root}" ]]; then
       exit 0
     fi
-    mkdir -p "\${out_link}/bin"
-    printf '%s\n' '#!/usr/bin/env bash' 'echo grok-oss-test-wrapper' >"\${out_link}/bin/grok-oss"
-    chmod 755 "\${out_link}/bin/grok-oss"
-    printf '%s\n' 'fake-elf' >"\${out_link}/bin/.grok-oss-wrapped"
-    chmod 755 "\${out_link}/bin/.grok-oss-wrapped"
+    mkdir -p "\${root}/bin"
+    printf '%s\n' '#!/usr/bin/env bash' 'echo grok-oss-test-wrapper' >"\${root}/bin/grok-oss"
+    chmod 755 "\${root}/bin/grok-oss"
+    printf '%s\n' 'fake-elf' >"\${root}/bin/.grok-oss-wrapped"
+    chmod 755 "\${root}/bin/.grok-oss-wrapped"
     EOS
-    chmod +x "${work}/stub/nix"
+    chmod +x "${work}/stub/nix-store"
     fail() {
       echo "test-install-gate: $*" >&2
       cat "${work}/out" >&2
@@ -3595,6 +3707,11 @@ test-install-gate:
     grep -q 'git+file://' <<<"${install_body}" || fail "install recipe must use git+file://"
     grep -q 'path:' <<<"${install_body}" && fail "install recipe must not use path:"
     grep -q 'cargo build --release' <<<"${install_body}" && fail "install recipe must not cargo build --release"
+    grep -q 'grok-oss-install-src' <<<"${install_body}" || fail "install recipe must rsync into grok-oss-install-src"
+    grep -q 'git ls-files -z --cached --others --exclude-standard' <<<"${install_body}" || fail "install recipe must snapshot with git ls-files"
+    grep -q 'nix copy --from' <<<"${install_body}" || fail "install recipe must nix copy --from"
+    grep -q -- '--print-out-paths' <<<"${install_body}" || fail "install recipe must pass --print-out-paths"
+    grep -q 'nix-store --add-root' <<<"${install_body}" || fail "install recipe must nix-store --add-root"
     nix_body="$(awk '/^install-nix:/{p=1;print;next} p&&/^[A-Za-z0-9_[]/{exit} p' "${work}/tree/justfile")"
     grep -q 'strip --strip-unneeded' <<<"${nix_body}" && fail "install-nix must not strip the wrapProgram wrapper"
     grep -q './result' <<<"${nix_body}" && fail "install-nix must not depend on just build ./result"
@@ -3610,31 +3727,22 @@ test-install-gate:
     reset_dest() {
       printf 'previous binary\n' >"${dest}"
       chmod 755 "${dest}"
-      rm -f "${dest}.prev" "${argv_dump}"
+      rm -f "${dest}.prev" "${argv_dump}" "${copy_dump}" "${store_dump}" "${rsync_dump}"
       : >"${work}/cargo.log"
     }
     assert_nix_argv() {
-      [[ -s "${argv_dump}" ]] || fail "stub nix did not dump argv"
+      [[ -s "${argv_dump}" ]] || fail "stub ssh nix build did not dump argv"
       grep -q 'git+file://' "${argv_dump}" || fail "nix argv missing git+file://"
       grep -q 'grok-oss-remote' "${argv_dump}" || fail "nix argv missing grok-oss-remote"
+      grep -q 'grok-oss-install-src' "${argv_dump}" || fail "nix argv missing grok-oss-install-src"
       grep -q 'path:' "${argv_dump}" && fail "nix argv must not contain path:"
-      grep -qx -- '--store' "${argv_dump}" && fail "nix argv must not contain --store when GROK_NIX_OUT_LINK is set"
-      grep -qx -- '--no-link' "${argv_dump}" && fail "nix argv must not contain --no-link when GROK_NIX_OUT_LINK is set"
-      grep -qx -- '--out-link' "${argv_dump}" || fail "nix argv missing --out-link"
-      awk '
-        $0 == "--option" { o=1; next }
-        o && $0 == "max-jobs" { m=1; next }
-        m && $0 == "0" { found=1; exit }
-        { o=0; m=0 }
-        END { exit !found }
-      ' "${argv_dump}" || fail "nix argv missing --option max-jobs 0"
-      awk '
-        $0 == "--option" { o=1; next }
-        o && $0 == "fallback" { f=1; next }
-        f && $0 == "false" { found=1; exit }
-        { o=0; f=0 }
-        END { exit !found }
-      ' "${argv_dump}" || fail "nix argv missing --option fallback false"
+      grep -q -- '--print-out-paths' "${argv_dump}" || fail "nix argv missing --print-out-paths"
+      grep -q -- '--no-link' "${argv_dump}" || fail "nix argv missing --no-link"
+      [[ -s "${copy_dump}" ]] || fail "stub nix copy did not dump argv"
+      grep -q -- '--from' "${copy_dump}" || fail "nix copy missing --from"
+      [[ -s "${store_dump}" ]] || fail "stub nix-store did not dump argv"
+      grep -q -- '--add-root' "${store_dump}" || fail "nix-store missing --add-root"
+      grep -q -- '--realise' "${store_dump}" || fail "nix-store missing --realise"
     }
 
     # Red: a failing check stops before nix build and install. Do not treat cargo --release as the install build.
@@ -3643,7 +3751,9 @@ test-install-gate:
       if run_recipe install-gated "${step}"; then
         fail "install-gated succeeded although cargo ${step} failed"
       fi
-      [[ ! -s "${argv_dump}" ]] || fail "cargo ${step} failed, yet nix build ran"
+      [[ ! -s "${argv_dump}" ]] || fail "cargo ${step} failed, yet remote nix build ran"
+      [[ ! -s "${copy_dump}" ]] || fail "cargo ${step} failed, yet nix copy ran"
+      [[ ! -s "${store_dump}" ]] || fail "cargo ${step} failed, yet nix-store --add-root ran"
       [[ "$(cat "${dest}")" == "previous binary" ]] || fail "cargo ${step} failed, yet ${dest} was replaced"
       [[ ! -e "${dest}.prev" ]] || fail "cargo ${step} failed, yet a backup was written"
     done

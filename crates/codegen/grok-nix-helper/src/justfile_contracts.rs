@@ -78,6 +78,30 @@ fn recipe_body(justfile: &str, name: &str) -> String {
     out
 }
 
+fn recipe_defined(justfile: &str, name: &str) -> bool {
+    justfile
+        .lines()
+        .any(|line| recipe_starts(line, name) && looks_like_recipe_header(line))
+}
+
+fn recipe_has_attr_before(justfile: &str, name: &str, attr: &str) -> bool {
+    let mut saw = false;
+    for line in justfile.lines() {
+        let t = line.trim();
+        if t == attr {
+            saw = true;
+            continue;
+        }
+        if recipe_starts(line, name) && looks_like_recipe_header(line) {
+            return saw;
+        }
+        if looks_like_recipe_header(line) {
+            saw = false;
+        }
+    }
+    false
+}
+
 fn quality_src(root: &Path) -> String {
     let mut s = read(root, "flake.nix");
     s.push('\n');
@@ -734,18 +758,12 @@ fn assert_install_git_flake_gc_root(install: &str) {
         "just install must call require_remote_builder:\n{install}"
     );
     assert!(
-        install.contains("GROK_NIX_FORCE_REMOTE=1"),
-        "just install must set GROK_NIX_FORCE_REMOTE=1:\n{install}"
-    );
-    assert!(
         install.contains("GROK_NIX_OUT_LINK"),
         "just install must set GROK_NIX_OUT_LINK:\n{install}"
     );
     assert!(
-        install.contains("nix_retry")
-            && install.contains("git+file://")
-            && install.contains("#grok-oss-remote"),
-        "just install must invoke nix_retry with git+file:// and #grok-oss-remote:\n{install}"
+        install.contains("git+file://") && install.contains("#grok-oss-remote"),
+        "just install must use git+file:// and #grok-oss-remote:\n{install}"
     );
     assert!(
         install.contains("XDG_STATE_HOME") && install.contains(".local/state}/grok-oss"),
@@ -774,6 +792,39 @@ fn assert_install_git_flake_gc_root(install: &str) {
     assert!(
         !install.contains("?rev="),
         "just install must not pass ?rev= (that drops dirty staged files):\n{install}"
+    );
+    assert!(
+        install.contains("grok-oss-install-src"),
+        "just install must rsync into /home/nixbuilder/grok-oss-install-src:\n{install}"
+    );
+    assert!(
+        install.contains("git ls-files -z --cached --others --exclude-standard"),
+        "just install must snapshot with git ls-files -z --cached --others --exclude-standard:\n{install}"
+    );
+    assert!(
+        install.contains("nix copy --from"),
+        "just install must nix copy --from the builder store:\n{install}"
+    );
+    assert!(
+        install.contains("--print-out-paths"),
+        "just install must pass --print-out-paths on the remote nix build:\n{install}"
+    );
+    assert!(
+        install.contains("nix-store --add-root"),
+        "just install must pin the copied path with nix-store --add-root:\n{install}"
+    );
+    let install_code: String = install
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !install_code.contains("nix_retry"),
+        "just install must not call nix_retry:\n{install}"
+    );
+    assert!(
+        !install_code.contains("GROK_NIX_FORCE_REMOTE=1"),
+        "just install must not set GROK_NIX_FORCE_REMOTE=1:\n{install}"
     );
 }
 
@@ -809,6 +860,306 @@ fn just_install_uses_git_flake_uri_not_path_and_pins_gc_root() {
     let just = read(&root, "justfile");
     let install = recipe_body(&just, "install");
     assert_install_git_flake_gc_root(&install);
+}
+
+#[test]
+fn just_install_builds_on_builder_over_ssh_and_copies_only_the_output() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let install = recipe_body(&just, "install");
+    let install_code: String = install
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let remote = recipe_body(&just, "check-remote");
+
+    assert!(
+        !install_code.contains("nix_retry"),
+        "just install must not call nix_retry:\n{install}"
+    );
+    assert!(
+        !install_code.contains("GROK_NIX_FORCE_REMOTE=1"),
+        "just install must not set GROK_NIX_FORCE_REMOTE=1:\n{install}"
+    );
+    assert!(
+        install.contains("nix copy --from"),
+        "just install must nix copy --from the builder store:\n{install}"
+    );
+    assert!(
+        install.contains("grok-oss-install-src"),
+        "just install must rsync into /home/nixbuilder/grok-oss-install-src:\n{install}"
+    );
+    assert_install_git_flake_gc_root(&install);
+
+    assert!(
+        install.contains("just require_remote_builder"),
+        "just install must call just require_remote_builder:\n{install}"
+    );
+    assert!(
+        install.contains(
+            r#"GROK_NIX_OUT_LINK="${XDG_STATE_HOME:-$HOME/.local/state}/grok-oss/grok-oss-remote""#
+        ) && install.contains(r#"mkdir -p "$(dirname -- "${GROK_NIX_OUT_LINK}")""#),
+        "just install must set GROK_NIX_OUT_LINK under XDG_STATE_HOME / .local/state/grok-oss and mkdir -p its directory:\n{install}"
+    );
+    assert!(
+        install.contains("GROK_NIX_BUILDERS_FILE")
+            && install.contains(
+                r#"extra_ssh="-o UserKnownHostsFile=${known_hosts} -o StrictHostKeyChecking=yes""#
+            )
+            && install.contains(r#"export NIX_SSHOPTS="${NIX_SSHOPTS} ${extra_ssh}""#)
+            && install.contains(r#"export NIX_SSHOPTS="${extra_ssh}""#),
+        "just install must use the same NIX_SSHOPTS known_hosts options as check-remote:\n{install}"
+    );
+    assert!(
+        remote.contains(
+            r#"extra_ssh="-o UserKnownHostsFile=${known_hosts} -o StrictHostKeyChecking=yes""#
+        ) && remote.contains(r#"awk '$1 ~ /^ssh-ng:/ { print $1; exit }'"#),
+        "check-remote still owns the NIX_SSHOPTS and machines-file ssh destination that install must match:\n{remote}"
+    );
+    assert!(
+        install.contains(r#"awk '$1 ~ /^ssh-ng:/ { print $1; exit }'"#)
+            && install.contains("store_uri")
+            && install.contains("ssh_spec")
+            && (install.contains(r#"${builder_field#ssh-ng://}"#)
+                || install.contains(r#"${store_uri#ssh-ng://}"#)
+                || install.contains(r#"${ssh_spec#ssh-ng://}"#)),
+        "just install must take the machines-file ssh destination from the first ssh-ng:// field:\n{install}"
+    );
+    assert!(
+        !install_code.contains(r#"store_uri="${store_uri%%\?*}"#),
+        "just install must keep the ssh-ng query string on store_uri for nix copy:\n{install}"
+    );
+    assert!(
+        install.contains("git ls-files -z --cached --others --exclude-standard")
+            && install.contains("rsync -a --from0 --delete-missing-args --files-from=-")
+            && install.contains(r#"trap 'rm -rf "$snapshot"' EXIT"#),
+        "just install must snapshot tracked and untracked files like check-remote:\n{install}"
+    );
+    assert!(
+        install.contains(r#"${snapshot}/.git"#)
+            && install.contains("rsync -a .git/")
+            && (install.contains(r#"ls -A "${snapshot}/.git""#)
+                || install.contains(r#"find "${snapshot}/.git""#)),
+        "just install must copy .git/ into ${{snapshot}}/.git/ with rsync -a, and use --delete there only if that destination already has files:\n{install}"
+    );
+    assert!(
+        install.contains(r#"find "$snapshot" -type d -name target"#) && install.contains("exit 2"),
+        "just install must exit 2 if the snapshot still contains a directory named target:\n{install}"
+    );
+    assert!(
+        install.contains("/home/nixbuilder/grok-oss-install-src")
+            && !install_code.contains("/home/nixbuilder/grok-oss-src"),
+        "just install remote_src is /home/nixbuilder/grok-oss-install-src, separate from grok-oss-src:\n{install}"
+    );
+    assert!(
+        install.contains(r#"ssh -o BatchMode=yes ${NIX_SSHOPTS}"#)
+            && install.contains("mkdir -p")
+            && install.contains("rsync -a --delete --exclude target")
+            && install.contains(r#"-e "ssh -o BatchMode=yes ${NIX_SSHOPTS}""#),
+        "just install must ssh mkdir -p then rsync -a --delete --exclude target the snapshot to grok-oss-install-src:\n{install}"
+    );
+    assert!(
+        install.contains(
+            r#"nix build --cores $(just builder_cores) --no-link --print-out-paths 'git+file:///home/nixbuilder/grok-oss-install-src#grok-oss-remote'"#
+        ) && install.contains(r#"ssh -o BatchMode=yes ${NIX_SSHOPTS}"#),
+        "just install must ssh nix build with NIX_SSHOPTS, just builder_cores, --no-link --print-out-paths git+file:///home/nixbuilder/grok-oss-install-src#grok-oss-remote:\n{install}"
+    );
+    assert!(
+        install.contains("out_path")
+            && install.contains("/nix/store/")
+            && (install.contains("exactly one")
+                || install.contains("grep -c")
+                || install.contains("wc -l")),
+        "just install must fail unless the remote build prints exactly one /nix/store output path into out_path:\n{install}"
+    );
+    assert!(
+        install.contains(r#"nix copy --from "${store_uri}""#)
+            && install.contains("--no-check-sigs")
+            && install.to_ascii_lowercase().contains("signature"),
+        "just install must nix copy --from store_uri, then retry once with --no-check-sigs only on a signature-check failure:\n{install}"
+    );
+    let first_copy = install
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.starts_with('#') && line.contains("nix copy --from"));
+    assert!(
+        first_copy.is_some_and(|line| !line.contains("--no-check-sigs")),
+        "just install first nix copy must require signatures:\n{install}"
+    );
+    assert!(
+        install.contains(r#"nix-store --add-root "${GROK_NIX_OUT_LINK}" --realise "${out_path}""#),
+        "just install must nix-store --add-root GROK_NIX_OUT_LINK --realise out_path:\n{install}"
+    );
+
+    let print_at = install
+        .find("--print-out-paths")
+        .expect("just install remote nix build must pass --print-out-paths");
+    let copy_at = install
+        .find("nix copy --from")
+        .expect("just install must nix copy --from the builder");
+    let root_at = install
+        .find("nix-store --add-root")
+        .expect("just install must nix-store --add-root");
+    let prev_at = install
+        .find("grok-oss.prev")
+        .expect("just install must name grok-oss.prev");
+    let wrap_at = install
+        .find("install -Dm755")
+        .expect("just install must install -Dm755 the wrapProgram wrapper");
+    assert!(
+        print_at < copy_at && copy_at < root_at && root_at < prev_at && prev_at < wrap_at,
+        "just install order is remote build, nix copy --from, nix-store --add-root, grok-oss.prev, then wrapProgram so a remote failure leaves grok-oss.prev untouched:\n{install}"
+    );
+    assert!(
+        install.contains(r#"${GROK_NIX_OUT_LINK}/bin/grok-oss"#)
+            && install.contains("cp -p")
+            && install.contains("grok-oss.prev")
+            && install.contains("ln -sfn")
+            && install.contains(".local/bin/grok-oss")
+            && install.contains("--version")
+            && install.contains(r#"file "${wrapped}""#)
+            && install.contains(".grok-oss-wrapped"),
+        "just install must keep wrapProgram: require GROK_NIX_OUT_LINK/bin/grok-oss, cp -p grok-oss.prev, install -Dm755, ln -sfn ~/.local/bin/grok-oss, --version, file on .grok-oss-wrapped:\n{install}"
+    );
+    assert!(
+        !install_code.contains("cargo build --release")
+            && !install_code.contains("strip --strip-unneeded")
+            && !install_code.contains("path:")
+            && !install_code.contains("?rev=")
+            && !install_code.contains("--option builders")
+            && !install_code.contains("--option max-jobs 0")
+            && !install_code.contains("--option fallback false"),
+        "just install must not contain path:, ?rev=, cargo build --release, strip --strip-unneeded, --option builders, --option max-jobs 0, or --option fallback false:\n{install}"
+    );
+    assert!(
+        !install.contains("git+file://${abs}"),
+        "just install must build git+file:///home/nixbuilder/grok-oss-install-src#grok-oss-remote, not a laptop path:\n{install}"
+    );
+    for line in install.lines() {
+        let t = line.trim();
+        if t.starts_with('#') || !t.contains("echo") {
+            continue;
+        }
+        assert!(
+            !t.contains("${ssh_spec}")
+                && !t.contains("${store_uri}")
+                && !t.contains("${builder_field}"),
+            "just install must not print the builders destination:\n{t}"
+        );
+    }
+    let install_nix = recipe_body(&just, "install-nix");
+    assert!(
+        install_nix.contains("just install")
+            && !install_nix.contains("nix_retry")
+            && !install_nix.contains("path:"),
+        "install-nix stays just install:\n{install_nix}"
+    );
+}
+
+#[test]
+fn justfile_nix_retry_and_install_have_no_hardcoded_cores_64() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let retry = recipe_body(&just, "nix_retry");
+    let install = recipe_body(&just, "install");
+    assert!(
+        !retry.contains("--cores 64"),
+        "nix_retry recipe body must not hardcode --cores 64:\n{retry}"
+    );
+    assert!(
+        !install.contains("--cores 64"),
+        "just install recipe body must not hardcode --cores 64:\n{install}"
+    );
+    assert!(
+        retry.contains(r#"extra+=(--cores "$(just builder_cores)")"#),
+        "nix_retry GROK_NIX_FORCE_REMOTE=1 must extra+=(--cores \"$(just builder_cores)\"):\n{retry}"
+    );
+    assert!(
+        retry.contains("just builder_cores"),
+        "nix_retry must call just builder_cores, not grok-nix-helper:\n{retry}"
+    );
+    assert!(
+        install.contains("just builder_cores"),
+        "just install must call just builder_cores:\n{install}"
+    );
+    assert!(
+        recipe_defined(&just, "builder_cores"),
+        "justfile must define recipe builder_cores"
+    );
+    assert!(
+        recipe_has_attr_before(&just, "builder_cores", "[private]"),
+        "builder_cores must be a private just recipe"
+    );
+    let cores = recipe_body(&just, "builder_cores");
+    recipe_must_not_nix_build_helper("builder_cores", &cores);
+    let cores_code: String = cores
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !cores_code.contains("grok_helper")
+            && !cores_code.contains("grok_nix_helper_bin")
+            && !cores_code.contains("grok-nix-helper"),
+        "builder_cores is just, not grok-nix-helper:\n{cores}"
+    );
+    assert!(
+        cores.contains("GROK_NIX_BUILDERS_FILE") && cores.contains(".config/nix/machines"),
+        "builder_cores must read GROK_NIX_BUILDERS_FILE or $HOME/.config/nix/machines:\n{cores}"
+    );
+    assert!(
+        cores.contains("$1 ~ /^ssh-ng:") && cores.contains("print $4") && cores.contains("exit"),
+        "builder_cores must take column 4 of the first ssh-ng:// machines line:\n{cores}"
+    );
+    assert!(
+        cores.contains("^[1-9][0-9]*$"),
+        "builder_cores column 4 must match ^[1-9][0-9]*$:\n{cores}"
+    );
+    assert!(
+        cores.contains(r#"printf '%s\n'"#),
+        "builder_cores stdout is that integer and a newline:\n{cores}"
+    );
+    assert!(
+        cores.contains(
+            "builder_cores: the first ssh-ng line in the machines file has no positive integer in column 4 (max-jobs)."
+        ) && cores.contains("exit 2"),
+        "builder_cores must exit 2 with that column-4 miss message:\n{cores}"
+    );
+    assert!(
+        retry.contains(r#"if [[ -z "${GROK_NIX_OUT_LINK:-}" ]]; then"#)
+            && retry.contains(r#"extra+=(--store "${store_uri}")"#),
+        "GROK_NIX_OUT_LINK still omits --store so nix copies into the local store:\n{retry}"
+    );
+    assert!(
+        retry.contains(r#"if [[ -n "${GROK_NIX_OUT_LINK:-}" ]]; then"#)
+            && retry.contains(r#"extra+=(--out-link "${GROK_NIX_OUT_LINK}")"#)
+            && retry.contains(r#"extra+=(--no-link)"#),
+        "GROK_NIX_OUT_LINK still omits automatic --no-link and passes --out-link:\n{retry}"
+    );
+    recipe_must_not_nix_build_helper("nix_retry", &retry);
+    let retry_code: String = retry
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !retry_code.contains("grok_helper") && !retry_code.contains("grok_nix_helper_bin"),
+        "nix_retry still must not locate grok-nix-helper:\n{retry}"
+    );
+    let out_link_test = recipe_body(&just, "test-nix-retry-out-link-copies-to-local-store");
+    assert!(
+        out_link_test
+            .contains("GROK_NIX_OUT_LINK must omit --store so nix copies into the local store.")
+            && out_link_test.contains("GROK_NIX_OUT_LINK must omit automatic --no-link.")
+            && out_link_test.contains("expected --out-link on the dummy nix argv:")
+            && out_link_test.contains("--out-link value must be GROK_NIX_OUT_LINK."),
+        "test-nix-retry-out-link-copies-to-local-store stays: omit --store, omit automatic --no-link, pass --out-link:\n{out_link_test}"
+    );
 }
 
 #[test]
@@ -934,12 +1285,12 @@ fn nix_retry_flake_meta_and_check_remote_do_not_require_helper_binary() {
     assert!(
         retry.contains("\"$@\"")
             && retry.contains("--cores")
-            && retry.contains("64")
+            && retry.contains("just builder_cores")
             && retry.contains("max-jobs")
             && retry.contains("Diff in ")
             && retry.contains("failed to start SSH connection")
             && retry.contains("ld returned 137"),
-        "nix_retry live body must keep argv exec, force-remote cores, fail-fast on quality/SSH, and retry linker SIGKILL:\n{retry}"
+        "nix_retry live body must keep argv exec, force-remote cores from just builder_cores, fail-fast on quality/SSH, and retry linker SIGKILL:\n{retry}"
     );
     let ld_pos = retry.find("ld returned 137").unwrap_or(usize::MAX);
     let compile_pos = retry.find("error: could not compile").unwrap_or(0);

@@ -442,20 +442,22 @@ mod tests {
             "just install must call require_remote_builder:\n{install}"
         );
         assert!(
-            install.contains("GROK_NIX_FORCE_REMOTE=1"),
-            "just install must set GROK_NIX_FORCE_REMOTE=1:\n{install}"
-        );
-        assert!(
             install.contains("GROK_NIX_OUT_LINK")
                 && install.contains("XDG_STATE_HOME")
                 && install.contains(".local/state}/grok-oss"),
             "just install must set GROK_NIX_OUT_LINK under XDG_STATE_HOME / .local/state/grok-oss:\n{install}"
         );
         assert!(
-            install.contains("nix_retry")
-                && install.contains("git+file://")
-                && install.contains("#grok-oss-remote"),
-            "just install must invoke nix_retry with git+file:// and #grok-oss-remote:\n{install}"
+            install.contains("git+file://") && install.contains("#grok-oss-remote"),
+            "just install must use git+file:// and #grok-oss-remote:\n{install}"
+        );
+        assert!(
+            install.contains("grok-oss-install-src")
+                && install.contains("git ls-files -z --cached --others --exclude-standard")
+                && install.contains("nix copy --from")
+                && install.contains("--print-out-paths")
+                && install.contains("nix-store --add-root"),
+            "just install must snapshot into grok-oss-install-src, nix copy --from the builder, --print-out-paths, and nix-store --add-root:\n{install}"
         );
         assert!(
             install.contains(".grok-oss-wrapped"),
@@ -476,7 +478,7 @@ mod tests {
         assert!(
             !install.contains("--option max-jobs 0")
                 && !install.contains("--option fallback false"),
-            "just install must not itself pass --option max-jobs 0 or --option fallback false; nix_retry injects those:\n{install}"
+            "just install must not itself pass --option max-jobs 0 or --option fallback false:\n{install}"
         );
 
         let tools_build = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/build.rs"));
