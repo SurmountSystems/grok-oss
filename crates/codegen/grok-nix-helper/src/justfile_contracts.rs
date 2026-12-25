@@ -2487,6 +2487,18 @@ fn recipe_must_not_nix_build_helper(name: &str, body: &str) {
     }
 }
 
+fn recipe_exports_preflight_label_before_require(body: &str, label: &str, recipe: &str) {
+    let export = format!(r#"export GROK_REMOTE_PREFLIGHT_LABEL="{label}""#);
+    let export_pos = body.find(&export).unwrap_or(usize::MAX);
+    let req_pos = body
+        .find("just require_remote_builder")
+        .unwrap_or(usize::MAX);
+    assert!(
+        export_pos < req_pos,
+        "{recipe} must export GROK_REMOTE_PREFLIGHT_LABEL=\"{label}\" before just require_remote_builder:\n{body}"
+    );
+}
+
 #[test]
 fn require_remote_builder_is_justfile_preflight_without_helper() {
     let Some(root) = skip_or_root() else {
@@ -2557,6 +2569,170 @@ fn require_remote_builder_is_justfile_preflight_without_helper() {
     assert!(
         !helper_prod.contains("StrictHostKeyChecking=no"),
         "require-remote-builder must not set StrictHostKeyChecking=no:\n{helper_prod}"
+    );
+}
+
+#[test]
+fn require_remote_builder_success_banners_use_recipe_label() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let body = recipe_body(&just, "require_remote_builder");
+    assert!(
+        body.contains("GROK_REMOTE_PREFLIGHT_LABEL"),
+        "require_remote_builder must read GROK_REMOTE_PREFLIGHT_LABEL:\n{body}"
+    );
+    assert!(
+        body.contains(r#"echo "==> ${label}: using builders file ${file}""#),
+        "success banner for the builders file must use the recipe label prefix:\n{body}"
+    );
+    assert!(
+        body.contains(
+            r#"echo "==> ${label}: NIX_SSHOPTS uses this account's known_hosts (host-key checks stay on)""#
+        ),
+        "success banner for NIX_SSHOPTS must use the recipe label prefix:\n{body}"
+    );
+    assert!(
+        body.contains(
+            r#"echo "==> ${label}: rustc, clippy, and nextest run on the builder. This laptop does not run them. The builder must list surmount-remote.""#
+        ),
+        "success banner for rustc/clippy/nextest must use the recipe label prefix:\n{body}"
+    );
+    for line in body.lines() {
+        let t = line.trim();
+        if t.contains("echo ")
+            && t.contains(">&2")
+            && t.contains("just check-remote")
+            && !t.contains("${label}")
+        {
+            panic!(
+                "failure text must not hardcode just check-remote (install and test-remote must not be branded as check-remote):\n{t}\n{body}"
+            );
+        }
+    }
+    let helper = read(
+        &root,
+        "crates/codegen/grok-nix-helper/src/require_remote_builder.rs",
+    );
+    let helper_prod = rust_production_src(&helper);
+    assert!(
+        helper_prod.contains("GROK_REMOTE_PREFLIGHT_LABEL") && helper_prod.contains("{label}"),
+        "helper require-remote-builder must read GROK_REMOTE_PREFLIGHT_LABEL and print the recipe label:\n{helper_prod}"
+    );
+}
+
+#[test]
+fn just_install_exports_install_preflight_label() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let install = recipe_body(&just, "install");
+    recipe_exports_preflight_label_before_require(&install, "just install", "just install");
+}
+
+#[test]
+fn just_check_remote_exports_check_remote_preflight_label() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let remote = recipe_body(&just, "check-remote");
+    recipe_exports_preflight_label_before_require(
+        &remote,
+        "just check-remote",
+        "just check-remote",
+    );
+}
+
+#[test]
+fn just_test_remote_exports_test_remote_preflight_label() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let remote = recipe_body(&just, "test-remote");
+    recipe_exports_preflight_label_before_require(&remote, "just test-remote", "just test-remote");
+}
+
+#[test]
+fn require_remote_builder_emits_grok_oss_target_only_for_check_remote() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let body = recipe_body(&just, "require_remote_builder");
+    let gate = r#"[[ "${label}" == "just check-remote" ]]"#;
+    let gate_pos = body.find(gate).unwrap_or(usize::MAX);
+    let src_pos = body.find("grok-oss-src").unwrap_or(usize::MAX);
+    let target_pos = body.find("grok-oss-target").unwrap_or(usize::MAX);
+    let quality_pos = body.find("quality derivation").unwrap_or(usize::MAX);
+    assert!(
+        gate_pos < src_pos && gate_pos < target_pos && gate_pos < quality_pos,
+        "grok-oss-src / grok-oss-target / quality-derivation success lines must emit only when the label is just check-remote:\n{body}"
+    );
+    assert!(
+        body.contains("source is rsynced to /home/nixbuilder/grok-oss-src")
+            && body.contains("Incremental cargo output stays at /home/nixbuilder/grok-oss-target")
+            && body.contains("does not realize the quality derivation"),
+        "check-remote-only success lines must still name grok-oss-src, grok-oss-target, and the quality derivation:\n{body}"
+    );
+    let after_gate = &body[gate_pos..];
+    assert!(
+        after_gate.contains("grok-oss-src")
+            && after_gate.contains("grok-oss-target")
+            && after_gate.contains("quality derivation"),
+        "gated block must contain the grok-oss-src / grok-oss-target / quality-derivation success lines:\n{after_gate}"
+    );
+}
+
+#[test]
+fn require_remote_builder_unset_label_defaults_to_check_remote() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let body = recipe_body(&just, "require_remote_builder");
+    assert!(
+        body.contains("${GROK_REMOTE_PREFLIGHT_LABEL:-just check-remote}"),
+        "unset GROK_REMOTE_PREFLIGHT_LABEL must default to just check-remote so direct just require_remote_builder calls keep current success banners:\n{body}"
+    );
+    let same_path = recipe_body(&just, "test-check-remote-preflight-same-path-as-nix-ssh");
+    let daemon = recipe_body(&just, "test-check-remote-preflight-remote-daemon-features");
+    let dest = recipe_body(
+        &just,
+        "test-require-remote-builder-ssh-destination-from-machines-file",
+    );
+    for (name, probe) in [
+        (
+            "test-check-remote-preflight-same-path-as-nix-ssh",
+            same_path.as_str(),
+        ),
+        (
+            "test-check-remote-preflight-remote-daemon-features",
+            daemon.as_str(),
+        ),
+        (
+            "test-require-remote-builder-ssh-destination-from-machines-file",
+            dest.as_str(),
+        ),
+    ] {
+        assert!(
+            !probe.contains("GROK_REMOTE_PREFLIGHT_LABEL"),
+            "{name} must call just require_remote_builder without GROK_REMOTE_PREFLIGHT_LABEL so the unset default stays just check-remote:\n{probe}"
+        );
+    }
+    let helper = read(
+        &root,
+        "crates/codegen/grok-nix-helper/src/require_remote_builder.rs",
+    );
+    let helper_prod = rust_production_src(&helper);
+    assert!(
+        helper_prod.contains("GROK_REMOTE_PREFLIGHT_LABEL")
+            && helper_prod.contains("{label}")
+            && helper_prod.contains(r#""just check-remote""#),
+        "helper require-remote-builder must default an unset GROK_REMOTE_PREFLIGHT_LABEL to just check-remote:\n{helper_prod}"
     );
 }
 

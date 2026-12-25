@@ -516,6 +516,24 @@ fn account_from_json(value: &serde_json::Value) -> Option<PoolAccountUsage> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
+        user_id: obj
+            .get("user_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        principal_type: obj
+            .get("principal_type")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        team_id: obj
+            .get("team_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
     })
 }
 
@@ -558,6 +576,12 @@ fn report_from_bytes(buf: &[u8]) -> Option<PoolUsageReport> {
             .get("shared_unified_pool")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
+        shared_team_id: total_value
+            .get("shared_team_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         used_pct: total_value.get("used_pct").and_then(|v| v.as_f64()),
         expected_pct: total_value.get("expected_pct").and_then(|v| v.as_f64()),
         pace: intern_pace(
@@ -654,10 +678,10 @@ pub async fn limits_leader_report(grok_home: &std::path::Path, refresh: bool) ->
     snapshot_report(grok_home)
 }
 
-/// How often the limits leader looks for pool slots whose access token is due
-/// for refresh (#328). Slots come due at about 80% of their lifetime, so a
-/// five-minute tick refreshes each one well before it expires.
-pub(crate) const POOL_REFRESH_TICK: Duration = Duration::from_secs(300);
+/// How often the limits leader runs one live-slot token refresh plus one
+/// HonorTtl full pool meter check. Explicit operator ForceRefresh (`/limits`,
+/// `grok-oss limits refresh`) is not this tick.
+pub(crate) const POOL_REFRESH_TICK: Duration = Duration::from_secs(SNAPSHOT_TTL_SECS);
 
 fn pool_refresh_workers() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
     static WORKERS: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
@@ -694,16 +718,30 @@ fn ensure_pool_refresh_worker(grok_home: &Path) {
     });
 }
 
-/// One proactive pass: refresh every due pool slot (live or not). Each slot
-/// order and outcome is logged so the next check can read it from
-/// `$GROK_HOME/logs/unified.jsonl`. Tests still use temp homes.
-pub(crate) async fn run_leader_pool_refresh_pass(home: &Path) {
-    let pool = xai_grok_login::SuperGrokPool::open(home);
-    // #330: the proactive pass sends each exchange through the pool leader too.
-    let refresher = xai_grok_login::RoutedPoolSlotRefresher(
-        crate::extensions::billing::pool_refresh_router(home),
-    );
-    match pool.refresh_due_slots(Timestamp::now(), &refresher).await {
+struct MockHourlySlotRefresher;
+
+#[async_trait::async_trait]
+impl xai_grok_login::PoolSlotRefresher for MockHourlySlotRefresher {
+    async fn refresh(
+        &self,
+        slot: &xai_grok_login::PoolSlot,
+        refresh_token: Option<&str>,
+    ) -> xai_grok_login::PoolRefreshResult {
+        xai_grok_login::PoolRefreshResult::Refreshed {
+            key: format!("hourly-refreshed-{}", slot.user_id),
+            refresh_token: Some(format!(
+                "hourly-rt-{}",
+                refresh_token.unwrap_or(&slot.user_id)
+            )),
+        }
+    }
+}
+
+fn log_pool_refresh_outcomes(
+    pool: &xai_grok_login::SuperGrokPool,
+    result: Result<Vec<(String, xai_grok_login::SlotRefreshOutcome)>, xai_grok_login::PoolError>,
+) {
+    match result {
         Ok(outcomes) => {
             let slots = pool.load_slots().unwrap_or_default();
             let slot_outcomes: Vec<serde_json::Value> = outcomes
@@ -736,11 +774,33 @@ pub(crate) async fn run_leader_pool_refresh_pass(home: &Path) {
     }
 }
 
+/// One hourly pass: refresh each live slot token, then one HonorTtl full pool
+/// meter check. Explicit operator ForceRefresh (`refresh == true`, `/limits`,
+/// `grok-oss limits refresh`) is not this pass.
+pub(crate) async fn run_leader_pool_refresh_pass(home: &Path) {
+    let pool = xai_grok_login::SuperGrokPool::open(home);
+    let now = Timestamp::now();
+    let outcomes = if mock_enabled(home) {
+        let refresher = MockHourlySlotRefresher;
+        pool.refresh_live_slots(now, &refresher).await
+    } else {
+        // #330: the proactive pass sends each exchange through the pool leader too.
+        let refresher = xai_grok_login::RoutedPoolSlotRefresher(
+            crate::extensions::billing::pool_refresh_router(home),
+        );
+        pool.refresh_live_slots(now, &refresher).await
+    };
+    log_pool_refresh_outcomes(&pool, outcomes);
+    let _ = single_flight_poll(home, false).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::auth::limits_snapshot_hub::SharedSnapshotEnvGuard;
-    use crate::auth::{LimitsSnapshotDocument, write_limits_snapshot_file};
+    use crate::auth::{
+        LimitsSnapshotDocument, read_limits_snapshot_file, write_limits_snapshot_file,
+    };
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
     use std::process::Command;
@@ -1633,6 +1693,257 @@ mod tests {
                     .iter()
                     .any(|row| row.identity_id == "user-1"),
             "empty-body payload: {empty_buf}"
+        );
+    }
+
+    fn pool_jwt(issued: Timestamp, expires: Timestamp, nonce: &str) -> String {
+        use base64::Engine;
+        let b64 = |v: serde_json::Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string())
+        };
+        format!(
+            "{}.{}.sig-{nonce}",
+            b64(serde_json::json!({"alg": "none"})),
+            b64(serde_json::json!({
+                "iat": issued.as_second(),
+                "exp": expires.as_second(),
+                "n": nonce
+            }))
+        )
+    }
+
+    struct CountingSlotRefresher {
+        calls: AtomicU32,
+    }
+
+    #[async_trait::async_trait]
+    impl xai_grok_login::PoolSlotRefresher for CountingSlotRefresher {
+        async fn refresh(
+            &self,
+            _slot: &xai_grok_login::PoolSlot,
+            _refresh_token: Option<&str>,
+        ) -> xai_grok_login::PoolRefreshResult {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            xai_grok_login::PoolRefreshResult::Failed {
+                retry_after: None,
+                reason: Some("count-only"),
+            }
+        }
+    }
+
+    fn seed_live_and_blocked_pool_slots(home: &Path) {
+        let _force = xai_grok_test_support::EnvGuard::set(
+            crate::auth::credentials_store::FORCE_FILE_ENV,
+            "1",
+        );
+        let pool = xai_grok_login::SuperGrokPool::open(home);
+        let now = Timestamp::now();
+        let lifetime = jiff::SignedDuration::from_secs(6 * 3600);
+        for order in 1u8..=4 {
+            let user_id = format!("user-{order}");
+            pool.add_account(
+                &crate::auth::GrokAuth {
+                    key: pool_jwt(now, now + lifetime, &format!("s{order}-0")),
+                    user_id: user_id.clone(),
+                    email: Some(format!("user{order}@example.com")),
+                    refresh_token: Some(format!("rt-{order}-0")),
+                    principal_type: Some("User".into()),
+                    principal_id: Some(format!("principal-{order}")),
+                    team_id: Some("team-hourly".into()),
+                    ..crate::auth::GrokAuth::default()
+                },
+                &[],
+            )
+            .expect("seed pool slot");
+        }
+        pool.set_refresh_block("user-3", now + lifetime, "rejected")
+            .expect("dead slot");
+        pool.set_refresh_block(
+            "user-4",
+            now + jiff::SignedDuration::from_mins(20),
+            "failed",
+        )
+        .expect("backed-off slot");
+        fs::write(home.join(MOCK_MARKER), b"1").expect("mock marker");
+    }
+
+    fn stored_key(home: &Path, user_id: &str) -> String {
+        xai_grok_login::SuperGrokPool::open(home)
+            .load_for_use(&[])
+            .expect("load pool")
+            .into_iter()
+            .find(|row| row.slot.user_id == user_id)
+            .map(|row| row.key)
+            .expect("slot key")
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn pool_refresh_tick_is_one_hour() {
+        if child_kind().is_some() {
+            return;
+        }
+        assert_eq!(
+            POOL_REFRESH_TICK,
+            Duration::from_secs(3600),
+            "the limits leader hourly pool pass runs once an hour"
+        );
+        assert_eq!(
+            SNAPSHOT_TTL_SECS, 3600,
+            "HonorTtl snapshot window stays one hour"
+        );
+        assert_eq!(
+            POOL_REFRESH_TICK,
+            Duration::from_secs(SNAPSHOT_TTL_SECS),
+            "the hourly token pass and HonorTtl meter check share one hour"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn hourly_pool_pass_refreshes_each_live_slot_token() {
+        if child_kind().is_some() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path();
+        let _env = SharedSnapshotEnvGuard::acquire(home);
+        seed_live_and_blocked_pool_slots(home);
+        let pool = xai_grok_login::SuperGrokPool::open(home);
+        let now = Timestamp::now();
+        let counting = CountingSlotRefresher {
+            calls: AtomicU32::new(0),
+        };
+        let due_outcomes = pool
+            .refresh_due_slots(now, &counting)
+            .await
+            .expect("refresh_due_slots");
+        let live_due: Vec<_> = due_outcomes
+            .iter()
+            .filter(|(id, _)| id == "user-1" || id == "user-2")
+            .collect();
+        assert!(
+            live_due
+                .iter()
+                .all(|(_, outcome)| *outcome == xai_grok_login::SlotRefreshOutcome::NotDue),
+            "refresh_due_slots must return NotDue for live slots that are not yet at 80% of lifetime: {due_outcomes:?}"
+        );
+        assert_eq!(
+            counting.calls.load(Ordering::SeqCst),
+            0,
+            "refresh_due_slots must not call the identity provider for those live slots"
+        );
+        let key1_before = stored_key(home, "user-1");
+        let key2_before = stored_key(home, "user-2");
+        let key3_before = stored_key(home, "user-3");
+        let key4_before = stored_key(home, "user-4");
+        run_leader_pool_refresh_pass(home).await;
+        let key1_after = stored_key(home, "user-1");
+        let key2_after = stored_key(home, "user-2");
+        assert_ne!(
+            key1_after, key1_before,
+            "hourly pass must refresh live slot user-1 even when refresh_due_slots returned NotDue"
+        );
+        assert_ne!(
+            key2_after, key2_before,
+            "hourly pass must refresh live slot user-2 even when refresh_due_slots returned NotDue"
+        );
+        assert_eq!(
+            stored_key(home, "user-3"),
+            key3_before,
+            "hourly pass must not refresh a Dead slot"
+        );
+        assert_eq!(
+            stored_key(home, "user-4"),
+            key4_before,
+            "hourly pass must not refresh a BackedOff slot"
+        );
+        let slots = pool.load_slots().expect("slots after hourly pass");
+        for slot in &slots {
+            let sign_in = slot.sign_in.as_ref().expect("principal fields stay");
+            let n = slot.user_id.strip_prefix("user-").expect("seeded user id");
+            let expected_principal = format!("principal-{n}");
+            assert_eq!(sign_in.principal_type.as_deref(), Some("User"));
+            assert_eq!(
+                sign_in.principal_id.as_deref(),
+                Some(expected_principal.as_str())
+            );
+            assert_eq!(sign_in.team_id.as_deref(), Some("team-hourly"));
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn hourly_pool_pass_honors_snapshot_ttl_for_meter_fetch() {
+        if child_kind().is_some() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path();
+        let _env = SharedSnapshotEnvGuard::acquire(home);
+        write_four_pool_accounts(home);
+        let _ = limits_leader_report(home, false).await;
+        assert_eq!(
+            hit_count(home),
+            4,
+            "first HonorTtl poll hits each account once"
+        );
+        run_leader_pool_refresh_pass(home).await;
+        assert_eq!(
+            hit_count(home),
+            4,
+            "hourly HonorTtl pass must not poll pool meters again while the snapshot is younger than one hour"
+        );
+        let mut doc = read_limits_snapshot_file(home).expect("snapshot");
+        doc.fetched_at_unix_ms = now_unix_ms().saturating_sub((SNAPSHOT_TTL_SECS + 5) * 1000);
+        write_limits_snapshot_file(home, &doc).expect("stale snapshot");
+        run_leader_pool_refresh_pass(home).await;
+        assert_eq!(
+            hit_count(home),
+            8,
+            "after the hour the hourly HonorTtl pass polls every pool account once more"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn operator_force_refresh_bypasses_hourly_meter_cap() {
+        if child_kind().is_some() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path();
+        let _env = SharedSnapshotEnvGuard::acquire(home);
+        write_four_pool_accounts(home);
+        let _ = limits_leader_report(home, false).await;
+        assert_eq!(hit_count(home), 4);
+        run_leader_pool_refresh_pass(home).await;
+        assert_eq!(
+            hit_count(home),
+            4,
+            "hourly HonorTtl pass must not poll again inside the hour"
+        );
+        let mut doc = read_limits_snapshot_file(home).expect("snapshot");
+        let aged_at = now_unix_ms().saturating_sub(90_000);
+        doc.fetched_at_unix_ms = aged_at;
+        write_limits_snapshot_file(home, &doc)
+            .expect("age snapshot past the 60-second ForceRefresh skip, still within one hour");
+        run_leader_pool_refresh_pass(home).await;
+        assert_eq!(
+            hit_count(home),
+            4,
+            "HonorTtl still inside the hour must not poll after a 90-second age"
+        );
+        let _ = limits_leader_report(home, true).await;
+        assert_eq!(
+            hit_count(home),
+            8,
+            "explicit operator ForceRefresh (/limits, grok-oss limits refresh) must fetch even when the snapshot is younger than one hour"
+        );
+        let after = read_limits_snapshot_file(home).expect("snapshot after ForceRefresh");
+        assert!(
+            after.fetched_at_unix_ms > aged_at,
+            "ForceRefresh must persist a newer fetchedAtUnixMs"
         );
     }
 }

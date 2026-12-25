@@ -1432,6 +1432,10 @@ pub(in crate::app::dispatch) fn handle_session_loaded(
             agent.session.enqueue_prompt_front(directive);
         }
         crate::app::dispatch::rebuild::announce_rebuild_relaunch_identity(agent);
+        crate::app::bus_arm::restore_rebuild_bus_after_announce(
+            &mut agent.bus_arm,
+            session_id.0.as_ref(),
+        );
         agent.reconcile_restored_unsent_occupancy(adopting);
         agent.apply_persisted_plan_decision_on_load();
         // `/view-plan` during reconnect, a composer that still holds that

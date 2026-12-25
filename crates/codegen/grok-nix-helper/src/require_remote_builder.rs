@@ -1,4 +1,4 @@
-//! Fail loud before `just check-remote` starts Nix or cargo.
+//! Fail loud before a remote just recipe starts Nix or cargo.
 //!
 //! Reuses the trusted-user builders file. Does not bake a host address.
 //! Does not fall back to local Nix store builds. Never prints tokens,
@@ -28,6 +28,17 @@ pub fn known_hosts_path() -> PathBuf {
             let home = env::var("HOME").unwrap_or_default();
             PathBuf::from(format!("{home}/.ssh/known_hosts"))
         })
+}
+
+/// Recipe name used in preflight banners. Unset or empty defaults to
+/// `just check-remote` so a direct `just require_remote_builder` call keeps
+/// the current success text.
+pub fn preflight_label() -> String {
+    env::var("GROK_REMOTE_PREFLIGHT_LABEL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "just check-remote".to_string())
 }
 
 pub fn extra_sshopts(existing: Option<&str>, known_hosts: &Path) -> String {
@@ -179,33 +190,34 @@ pub enum RequireError {
 
 impl RequireError {
     pub fn message(&self) -> String {
+        let label = preflight_label();
         match self {
             RequireError::MissingFile(file) => format!(
-                "The Nix builders file is missing or empty: {}.\njust check-remote reuses the trusted-user machines file already named in the user Nix config (override with GROK_NIX_BUILDERS_FILE).\nDefault just check stays local and does not need this file.",
+                "The Nix builders file is missing or empty: {}.\n{label} reuses the trusted-user machines file already named in the user Nix config (override with GROK_NIX_BUILDERS_FILE).\nDefault just check stays local and does not need this file.",
                 file.display()
             ),
             RequireError::NoSshNg(file) => format!(
-                "The Nix builders file {} has no ssh-ng:// builder line.\njust check-remote will not fall back to local Nix store builds.",
+                "The Nix builders file {} has no ssh-ng:// builder line.\n{label} will not fall back to local Nix store builds.",
                 file.display()
             ),
-            RequireError::NoSshNgDestination => {
-                "The Nix builders file has no ssh-ng destination.\njust check-remote will not fall back to local Nix store builds.".into()
-            }
-            RequireError::NoHostKey => {
-                "This account's known_hosts has no host key for the machines-file builder.\nUser ssh to Host surmount-1 is not the nix build SSH path (nix-daemon opens ssh-ng).\njust check-remote sets NIX_SSHOPTS to this account's known_hosts and will not fall back to a local rustc.".into()
-            }
-            RequireError::SshBatchModeFailed => {
-                "SSH BatchMode to the machines-file builder failed.\njust check-remote requires that existing remote builder and will not fall back to local Nix store builds.".into()
-            }
-            RequireError::FeaturesQueryFailed => {
-                "Could not read the remote builder nix-daemon system-features over SSH BatchMode.\njust check-remote will not start the long quality build until that query works.".into()
-            }
-            RequireError::NoFeaturesLine => {
-                "The remote builder SSH reply had no system-features line.\njust check-remote will not start the long quality build until the remote nix-daemon reports its feature list.".into()
-            }
-            RequireError::MissingSurmountRemote => {
-                "The remote nix-daemon does not list surmount-remote in its system-features.\nThe client machines file advertises that feature, so Nix will schedule rustc on the remote, then the daemon will refuse: missing system features.\nAdd surmount-remote to the builder daemon (NixOS extra-system-features / nix.conf) and restart or switch. just check-remote will not start the long quality build until that feature is present.".into()
-            }
+            RequireError::NoSshNgDestination => format!(
+                "The Nix builders file has no ssh-ng destination.\n{label} will not fall back to local Nix store builds."
+            ),
+            RequireError::NoHostKey => format!(
+                "This account's known_hosts has no host key for the machines-file builder.\nUser ssh to Host surmount-1 is not the nix build SSH path (nix-daemon opens ssh-ng).\n{label} sets NIX_SSHOPTS to this account's known_hosts and will not fall back to a local rustc."
+            ),
+            RequireError::SshBatchModeFailed => format!(
+                "SSH BatchMode to the machines-file builder failed.\n{label} requires that existing remote builder and will not fall back to local Nix store builds."
+            ),
+            RequireError::FeaturesQueryFailed => format!(
+                "Could not read the remote builder nix-daemon system-features over SSH BatchMode.\n{label} will not start the long quality build until that query works."
+            ),
+            RequireError::NoFeaturesLine => format!(
+                "The remote builder SSH reply had no system-features line.\n{label} will not start the long quality build until the remote nix-daemon reports its feature list."
+            ),
+            RequireError::MissingSurmountRemote => format!(
+                "The remote nix-daemon does not list surmount-remote in its system-features.\nThe client machines file advertises that feature, so Nix will schedule rustc on the remote, then the daemon will refuse: missing system features.\nAdd surmount-remote to the builder daemon (NixOS extra-system-features / nix.conf) and restart or switch. {label} will not start the long quality build until that feature is present."
+            ),
         }
     }
 
@@ -308,25 +320,25 @@ pub fn run(_args: &[String]) -> ExitCode {
     let inject = env::var("GROK_NIX_REMOTE_SYSTEM_FEATURES").ok();
     match check(&file, &known_hosts, inject.as_deref(), false) {
         Ok(_) => {
+            let label = preflight_label();
+            println!("==> {label}: using builders file {}", file.display());
             println!(
-                "==> just check-remote: using builders file {}",
-                file.display()
+                "==> {label}: NIX_SSHOPTS uses this account's known_hosts (host-key checks stay on)"
             );
             println!(
-                "==> just check-remote: NIX_SSHOPTS uses this account's known_hosts (host-key checks stay on)"
+                "==> {label}: rustc, clippy, and nextest require the remote builder surmount-remote feature (fallback=false). This laptop does not advertise that feature, so local nixbld cannot take the rustc job."
             );
-            println!(
-                "==> just check-remote: rustc, clippy, and nextest require the remote builder surmount-remote feature (fallback=false). This laptop does not advertise that feature, so local nixbld cannot take the rustc job."
-            );
-            println!(
-                "==> just check-remote: force-remote nix sets max-jobs 0. This laptop must not build. Fixed-output derivations and toolchain downloads (crates.io, static.rust-lang.org) go to the remote builder. This laptop must not curl those hosts for this gate. The VPS fetches them from the web (builders-use-substitutes)."
-            );
-            println!(
-                "==> just check-remote: force-remote nix uses --store ssh-ng (same machines-file builder) and --eval-store auto. Cargo-package NARs stay on the VPS. This laptop does not download those NARs from the builder, and does not substitute them from cache.nixos.org. -L logs still stream. nix build --no-link skips a local result symlink."
-            );
-            println!(
-                "==> just check-remote: force-remote nix uses --cores 64. Host machines max-jobs should advertise that many jobs on the builder."
-            );
+            if label == "just check-remote" {
+                println!(
+                    "==> just check-remote: force-remote nix sets max-jobs 0. This laptop must not build. Fixed-output derivations and toolchain downloads (crates.io, static.rust-lang.org) go to the remote builder. This laptop must not curl those hosts for this gate. The VPS fetches them from the web (builders-use-substitutes)."
+                );
+                println!(
+                    "==> just check-remote: force-remote nix uses --store ssh-ng (same machines-file builder) and --eval-store auto. Cargo-package NARs stay on the VPS. This laptop does not download those NARs from the builder, and does not substitute them from cache.nixos.org. -L logs still stream. nix build --no-link skips a local result symlink."
+                );
+                println!(
+                    "==> just check-remote: force-remote nix uses --cores 64. Host machines max-jobs should advertise that many jobs on the builder."
+                );
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {

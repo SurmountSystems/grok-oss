@@ -20,6 +20,7 @@ mod jwt;
 mod limits_leader;
 pub mod limits_pins;
 pub mod limits_snapshot_hub;
+mod pool_live_identity;
 mod pool_usage;
 mod unified_included_percent;
 pub use unified_included_percent::copy_matching_unified_included_percent;

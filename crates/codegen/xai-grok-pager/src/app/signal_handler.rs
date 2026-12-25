@@ -55,6 +55,63 @@ pub(crate) fn clear_quit_notify() {
     *QUIT_NOTIFY.lock() = None;
 }
 
+/// SIGUSR1 marks a pending peer rebuild and wakes the event loop. Separate from [`QUIT_NOTIFY`].
+static PEER_REBUILD_WAKE: parking_lot::Mutex<Option<std::sync::Arc<tokio::sync::Notify>>> =
+    parking_lot::Mutex::new(None);
+
+pub(crate) fn set_peer_rebuild_wake(notify: std::sync::Arc<tokio::sync::Notify>) {
+    *PEER_REBUILD_WAKE.lock() = Some(notify);
+}
+
+/// Drop the peer-rebuild wake once the event loop has exited.
+pub(crate) fn clear_peer_rebuild_wake() {
+    *PEER_REBUILD_WAKE.lock() = None;
+}
+
+fn notify_peer_rebuild_wake() {
+    if let Some(n) = PEER_REBUILD_WAKE.lock().clone() {
+        n.notify_one();
+    }
+}
+
+/// What the Unix signal task does with one lifecycle code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnixSignalTaskAction {
+    /// SIGUSR1: mark pending, wake the event loop, stay in the current phase.
+    PeerRebuildWake,
+    /// First SIGINT / SIGTERM / SIGHUP: graceful quit.
+    GracefulQuit,
+    /// Second SIGINT / SIGTERM / SIGHUP: force-exit.
+    ForceExit,
+}
+
+/// SIGUSR1 always wakes. A later SIGUSR1 never force-exits.
+/// SIGINT / SIGTERM / SIGHUP: first graceful-quits, second force-exits.
+pub(crate) fn unix_signal_task_action(
+    already_graceful_quit: bool,
+    code: i32,
+) -> UnixSignalTaskAction {
+    if crate::signal_streams::peer_rebuild_code_arms_reexec(code) {
+        UnixSignalTaskAction::PeerRebuildWake
+    } else if already_graceful_quit {
+        UnixSignalTaskAction::ForceExit
+    } else {
+        UnixSignalTaskAction::GracefulQuit
+    }
+}
+
+fn handle_unix_lifecycle_code(already_graceful_quit: bool, code: i32) -> UnixSignalTaskAction {
+    let action = unix_signal_task_action(already_graceful_quit, code);
+    match action {
+        UnixSignalTaskAction::PeerRebuildWake => {
+            apply_unix_lifecycle_signal(UnixLifecycleSignal::User1);
+        }
+        UnixSignalTaskAction::GracefulQuit => request_graceful_or_exit(code),
+        UnixSignalTaskAction::ForceExit => {}
+    }
+    action
+}
+
 /// Whether the TUI currently owns the terminal.
 /// Set by [`install`], cleared by [`mark_restored`] or by [`shutdown_with_terminal_restore`] after teardown completes.
 /// The SIGPIPE path (SIG_IGN, no handler) does not interact with this flag.
@@ -94,6 +151,8 @@ pub(crate) fn unix_lifecycle_signal_exit_code(signal: UnixLifecycleSignal) -> i3
 fn apply_unix_lifecycle_signal(signal: UnixLifecycleSignal) {
     if unix_lifecycle_signal_arms_peer_rebuild(signal) {
         crate::app::dispatch::rebuild::mark_peer_rebuild_relaunch_from_sigusr1();
+        notify_peer_rebuild_wake();
+        return;
     }
     request_graceful_or_exit(unix_lifecycle_signal_exit_code(signal));
 }
@@ -126,12 +185,22 @@ fn spawn_async_signal_task() {
     {
         let mut streams = SignalStreams::install();
         tokio::spawn(async move {
-            // First signal requests the graceful quit, or SIGUSR1 arms peer re-exec.
-            // A second signal forces exit.
-            let code = streams.next_code().await;
-            dispatch_first_lifecycle_code(code);
-            let code2 = streams.next_code().await;
-            shutdown_with_terminal_restore(code2);
+            // SIGUSR1 marks a pending peer rebuild and wakes the event loop.
+            // SIGINT / SIGTERM / SIGHUP still graceful-quit immediately.
+            // A later SIGUSR1 stays a wake. A second SIGINT / SIGTERM / SIGHUP force-exits.
+            let mut already_graceful_quit = false;
+            loop {
+                let code = streams.next_code().await;
+                match handle_unix_lifecycle_code(already_graceful_quit, code) {
+                    UnixSignalTaskAction::PeerRebuildWake => continue,
+                    UnixSignalTaskAction::GracefulQuit => {
+                        already_graceful_quit = true;
+                    }
+                    UnixSignalTaskAction::ForceExit => {
+                        shutdown_with_terminal_restore(code);
+                    }
+                }
+            }
         });
     }
     #[cfg(windows)]
@@ -200,16 +269,6 @@ define_recv_optional_windows_signal!(
     recv_optional_ctrl_shutdown,
     tokio::signal::windows::CtrlShutdown
 );
-
-/// First signal: SIGUSR1 arms peer re-exec. SIGINT, SIGTERM, and SIGHUP still quit.
-#[cfg(unix)]
-fn dispatch_first_lifecycle_code(code: i32) {
-    if crate::signal_streams::peer_rebuild_code_arms_reexec(code) {
-        apply_unix_lifecycle_signal(UnixLifecycleSignal::User1);
-    } else {
-        request_graceful_or_exit(code);
-    }
-}
 
 /// Request the event loop's graceful quit when it is registered and the TUI still owns the terminal.
 /// Otherwise hard-exit (agent mode, or a signal after teardown already started).
@@ -374,5 +433,109 @@ mod tests {
             crate::app::dispatch::rebuild::take_peer_rebuild_relaunch(),
             "SIGUSR1 must set the peer-rebuild flag"
         );
+    }
+
+    #[test]
+    fn second_sigusr1_does_not_force_exit_while_peer_rebuild_pending() {
+        let src = include_str!("signal_handler.rs");
+        let spawn = src
+            .split("fn spawn_async_signal_task")
+            .nth(1)
+            .expect("spawn_async_signal_task");
+        let unix = spawn.split("#[cfg(windows)]").next().unwrap_or(spawn);
+        assert!(
+            !unix.contains("shutdown_with_terminal_restore(code2)"),
+            "a second SIGUSR1 must not reach shutdown_with_terminal_restore"
+        );
+        assert!(
+            unix.contains("PeerRebuildWake") && unix.contains("continue"),
+            "spawn must loop while receiving PEER_REBUILD_SIGNAL_CODE"
+        );
+        assert_eq!(
+            unix_signal_task_action(false, crate::signal_streams::PEER_REBUILD_SIGNAL_CODE),
+            UnixSignalTaskAction::PeerRebuildWake
+        );
+        assert_eq!(
+            unix_signal_task_action(false, crate::signal_streams::PEER_REBUILD_SIGNAL_CODE),
+            UnixSignalTaskAction::PeerRebuildWake,
+            "a second SIGUSR1 stays a wake, not a force-exit"
+        );
+        assert_eq!(
+            unix_signal_task_action(true, crate::signal_streams::PEER_REBUILD_SIGNAL_CODE),
+            UnixSignalTaskAction::PeerRebuildWake,
+            "SIGUSR1 after a graceful quit still does not force-exit"
+        );
+        assert_eq!(
+            unix_signal_task_action(
+                true,
+                unix_lifecycle_signal_exit_code(UnixLifecycleSignal::Interrupt)
+            ),
+            UnixSignalTaskAction::ForceExit,
+            "a second SIGINT / SIGTERM / SIGHUP still force-exits"
+        );
+    }
+
+    #[tokio::test]
+    async fn sigusr1_wake_does_not_set_graceful_quit_flag() {
+        let quit = std::sync::Arc::new(tokio::sync::Notify::new());
+        let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+        set_quit_notify(quit.clone());
+        set_peer_rebuild_wake(wake.clone());
+        let _owned = TerminalOwnedGuard::set(true);
+        let _ = crate::app::dispatch::rebuild::take_peer_rebuild_relaunch();
+        let action =
+            handle_unix_lifecycle_code(false, crate::signal_streams::PEER_REBUILD_SIGNAL_CODE);
+        assert_eq!(action, UnixSignalTaskAction::PeerRebuildWake);
+        assert!(
+            crate::app::dispatch::rebuild::peek_peer_rebuild_relaunch(),
+            "SIGUSR1 must mark the pending peer rebuild"
+        );
+        tokio::time::timeout(std::time::Duration::from_millis(200), wake.notified())
+            .await
+            .expect("SIGUSR1 must notify PEER_REBUILD_WAKE");
+        let quit_fired =
+            tokio::time::timeout(std::time::Duration::from_millis(50), quit.notified())
+                .await
+                .is_ok();
+        assert!(!quit_fired, "SIGUSR1 must not set the graceful-quit flag");
+        let _ = crate::app::dispatch::rebuild::take_peer_rebuild_relaunch();
+        clear_quit_notify();
+        clear_peer_rebuild_wake();
+    }
+
+    #[tokio::test]
+    async fn sigint_while_peer_rebuild_pending_still_graceful_quits() {
+        let quit = std::sync::Arc::new(tokio::sync::Notify::new());
+        let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+        set_quit_notify(quit.clone());
+        set_peer_rebuild_wake(wake.clone());
+        let _owned = TerminalOwnedGuard::set(true);
+        let _ = crate::app::dispatch::rebuild::take_peer_rebuild_relaunch();
+        let usr1 =
+            handle_unix_lifecycle_code(false, crate::signal_streams::PEER_REBUILD_SIGNAL_CODE);
+        assert_eq!(usr1, UnixSignalTaskAction::PeerRebuildWake);
+        let usr1_took_quit =
+            tokio::time::timeout(std::time::Duration::from_millis(50), quit.notified())
+                .await
+                .is_ok();
+        assert!(
+            !usr1_took_quit,
+            "SIGUSR1 must not consume the graceful-quit slot"
+        );
+        let sigint = handle_unix_lifecycle_code(
+            false,
+            unix_lifecycle_signal_exit_code(UnixLifecycleSignal::Interrupt),
+        );
+        assert_eq!(sigint, UnixSignalTaskAction::GracefulQuit);
+        tokio::time::timeout(std::time::Duration::from_millis(200), quit.notified())
+            .await
+            .expect("SIGINT while a peer rebuild is pending still graceful-quits");
+        assert!(
+            crate::app::dispatch::rebuild::peek_peer_rebuild_relaunch(),
+            "SIGINT must not clear the pending peer rebuild"
+        );
+        let _ = crate::app::dispatch::rebuild::take_peer_rebuild_relaunch();
+        clear_quit_notify();
+        clear_peer_rebuild_wake();
     }
 }

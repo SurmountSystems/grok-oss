@@ -248,6 +248,7 @@ impl BusArm {
     ) -> Result<(), BusArmError> {
         self.pending = None;
         if !allow_act {
+            delete_rebuild_bus_restore(session_id);
             self.pulse_dirty = false;
             self.pulse_poll_pending = false;
             self.pulse_paint = false;
@@ -271,12 +272,54 @@ impl BusArm {
         // delta, so that poll may return true once. Pulse-only ticks after
         // that must not make poll true.
         self.pulse_poll_pending = false;
+        write_rebuild_bus_restore(
+            session_id,
+            client_id,
+            display,
+            self.identity_file.as_deref(),
+        );
         Ok(())
+    }
+
+    /// Restore from the single-use rebuild file after `/rebuild` re-exec.
+    /// No-op unless `GROK_REBUILD_RELAUNCH` is set, the file's session id
+    /// matches, `allow_act` is true, and this arm is not preempted. Then
+    /// calls [`Self::connect_identity`] and deletes the file.
+    pub(crate) fn try_restore_rebuild(&mut self, session_id: &str, allow_act: bool) -> bool {
+        if std::env::var_os("GROK_REBUILD_RELAUNCH").is_none() {
+            return false;
+        }
+        if self.preempted {
+            return false;
+        }
+        if !allow_act {
+            return false;
+        }
+        let Some(record) = read_rebuild_bus_restore(session_id) else {
+            return false;
+        };
+        if record.session_id != session_id {
+            return false;
+        }
+        let restored = self
+            .connect_identity(
+                &record.session_id,
+                &record.client_id,
+                &record.display_name,
+                record.identity_file,
+                allow_act,
+            )
+            .is_ok();
+        delete_rebuild_bus_restore(session_id);
+        restored
     }
 
     /// Disconnect is always allowed. Clears session, client, preemption, and activity.
     #[allow(dead_code)]
     pub(crate) fn disconnect(&mut self) {
+        if let Some(session) = self.connected_session.as_deref() {
+            delete_rebuild_bus_restore(session);
+        }
         self.connected_session = None;
         self.connected_client = None;
         self.connected_client_id = None;
@@ -316,6 +359,9 @@ impl BusArm {
                     return false;
                 }
                 if elapsed <= OPERATOR_TAKEOVER_WINDOW {
+                    if let Some(session) = self.connected_session.as_deref() {
+                        delete_rebuild_bus_restore(session);
+                    }
                     self.connected_session = None;
                     self.connected_client = None;
                     self.connected_client_id = None;
@@ -382,6 +428,104 @@ impl BusArm {
         }
         Ok(())
     }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct RebuildBusRestore {
+    session_id: String,
+    client_id: String,
+    display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity_file: Option<PathBuf>,
+}
+
+/// `$XDG_RUNTIME_DIR/grok-oss/rebuild-bus-restore-<session_id>`.
+pub(crate) fn rebuild_bus_restore_path(xdg_runtime_dir: &Path, session_id: &str) -> PathBuf {
+    xdg_runtime_dir
+        .join("grok-oss")
+        .join(format!("rebuild-bus-restore-{session_id}"))
+}
+
+fn xdg_restore_path(session_id: &str) -> Option<PathBuf> {
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)?;
+    Some(rebuild_bus_restore_path(&xdg, session_id))
+}
+
+fn ensure_grok_oss_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        if !dir.exists() {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            builder.mode(0o700);
+            builder.create(dir)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+fn write_rebuild_bus_restore(
+    session_id: &str,
+    client_id: &str,
+    display_name: &str,
+    identity_file: Option<&Path>,
+) {
+    let Some(path) = xdg_restore_path(session_id) else {
+        return;
+    };
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    if ensure_grok_oss_dir(dir).is_err() {
+        return;
+    }
+    let record = RebuildBusRestore {
+        session_id: session_id.to_owned(),
+        client_id: client_id.to_owned(),
+        display_name: display_name.to_owned(),
+        identity_file: identity_file.map(Path::to_path_buf),
+    };
+    let Ok(body) = serde_json::to_vec(&record) else {
+        return;
+    };
+    if std::fs::write(&path, body).is_err() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+fn read_rebuild_bus_restore(session_id: &str) -> Option<RebuildBusRestore> {
+    let path = xdg_restore_path(session_id)?;
+    let body = std::fs::read(&path).ok()?;
+    serde_json::from_slice(&body).ok()
+}
+
+fn delete_rebuild_bus_restore(session_id: &str) {
+    let Some(path) = xdg_restore_path(session_id) else {
+        return;
+    };
+    let _ = std::fs::remove_file(path);
+}
+
+/// After [`crate::app::dispatch::rebuild::announce_rebuild_relaunch_identity`].
+/// Restores only when `GROK_REBUILD_RELAUNCH` is set, the session id matches,
+/// and `[bus] allow_act` is true.
+pub(crate) fn restore_rebuild_bus_after_announce(arm: &mut BusArm, session_id: &str) {
+    if std::env::var_os("GROK_REBUILD_RELAUNCH").is_none() {
+        return;
+    }
+    let grok_home = xai_grok_config::grok_home();
+    let allow_act = xai_grok_shell::session_bus::config::load_bus_config(&grok_home).allow_act;
+    let _ = arm.try_restore_rebuild(session_id, allow_act);
 }
 
 #[cfg(test)]

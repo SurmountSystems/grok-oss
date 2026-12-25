@@ -44,8 +44,9 @@ pub const SNAPSHOT_LOCK_FILE_NAME: &str = LOCK_FILE_NAME;
 ///
 /// One hour per machine: SuperGrok credits and Management credits APIs are
 /// checked at most once an hour unless the operator ForceRefresh (`/limits`,
-/// `/limits refresh`, `grok-oss limits`, `grok-oss limits refresh`). This is
-/// not the Management in-process paint cache
+/// `/limits refresh`, `grok-oss limits`, `grok-oss limits refresh`). The
+/// limits leader hourly pool pass uses HonorTtl for that full pool meter
+/// check. This is not the Management in-process paint cache
 /// ([`super::xai_management::CONSOLE_TEAM_BILLING_METER_CACHE_TTL_SECS`], 60s).
 pub const SNAPSHOT_TTL_SECS: u64 = 3600;
 

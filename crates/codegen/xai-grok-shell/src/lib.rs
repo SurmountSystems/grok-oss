@@ -56,6 +56,8 @@ pub mod auth {
     pub mod limits_pins;
     #[path = "limits_snapshot_hub.rs"]
     pub mod limits_snapshot_hub;
+    #[path = "pool_live_identity.rs"]
+    mod pool_live_identity;
     #[path = "pool_usage.rs"]
     pub mod pool_usage;
     #[path = "unified_included_percent.rs"]

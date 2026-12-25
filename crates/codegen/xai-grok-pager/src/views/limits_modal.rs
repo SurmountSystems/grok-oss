@@ -136,7 +136,10 @@ impl LimitsModalState {
                 }
             })
             .collect();
-        lines.extend(super_grok_pool_section_lines(&self.snapshot));
+        lines.extend(super_grok_pool_section_lines(
+            &self.snapshot,
+            self.window.active_tab == CREDITS_TAB,
+        ));
         lines
     }
 }
@@ -168,35 +171,165 @@ fn pool_section_scroll(lines: &[String]) -> Option<u16> {
 }
 
 /// SuperGrok pool rows for the TUI card. Snapshot-only. Does not call xAI.
-fn super_grok_pool_section_lines(snap: &LimitsSnapshot) -> Vec<String> {
+fn super_grok_pool_section_lines(snap: &LimitsSnapshot, business_tab: bool) -> Vec<String> {
     let Some(report) = snap.pool_usage.as_ref() else {
         return Vec::new();
     };
     if report.accounts.is_empty() && report.mode != "pooled" {
         return Vec::new();
     }
-    let plans: Vec<Option<&str>> = report
+    let accounts: Vec<&xai_grok_shell::auth::PoolAccountUsage> = report
         .accounts
         .iter()
-        .map(|acct| acct.plan.as_deref())
+        .filter(|acct| pool_account_belongs_on_tab(acct, business_tab))
         .collect();
-    let heading = pool_heading(&plans);
+    if accounts.is_empty() {
+        return Vec::new();
+    }
+    let plans: Vec<Option<&str>> = accounts.iter().map(|acct| acct.plan.as_deref()).collect();
+    let heading = if business_tab
+        && report.total.distinct_pools == 1
+        && report.total.shared_team_id.is_some()
+    {
+        let short = short_team_pool_id(report.total.shared_team_id.as_deref().unwrap_or(""));
+        format!("Business team pool: {short}")
+    } else {
+        pool_heading(&plans)
+    };
     let include_plan_on_rows = heading == "Account pool:";
     let mut lines = vec![
         String::new(),
         heading,
-        format!("  {}", pool_mode_surface(report)),
+        format!("  {}", pool_mode_surface(report.mode, accounts.len())),
     ];
-    for acct in &report.accounts {
+    for acct in &accounts {
         lines.push(format_pool_account_row(acct, include_plan_on_rows));
     }
-    lines.push(format_pool_total_row(&report.total));
+    lines.push(format_pool_total_row(&tab_pool_total(report, &accounts)));
     lines
 }
 
-fn pool_mode_surface(report: &xai_grok_shell::auth::PoolUsageReport) -> String {
-    if report.mode == "pooled" {
-        format!("pooled mode, {} accounts", report.accounts.len())
+/// Personal tab: principal_type is not Team. Business tab: principal_type is
+/// Team, or the row carries a team_id.
+fn pool_account_belongs_on_tab(
+    acct: &xai_grok_shell::auth::PoolAccountUsage,
+    business_tab: bool,
+) -> bool {
+    let is_team = acct.principal_type.as_deref() == Some("Team");
+    let has_team_id = acct
+        .team_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|id| !id.is_empty());
+    if business_tab {
+        is_team || has_team_id
+    } else {
+        !is_team
+    }
+}
+
+fn short_team_pool_id(team_id: &str) -> String {
+    team_id
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .take(8)
+        .collect()
+}
+
+fn tab_pool_total(
+    report: &xai_grok_shell::auth::PoolUsageReport,
+    accounts: &[&xai_grok_shell::auth::PoolAccountUsage],
+) -> xai_grok_shell::auth::PoolTotalUsage {
+    if accounts.len() == report.accounts.len() {
+        return report.total.clone();
+    }
+    let known: Vec<&xai_grok_shell::auth::PoolAccountUsage> = accounts
+        .iter()
+        .copied()
+        .filter(|acct| acct.used_pct.is_some())
+        .collect();
+    let known_accounts = known.len();
+    let unknown_accounts = accounts.len().saturating_sub(known_accounts);
+    let used_vals: Vec<f64> = known.iter().filter_map(|acct| acct.used_pct).collect();
+    let shared_team = accounts.iter().all(|acct| {
+        acct.principal_type.as_deref() == Some("Team")
+            && acct
+                .team_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|id| !id.is_empty())
+    }) && {
+        let mut ids = accounts
+            .iter()
+            .filter_map(|acct| acct.team_id.as_deref().map(str::trim))
+            .filter(|id| !id.is_empty());
+        match ids.next() {
+            Some(first) => ids.all(|id| id == first),
+            None => false,
+        }
+    };
+    let used_pct = if used_vals.is_empty() {
+        None
+    } else if shared_team {
+        used_vals.iter().copied().reduce(f64::min)
+    } else {
+        Some(used_vals.iter().sum::<f64>() / used_vals.len() as f64)
+    };
+    let expected_vals: Vec<f64> = known.iter().filter_map(|acct| acct.expected_pct).collect();
+    let expected_pct = if expected_vals.is_empty() {
+        None
+    } else {
+        Some(expected_vals.iter().sum::<f64>() / expected_vals.len() as f64)
+    };
+    let (pace, pace_points) = match (used_pct, expected_pct) {
+        (Some(used), Some(expected)) => {
+            let delta = used - expected;
+            let points = delta.abs().round() as i64;
+            if points == 0 {
+                ("on_pace", Some(0))
+            } else if delta > 0.0 {
+                ("ahead", Some(points))
+            } else {
+                ("behind", Some(points))
+            }
+        }
+        _ => ("unknown", None),
+    };
+    let resets: Vec<Timestamp> = accounts.iter().filter_map(|acct| acct.next_reset).collect();
+    xai_grok_shell::auth::PoolTotalUsage {
+        known_accounts,
+        unknown_accounts,
+        distinct_pools: if shared_team {
+            1
+        } else {
+            known_accounts.max(1)
+        },
+        shared_unified_pool: false,
+        shared_team_id: if shared_team {
+            accounts.first().and_then(|acct| acct.team_id.clone())
+        } else {
+            None
+        },
+        used_pct,
+        expected_pct,
+        pace,
+        pace_points,
+        earliest_reset: resets.iter().copied().min(),
+        latest_reset: resets.iter().copied().max(),
+        healthy_slots: accounts
+            .iter()
+            .filter(|acct| acct.refresh_health == "ok")
+            .count(),
+        need_sign_in: accounts
+            .iter()
+            .filter(|acct| acct.refresh_health == "refresh_rejected")
+            .count(),
+    }
+}
+
+fn pool_mode_surface(mode: &str, account_count: usize) -> String {
+    if mode == "pooled" {
+        format!("pooled mode, {account_count} accounts")
     } else {
         "single-login mode".to_string()
     }
@@ -1675,7 +1808,10 @@ pub fn render_limits_modal(
             "Included limits are not being drawn for the next request.".to_string(),
         );
     }
-    body.extend(super_grok_pool_section_lines(&state.snapshot));
+    body.extend(super_grok_pool_section_lines(
+        &state.snapshot,
+        on_credits_tab,
+    ));
     let mut account_display_len = 0usize;
     let mut section_display_len = 0usize;
     for (index, raw) in body.into_iter().enumerate() {
@@ -1993,6 +2129,9 @@ mod tests {
                     refresh_health: "ok",
                     refresh_blocked_until: None,
                     refresh_blocked_reason: None,
+                    user_id: None,
+                    principal_type: None,
+                    team_id: None,
                 },
                 xai_grok_shell::auth::PoolAccountUsage {
                     order: 2,
@@ -2012,6 +2151,9 @@ mod tests {
                     refresh_health: "ok",
                     refresh_blocked_until: None,
                     refresh_blocked_reason: None,
+                    user_id: None,
+                    principal_type: None,
+                    team_id: None,
                 },
             ],
             total: xai_grok_shell::auth::PoolTotalUsage {
@@ -2019,6 +2161,7 @@ mod tests {
                 unknown_accounts: 0,
                 distinct_pools: 2,
                 shared_unified_pool: false,
+                shared_team_id: None,
                 used_pct: Some(56.0),
                 expected_pct: Some(50.0),
                 pace: "behind",
@@ -2184,6 +2327,252 @@ mod tests {
         assert!(
             !row2.contains("Cursor Ultra"),
             "second row must not carry the other slot's plan: {row2}"
+        );
+    }
+
+    const SHARED_BUSINESS_TEAM_ID: &str = "61fab250-b2c1-40cf-b5b8-628e673a2eeb";
+    const SHARED_BUSINESS_TEAM_SHORT_ID: &str = "61fab250";
+    const PERSONAL_POOL_ACCOUNT: &str = "al...@example.com";
+    const TEAM_POOL_ACCOUNT: &str = "bo...@example.com";
+
+    fn mixed_personal_and_team_pool_report() -> xai_grok_shell::auth::PoolUsageReport {
+        let mut report = fixture_pooled_report();
+        report.accounts[0].user_id = Some("u-personal-pool".into());
+        report.accounts[0].principal_type = Some("User".into());
+        report.accounts[0].team_id = None;
+        report.accounts[1].user_id = Some("u-team-pool".into());
+        report.accounts[1].principal_type = Some("Team".into());
+        report.accounts[1].team_id = Some(SHARED_BUSINESS_TEAM_ID.into());
+        report.total.distinct_pools = 2;
+        report.total.shared_team_id = None;
+        report
+    }
+
+    fn shared_team_pool_report() -> xai_grok_shell::auth::PoolUsageReport {
+        let mut report = fixture_pooled_report();
+        let template = report.accounts[1].clone();
+        let since = report.generated_at;
+        report.accounts = (1u32..=4)
+            .map(|order| {
+                let mut acct = template.clone();
+                acct.order = order;
+                acct.account = format!("t{order}...@example.com");
+                acct.user_id = Some(format!("u-team-pool-{order}"));
+                acct.principal_type = Some("Team".into());
+                acct.team_id = Some(SHARED_BUSINESS_TEAM_ID.into());
+                acct.used_pct = Some(10.0 * f64::from(order));
+                acct.remaining_pct = Some(100 - i64::from(order) * 10);
+                acct.read_at = Some(since);
+                acct.live = order == 1;
+                acct
+            })
+            .collect();
+        report.total.known_accounts = 4;
+        report.total.distinct_pools = 1;
+        report.total.shared_unified_pool = false;
+        report.total.shared_team_id = Some(SHARED_BUSINESS_TEAM_ID.into());
+        report.total.used_pct = Some(10.0);
+        report.total.expected_pct = Some(50.0);
+        report.total.pace = "behind";
+        report.total.pace_points = Some(40);
+        report.total.healthy_slots = 4;
+        report
+    }
+
+    fn snapshot_with_pool(
+        report: xai_grok_shell::auth::PoolUsageReport,
+    ) -> (LimitsSnapshot, Timestamp) {
+        let reset = str::parse::<Timestamp>("2026-08-03T19:25:00Z").unwrap();
+        let now = str::parse::<Timestamp>("2026-08-01T12:00:00Z").unwrap();
+        let bal = weekly_bal(24.0, reset);
+        let snap =
+            LimitsSnapshot::from_billing(Some(&bal), None, SamplingIdentityKind::SuperGrokSession)
+                .with_pool_usage(report);
+        (snap, now)
+    }
+
+    fn content_for_tab(state: &mut LimitsModalState, tab: usize, now: Timestamp) -> String {
+        state.window.active_tab = tab;
+        state.content_lines(now).join("\n")
+    }
+
+    fn pool_section_text(text: &str) -> String {
+        let lines: Vec<&str> = text.lines().collect();
+        match lines.iter().position(|line| line.contains(" pool:")) {
+            Some(start) => lines[start..].join("\n"),
+            None => String::new(),
+        }
+    }
+
+    /// Personal tab (LIMITS_TAB) lists pool rows whose principal_type is not
+    /// Team. It omits the Team row. Totals on that tab use only the Personal
+    /// rows. Both content_lines and the painted card must filter.
+    #[test]
+    fn personal_tab_omits_team_pool_rows() {
+        let (snap, now) = snapshot_with_pool(mixed_personal_and_team_pool_report());
+        let mut state = LimitsModalState::new(snap);
+        let owed = "the Personal tab lists pool rows whose principal_type is not Team, omits the Team row, and totals only those Personal rows";
+        let content = content_for_tab(&mut state, LIMITS_TAB, now);
+        assert!(
+            content.contains(PERSONAL_POOL_ACCOUNT),
+            "{owed}. content_lines must keep the User row:\n{content}"
+        );
+        assert!(
+            !content.contains(TEAM_POOL_ACCOUNT),
+            "{owed}. content_lines must omit the Team row:\n{content}"
+        );
+        assert!(
+            content.contains("total  1 known"),
+            "{owed}. content_lines total uses only Personal rows, not the full pool:\n{content}"
+        );
+        assert!(
+            !content.contains("total  2 known"),
+            "{owed}. content_lines must not keep the unfiltered two-account total:\n{content}"
+        );
+        let painted = paint_limits_tab(&mut state, LIMITS_TAB, now);
+        assert!(
+            painted.contains(PERSONAL_POOL_ACCOUNT),
+            "{owed}. painted Personal tab must keep the User row:\n{painted}"
+        );
+        assert!(
+            !painted.contains(TEAM_POOL_ACCOUNT),
+            "{owed}. painted Personal tab must omit the Team row:\n{painted}"
+        );
+        assert!(
+            painted.contains("total  1 known"),
+            "{owed}. painted total uses only Personal rows:\n{painted}"
+        );
+        assert!(
+            !painted.contains("total  2 known"),
+            "{owed}. painted Personal tab must not keep the unfiltered two-account total:\n{painted}"
+        );
+    }
+
+    /// Business tab (CREDITS_TAB) lists pool rows whose principal_type is Team
+    /// or that carry a team_id. It omits the personal User row. Totals on that
+    /// tab use only those Business rows. Both content_lines and the painted
+    /// card must filter.
+    #[test]
+    fn business_tab_omits_personal_pool_rows() {
+        let (snap, now) = snapshot_with_pool(mixed_personal_and_team_pool_report());
+        let mut state = LimitsModalState::new(snap);
+        let owed = "the Business tab lists pool rows whose principal_type is Team or that carry a team_id, omits the personal User row, and totals only those Business rows";
+        let content = content_for_tab(&mut state, CREDITS_TAB, now);
+        assert!(
+            content.contains(TEAM_POOL_ACCOUNT),
+            "{owed}. content_lines must keep the Team row:\n{content}"
+        );
+        assert!(
+            !content.contains(PERSONAL_POOL_ACCOUNT),
+            "{owed}. content_lines must omit the personal User row:\n{content}"
+        );
+        assert!(
+            content.contains("total  1 known"),
+            "{owed}. content_lines total uses only Business rows, not the full pool:\n{content}"
+        );
+        assert!(
+            !content.contains("total  2 known"),
+            "{owed}. content_lines must not keep the unfiltered two-account total:\n{content}"
+        );
+        let painted = paint_limits_tab(&mut state, CREDITS_TAB, now);
+        assert!(
+            painted.contains(TEAM_POOL_ACCOUNT),
+            "{owed}. painted Business tab must keep the Team row:\n{painted}"
+        );
+        assert!(
+            !painted.contains(PERSONAL_POOL_ACCOUNT),
+            "{owed}. painted Business tab must omit the personal User row:\n{painted}"
+        );
+        assert!(
+            painted.contains("total  1 known"),
+            "{owed}. painted total uses only Business rows:\n{painted}"
+        );
+        assert!(
+            !painted.contains("total  2 known"),
+            "{owed}. painted Business tab must not keep the unfiltered two-account total:\n{painted}"
+        );
+    }
+
+    /// The two tabs are not identical copies of the full pool.
+    #[test]
+    fn personal_and_business_tabs_are_not_identical_pool_copies() {
+        let (snap, now) = snapshot_with_pool(mixed_personal_and_team_pool_report());
+        let mut state = LimitsModalState::new(snap);
+        let owed = "Personal and Business tabs are not identical copies of the full pool. Each tab lists only its own pool rows.";
+        let personal_content = content_for_tab(&mut state, LIMITS_TAB, now);
+        let business_content = content_for_tab(&mut state, CREDITS_TAB, now);
+        let personal_pool = pool_section_text(&personal_content);
+        let business_pool = pool_section_text(&business_content);
+        assert!(
+            !personal_pool.is_empty() && !business_pool.is_empty(),
+            "{owed}. both tabs must still have a pool section:\npersonal:\n{personal_content}\nbusiness:\n{business_content}"
+        );
+        assert_ne!(
+            personal_pool, business_pool,
+            "{owed}. content_lines pool sections must differ:\npersonal:\n{personal_pool}\nbusiness:\n{business_pool}"
+        );
+        assert!(
+            personal_pool.contains(PERSONAL_POOL_ACCOUNT)
+                && !personal_pool.contains(TEAM_POOL_ACCOUNT)
+                && business_pool.contains(TEAM_POOL_ACCOUNT)
+                && !business_pool.contains(PERSONAL_POOL_ACCOUNT),
+            "{owed}. content_lines Personal keeps {PERSONAL_POOL_ACCOUNT} and omits {TEAM_POOL_ACCOUNT}; Business is the reverse:\npersonal:\n{personal_pool}\nbusiness:\n{business_pool}"
+        );
+        let personal_painted = paint_limits_tab(&mut state, LIMITS_TAB, now);
+        let business_painted = paint_limits_tab(&mut state, CREDITS_TAB, now);
+        let personal_painted_pool = pool_section_text(&personal_painted);
+        let business_painted_pool = pool_section_text(&business_painted);
+        assert_ne!(
+            personal_painted_pool, business_painted_pool,
+            "{owed}. painted pool sections must differ:\npersonal:\n{personal_painted_pool}\nbusiness:\n{business_painted_pool}"
+        );
+        assert!(
+            personal_painted.contains(PERSONAL_POOL_ACCOUNT)
+                && !personal_painted.contains(TEAM_POOL_ACCOUNT)
+                && business_painted.contains(TEAM_POOL_ACCOUNT)
+                && !business_painted.contains(PERSONAL_POOL_ACCOUNT),
+            "{owed}. painted Personal keeps {PERSONAL_POOL_ACCOUNT} and omits {TEAM_POOL_ACCOUNT}; Business is the reverse:\npersonal:\n{personal_painted}\nbusiness:\n{business_painted}"
+        );
+    }
+
+    /// When distinct_pools is 1 and shared_team_id is Some, the Business tab
+    /// names the shared Business team pool with the short team id (first eight
+    /// hex characters) so four slots that share one team meter are obvious.
+    #[test]
+    fn business_tab_surfaces_shared_team_pool_label() {
+        let (snap, now) = snapshot_with_pool(shared_team_pool_report());
+        let mut state = LimitsModalState::new(snap);
+        let owed = "when distinct_pools is 1 and shared_team_id is Some, the Business tab names the shared Business team pool with the short team id 61fab250 so four slots that share that team meter are obvious";
+        let content = content_for_tab(&mut state, CREDITS_TAB, now);
+        assert!(
+            content.contains(SHARED_BUSINESS_TEAM_SHORT_ID),
+            "{owed}. content_lines must contain the short team id:\n{content}"
+        );
+        assert!(
+            content.contains("Business team pool"),
+            "{owed}. content_lines must name the shared Business team pool:\n{content}"
+        );
+        assert!(
+            content.contains("t1...@example.com")
+                && content.contains("t2...@example.com")
+                && content.contains("t3...@example.com")
+                && content.contains("t4...@example.com"),
+            "{owed}. content_lines still lists the four Team slots:\n{content}"
+        );
+        let painted = paint_limits_tab(&mut state, CREDITS_TAB, now);
+        assert!(
+            painted.contains(SHARED_BUSINESS_TEAM_SHORT_ID),
+            "{owed}. painted Business tab must contain the short team id:\n{painted}"
+        );
+        assert!(
+            painted.contains("Business team pool"),
+            "{owed}. painted Business tab must name the shared Business team pool:\n{painted}"
+        );
+        let personal = content_for_tab(&mut state, LIMITS_TAB, now);
+        assert!(
+            !personal.contains(SHARED_BUSINESS_TEAM_SHORT_ID)
+                && !personal.contains("Business team pool"),
+            "{owed}. the Personal tab must not carry the shared Business team pool label:\n{personal}"
         );
     }
 

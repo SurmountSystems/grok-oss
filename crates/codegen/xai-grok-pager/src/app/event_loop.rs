@@ -1953,6 +1953,15 @@ pub(crate) async fn run(
         SystemAppearanceWatcher::start_if_auto(theme_cache::is_auto_mode());
     let quit_notify = std::sync::Arc::new(tokio::sync::Notify::new());
     crate::app::signal_handler::set_quit_notify(quit_notify.clone());
+    let peer_rebuild_wake = std::sync::Arc::new(tokio::sync::Notify::new());
+    crate::app::signal_handler::set_peer_rebuild_wake(peer_rebuild_wake.clone());
+    struct ClearPeerRebuildWakeOnExit;
+    impl Drop for ClearPeerRebuildWakeOnExit {
+        fn drop(&mut self) {
+            crate::app::signal_handler::clear_peer_rebuild_wake();
+        }
+    }
+    let _clear_peer_rebuild_wake = ClearPeerRebuildWakeOnExit;
     let mut stall_rollup =
         super::event_loop_stall::StallRollup::new(super::event_loop_stall::STALL_REPORT_WINDOW);
     let loop_entry = std::time::Instant::now();
@@ -2258,6 +2267,13 @@ pub(crate) async fn run(
                 break;
             }
 
+            // SIGUSR1 pending peer rebuild: quit only when idle (no running L2/L3).
+            _ = peer_rebuild_wake.notified() => {
+                if quit_pending_peer_rebuild_if_idle(&mut app, &mut tasks, &progress_tx) {
+                    break;
+                }
+            }
+
             writer_event = writer_event_rx.recv() => {
                 let Some(writer_event) = writer_event else {
                     app.finish_startup(xai_grok_telemetry::startup::StartupOutcome::Error);
@@ -2379,6 +2395,9 @@ pub(crate) async fn run(
                 if !app.pending_effects.is_empty() {
                     let effs = std::mem::take(&mut app.pending_effects);
                     if process_effects(effs, &mut tasks, &mut app, &progress_tx) {
+                        break;
+                    }
+                    if quit_pending_peer_rebuild_if_idle(&mut app, &mut tasks, &progress_tx) {
                         break;
                     }
                 }
@@ -3140,6 +3159,9 @@ pub(crate) async fn run(
             if process_effects(effs, &mut tasks, &mut app, &progress_tx) {
                 break;
             }
+        }
+        if quit_pending_peer_rebuild_if_idle(&mut app, &mut tasks, &progress_tx) {
+            break;
         }
         // G8 midstream: skip app.draw while wheels sit in input_rx. join_next
         // sets dirty and this tail would otherwise spend the 5s finalize wait
@@ -4198,6 +4220,28 @@ fn process_effects(
     app: &mut AppView,
     progress_tx: &tokio::sync::mpsc::UnboundedSender<effects::RestoreProgressMsg>,
 ) -> bool {
+    drain_effects(effs, tasks, app, progress_tx, true)
+}
+
+/// Pending SIGUSR1: arm peer rebuild and quit when the session is idle.
+fn quit_pending_peer_rebuild_if_idle(
+    app: &mut AppView,
+    tasks: &mut JoinSet<TaskResult>,
+    progress_tx: &tokio::sync::mpsc::UnboundedSender<effects::RestoreProgressMsg>,
+) -> bool {
+    let Some(effs) = crate::app::peer_rebuild_idle::maybe_quit_for_pending_peer_rebuild(app) else {
+        return false;
+    };
+    drain_effects(effs, tasks, app, progress_tx, false)
+}
+
+fn drain_effects(
+    effs: Vec<super::actions::Effect>,
+    tasks: &mut JoinSet<TaskResult>,
+    app: &mut AppView,
+    progress_tx: &tokio::sync::mpsc::UnboundedSender<effects::RestoreProgressMsg>,
+    check_peer_rebuild_idle: bool,
+) -> bool {
     let flags = session_flags_for_effects(app, &effs);
     let mut effs = effs.into_iter().peekable();
     while let Some(eff) = effs.next() {
@@ -4238,6 +4282,9 @@ fn process_effects(
         if quit {
             return true;
         }
+    }
+    if check_peer_rebuild_idle {
+        return quit_pending_peer_rebuild_if_idle(app, tasks, progress_tx);
     }
     false
 }

@@ -2629,6 +2629,30 @@ mod tests {
         );
     }
 
+    /// Contract: a live grok-oss whose `/proc/pid/exe` is Nix wrapProgram
+    /// `.grok-oss-wrapped` is a SIGUSR1 target. Stock `grok` stays out.
+    #[test]
+    fn collect_rebuild_signal_pids_includes_nix_wrapped_grok_oss() {
+        let wrapped = active_sessions::is_grok_oss_cli_identity(
+            "/home/hunter/.cargo/bin/grok-oss",
+            Some("/nix/store/xxx-grok-oss-1.0.45/bin/.grok-oss-wrapped"),
+        );
+        let stock = active_sessions::is_grok_oss_cli_identity("grok", Some("/usr/bin/grok"));
+        let sessions = vec![
+            (100, "sess-wrapped".into(), true, wrapped),
+            (200, "sess-stock".into(), true, stock),
+        ];
+        let targets = collect_rebuild_signal_pids(&sessions, None);
+        assert!(
+            targets.contains(&100),
+            "Nix wrapProgram grok-oss PID must be in the SIGUSR1 set"
+        );
+        assert!(
+            !targets.contains(&200),
+            "stock grok PID must not be in collect_rebuild_signal_pids: {targets:?}"
+        );
+    }
+
     /// Contract: `/rebuild` copies the previous grok-oss binary to a sibling
     /// `grok-oss.prev` path before overwrite.
     #[test]

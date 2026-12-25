@@ -1739,21 +1739,43 @@ impl SuperGrokPool {
         now: Timestamp,
         refresher: &dyn PoolSlotRefresher,
     ) -> Result<Vec<(String, SlotRefreshOutcome)>, PoolError> {
+        self.refresh_slots(now, refresher, true).await
+    }
+
+    /// Refresh every live slot token (not Dead, not BackedOff), even when the
+    /// access token is not yet at its 80% due point. The limits leader hourly
+    /// pass uses this. Dead and BackedOff stay skipped. Principal fields on
+    /// the slot are not rewritten.
+    pub async fn refresh_live_slots(
+        &self,
+        now: Timestamp,
+        refresher: &dyn PoolSlotRefresher,
+    ) -> Result<Vec<(String, SlotRefreshOutcome)>, PoolError> {
+        self.refresh_slots(now, refresher, false).await
+    }
+
+    async fn refresh_slots(
+        &self,
+        now: Timestamp,
+        refresher: &dyn PoolSlotRefresher,
+        only_if_due: bool,
+    ) -> Result<Vec<(String, SlotRefreshOutcome)>, PoolError> {
         let mut outcomes = Vec::new();
         for slot in self.load_slots()? {
             let outcome = self
-                .refresh_slot_if_due(&slot.user_id, now, refresher)
+                .refresh_one_slot(&slot.user_id, now, refresher, only_if_due)
                 .await?;
             outcomes.push((slot.user_id, outcome));
         }
         Ok(outcomes)
     }
 
-    async fn refresh_slot_if_due(
+    async fn refresh_one_slot(
         &self,
         user_id: &str,
         now: Timestamp,
         refresher: &dyn PoolSlotRefresher,
+        only_if_due: bool,
     ) -> Result<SlotRefreshOutcome, PoolError> {
         let Some(slot) = self
             .load_slots()?
@@ -1770,11 +1792,14 @@ impl SuperGrokPool {
             return Ok(SlotRefreshOutcome::BackedOff);
         }
         let (key, _) = self.read_secrets(user_id)?;
-        let Some((issued, expires)) = pool_token_lifetime(&key) else {
-            return Ok(SlotRefreshOutcome::NotDue);
-        };
-        if now < pool_slot_refresh_due_at(user_id, issued, expires) {
-            return Ok(SlotRefreshOutcome::NotDue);
+        let lifetime = pool_token_lifetime(&key);
+        if only_if_due {
+            let Some((issued, expires)) = lifetime else {
+                return Ok(SlotRefreshOutcome::NotDue);
+            };
+            if now < pool_slot_refresh_due_at(user_id, issued, expires) {
+                return Ok(SlotRefreshOutcome::NotDue);
+            }
         }
         let Some(_lock) =
             crate::manager::lock::try_lock_auth_file_nonblocking(&self.auth_json_path())
@@ -1819,12 +1844,15 @@ impl SuperGrokPool {
                 let wait = retry_after.unwrap_or(POOL_REFRESH_FAILED_BACKOFF + jitter);
                 let until = now + SignedDuration::from_secs(wait.as_secs() as i64);
                 self.set_refresh_block(user_id, until, "failed")?;
+                let expires_at = lifetime
+                    .map(|(_, expires)| expires.to_string())
+                    .unwrap_or_else(|| "unknown".into());
                 xai_grok_telemetry::unified_log::warn(
                     "pool slot refresh failed; token still valid, retrying",
                     None,
                     Some(serde_json::json!({
                         "order": slot.order,
-                        "expires_at": expires.to_string(),
+                        "expires_at": expires_at,
                         "retry_after_secs": wait.as_secs(),
                     })),
                 );

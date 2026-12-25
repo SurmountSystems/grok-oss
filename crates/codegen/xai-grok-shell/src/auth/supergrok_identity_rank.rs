@@ -97,14 +97,43 @@ pub struct IncludedBillingFields {
 ///
 /// `usage_pct` `None` is honest absence: that identity does not add to the
 /// sum (do not invent included SuperGrok period used percent).
+/// Keep this struct at four fields so pager credit_bar and limits_snapshot
+/// keep compiling. Team pooling uses [`ScopedPoolReading`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct IncludedPoolReading {
     pub identity_id: String,
     pub usage_pct: Option<f64>,
     pub reset_at: Option<Timestamp>,
-    /// Wire `is_unified_billing_user` when known. `Some(true)` means this
-    /// row shares one included pool with the other SuperGrok principals.
+    /// Wire `is_unified_billing_user` when known. `Some(true)` on one row
+    /// does not collapse unrelated SuperGrok identities.
     pub is_unified_billing_user: Option<bool>,
+}
+
+/// Included SuperGrok period reading plus principal and team for pool totals.
+///
+/// Team rows with the same non-empty `team_id` are one pool (max remaining).
+/// Other identities stay one pool per `identity_id`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScopedPoolReading {
+    pub identity_id: String,
+    pub usage_pct: Option<f64>,
+    pub reset_at: Option<Timestamp>,
+    pub is_unified_billing_user: Option<bool>,
+    pub principal_type: Option<String>,
+    pub team_id: Option<String>,
+}
+
+impl From<&IncludedPoolReading> for ScopedPoolReading {
+    fn from(row: &IncludedPoolReading) -> Self {
+        Self {
+            identity_id: row.identity_id.clone(),
+            usage_pct: row.usage_pct,
+            reset_at: row.reset_at,
+            is_unified_billing_user: row.is_unified_billing_user,
+            principal_type: None,
+            team_id: None,
+        }
+    }
 }
 
 /// Remaining included SuperGrok period limits across distinct pools.
@@ -132,42 +161,63 @@ impl CombinedIncludedRemaining {
 
 /// Sum remaining included SuperGrok period limits across distinct pools.
 ///
-/// Unified pool (`is_unified_billing_user == true`): count once (max remaining,
-/// not 2×). Matching floored used percent and the same `reset_at` is a client
-/// printout, not proof two SuperGrok identities share one pool. Operator
-/// Usage pages they can see win. grok-oss limits JSON is a client printout,
-/// not xAI billing truth. Unknown identities do not add.
+/// One pool per SuperGrok `identity_id`. `is_unified_billing_user == Some(true)`
+/// on one row does not collapse unrelated identities. Matching floored used
+/// percent and the same `reset_at` is a client printout, not proof two SuperGrok
+/// identities share one pool. Operator Usage pages they can see win. grok-oss
+/// limits JSON is a client printout, not xAI billing truth. Unknown identities
+/// do not add. Team pooling is [`combined_scoped_included_remaining`].
 pub fn combined_included_remaining(readings: &[IncludedPoolReading]) -> CombinedIncludedRemaining {
-    let known: Vec<&IncludedPoolReading> =
+    let scoped: Vec<ScopedPoolReading> = readings.iter().map(ScopedPoolReading::from).collect();
+    combined_scoped_included_remaining(&scoped)
+}
+
+/// Sum remaining included SuperGrok period limits with Team / `team_id`.
+///
+/// Team rows with the same non-empty `team_id` are one pool (max remaining,
+/// not 4×). Other identities stay one pool per `identity_id`. SuperGrok is a
+/// paid product. Do not invent remaining. Do not call any pool used up.
+pub fn combined_scoped_included_remaining(
+    readings: &[ScopedPoolReading],
+) -> CombinedIncludedRemaining {
+    let known: Vec<&ScopedPoolReading> =
         readings.iter().filter(|r| r.usage_pct.is_some()).collect();
     if known.is_empty() {
         return CombinedIncludedRemaining::empty();
     }
 
-    let any_unified = known
-        .iter()
-        .any(|r| r.is_unified_billing_user == Some(true));
-
-    let mut pool_remaining: Vec<u64> = Vec::new();
-    if any_unified {
-        let max_rem = known
-            .iter()
-            .map(|r| included_remaining_from_usage_pct(r.usage_pct.unwrap()))
-            .max()
-            .unwrap_or(0);
-        pool_remaining.push(max_rem);
-    } else {
-        // One pool per SuperGrok identity. Matching floored used percent and
-        // the same reset_at is not one remaining number.
-        let mut groups: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
-        for r in &known {
-            let rem = included_remaining_from_usage_pct(r.usage_pct.unwrap());
-            let entry = groups.entry(r.identity_id.as_str()).or_insert(0);
-            *entry = (*entry).max(rem);
-        }
-        pool_remaining.extend(groups.into_values());
+    let mut groups: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for r in &known {
+        let rem = included_remaining_from_usage_pct(r.usage_pct.unwrap());
+        let key = scoped_pool_key(r);
+        let entry = groups.entry(key).or_insert(0);
+        *entry = (*entry).max(rem);
     }
+    combined_from_pool_remaining(groups.into_values())
+}
 
+fn scoped_pool_key(row: &ScopedPoolReading) -> String {
+    if let Some(team_id) = team_pool_id(row) {
+        format!("team:{team_id}")
+    } else {
+        format!("id:{}", row.identity_id)
+    }
+}
+
+fn team_pool_id(row: &ScopedPoolReading) -> Option<&str> {
+    use super::model::TEAM_PRINCIPAL_TYPE;
+    let team = row
+        .team_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    (row.principal_type.as_deref() == Some(TEAM_PRINCIPAL_TYPE)).then_some(team)
+}
+
+fn combined_from_pool_remaining(
+    pool_remaining: impl IntoIterator<Item = u64>,
+) -> CombinedIncludedRemaining {
+    let pool_remaining: Vec<u64> = pool_remaining.into_iter().collect();
     let distinct_pool_count = pool_remaining.len();
     let remaining_units: u64 = pool_remaining.iter().sum();
     let used_pct_for_chrome = if distinct_pool_count == 0 {
@@ -3026,22 +3076,75 @@ mod tests {
         assert_eq!(with_unknown.distinct_pool_count, 2);
     }
 
-    /// Named contract: wire `is_unified_billing_user == true` counts once
-    /// (max remaining, not 2×). Matching floored used percent and reset is
-    /// not this path; see
-    /// [`combined_included_remaining_does_not_collapse_matching_percent_and_reset_into_one_pool`].
+    /// Named contract: `is_unified_billing_user == Some(true)` on personal
+    /// and business does not collapse those identities into one pool. One
+    /// pool per `identity_id`. SuperGrok is a paid product. Do not invent
+    /// remaining. Do not call any pool used up.
     #[test]
     fn combined_included_remaining_does_not_double_count_unified_pool() {
         let unified_flag = combined_included_remaining(&[
             pool("personal-1", Some(10.0), Some(1_000), Some(true)),
             pool("business-1", Some(90.0), Some(1_000), Some(true)),
         ]);
+        let personal_rem = included_remaining_from_usage_pct(10.0);
+        let business_rem = included_remaining_from_usage_pct(90.0);
         assert_eq!(
-            unified_flag.remaining_units, 90,
-            "unified pool uses max remaining, not 90+10"
+            unified_flag.distinct_pool_count, 2,
+            "personal and business with the unified flag stay two pools"
         );
-        assert_eq!(unified_flag.distinct_pool_count, 1);
-        assert_eq!(unified_flag.used_pct_for_chrome, Some(10.0));
+        assert_eq!(
+            unified_flag.remaining_units,
+            personal_rem + business_rem,
+            "remaining is the sum of both identities, not max of one pool"
+        );
+        assert_ne!(
+            unified_flag.remaining_units,
+            personal_rem.max(business_rem),
+            "must not treat the unified flag as one remaining number"
+        );
+        assert_eq!(unified_flag.used_pct_for_chrome, Some(50.0));
+    }
+
+    /// Named contract: `is_unified_billing_user == Some(true)` on one row
+    /// does not collapse unrelated SuperGrok identities. One pool per
+    /// `identity_id`. SuperGrok is a paid product. Do not invent remaining.
+    /// Do not call any pool used up.
+    #[test]
+    fn combined_included_remaining_does_not_collapse_personal_and_business_on_unified_flag() {
+        let one_flagged = combined_included_remaining(&[
+            pool("personal-1", Some(10.0), Some(1_000), Some(true)),
+            pool("business-1", Some(90.0), Some(2_000), None),
+        ]);
+        let personal_rem = included_remaining_from_usage_pct(10.0);
+        let business_rem = included_remaining_from_usage_pct(90.0);
+        assert_eq!(
+            one_flagged.distinct_pool_count, 2,
+            "a unified flag on one row must not collapse personal and business"
+        );
+        assert_eq!(
+            one_flagged.remaining_units,
+            personal_rem + business_rem,
+            "remaining must sum both identities"
+        );
+        assert_ne!(
+            one_flagged.remaining_units,
+            personal_rem.max(business_rem),
+            "must not take max remaining across unrelated identities"
+        );
+
+        let both_flagged = combined_included_remaining(&[
+            pool("personal-1", Some(10.0), Some(1_000), Some(true)),
+            pool("business-1", Some(90.0), Some(1_000), Some(true)),
+        ]);
+        assert_eq!(
+            both_flagged.distinct_pool_count, 2,
+            "personal and business with the unified flag on both rows stay two pools"
+        );
+        assert_eq!(
+            both_flagged.remaining_units,
+            personal_rem + business_rem,
+            "remaining must still sum both identities when both rows carry the unified flag"
+        );
     }
 
     /// Named contract: two SuperGrok identities with the same floored used

@@ -83,6 +83,16 @@ pub(crate) fn publish_live_sessions(app: &AppView) {
                 }) {
                     Ok(listener) => {
                         map.insert(id.clone(), listener);
+                        // One-shot `/rebuild` restore. Not every frame.
+                        if agent.bus_arm.is_armed()
+                            && agent.bus_arm.connected_session() == Some(id.as_str())
+                            && let (Some(client_id), Some(display)) = (
+                                agent.bus_arm.connected_client_id(),
+                                agent.bus_arm.connected_client(),
+                            )
+                        {
+                            let _ = set_session_connected_identity(&id, client_id, display);
+                        }
                     }
                     Err(err) => {
                         tracing::warn!(
@@ -108,6 +118,14 @@ pub(crate) fn publish_live_sessions(app: &AppView) {
                 listener.set_look_state(next_look.clone());
                 listener.set_transcript_turns(transcript_turns_from_agent(agent));
                 publish_write_paths(listener, agent);
+            }
+            if agent.bus_arm.connected_session() == Some(id.as_str())
+                && let (Some(client_id), Some(display)) = (
+                    agent.bus_arm.connected_client_id(),
+                    agent.bus_arm.connected_client(),
+                )
+            {
+                let _ = set_session_connected_identity(&id, client_id, display);
             }
             ingest_look_if_changed(agent, &next_look);
         }
@@ -3239,6 +3257,90 @@ mod session_replaced_tests {
         bound.sort();
         assert_eq!(bound, vec![new_id.clone()], "only the new session is bound");
         unbind_live_session(&new_id);
+    }
+}
+
+#[cfg(test)]
+mod publish_live_sessions_rearm_tests {
+    use super::{publish_live_sessions, unbind_live_session};
+    use crate::app::agent_view::test_fixtures::make_agent;
+    use crate::app::app_view::tests::test_app;
+    use agent_client_protocol::v1::schema as acp;
+    use xai_grok_shell::session_bus::listen::set_session_act_armed;
+    use xai_grok_shell::session_bus::methods::{BusListContext, bus_sessions};
+    use xai_grok_test_support::EnvGuard;
+
+    fn unique_session(tag: &str) -> String {
+        format!(
+            "rearm-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        )
+    }
+
+    /// After bind, LiveMeta can be cleared while `bus_arm` is still armed.
+    /// A later `publish_live_sessions` frame must not restore `act_armed`.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn publish_live_sessions_after_live_meta_cleared_does_not_rearm() {
+        let xdg = tempfile::TempDir::new().expect("xdg");
+        let grok_home = tempfile::TempDir::new().expect("grok_home");
+        let _xdg = EnvGuard::set("XDG_RUNTIME_DIR", xdg.path());
+        let _thread_home = xai_dirs::set_thread_grok_home_for_tests(grok_home.path());
+        let session = unique_session("cleared");
+        let mut app = test_app();
+        let mut agent = make_agent();
+        agent.session.session_id = Some(acp::SessionId::new(session.clone()));
+        agent
+            .bus_arm
+            .connect_identity(&session, "e2e", "Elephant", None, true)
+            .expect("connect");
+        app.agents.insert(agent.session.id, agent);
+
+        publish_live_sessions(&app);
+        let ctx = BusListContext {
+            xdg_runtime_dir: xdg.path(),
+            grok_home: grok_home.path(),
+        };
+        let rows = bus_sessions(&ctx).expect("sessions after bind");
+        let row = rows.iter().find(|row| row.id == session).expect("live row");
+        assert!(
+            row.act_armed,
+            "first bind syncs restored bus_arm into LiveMeta"
+        );
+
+        set_session_act_armed(&session, false).expect("clear LiveMeta");
+        let rows = bus_sessions(&ctx).expect("sessions after clear");
+        let row = rows.iter().find(|row| row.id == session).expect("live row");
+        assert!(!row.act_armed, "cleared LiveMeta.act_armed");
+        assert!(
+            row.connected_client.is_none(),
+            "cleared LiveMeta.connected_client"
+        );
+        assert!(
+            app.agents.values().any(|agent| {
+                agent.bus_arm.is_armed()
+                    && agent.bus_arm.connected_session() == Some(session.as_str())
+            }),
+            "bus_arm stays armed until apply_accepted_disconnects polls"
+        );
+
+        publish_live_sessions(&app);
+        let rows = bus_sessions(&ctx).expect("sessions after second publish");
+        let row = rows.iter().find(|row| row.id == session).expect("live row");
+        assert!(
+            !row.act_armed,
+            "a later publish_live_sessions frame must not re-arm LiveMeta after it was cleared"
+        );
+        assert!(
+            row.connected_client.is_none(),
+            "a later publish_live_sessions frame must not restore connected_client"
+        );
+        unbind_live_session(&session);
     }
 }
 

@@ -108,6 +108,7 @@ require_remote_builder:
     set -euo pipefail
     file="${GROK_NIX_BUILDERS_FILE:-${HOME:-}/.config/nix/machines}"
     known_hosts="${GROK_NIX_KNOWN_HOSTS:-${HOME:-}/.ssh/known_hosts}"
+    label="${GROK_REMOTE_PREFLIGHT_LABEL:-just check-remote}"
 
     ssh_ng_host() {
       local u="$1"
@@ -150,21 +151,21 @@ require_remote_builder:
 
     if [[ ! -f "${file}" ]]; then
       echo "The Nix builders file is missing or empty: ${file}." >&2
-      echo "just check-remote reuses the trusted-user machines file already named in the user Nix config (override with GROK_NIX_BUILDERS_FILE)." >&2
+      echo "${label} reuses the trusted-user machines file already named in the user Nix config (override with GROK_NIX_BUILDERS_FILE)." >&2
       echo "Default just check stays local and does not need this file." >&2
       exit 2
     fi
     body="$(<"${file}")"
     if [[ -z "${body//[$'\t\n\r ']/}" ]]; then
       echo "The Nix builders file is missing or empty: ${file}." >&2
-      echo "just check-remote reuses the trusted-user machines file already named in the user Nix config (override with GROK_NIX_BUILDERS_FILE)." >&2
+      echo "${label} reuses the trusted-user machines file already named in the user Nix config (override with GROK_NIX_BUILDERS_FILE)." >&2
       echo "Default just check stays local and does not need this file." >&2
       exit 2
     fi
 
     if ! grep -q '^ssh-ng://' <<<"${body}"; then
       echo "The Nix builders file ${file} has no ssh-ng:// builder line." >&2
-      echo "just check-remote will not fall back to local Nix store builds." >&2
+      echo "${label} will not fall back to local Nix store builds." >&2
       exit 2
     fi
 
@@ -179,7 +180,7 @@ require_remote_builder:
           if ! host_key_present "${host}" "${known_hosts}"; then
             echo "This account's known_hosts has no host key for the machines-file builder." >&2
             echo "User ssh to Host surmount-1 is not the nix build SSH path (nix-daemon opens ssh-ng)." >&2
-            echo "just check-remote sets NIX_SSHOPTS to this account's known_hosts and will not fall back to a local rustc." >&2
+            echo "${label} sets NIX_SSHOPTS to this account's known_hosts and will not fall back to a local rustc." >&2
             exit 2
           fi
           ;;
@@ -194,7 +195,7 @@ require_remote_builder:
       ssh_spec="${builder_field#ssh-ng://}"
       if [[ -z "${ssh_spec}" ]]; then
         echo "The Nix builders file has no ssh-ng destination." >&2
-        echo "just check-remote will not fall back to local Nix store builds." >&2
+        echo "${label} will not fall back to local Nix store builds." >&2
         exit 2
       fi
       extra_ssh="-o UserKnownHostsFile=${known_hosts} -o StrictHostKeyChecking=yes"
@@ -205,12 +206,12 @@ require_remote_builder:
       fi
       if ! ssh -o BatchMode=yes -o ConnectTimeout=8 ${NIX_SSHOPTS} "${ssh_spec}" true >/dev/null 2>&1; then
         echo "SSH BatchMode to the machines-file builder failed." >&2
-        echo "just check-remote requires that existing remote builder and will not fall back to local Nix store builds." >&2
+        echo "${label} requires that existing remote builder and will not fall back to local Nix store builds." >&2
         exit 2
       fi
       if ! nix_cfg="$(ssh -o BatchMode=yes -o ConnectTimeout=8 ${NIX_SSHOPTS} "${ssh_spec}" 'nix config show' 2>/dev/null)"; then
         echo "Could not read the remote builder nix-daemon system-features over SSH BatchMode." >&2
-        echo "just check-remote will not start the long quality build until that query works." >&2
+        echo "${label} will not start the long quality build until that query works." >&2
         exit 2
       fi
       feats="$(awk '
@@ -222,7 +223,7 @@ require_remote_builder:
         }' <<<"${nix_cfg}")"
       if [[ -z "${feats}" ]]; then
         echo "The remote builder SSH reply had no system-features line." >&2
-        echo "just check-remote will not start the long quality build until the remote nix-daemon reports its feature list." >&2
+        echo "${label} will not start the long quality build until the remote nix-daemon reports its feature list." >&2
         exit 2
       fi
     fi
@@ -230,15 +231,17 @@ require_remote_builder:
     if ! lists_surmount_remote "${feats}"; then
       echo "The remote nix-daemon does not list surmount-remote in its system-features." >&2
       echo "The client machines file advertises that feature, so Nix will schedule rustc on the remote, then the daemon will refuse: missing system features." >&2
-      echo "Add surmount-remote to the builder daemon (NixOS extra-system-features / nix.conf) and restart or switch. just check-remote will not start the long quality build until that feature is present." >&2
+      echo "Add surmount-remote to the builder daemon (NixOS extra-system-features / nix.conf) and restart or switch. ${label} will not start the long quality build until that feature is present." >&2
       exit 2
     fi
 
-    echo "==> just check-remote: using builders file ${file}"
-    echo "==> just check-remote: NIX_SSHOPTS uses this account's known_hosts (host-key checks stay on)"
-    echo "==> just check-remote: rustc, clippy, and nextest run on the builder. This laptop does not run them. The builder must list surmount-remote."
-    echo "==> just check-remote: source is rsynced to /home/nixbuilder/grok-oss-src. Incremental cargo output stays at /home/nixbuilder/grok-oss-target on that machine."
-    echo "==> just check-remote: this recipe does not upload a cargo target directory and does not realize the quality derivation."
+    echo "==> ${label}: using builders file ${file}"
+    echo "==> ${label}: NIX_SSHOPTS uses this account's known_hosts (host-key checks stay on)"
+    echo "==> ${label}: rustc, clippy, and nextest run on the builder. This laptop does not run them. The builder must list surmount-remote."
+    if [[ "${label}" == "just check-remote" ]]; then
+      echo "==> just check-remote: source is rsynced to /home/nixbuilder/grok-oss-src. Incremental cargo output stays at /home/nixbuilder/grok-oss-target on that machine."
+      echo "==> just check-remote: this recipe does not upload a cargo target directory and does not realize the quality derivation."
+    fi
 
 # Column 4 of the first ssh-ng:// machines line (max-jobs). No hardcoded 64.
 [private]
@@ -589,6 +592,7 @@ check-remote:
 	fi
 	export GROK_NIX_FORCE_REMOTE=1
 	just require_system
+	export GROK_REMOTE_PREFLIGHT_LABEL="just check-remote"
 	just require_remote_builder
 	export GROK_NIX_BUILDERS_FILE="${GROK_NIX_BUILDERS_FILE:-$HOME/.config/nix/machines}"
 	known_hosts="${GROK_NIX_KNOWN_HOSTS:-$HOME/.ssh/known_hosts}"
@@ -853,6 +857,7 @@ test-remote *args: require_system
 	  echo "just test-remote: could not encode the filter." >&2
 	  exit 2
 	fi
+	export GROK_REMOTE_PREFLIGHT_LABEL="just test-remote"
 	just require_remote_builder
 	export GROK_NIX_BUILDERS_FILE="${GROK_NIX_BUILDERS_FILE:-$HOME/.config/nix/machines}"
 	known_hosts="${GROK_NIX_KNOWN_HOSTS:-$HOME/.ssh/known_hosts}"
@@ -3465,6 +3470,7 @@ install-gated:
 install:
     #!/usr/bin/env bash
     set -euo pipefail
+    export GROK_REMOTE_PREFLIGHT_LABEL="just install"
     just require_remote_builder
     export GROK_NIX_OUT_LINK="${XDG_STATE_HOME:-$HOME/.local/state}/grok-oss/grok-oss-remote"
     mkdir -p "$(dirname -- "${GROK_NIX_OUT_LINK}")"

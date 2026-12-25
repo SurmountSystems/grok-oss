@@ -16,7 +16,7 @@ use super::limits_snapshot_hub::{
     POLL_OUTCOME_REAUTH, coordinate_limits_snapshot, now_unix_ms, read_limits_snapshot_file,
 };
 use super::supergrok_identity_rank::{
-    IncludedPoolReading, combined_included_remaining, included_remaining_from_usage_pct,
+    ScopedPoolReading, combined_scoped_included_remaining, included_remaining_from_usage_pct,
 };
 use crate::token_economy::{compute_period_pacing, resolve_period_start};
 
@@ -55,6 +55,12 @@ pub struct PoolAccountUsage {
     pub refresh_blocked_until: Option<Timestamp>,
     /// Copied from the pool slot when a refresh block is stored. Short name, never a token.
     pub refresh_blocked_reason: Option<String>,
+    /// `PoolSlot.user_id`. Serialized only when Some. Never a token.
+    pub user_id: Option<String>,
+    /// `PoolSlot.sign_in.principal_type`. Serialized only when Some.
+    pub principal_type: Option<String>,
+    /// `PoolSlot.sign_in.team_id`. Serialized only when Some.
+    pub team_id: Option<String>,
 }
 
 impl Default for PoolAccountUsage {
@@ -77,6 +83,9 @@ impl Default for PoolAccountUsage {
             refresh_health: "ok",
             refresh_blocked_until: None,
             refresh_blocked_reason: None,
+            user_id: None,
+            principal_type: None,
+            team_id: None,
         }
     }
 }
@@ -97,7 +106,7 @@ impl Serialize for PoolAccountUsage {
         } else {
             self.pace
         };
-        let mut st = serializer.serialize_struct("PoolAccountUsage", 18)?;
+        let mut st = serializer.serialize_struct("PoolAccountUsage", 21)?;
         st.serialize_field("order", &self.order)?;
         st.serialize_field("account", &self.account)?;
         if let Some(plan) = self.plan.as_deref() {
@@ -138,6 +147,15 @@ impl Serialize for PoolAccountUsage {
         if let Some(reason) = self.refresh_blocked_reason.as_deref() {
             st.serialize_field("refresh_blocked_reason", reason)?;
         }
+        if let Some(id) = self.user_id.as_deref() {
+            st.serialize_field("user_id", &id)?;
+        }
+        if let Some(principal) = self.principal_type.as_deref() {
+            st.serialize_field("principal_type", &principal)?;
+        }
+        if let Some(team) = self.team_id.as_deref() {
+            st.serialize_field("team_id", &team)?;
+        }
         st.end()
     }
 }
@@ -149,6 +167,9 @@ pub struct PoolTotalUsage {
     pub unknown_accounts: usize,
     pub distinct_pools: usize,
     pub shared_unified_pool: bool,
+    /// One Team `team_id` when known Team rows share it. Serialized only when Some.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_team_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub used_pct: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -173,6 +194,7 @@ impl Default for PoolTotalUsage {
             unknown_accounts: 0,
             distinct_pools: 0,
             shared_unified_pool: false,
+            shared_team_id: None,
             used_pct: None,
             expected_pct: None,
             pace: "unknown",
@@ -313,7 +335,7 @@ fn assemble_pool_usage_report(
         .filter(|slot| !xai_grok_login::email_is_refused(&slot.email, &refused))
         .collect();
     let pooled = !usable.is_empty();
-    let live_id = live_identity_id(grok_home, now, &usable, pooled);
+    let live_id = super::pool_live_identity::live_identity_id(grok_home, now, &usable, pooled);
     let loaded = pool.load_for_use(&refused).unwrap_or_default();
 
     let mut accounts = Vec::new();
@@ -398,25 +420,6 @@ fn refused_emails(grok_home: &Path) -> Vec<String> {
     crate::session_bus::config::load_bus_config(grok_home).refused_sign_in_emails
 }
 
-fn live_identity_id(
-    grok_home: &Path,
-    now: Timestamp,
-    usable: &[xai_grok_login::PoolSlot],
-    pooled: bool,
-) -> Option<String> {
-    if pooled {
-        let pool = xai_grok_login::SuperGrokPool::open(grok_home);
-        match pool.pick_failover(&refused_emails(grok_home), now, |_| {
-            std::time::Duration::ZERO
-        }) {
-            Ok(loaded) => Some(loaded.slot.user_id),
-            Err(_) => usable.first().map(|slot| slot.user_id.clone()),
-        }
-    } else {
-        crate::auth::active_supergrok_identity_id(grok_home)
-    }
-}
-
 fn identity_for<'a>(
     identities: &'a [LimitsSnapshotIdentity],
     id: &str,
@@ -450,6 +453,15 @@ fn account_from_pool_slot(
     acct.refresh_health = refresh_health;
     acct.refresh_blocked_until = refresh_blocked_until;
     acct.refresh_blocked_reason = refresh_blocked_reason;
+    acct.user_id = non_empty_owned(Some(slot.user_id.as_str()));
+    acct.principal_type = slot
+        .sign_in
+        .as_ref()
+        .and_then(|sign_in| non_empty_owned(sign_in.principal_type.as_deref()));
+    acct.team_id = slot
+        .sign_in
+        .as_ref()
+        .and_then(|sign_in| non_empty_owned(sign_in.team_id.as_deref()));
     acct
 }
 
@@ -461,7 +473,7 @@ fn account_from_listing(
     ok_reading: OkReading,
     live: bool,
 ) -> PoolAccountUsage {
-    fill_account(
+    let mut acct = fill_account(
         0,
         mask_account_email(&listing.email),
         row,
@@ -471,7 +483,9 @@ fn account_from_listing(
         live,
         None,
         None,
-    )
+    );
+    acct.user_id = non_empty_owned(Some(listing.identity_id.as_str()));
+    acct
 }
 
 /// Map stored pool-file orders to printout orders counted from 1.
@@ -545,6 +559,9 @@ fn fill_account(
             refresh_health: "ok",
             refresh_blocked_until: None,
             refresh_blocked_reason: None,
+            user_id: None,
+            principal_type: None,
+            team_id: None,
         };
     }
 
@@ -582,6 +599,9 @@ fn fill_account(
         refresh_health: "ok",
         refresh_blocked_until: None,
         refresh_blocked_reason: None,
+        user_id: None,
+        principal_type: None,
+        team_id: None,
     }
 }
 
@@ -669,6 +689,7 @@ fn totals_from_accounts(
             unknown_accounts,
             distinct_pools: 0,
             shared_unified_pool: false,
+            shared_team_id: None,
             used_pct: None,
             expected_pct: None,
             pace: "unknown",
@@ -680,39 +701,15 @@ fn totals_from_accounts(
         };
     }
 
-    let readings: Vec<IncludedPoolReading> = known
+    let readings: Vec<ScopedPoolReading> = known
         .iter()
-        .map(|acct| {
-            let identity_id = snapshot
-                .and_then(|doc| {
-                    doc.identities
-                        .iter()
-                        .find(|row| mask_matches_row(acct, row))
-                })
-                .map(|row| row.identity_id.clone())
-                .unwrap_or_else(|| format!("acct-{}", acct.order));
-            let unified = snapshot.and_then(|doc| {
-                doc.identities
-                    .iter()
-                    .find(|row| row.identity_id == identity_id)
-                    .and_then(|row| row.is_unified_billing_user)
-            });
-            IncludedPoolReading {
-                identity_id,
-                usage_pct: acct.used_pct,
-                reset_at: acct.next_reset,
-                is_unified_billing_user: unified,
-            }
-        })
+        .map(|acct| scoped_reading_from_account(acct, snapshot))
         .collect();
-
-    // Prefer snapshot identity ids in stored account order when pooled.
-    let readings = readings_with_snapshot_ids(accounts, snapshot);
-
-    let combined = combined_included_remaining(&readings);
+    let combined = combined_scoped_included_remaining(&readings);
     let shared_unified_pool = readings
         .iter()
         .any(|r| r.is_unified_billing_user == Some(true));
+    let shared_team_id = shared_team_id_from_known(&known);
     let used_pct = combined.used_pct_for_chrome;
 
     let expected_values: Vec<f64> = known.iter().filter_map(|a| a.expected_pct).collect();
@@ -739,6 +736,7 @@ fn totals_from_accounts(
         unknown_accounts,
         distinct_pools: combined.distinct_pool_count,
         shared_unified_pool,
+        shared_team_id,
         used_pct,
         expected_pct,
         pace,
@@ -750,53 +748,61 @@ fn totals_from_accounts(
     }
 }
 
-fn readings_with_snapshot_ids(
-    accounts: &[PoolAccountUsage],
-    snapshot: Option<&LimitsSnapshotDocument>,
-) -> Vec<IncludedPoolReading> {
-    let Some(doc) = snapshot else {
-        return accounts
-            .iter()
-            .filter(|a| a.used_pct.is_some())
-            .enumerate()
-            .map(|(i, acct)| IncludedPoolReading {
-                identity_id: format!("acct-{}", i),
-                usage_pct: acct.used_pct,
-                reset_at: acct.next_reset,
-                is_unified_billing_user: None,
-            })
-            .collect();
-    };
-    let mut used_ids = std::collections::BTreeSet::new();
-    let mut out = Vec::new();
-    for acct in accounts.iter().filter(|a| a.used_pct.is_some()) {
-        let row = doc.identities.iter().find(|row| {
-            !used_ids.contains(&row.identity_id)
-                && row.usage_pct == acct.used_pct
-                && row.period_end.as_deref().and_then(parse_reset) == acct.next_reset
-        });
-        let Some(row) = row else {
-            out.push(IncludedPoolReading {
-                identity_id: format!("acct-{}", acct.order),
-                usage_pct: acct.used_pct,
-                reset_at: acct.next_reset,
-                is_unified_billing_user: None,
-            });
-            continue;
-        };
-        used_ids.insert(row.identity_id.clone());
-        out.push(IncludedPoolReading {
-            identity_id: row.identity_id.clone(),
-            usage_pct: acct.used_pct,
-            reset_at: acct.next_reset,
-            is_unified_billing_user: row.is_unified_billing_user,
-        });
-    }
-    out
+fn non_empty_owned(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
-fn mask_matches_row(acct: &PoolAccountUsage, _row: &LimitsSnapshotIdentity) -> bool {
-    acct.used_pct.is_some()
+fn account_identity_id(acct: &PoolAccountUsage) -> String {
+    acct.user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("acct-{}", acct.order))
+}
+
+fn scoped_reading_from_account(
+    acct: &PoolAccountUsage,
+    snapshot: Option<&LimitsSnapshotDocument>,
+) -> ScopedPoolReading {
+    let identity_id = account_identity_id(acct);
+    let unified = snapshot.and_then(|doc| {
+        doc.identities
+            .iter()
+            .find(|row| row.identity_id == identity_id)
+            .and_then(|row| row.is_unified_billing_user)
+    });
+    ScopedPoolReading {
+        identity_id,
+        usage_pct: acct.used_pct,
+        reset_at: acct.next_reset,
+        is_unified_billing_user: unified,
+        principal_type: acct.principal_type.clone(),
+        team_id: acct.team_id.clone(),
+    }
+}
+
+fn account_team_pool_id(acct: &PoolAccountUsage) -> Option<&str> {
+    let team = acct
+        .team_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    (acct.principal_type.as_deref() == Some(xai_grok_login::model::TEAM_PRINCIPAL_TYPE))
+        .then_some(team)
+}
+
+fn shared_team_id_from_known(known: &[&PoolAccountUsage]) -> Option<String> {
+    let mut ids = std::collections::BTreeSet::new();
+    for acct in known {
+        if let Some(team) = account_team_pool_id(acct) {
+            ids.insert(team.to_owned());
+        }
+    }
+    (ids.len() == 1).then(|| ids.into_iter().next().expect("one shared team id"))
 }
 
 /// First two characters, ASCII `...@`, domain. Example: `user1@example.com` -> `us...@example.com`.
@@ -1084,16 +1090,21 @@ mod tests {
         let report = build_pool_usage_report(home.path(), now);
         assert_eq!(report.accounts.len(), 2);
         assert!(report.total.shared_unified_pool);
+        // Distinct identity_ids stay two pools. The unified flag is a printout
+        // bit, not proof they share one included SuperGrok period pool.
         assert_eq!(
-            report.total.distinct_pools, 1,
-            "unified billing must count once, not 2"
+            report.total.distinct_pools, 2,
+            "unified flag on distinct identity_ids stays two pools"
         );
         let used = report.total.used_pct.expect("used");
         assert!(
-            (used - 10.0).abs() < 0.1,
-            "unified pool uses max remaining (90), chrome used 10, not 2x, got {used}"
+            (used - 50.0).abs() < 0.1,
+            "two identities remaining 90+10, chrome used 50, got {used}"
         );
-        assert_ne!(used, 50.0, "must not sum two unified rows into 50% used");
+        assert_ne!(
+            used, 10.0,
+            "must not collapse two identity_ids into max remaining"
+        );
     }
 
     #[test]
@@ -1856,5 +1867,241 @@ mod tests {
             Some(1),
             "total names how many slots need a new sign-in: {total}"
         );
+    }
+
+    /// Named contract: snapshot identities attach to pool rows by
+    /// `PoolSlot.user_id` / snapshot `identity_id`, not by first used
+    /// percent. SuperGrok is a paid product. Do not invent remaining.
+    #[test]
+    fn pool_usage_matches_snapshot_identity_by_slot_user_id() {
+        let home = tempfile::TempDir::new().expect("temp");
+        write_pool(
+            home.path(),
+            &[
+                ("alpha@example.com", "user-alpha", 1),
+                ("beta@example.com", "user-beta", 2),
+            ],
+        );
+        let now = dt(2026, 8, 4, 12);
+        // Snapshot lists beta first. Matching by first used percent would
+        // attach beta's 90% to the alpha slot.
+        write_snap(
+            home.path(),
+            now,
+            vec![
+                identity(
+                    "user-beta",
+                    Some(90.0),
+                    Some("2026-08-08T00:00:00Z"),
+                    Some("USAGE_PERIOD_TYPE_WEEKLY"),
+                    None,
+                ),
+                identity(
+                    "user-alpha",
+                    Some(10.0),
+                    Some("2026-08-08T00:00:00Z"),
+                    Some("USAGE_PERIOD_TYPE_WEEKLY"),
+                    None,
+                ),
+            ],
+        );
+        let report = build_pool_usage_report(home.path(), now);
+        assert_eq!(report.accounts.len(), 2);
+        let alpha = report
+            .accounts
+            .iter()
+            .find(|acct| acct.order == 1)
+            .expect("alpha slot");
+        let beta = report
+            .accounts
+            .iter()
+            .find(|acct| acct.order == 2)
+            .expect("beta slot");
+        assert_eq!(
+            alpha.used_pct,
+            Some(10.0),
+            "slot user-alpha matches snapshot identity_id user-alpha, not the first used percent"
+        );
+        assert_eq!(
+            beta.used_pct,
+            Some(90.0),
+            "slot user-beta matches snapshot identity_id user-beta"
+        );
+        let json = serde_json::to_value(&report).expect("json");
+        let accounts = json
+            .get("accounts")
+            .and_then(serde_json::Value::as_array)
+            .expect("accounts");
+        let alpha_json = accounts
+            .iter()
+            .find(|row| row.get("order") == Some(&serde_json::json!(1)))
+            .expect("alpha json");
+        let beta_json = accounts
+            .iter()
+            .find(|row| row.get("order") == Some(&serde_json::json!(2)))
+            .expect("beta json");
+        assert_eq!(
+            alpha_json
+                .get("user_id")
+                .and_then(serde_json::Value::as_str),
+            Some("user-alpha"),
+            "printout carries slot user_id: {alpha_json}"
+        );
+        assert_eq!(
+            beta_json.get("user_id").and_then(serde_json::Value::as_str),
+            Some("user-beta"),
+            "printout carries slot user_id: {beta_json}"
+        );
+        assert_eq!(report.total.distinct_pools, 2);
+        assert!(
+            json.get("total")
+                .and_then(|total| total.get("shared_team_id"))
+                .is_none(),
+            "personal slots must omit shared_team_id: {json}"
+        );
+    }
+
+    /// Named contract: four Team slots with the same non-empty team_id are
+    /// one included pool (max remaining, not 4×). SuperGrok is a paid
+    /// product. Do not invent remaining. Do not call any pool used up.
+    #[test]
+    fn four_team_slots_same_team_id_count_as_one_pool() {
+        let home = tempfile::TempDir::new().expect("temp");
+        let team_id = "team-shared";
+        std::fs::write(
+            home.path().join("supergrok_pool.json"),
+            serde_json::json!({
+                "slots": [
+                    {
+                        "email": "t1@example.com",
+                        "user_id": "team-user-1",
+                        "order": 1,
+                        "sign_in": { "principal_type": "Team", "team_id": team_id }
+                    },
+                    {
+                        "email": "t2@example.com",
+                        "user_id": "team-user-2",
+                        "order": 2,
+                        "sign_in": { "principal_type": "Team", "team_id": team_id }
+                    },
+                    {
+                        "email": "t3@example.com",
+                        "user_id": "team-user-3",
+                        "order": 3,
+                        "sign_in": { "principal_type": "Team", "team_id": team_id }
+                    },
+                    {
+                        "email": "t4@example.com",
+                        "user_id": "team-user-4",
+                        "order": 4,
+                        "sign_in": { "principal_type": "Team", "team_id": team_id }
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .expect("team pool file");
+        let now = dt(2026, 8, 4, 12);
+        write_snap(
+            home.path(),
+            now,
+            vec![
+                identity(
+                    "team-user-1",
+                    Some(10.0),
+                    Some("2026-08-08T00:00:00Z"),
+                    Some("USAGE_PERIOD_TYPE_WEEKLY"),
+                    None,
+                ),
+                identity(
+                    "team-user-2",
+                    Some(20.0),
+                    Some("2026-08-08T00:00:00Z"),
+                    Some("USAGE_PERIOD_TYPE_WEEKLY"),
+                    None,
+                ),
+                identity(
+                    "team-user-3",
+                    Some(30.0),
+                    Some("2026-08-08T00:00:00Z"),
+                    Some("USAGE_PERIOD_TYPE_WEEKLY"),
+                    None,
+                ),
+                identity(
+                    "team-user-4",
+                    Some(40.0),
+                    Some("2026-08-08T00:00:00Z"),
+                    Some("USAGE_PERIOD_TYPE_WEEKLY"),
+                    None,
+                ),
+            ],
+        );
+        let report = build_pool_usage_report(home.path(), now);
+        assert_eq!(report.accounts.len(), 4);
+        assert_eq!(
+            report.accounts[0].used_pct,
+            Some(10.0),
+            "each slot still prints its own snapshot percent"
+        );
+        assert_eq!(report.accounts[1].used_pct, Some(20.0));
+        assert_eq!(report.accounts[2].used_pct, Some(30.0));
+        assert_eq!(report.accounts[3].used_pct, Some(40.0));
+        assert_eq!(
+            report.total.distinct_pools, 1,
+            "four Team slots with the same team_id are one pool, not 4"
+        );
+        let used = report.total.used_pct.expect("used");
+        assert!(
+            (used - 10.0).abs() < 0.1,
+            "one team pool uses max remaining (90), chrome used 10, not 4×, got {used}"
+        );
+        assert_ne!(
+            used, 25.0,
+            "must not average four team percents into 25% used"
+        );
+        let json = serde_json::to_value(&report).expect("json");
+        let dumped = json.to_string();
+        assert!(
+            !dumped.contains("eyJ") && !dumped.contains("tok-"),
+            "printout must never print a token: {dumped}"
+        );
+        assert_eq!(
+            json.get("total")
+                .and_then(|total| total.get("shared_team_id"))
+                .and_then(serde_json::Value::as_str),
+            Some(team_id),
+            "total carries the shared team_id: {json}"
+        );
+        let accounts = json
+            .get("accounts")
+            .and_then(serde_json::Value::as_array)
+            .expect("accounts");
+        for (order, user_id) in [
+            (1_u32, "team-user-1"),
+            (2, "team-user-2"),
+            (3, "team-user-3"),
+            (4, "team-user-4"),
+        ] {
+            let row = accounts
+                .iter()
+                .find(|acct| acct.get("order") == Some(&serde_json::json!(order)))
+                .unwrap_or_else(|| panic!("order {order} json"));
+            assert_eq!(
+                row.get("user_id").and_then(serde_json::Value::as_str),
+                Some(user_id),
+                "order {order} user_id: {row}"
+            );
+            assert_eq!(
+                row.get("principal_type")
+                    .and_then(serde_json::Value::as_str),
+                Some("Team"),
+                "order {order} principal_type: {row}"
+            );
+            assert_eq!(
+                row.get("team_id").and_then(serde_json::Value::as_str),
+                Some(team_id),
+                "order {order} team_id: {row}"
+            );
+        }
     }
 }

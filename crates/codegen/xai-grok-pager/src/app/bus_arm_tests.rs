@@ -5,6 +5,7 @@
 
 use super::{BUS_CHIP_PULSE, BusArm, BusArmError};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKeyCode};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const HOLLOW_CHIP: &str = "◎ e2e";
@@ -711,4 +712,203 @@ fn operator_modifier_is_ignored() {
         "the original Press is still pending after Modifier"
     );
     assert!(!arm.is_armed());
+}
+
+fn unique_session(tag: &str) -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!(
+        "rbr-{tag}-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
+fn restore_path(xdg: &std::path::Path, session: &str) -> PathBuf {
+    xdg.join("grok-oss")
+        .join(format!("rebuild-bus-restore-{session}"))
+}
+
+#[test]
+#[serial_test::serial]
+fn rebuild_bus_restore_roundtrip_preserves_client_id_and_label() {
+    let xdg = tempfile::TempDir::new().expect("xdg");
+    let _xdg = xai_grok_test_support::EnvGuard::set("XDG_RUNTIME_DIR", xdg.path());
+    let _reexec = xai_grok_test_support::EnvGuard::set("GROK_REBUILD_RELAUNCH", "1");
+    let session = unique_session("roundtrip");
+    let identity = PathBuf::from("/tmp/rebuild-restore-identity.json");
+    let mut live = BusArm::default();
+    live.connect_identity(&session, "e2e", "Elephant", Some(identity.clone()), true)
+        .expect("connect");
+    assert!(
+        restore_path(xdg.path(), &session).is_file(),
+        "successful connect writes the restore file"
+    );
+
+    let mut restored = BusArm::default();
+    assert!(
+        restored.try_restore_rebuild(&session, true),
+        "matching session restores the arm"
+    );
+    assert_eq!(restored.connected_client_id(), Some("e2e"));
+    assert_eq!(restored.connected_client(), Some("Elephant"));
+    assert_eq!(restored.identity_file(), Some(identity.as_path()));
+    assert_eq!(restored.connected_session(), Some(session.as_str()));
+}
+
+#[test]
+#[serial_test::serial]
+fn rebuild_bus_restore_ignores_different_session_id() {
+    let xdg = tempfile::TempDir::new().expect("xdg");
+    let _xdg = xai_grok_test_support::EnvGuard::set("XDG_RUNTIME_DIR", xdg.path());
+    let _reexec = xai_grok_test_support::EnvGuard::set("GROK_REBUILD_RELAUNCH", "1");
+    let session = unique_session("match");
+    let other = unique_session("other");
+    let mut live = BusArm::default();
+    live.connect_identity(&session, "e2e", "Elephant", None, true)
+        .expect("connect");
+    let path = restore_path(xdg.path(), &session);
+    assert!(path.is_file());
+
+    let mut restored = BusArm::default();
+    assert!(
+        !restored.try_restore_rebuild(&other, true),
+        "a different session id must not restore"
+    );
+    assert!(!restored.is_armed());
+    assert!(
+        path.is_file(),
+        "ignored restore must leave the matching session file"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn rebuild_bus_restore_is_consumed_once() {
+    let xdg = tempfile::TempDir::new().expect("xdg");
+    let _xdg = xai_grok_test_support::EnvGuard::set("XDG_RUNTIME_DIR", xdg.path());
+    let _reexec = xai_grok_test_support::EnvGuard::set("GROK_REBUILD_RELAUNCH", "1");
+    let session = unique_session("once");
+    let mut live = BusArm::default();
+    live.connect_identity(&session, "e2e", "Elephant", None, true)
+        .expect("connect");
+    let path = restore_path(xdg.path(), &session);
+
+    let mut first = BusArm::default();
+    assert!(first.try_restore_rebuild(&session, true));
+    assert!(first.is_armed());
+    assert!(!path.exists(), "restore deletes the single-use file");
+
+    let mut second = BusArm::default();
+    assert!(
+        !second.try_restore_rebuild(&session, true),
+        "a second restore must not re-arm"
+    );
+    assert!(!second.is_armed());
+}
+
+#[test]
+#[serial_test::serial]
+fn rebuild_bus_restore_does_not_override_preempted_takeback() {
+    let xdg = tempfile::TempDir::new().expect("xdg");
+    let _xdg = xai_grok_test_support::EnvGuard::set("XDG_RUNTIME_DIR", xdg.path());
+    let _reexec = xai_grok_test_support::EnvGuard::set("GROK_REBUILD_RELAUNCH", "1");
+    let session = unique_session("takeback");
+    let mut arm = BusArm::default();
+    arm.connect_identity(&session, "e2e", "Elephant", None, true)
+        .expect("connect");
+    let now = Instant::now();
+    assert!(!arm.on_operator_keystroke(&press(KeyCode::Char('x')), now));
+    assert!(arm.on_operator_keystroke(&press(KeyCode::Char('x')), now + Duration::from_millis(1)));
+    assert!(!arm.is_armed());
+    assert_eq!(arm.refuse_act_if_not_armed(), Err(BusArmError::Preempted));
+    let path = restore_path(xdg.path(), &session);
+    assert!(!path.exists(), "takeback deletes the restore file");
+
+    let mut other = BusArm::default();
+    other
+        .connect_identity(&session, "e2e", "Elephant", None, true)
+        .expect("rewrite");
+    assert!(path.is_file());
+    assert!(
+        !arm.try_restore_rebuild(&session, true),
+        "restore must not re-arm a preempted takeback"
+    );
+    assert!(!arm.is_armed());
+    assert_eq!(arm.refuse_act_if_not_armed(), Err(BusArmError::Preempted));
+}
+
+#[test]
+#[serial_test::serial]
+fn rebuild_reexec_restores_act_armed_on_matching_session() {
+    let src = include_str!("dispatch/session/load.rs");
+    let announce = src
+        .find("announce_rebuild_relaunch_identity")
+        .expect("announce_rebuild_relaunch_identity in load.rs");
+    let restore = src
+        .find("restore_rebuild_bus_after_announce")
+        .expect("restore_rebuild_bus_after_announce after announce");
+    assert!(
+        restore > announce,
+        "load.rs restores after announce_rebuild_relaunch_identity"
+    );
+
+    let xdg = tempfile::TempDir::new().expect("xdg");
+    let grok_home = tempfile::TempDir::new().expect("grok_home");
+    std::fs::write(
+        grok_home.path().join("config.toml"),
+        "[bus]\nallow_act = true\n",
+    )
+    .expect("config");
+    let _xdg = xai_grok_test_support::EnvGuard::set("XDG_RUNTIME_DIR", xdg.path());
+    let _reexec = xai_grok_test_support::EnvGuard::set("GROK_REBUILD_RELAUNCH", "1");
+    let _thread_home = xai_dirs::set_thread_grok_home_for_tests(grok_home.path());
+    let session = unique_session("reexec");
+    let mut live = BusArm::default();
+    live.connect_identity(&session, "e2e", "Elephant", None, true)
+        .expect("connect");
+
+    let mut restored = BusArm::default();
+    super::restore_rebuild_bus_after_announce(&mut restored, &session);
+    assert!(
+        restored.is_armed(),
+        "re-exec restores act on the matching session"
+    );
+    assert_eq!(restored.connected_client_id(), Some("e2e"));
+    assert_eq!(restored.connected_client(), Some("Elephant"));
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn publish_live_sessions_syncs_restored_bus_arm_into_live_meta() {
+    use crate::app::agent_view::test_fixtures::make_agent;
+    use crate::app::app_view::tests::test_app;
+    use crate::app::bus_listen::{publish_live_sessions, unbind_live_session};
+    use xai_grok_shell::session_bus::methods::{BusListContext, bus_sessions};
+
+    let xdg = tempfile::TempDir::new().expect("xdg");
+    let grok_home = tempfile::TempDir::new().expect("grok_home");
+    let _xdg = xai_grok_test_support::EnvGuard::set("XDG_RUNTIME_DIR", xdg.path());
+    let _thread_home = xai_dirs::set_thread_grok_home_for_tests(grok_home.path());
+    let session = unique_session("live-meta");
+    let mut app = test_app();
+    let mut agent = make_agent();
+    agent.session.session_id = Some(agent_client_protocol::v1::schema::SessionId::new(
+        session.clone(),
+    ));
+    agent
+        .bus_arm
+        .connect_identity(&session, "e2e", "Elephant", None, true)
+        .expect("connect");
+    app.agents.insert(agent.session.id, agent);
+    publish_live_sessions(&app);
+    let rows = bus_sessions(&BusListContext {
+        xdg_runtime_dir: xdg.path(),
+        grok_home: grok_home.path(),
+    })
+    .expect("sessions");
+    let row = rows.iter().find(|row| row.id == session).expect("live row");
+    assert!(row.act_armed, "restored bus_arm sets LiveMeta.act_armed");
+    assert_eq!(row.connected_client.as_deref(), Some("Elephant"));
+    unbind_live_session(&session);
 }

@@ -88,6 +88,7 @@ pub(crate) mod screen_mode_relaunch;
 mod session_load_barrier;
 mod startup_failure;
 use reader_thread::ReaderThread;
+pub(crate) mod peer_rebuild_idle;
 pub mod signal_handler;
 mod teardown_fence;
 mod terminal_restore;
