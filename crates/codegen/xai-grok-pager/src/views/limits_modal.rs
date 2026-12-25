@@ -187,15 +187,7 @@ fn super_grok_pool_section_lines(snap: &LimitsSnapshot, business_tab: bool) -> V
         return Vec::new();
     }
     let plans: Vec<Option<&str>> = accounts.iter().map(|acct| acct.plan.as_deref()).collect();
-    let heading = if business_tab
-        && report.total.distinct_pools == 1
-        && report.total.shared_team_id.is_some()
-    {
-        let short = short_team_pool_id(report.total.shared_team_id.as_deref().unwrap_or(""));
-        format!("Business team pool: {short}")
-    } else {
-        pool_heading(&plans)
-    };
+    let heading = pool_heading(&plans);
     let include_plan_on_rows = heading == "Account pool:";
     let mut lines = vec![
         String::new(),
@@ -226,14 +218,6 @@ fn pool_account_belongs_on_tab(
     } else {
         !is_team
     }
-}
-
-fn short_team_pool_id(team_id: &str) -> String {
-    team_id
-        .chars()
-        .filter(|c| c.is_ascii_hexdigit())
-        .take(8)
-        .collect()
 }
 
 fn tab_pool_total(
@@ -2330,8 +2314,7 @@ mod tests {
         );
     }
 
-    const SHARED_BUSINESS_TEAM_ID: &str = "61fab250-b2c1-40cf-b5b8-628e673a2eeb";
-    const SHARED_BUSINESS_TEAM_SHORT_ID: &str = "61fab250";
+    const EXAMPLE_BUSINESS_TEAM_ID: &str = "team-example-1";
     const PERSONAL_POOL_ACCOUNT: &str = "al...@example.com";
     const TEAM_POOL_ACCOUNT: &str = "bo...@example.com";
 
@@ -2342,7 +2325,7 @@ mod tests {
         report.accounts[0].team_id = None;
         report.accounts[1].user_id = Some("u-team-pool".into());
         report.accounts[1].principal_type = Some("Team".into());
-        report.accounts[1].team_id = Some(SHARED_BUSINESS_TEAM_ID.into());
+        report.accounts[1].team_id = Some(EXAMPLE_BUSINESS_TEAM_ID.into());
         report.total.distinct_pools = 2;
         report.total.shared_team_id = None;
         report
@@ -2359,7 +2342,7 @@ mod tests {
                 acct.account = format!("t{order}...@example.com");
                 acct.user_id = Some(format!("u-team-pool-{order}"));
                 acct.principal_type = Some("Team".into());
-                acct.team_id = Some(SHARED_BUSINESS_TEAM_ID.into());
+                acct.team_id = Some(EXAMPLE_BUSINESS_TEAM_ID.into());
                 acct.used_pct = Some(10.0 * f64::from(order));
                 acct.remaining_pct = Some(100 - i64::from(order) * 10);
                 acct.read_at = Some(since);
@@ -2370,7 +2353,7 @@ mod tests {
         report.total.known_accounts = 4;
         report.total.distinct_pools = 1;
         report.total.shared_unified_pool = false;
-        report.total.shared_team_id = Some(SHARED_BUSINESS_TEAM_ID.into());
+        report.total.shared_team_id = Some(EXAMPLE_BUSINESS_TEAM_ID.into());
         report.total.used_pct = Some(10.0);
         report.total.expected_pct = Some(50.0);
         report.total.pace = "behind";
@@ -2535,22 +2518,23 @@ mod tests {
         );
     }
 
-    /// When distinct_pools is 1 and shared_team_id is Some, the Business tab
-    /// names the shared Business team pool with the short team id (first eight
-    /// hex characters) so four slots that share one team meter are obvious.
+    /// The Business tab does not print `Business team pool:` plus a short team
+    /// id. Four Team slots with the same example team_id still list as four
+    /// rows. SuperGrok is a paid product. Do not invent remaining. Do not call
+    /// any pool used up.
     #[test]
-    fn business_tab_surfaces_shared_team_pool_label() {
+    fn business_tab_does_not_print_shared_team_pool_heading() {
         let (snap, now) = snapshot_with_pool(shared_team_pool_report());
         let mut state = LimitsModalState::new(snap);
-        let owed = "when distinct_pools is 1 and shared_team_id is Some, the Business tab names the shared Business team pool with the short team id 61fab250 so four slots that share that team meter are obvious";
+        let owed = "the Business tab does not print Business team pool: plus a short team id. Four Team slots with the same team_id still list as four rows";
         let content = content_for_tab(&mut state, CREDITS_TAB, now);
         assert!(
-            content.contains(SHARED_BUSINESS_TEAM_SHORT_ID),
-            "{owed}. content_lines must contain the short team id:\n{content}"
+            !content.contains("Business team pool"),
+            "{owed}. content_lines must not name a shared Business team pool:\n{content}"
         );
         assert!(
-            content.contains("Business team pool"),
-            "{owed}. content_lines must name the shared Business team pool:\n{content}"
+            !content.contains(EXAMPLE_BUSINESS_TEAM_ID),
+            "{owed}. content_lines must not print the example team id:\n{content}"
         );
         assert!(
             content.contains("t1...@example.com")
@@ -2561,18 +2545,99 @@ mod tests {
         );
         let painted = paint_limits_tab(&mut state, CREDITS_TAB, now);
         assert!(
-            painted.contains(SHARED_BUSINESS_TEAM_SHORT_ID),
-            "{owed}. painted Business tab must contain the short team id:\n{painted}"
+            !painted.contains("Business team pool"),
+            "{owed}. painted Business tab must not name a shared Business team pool:\n{painted}"
         );
         assert!(
-            painted.contains("Business team pool"),
-            "{owed}. painted Business tab must name the shared Business team pool:\n{painted}"
+            !painted.contains(EXAMPLE_BUSINESS_TEAM_ID),
+            "{owed}. painted Business tab must not print the example team id:\n{painted}"
         );
         let personal = content_for_tab(&mut state, LIMITS_TAB, now);
         assert!(
-            !personal.contains(SHARED_BUSINESS_TEAM_SHORT_ID)
-                && !personal.contains("Business team pool"),
-            "{owed}. the Personal tab must not carry the shared Business team pool label:\n{personal}"
+            !personal.contains("Business team pool")
+                && !personal.contains(EXAMPLE_BUSINESS_TEAM_ID),
+            "{owed}. the Personal tab must not carry a shared Business team pool label:\n{personal}"
+        );
+    }
+
+    fn four_ok_team_slots_own_percent_report() -> xai_grok_shell::auth::PoolUsageReport {
+        let mut report = shared_team_pool_report();
+        let used = [37.0, 0.0, 0.0, 0.0];
+        let remaining = [63_i64, 100, 100, 100];
+        for (i, acct) in report.accounts.iter_mut().enumerate() {
+            acct.used_pct = Some(used[i]);
+            acct.remaining_pct = Some(remaining[i]);
+            acct.refresh_health = "ok";
+        }
+        report.total.healthy_slots = 4;
+        report
+    }
+
+    fn row_for_account<'a>(text: &'a str, account: &str) -> &'a str {
+        text.lines()
+            .find(|line| line.contains(account))
+            .unwrap_or_else(|| panic!("missing {account} in:\n{text}"))
+    }
+
+    /// Named contract: four ok Team slots (example team id, example.com), one
+    /// 37% used and three `Some(0.0)`, each paint their own percent. No
+    /// shared-team heading. Same `content_lines` / paint path `/limits` uses.
+    /// SuperGrok is a paid product. Do not invent remaining. Do not call any
+    /// pool used up.
+    #[test]
+    fn business_tab_four_ok_slots_show_own_percent_headless() {
+        let (snap, now) = snapshot_with_pool(four_ok_team_slots_own_percent_report());
+        let mut state = LimitsModalState::new(snap);
+        let owed = "four ok Team slots on the Business tab each show their own percent (37% used vs 0% used) and do not print a shared-team heading";
+        let content = content_for_tab(&mut state, CREDITS_TAB, now);
+        assert!(
+            !content.contains("Business team pool"),
+            "{owed}. content_lines must not print a shared-team heading:\n{content}"
+        );
+        let t1 = row_for_account(&content, "t1...@example.com");
+        let t2 = row_for_account(&content, "t2...@example.com");
+        let t3 = row_for_account(&content, "t3...@example.com");
+        let t4 = row_for_account(&content, "t4...@example.com");
+        assert!(
+            t1.contains("37% used") && !t1.contains("0% used"),
+            "{owed}. t1...@example.com must keep 37% used:\n{t1}\n{content}"
+        );
+        assert!(
+            t2.contains("0% used") && !t2.contains("37% used"),
+            "{owed}. t2...@example.com must keep 0% used:\n{t2}\n{content}"
+        );
+        assert!(
+            t3.contains("0% used") && !t3.contains("37% used"),
+            "{owed}. t3...@example.com must keep 0% used:\n{t3}\n{content}"
+        );
+        assert!(
+            t4.contains("0% used") && !t4.contains("37% used"),
+            "{owed}. t4...@example.com must keep 0% used:\n{t4}\n{content}"
+        );
+        let painted = paint_limits_tab(&mut state, CREDITS_TAB, now);
+        assert!(
+            !painted.contains("Business team pool"),
+            "{owed}. painted Business tab must not print a shared-team heading:\n{painted}"
+        );
+        let p1 = row_for_account(&painted, "t1...@example.com");
+        let p2 = row_for_account(&painted, "t2...@example.com");
+        let p3 = row_for_account(&painted, "t3...@example.com");
+        let p4 = row_for_account(&painted, "t4...@example.com");
+        assert!(
+            p1.contains("37% used") && !p1.contains("0% used"),
+            "{owed}. painted t1...@example.com must keep 37% used:\n{p1}\n{painted}"
+        );
+        assert!(
+            p2.contains("0% used") && !p2.contains("37% used"),
+            "{owed}. painted t2...@example.com must keep 0% used:\n{p2}\n{painted}"
+        );
+        assert!(
+            p3.contains("0% used") && !p3.contains("37% used"),
+            "{owed}. painted t3...@example.com must keep 0% used:\n{p3}\n{painted}"
+        );
+        assert!(
+            p4.contains("0% used") && !p4.contains("37% used"),
+            "{owed}. painted t4...@example.com must keep 0% used:\n{p4}\n{painted}"
         );
     }
 
@@ -9876,7 +9941,7 @@ mod tests {
 
         let owed = "only the account the next request draws says Using. The other stored login stays listed and does not say Using. Switching Personal or Business changes which one says Using and changes the next request. It does not light both.";
         let personal_email = "person@example.test";
-        let business_email = "hunter@surmount.systems";
+        let business_email = "business@example.com";
         let home = tempfile::TempDir::new().expect("temp GROK_HOME");
         let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
         let base = "https://auth.x.ai::both-using";

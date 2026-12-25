@@ -167,7 +167,9 @@ pub struct PoolTotalUsage {
     pub unknown_accounts: usize,
     pub distinct_pools: usize,
     pub shared_unified_pool: bool,
-    /// One Team `team_id` when known Team rows share it. Serialized only when Some.
+    /// One Team `team_id` when there is exactly one known Team slot. Omitted
+    /// when more than one Team slot exists, even if those slots share a team_id.
+    /// Serialized only when Some.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shared_team_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -320,7 +322,7 @@ fn assemble_pool_usage_report(
     ok_reading: OkReading,
 ) -> PoolUsageReport {
     let mut snapshot = read_limits_snapshot_file(grok_home);
-    // In-memory sibling copy for today's printout. Do not write the snapshot here.
+    // In-memory: omitted ok percent is 0% used, not a sibling copy. Do not write the snapshot here.
     if let Some(doc) = snapshot.as_mut() {
         copy_matching_unified_included_percent(doc);
     }
@@ -796,13 +798,17 @@ fn account_team_pool_id(acct: &PoolAccountUsage) -> Option<&str> {
 }
 
 fn shared_team_id_from_known(known: &[&PoolAccountUsage]) -> Option<String> {
-    let mut ids = std::collections::BTreeSet::new();
-    for acct in known {
-        if let Some(team) = account_team_pool_id(acct) {
-            ids.insert(team.to_owned());
-        }
+    let team_slots: Vec<&PoolAccountUsage> = known
+        .iter()
+        .copied()
+        .filter(|acct| {
+            acct.principal_type.as_deref() == Some(xai_grok_login::model::TEAM_PRINCIPAL_TYPE)
+        })
+        .collect();
+    if team_slots.len() != 1 {
+        return None;
     }
-    (ids.len() == 1).then(|| ids.into_iter().next().expect("one shared team id"))
+    account_team_pool_id(*team_slots.first()?).map(str::to_owned)
 }
 
 /// First two characters, ASCII `...@`, domain. Example: `user1@example.com` -> `us...@example.com`.
@@ -1452,7 +1458,7 @@ mod tests {
     }
 
     #[test]
-    fn ok_unified_sibling_without_usage_pct_takes_matching_unified_percent() {
+    fn pool_slot_ok_omitted_percent_is_zero_used_not_sibling_percent() {
         let home = tempfile::TempDir::new().expect("temp");
         write_pool(
             home.path(),
@@ -1500,26 +1506,36 @@ mod tests {
         );
         let report = build_pool_usage_report(home.path(), now);
         assert_eq!(report.accounts.len(), 3);
-        for acct in &report.accounts {
-            assert_ne!(
-                acct.used_pct,
+        let sibling = report
+            .accounts
+            .iter()
+            .find(|acct| acct.order == 2)
+            .expect("sibling with a percent");
+        assert_eq!(sibling.used_pct, Some(68.0));
+        assert_eq!(sibling.remaining_pct, Some(32));
+        assert_ok_poll_reading(sibling.reading);
+        for order in [1_u32, 3] {
+            let dest = report
+                .accounts
+                .iter()
+                .find(|acct| acct.order == order)
+                .unwrap_or_else(|| panic!("omitted dest {order}"));
+            assert_eq!(
+                dest.used_pct,
                 Some(0.0),
-                "must not invent 0% for order {}",
-                acct.order
+                "ok omitted pool slot is 0% used, not a sibling percent: order {order}"
             );
             assert_eq!(
-                acct.used_pct,
+                dest.remaining_pct,
+                Some(100),
+                "ok omitted pool slot is 100% remaining: order {order}"
+            );
+            assert_ne!(
+                dest.used_pct,
                 Some(68.0),
-                "matching unified sibling copy: order {} used_pct",
-                acct.order
+                "must not copy the sibling unified percent onto order {order}"
             );
-            assert_eq!(
-                acct.remaining_pct,
-                Some(32),
-                "matching unified sibling copy: order {} remaining_pct",
-                acct.order
-            );
-            assert_ok_poll_reading(acct.reading);
+            assert_ok_poll_reading(dest.reading);
         }
         let json = serde_json::to_string(&report).expect("json");
         assert!(
@@ -1576,10 +1592,25 @@ mod tests {
             .find(|acct| acct.order == 3)
             .expect("dest without usage_pct");
         assert_eq!(
-            dest.used_pct, None,
-            "two disagreeing source percents must copy none"
+            dest.used_pct,
+            Some(0.0),
+            "ok omitted pool slot is 0% used, not a sibling percent"
         );
-        assert_ne!(dest.used_pct, Some(0.0), "must not invent 0%");
+        assert_eq!(
+            dest.remaining_pct,
+            Some(100),
+            "ok omitted pool slot is 100% remaining"
+        );
+        assert_ne!(
+            dest.used_pct,
+            Some(68.0),
+            "must not copy a sibling unified percent onto the omitted dest"
+        );
+        assert_ne!(
+            dest.used_pct,
+            Some(70.0),
+            "must not copy a sibling unified percent onto the omitted dest"
+        );
         assert_ok_poll_reading(dest.reading);
     }
 
@@ -1642,7 +1673,14 @@ mod tests {
         );
         let report = build_pool_usage_report(home.path(), now);
         assert_eq!(report.accounts.len(), 4);
-        for order in [1_u32, 2, 3] {
+        let sibling = report
+            .accounts
+            .iter()
+            .find(|acct| acct.order == 2)
+            .expect("ok slot 2");
+        assert_eq!(sibling.used_pct, Some(68.0));
+        assert_ok_poll_reading(sibling.reading);
+        for order in [1_u32, 3] {
             let ok_slot = report
                 .accounts
                 .iter()
@@ -1650,8 +1688,18 @@ mod tests {
                 .unwrap_or_else(|| panic!("ok slot {order}"));
             assert_eq!(
                 ok_slot.used_pct,
+                Some(0.0),
+                "ok omitted pool slot is 0% used, not a sibling percent: order {order}"
+            );
+            assert_eq!(
+                ok_slot.remaining_pct,
+                Some(100),
+                "ok omitted pool slot is 100% remaining: order {order}"
+            );
+            assert_ne!(
+                ok_slot.used_pct,
                 Some(68.0),
-                "ok unified sibling at order {order} takes the matching percent"
+                "ok omitted slot {order} must not take a sibling unified percent"
             );
             assert_ok_poll_reading(ok_slot.reading);
         }
@@ -1961,13 +2009,53 @@ mod tests {
         );
     }
 
-    /// Named contract: four Team slots with the same non-empty team_id are
-    /// one included pool (max remaining, not 4×). SuperGrok is a paid
-    /// product. Do not invent remaining. Do not call any pool used up.
+    fn team_slot_for_shared_id(order: u32, team_id: &str) -> PoolAccountUsage {
+        PoolAccountUsage {
+            order,
+            account: format!("t{order}...@example.com"),
+            used_pct: Some(10.0),
+            user_id: Some(format!("team-user-{order}")),
+            principal_type: Some("Team".into()),
+            team_id: Some(team_id.into()),
+            ..PoolAccountUsage::default()
+        }
+    }
+
+    /// Named contract: `shared_team_id_from_known` is None when there is more
+    /// than one Team slot, even when those slots share one team_id. One Team
+    /// slot still carries that team_id. SuperGrok is a paid product. Do not
+    /// invent remaining. Do not call any pool used up.
     #[test]
-    fn four_team_slots_same_team_id_count_as_one_pool() {
+    fn shared_team_id_from_known_is_none_when_more_than_one_team_slot() {
+        let team_id = "team-example-1";
+        let one = team_slot_for_shared_id(1, team_id);
+        let two = team_slot_for_shared_id(2, team_id);
+        let three = team_slot_for_shared_id(3, team_id);
+        let four = team_slot_for_shared_id(4, team_id);
+        assert_eq!(
+            shared_team_id_from_known(&[&one]),
+            Some(team_id.into()),
+            "one Team slot still carries that team_id"
+        );
+        assert_eq!(
+            shared_team_id_from_known(&[&one, &two]),
+            None,
+            "two Team slots with the same team_id are not one shared pool"
+        );
+        assert_eq!(
+            shared_team_id_from_known(&[&one, &two, &three, &four]),
+            None,
+            "four Team slots with the same team_id must not set shared_team_id"
+        );
+    }
+
+    /// Named contract: four Team slots with the same non-empty team_id are
+    /// four included pools (one per identity_id, not max remaining). SuperGrok
+    /// is a paid product. Do not invent remaining. Do not call any pool used up.
+    #[test]
+    fn four_team_slots_same_team_id_count_as_four_pools() {
         let home = tempfile::TempDir::new().expect("temp");
-        let team_id = "team-shared";
+        let team_id = "team-example-1";
         std::fs::write(
             home.path().join("supergrok_pool.json"),
             serde_json::json!({
@@ -2047,17 +2135,17 @@ mod tests {
         assert_eq!(report.accounts[2].used_pct, Some(30.0));
         assert_eq!(report.accounts[3].used_pct, Some(40.0));
         assert_eq!(
-            report.total.distinct_pools, 1,
-            "four Team slots with the same team_id are one pool, not 4"
+            report.total.distinct_pools, 4,
+            "four Team slots with the same team_id are four pools, not one"
         );
         let used = report.total.used_pct.expect("used");
         assert!(
-            (used - 10.0).abs() < 0.1,
-            "one team pool uses max remaining (90), chrome used 10, not 4×, got {used}"
+            (used - 25.0).abs() < 0.1,
+            "four identity pools remaining 90+80+70+60, chrome used 25, not collapsed 10, got {used}"
         );
         assert_ne!(
-            used, 25.0,
-            "must not average four team percents into 25% used"
+            used, 10.0,
+            "must not collapse four team slots into max remaining (chrome used 10)"
         );
         let json = serde_json::to_value(&report).expect("json");
         let dumped = json.to_string();
@@ -2065,12 +2153,11 @@ mod tests {
             !dumped.contains("eyJ") && !dumped.contains("tok-"),
             "printout must never print a token: {dumped}"
         );
-        assert_eq!(
+        assert!(
             json.get("total")
                 .and_then(|total| total.get("shared_team_id"))
-                .and_then(serde_json::Value::as_str),
-            Some(team_id),
-            "total carries the shared team_id: {json}"
+                .is_none(),
+            "more than one Team slot must omit shared_team_id: {json}"
         );
         let accounts = json
             .get("accounts")

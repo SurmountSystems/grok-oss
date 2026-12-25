@@ -111,8 +111,7 @@ pub struct IncludedPoolReading {
 
 /// Included SuperGrok period reading plus principal and team for pool totals.
 ///
-/// Team rows with the same non-empty `team_id` are one pool (max remaining).
-/// Other identities stay one pool per `identity_id`.
+/// Each Team `identity_id` is its own pool. Matching `team_id` is not one meter.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScopedPoolReading {
     pub identity_id: String,
@@ -174,9 +173,9 @@ pub fn combined_included_remaining(readings: &[IncludedPoolReading]) -> Combined
 
 /// Sum remaining included SuperGrok period limits with Team / `team_id`.
 ///
-/// Team rows with the same non-empty `team_id` are one pool (max remaining,
-/// not 4×). Other identities stay one pool per `identity_id`. SuperGrok is a
-/// paid product. Do not invent remaining. Do not call any pool used up.
+/// Each Team `identity_id` is its own pool. Matching `team_id` is not one
+/// meter. SuperGrok is a paid product. Do not invent remaining. Do not call
+/// any pool used up.
 pub fn combined_scoped_included_remaining(
     readings: &[ScopedPoolReading],
 ) -> CombinedIncludedRemaining {
@@ -189,29 +188,10 @@ pub fn combined_scoped_included_remaining(
     let mut groups: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     for r in &known {
         let rem = included_remaining_from_usage_pct(r.usage_pct.unwrap());
-        let key = scoped_pool_key(r);
-        let entry = groups.entry(key).or_insert(0);
+        let entry = groups.entry(r.identity_id.clone()).or_insert(0);
         *entry = (*entry).max(rem);
     }
     combined_from_pool_remaining(groups.into_values())
-}
-
-fn scoped_pool_key(row: &ScopedPoolReading) -> String {
-    if let Some(team_id) = team_pool_id(row) {
-        format!("team:{team_id}")
-    } else {
-        format!("id:{}", row.identity_id)
-    }
-}
-
-fn team_pool_id(row: &ScopedPoolReading) -> Option<&str> {
-    use super::model::TEAM_PRINCIPAL_TYPE;
-    let team = row
-        .team_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    (row.principal_type.as_deref() == Some(TEAM_PRINCIPAL_TYPE)).then_some(team)
 }
 
 fn combined_from_pool_remaining(
@@ -1528,7 +1508,7 @@ mod tests {
             "tok-personal-free-period",
         );
         let business = cand(
-            "61fab250-b2c1-40cf-b5b8-628e673a2eeb",
+            "team-example-1",
             SupergrokAccountRole::Business,
             94,
             Some(1_000),
@@ -2056,7 +2036,7 @@ mod tests {
             Some(10_029),
         );
         let team_remaining = cand(
-            "61fab250-b2c1-40cf-b5b8-628e673a2eeb",
+            "team-example-1",
             SupergrokAccountRole::Business,
             88,
             Some(2_000),
@@ -2104,7 +2084,7 @@ mod tests {
             Some(24_824),
         );
         let team = cand(
-            "61fab250-b2c1-40cf-b5b8-628e673a2eeb",
+            "team-example-1",
             SupergrokAccountRole::Business,
             72,
             Some(1_000),
@@ -2157,7 +2137,7 @@ mod tests {
             "tok-personal-included",
         );
         let team_exhausted_with_dollars = cand_with_dollar_credits(
-            "61fab250-b2c1-40cf-b5b8-628e673a2eeb",
+            "team-example-1",
             SupergrokAccountRole::Business,
             0,
             Some(2_000),
@@ -2204,7 +2184,7 @@ mod tests {
             "tok-personal-included",
         );
         let team = cand(
-            "61fab250-b2c1-40cf-b5b8-628e673a2eeb",
+            "team-example-1",
             SupergrokAccountRole::Business,
             12,
             Some(9_000),
@@ -2244,7 +2224,7 @@ mod tests {
             Some(10_029),
         );
         let team = cand_with_dollar_credits(
-            "61fab250-b2c1-40cf-b5b8-628e673a2eeb",
+            "team-example-1",
             SupergrokAccountRole::Business,
             0,
             Some(2_000),
@@ -2287,7 +2267,7 @@ mod tests {
 
         // Honest prior remaining on Team (Usage view / last known included).
         let team = cand(
-            "61fab250-b2c1-40cf-b5b8-628e673a2eeb",
+            "team-example-1",
             SupergrokAccountRole::Business,
             94,
             Some(1_000),
@@ -2317,7 +2297,7 @@ mod tests {
             },
         );
         fields.insert(
-            "61fab250-b2c1-40cf-b5b8-628e673a2eeb".into(),
+            "team-example-1".into(),
             IncludedBillingFields {
                 usage_pct: Some(100.0),
                 reset_at: Some(ts(1_000)),
@@ -2329,7 +2309,7 @@ mod tests {
         let _ = enrich_candidates_with_included_billing(&mut candidates, &fields, |_| false);
         let team_row = candidates
             .iter()
-            .find(|c| c.headroom.identity_id == "61fab250-b2c1-40cf-b5b8-628e673a2eeb")
+            .find(|c| c.headroom.identity_id == "team-example-1")
             .expect("team candidate");
         assert!(
             team_row.headroom.included_remaining > 0,
@@ -2390,7 +2370,7 @@ mod tests {
         use std::collections::BTreeMap;
 
         let team = cand_with_dollar_credits(
-            "61fab250-b2c1-40cf-b5b8-628e673a2eeb",
+            "team-example-1",
             SupergrokAccountRole::Business,
             88,
             Some(1_000),
@@ -2412,13 +2392,13 @@ mod tests {
             dollar_credits_on_both_missing_heavy_fields(10_029),
         );
         fields.insert(
-            "61fab250-b2c1-40cf-b5b8-628e673a2eeb".into(),
+            "team-example-1".into(),
             dollar_credits_on_both_missing_heavy_fields(10_029),
         );
         let _ = enrich_candidates_with_included_billing(&mut candidates, &fields, |_| false);
         let team_row = candidates
             .iter()
-            .find(|c| c.headroom.identity_id == "61fab250-b2c1-40cf-b5b8-628e673a2eeb")
+            .find(|c| c.headroom.identity_id == "team-example-1")
             .expect("team candidate");
         assert!(
             team_row.headroom.included_remaining > 0,
@@ -2467,7 +2447,7 @@ mod tests {
         // has remaining. Both rows are the snapshot shape (100%, SuperGrok
         // dollar credits, missing Heavy). Do not flatten personal remaining.
         let team = cand_with_dollar_credits(
-            "61fab250-b2c1-40cf-b5b8-628e673a2eeb",
+            "team-example-1",
             SupergrokAccountRole::Business,
             0,
             Some(1_000),
@@ -2485,7 +2465,7 @@ mod tests {
         let mut candidates = vec![team, personal];
         let mut fields = BTreeMap::new();
         fields.insert(
-            "61fab250-b2c1-40cf-b5b8-628e673a2eeb".into(),
+            "team-example-1".into(),
             dollar_credits_on_both_missing_heavy_fields(8_000),
         );
         fields.insert(
@@ -3191,5 +3171,48 @@ mod tests {
             included_remaining_from_usage_pct(62.0) + included_remaining_from_usage_pct(62.4),
             "remaining must still sum two identities when reset_at is unknown on both"
         );
+    }
+
+    fn scoped_team(identity_id: &str, usage_pct: f64, team_id: &str) -> ScopedPoolReading {
+        ScopedPoolReading {
+            identity_id: identity_id.into(),
+            usage_pct: Some(usage_pct),
+            reset_at: None,
+            is_unified_billing_user: None,
+            principal_type: Some("Team".into()),
+            team_id: Some(team_id.into()),
+        }
+    }
+
+    /// Named contract: each Team `identity_id` is its own pool. The same
+    /// `team_id` on four Team rows does not collapse remaining. SuperGrok is a
+    /// paid product. Do not invent remaining. Do not call any pool used up.
+    #[test]
+    fn combined_scoped_included_remaining_treats_each_team_identity_as_own_pool() {
+        let team_id = "team-example-1";
+        let combined = combined_scoped_included_remaining(&[
+            scoped_team("team-user-1", 10.0, team_id),
+            scoped_team("team-user-2", 20.0, team_id),
+            scoped_team("team-user-3", 30.0, team_id),
+            scoped_team("team-user-4", 40.0, team_id),
+        ]);
+        let rem = included_remaining_from_usage_pct(10.0)
+            + included_remaining_from_usage_pct(20.0)
+            + included_remaining_from_usage_pct(30.0)
+            + included_remaining_from_usage_pct(40.0);
+        assert_eq!(
+            combined.distinct_pool_count, 4,
+            "four Team identity_id values with the same team_id stay four pools"
+        );
+        assert_eq!(
+            combined.remaining_units, rem,
+            "remaining must sum four Team identities, not max of one team pool"
+        );
+        assert_ne!(
+            combined.remaining_units,
+            included_remaining_from_usage_pct(10.0),
+            "must not take max remaining across Team slots that share team_id"
+        );
+        assert_eq!(combined.used_pct_for_chrome, Some(25.0));
     }
 }

@@ -228,10 +228,10 @@ fn pool_snapshot_period(period_type: Option<&str>) -> String {
 }
 
 /// Copy identity meters onto `pool_accounts` so old binaries can read them.
+///
+/// Always replace the list from this document's identities. Leftover rows
+/// from an earlier fetch must not survive when identities changed.
 fn attach_pool_accounts(doc: &mut LimitsSnapshotDocument) {
-    if !doc.pool_accounts.is_empty() {
-        return;
-    }
     doc.pool_accounts = doc
         .identities
         .iter()
@@ -1883,5 +1883,112 @@ mod tests {
             "other tasks on the same runtime thread keep running while it waits (ticks={ticks})"
         );
         let _ = holder.unlock();
+    }
+
+    fn example_identity(identity_id: &str, usage_pct: f64) -> LimitsSnapshotIdentity {
+        LimitsSnapshotIdentity {
+            identity_id: identity_id.into(),
+            usage_pct: Some(usage_pct),
+            period_end: Some("2026-09-01T00:00:00Z".into()),
+            period_type: Some("USAGE_PERIOD_TYPE_WEEKLY".into()),
+            dollar_credits_cents: None,
+            grok_build_usage_pct: None,
+            is_unified_billing_user: Some(false),
+            poll_outcome: POLL_OUTCOME_OK.into(),
+        }
+    }
+
+    /// Stale `pool_accounts` rows from an earlier identity set must not survive
+    /// when this document's identities changed.
+    #[test]
+    fn attach_pool_accounts_replaces_stale_rows_when_identities_change() {
+        let mut doc = LimitsSnapshotDocument::empty(1_700_000_000_000);
+        doc.identities
+            .push(example_identity("live-id@example.com", 12.0));
+        doc.pool_accounts.push(PoolSnapshotAccount {
+            user_id: "stale-id@example.com".into(),
+            used_pct: Some(99.0),
+            period: "monthly".into(),
+            next_reset: Some("2025-01-01T00:00:00Z".into()),
+            poll_outcome: POLL_OUTCOME_OK.into(),
+            fetched_at: None,
+        });
+        attach_pool_accounts(&mut doc);
+        assert_eq!(
+            doc.pool_accounts.len(),
+            1,
+            "stale poolAccounts rows must be replaced, not kept because the list was already non-empty"
+        );
+        assert_eq!(doc.pool_accounts[0].user_id, "live-id@example.com");
+        assert_eq!(doc.pool_accounts[0].used_pct, Some(12.0));
+        assert_eq!(doc.pool_accounts[0].period, "weekly");
+        assert_eq!(
+            doc.pool_accounts[0].next_reset.as_deref(),
+            Some("2026-09-01T00:00:00Z")
+        );
+        assert!(
+            !doc.pool_accounts
+                .iter()
+                .any(|row| row.user_id == "stale-id@example.com"),
+            "earlier-fetch user_id must not remain on poolAccounts"
+        );
+    }
+
+    /// The snapshot written this fetch copies `poolAccounts` from this
+    /// document's identities, not leftover rows from an earlier fetch.
+    #[test]
+    #[serial_test::serial]
+    fn snapshot_pool_accounts_match_identities_written_this_fetch() {
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path();
+        let _env = SharedSnapshotEnvGuard::acquire(home);
+        clear_included_billing_cache();
+
+        let mut doc = LimitsSnapshotDocument::empty(1_700_000_000_000);
+        doc.identities
+            .push(example_identity("live-id@example.com", 12.0));
+        doc.pool_accounts.push(PoolSnapshotAccount {
+            user_id: "stale-id@example.com".into(),
+            used_pct: Some(99.0),
+            period: "monthly".into(),
+            next_reset: Some("2025-01-01T00:00:00Z".into()),
+            poll_outcome: POLL_OUTCOME_OK.into(),
+            fetched_at: None,
+        });
+
+        let generation = issue_limits_snapshot_generation();
+        commit_fetched_limits_snapshot(generation, home, &doc, true).expect("commit this fetch");
+
+        let written = read_limits_snapshot_file(home).expect("limits_snapshot.json");
+        let identity_ids: Vec<&str> = written
+            .identities
+            .iter()
+            .map(|id| id.identity_id.as_str())
+            .collect();
+        let pool_ids: Vec<&str> = written
+            .pool_accounts
+            .iter()
+            .map(|row| row.user_id.as_str())
+            .collect();
+        assert_eq!(identity_ids, vec!["live-id@example.com"]);
+        assert_eq!(
+            pool_ids, identity_ids,
+            "poolAccounts must match identities written this fetch"
+        );
+        assert_eq!(written.pool_accounts[0].used_pct, Some(12.0));
+        assert_eq!(written.pool_accounts[0].period, "weekly");
+        assert!(
+            !pool_ids.contains(&"stale-id@example.com"),
+            "stale poolAccounts row from an earlier fetch must not survive on disk"
+        );
+        let raw = fs::read_to_string(home.join(SNAPSHOT_FILE_NAME)).expect("snapshot json");
+        assert!(
+            raw.contains("\"poolAccounts\""),
+            "on-disk JSON uses poolAccounts: {raw}"
+        );
+        assert!(
+            !raw.contains("stale-id@example.com"),
+            "stale id must not remain in the snapshot JSON: {raw}"
+        );
     }
 }

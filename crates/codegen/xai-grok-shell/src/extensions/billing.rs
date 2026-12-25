@@ -576,7 +576,15 @@ fn pool_row_from_poll(
 ) -> Option<crate::auth::LimitsSnapshotIdentity> {
     match polled {
         Ok(resp) => resp.config.as_ref().map(|config| {
-            limits_identity_from_credits_config(identity_id, config, crate::auth::POLL_OUTCOME_OK)
+            let mut row = limits_identity_from_credits_config(
+                identity_id,
+                config,
+                crate::auth::POLL_OUTCOME_OK,
+            );
+            if row.usage_pct.is_none() {
+                row.usage_pct = Some(0.0);
+            }
+            row
         }),
         Err(e) => Some(failed_pool_row(
             identity_id,
@@ -1198,7 +1206,7 @@ pub async fn fetch_supergrok_credits_snapshot_document(
     }
     doc.management = crate::auth::fetch_management_into_snapshot().await;
     record_personal_credits_post_on_the_personal_row(grok_home, &mut doc, None).await;
-    // Persist matching unified percents on the next snapshot write.
+    // Omitted ok pool-slot percents are 0% at store. Do not copy a sibling percent onto that row.
     crate::auth::copy_matching_unified_included_percent(&mut doc);
     doc
 }
@@ -3541,13 +3549,14 @@ mod tests {
         )
         .await;
         let row = result.row.expect("pool slot row");
+        let mut expected = limits_identity_from_credits_config(
+            "pool-user-1",
+            &empty_config(),
+            crate::auth::POLL_OUTCOME_OK,
+        );
+        expected.usage_pct = Some(0.0);
         assert_eq!(
-            row,
-            limits_identity_from_credits_config(
-                "pool-user-1",
-                &empty_config(),
-                crate::auth::POLL_OUTCOME_OK
-            ),
+            row, expected,
             "the second poll with the refreshed token is the slot's reading"
         );
         assert_eq!(
