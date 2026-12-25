@@ -20,7 +20,7 @@ use crate::views::file_search::line_viewer::SelectedPlanCta;
 use clap::Parser;
 use crossterm::event::{Event, KeyCode, KeyModifiers};
 use serial_test::serial;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use xai_grok_shell::session_bus::act::{self, ActError, ActRequest};
@@ -39,24 +39,25 @@ const PLAN_DESC: &str = "update the auth gate please";
 /// Local-only slash: `/rebuild` parks `RunRebuild` and must not mint a fake turn.
 const REBUILD_SLASH: &str = "/rebuild";
 
-struct TempDir(PathBuf);
+/// Short temp root. Bind temp path is `$XDG_RUNTIME_DIR/grok-oss/{id}.sock.{pid}.tmp`.
+/// Linux `sockaddr_un.sun_path` is 108 bytes. Pin under `/tmp`.
+struct TempDir(tempfile::TempDir);
 
 impl TempDir {
-    fn new(name: &str) -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("grok-s5-{name}-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
+    fn new(_name: &str) -> Self {
+        Self(
+            tempfile::Builder::new()
+                .prefix("e")
+                .tempdir_in("/tmp")
+                .expect("short temp dir"),
+        )
     }
 }
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -316,12 +317,12 @@ fn bus_type_inserts_into_the_real_composer_without_enter() {
     let home = TempDir::new("type-home");
     let runtime = TempDir::new("type-run");
     let state = TempDir::new("type-state");
-    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
-    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime.0);
-    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state.0);
-    write_bus_config(&home.0, true);
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state);
+    write_bus_config(&home, true);
     let session_id = unique_session_id("t");
-    let _listener = bind_l1(&runtime.0, &home.0, &session_id);
+    let _listener = bind_l1(&runtime, &home, &session_id);
 
     let mut app = test_app_with_agent();
     arm_app(&mut app, &session_id);
@@ -332,9 +333,9 @@ fn bus_type_inserts_into_the_real_composer_without_enter() {
 
     let origin = origin_id(&session_id, "type");
     act::type_text(act_request(
-        &runtime.0,
-        &home.0,
-        &state.0,
+        &runtime,
+        &home,
+        &state,
         &session_id,
         &origin,
         TYPED,
@@ -363,12 +364,12 @@ fn bus_key_enter_submits_the_real_prompt_when_armed() {
     let home = TempDir::new("key-home");
     let runtime = TempDir::new("key-run");
     let state = TempDir::new("key-state");
-    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
-    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime.0);
-    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state.0);
-    write_bus_config(&home.0, true);
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state);
+    write_bus_config(&home, true);
     let session_id = unique_session_id("k");
-    let _listener = bind_l1(&runtime.0, &home.0, &session_id);
+    let _listener = bind_l1(&runtime, &home, &session_id);
 
     let mut app = test_app_with_agent();
     arm_app(&mut app, &session_id);
@@ -381,9 +382,9 @@ fn bus_key_enter_submits_the_real_prompt_when_armed() {
 
     let origin = origin_id(&session_id, "key");
     act::key(act_request(
-        &runtime.0,
-        &home.0,
-        &state.0,
+        &runtime,
+        &home,
+        &state,
         &session_id,
         &origin,
         "Enter",
@@ -403,21 +404,21 @@ fn bus_type_then_enter_submits_exactly_once_with_no_queued_duplicate() {
     let home = TempDir::new("type-enter-home");
     let runtime = TempDir::new("type-enter-run");
     let state = TempDir::new("type-enter-state");
-    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
-    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime.0);
-    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state.0);
-    write_bus_config(&home.0, true);
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state);
+    write_bus_config(&home, true);
     let session_id = unique_session_id("t");
-    let _listener = bind_l1(&runtime.0, &home.0, &session_id);
+    let _listener = bind_l1(&runtime, &home, &session_id);
 
     let mut app = test_app_with_agent();
     arm_app(&mut app, &session_id);
 
     let type_origin = origin_id(&session_id, "type");
     act::type_text(act_request(
-        &runtime.0,
-        &home.0,
-        &state.0,
+        &runtime,
+        &home,
+        &state,
         &session_id,
         &type_origin,
         TYPED,
@@ -435,9 +436,9 @@ fn bus_type_then_enter_submits_exactly_once_with_no_queued_duplicate() {
 
     let key_origin = origin_id(&session_id, "key");
     act::key(act_request(
-        &runtime.0,
-        &home.0,
-        &state.0,
+        &runtime,
+        &home,
+        &state,
         &session_id,
         &key_origin,
         "Enter",
@@ -482,21 +483,21 @@ fn bus_type_stdin_keeps_newlines_in_the_composer() {
     let home = TempDir::new("type-nl-home");
     let runtime = TempDir::new("type-nl-run");
     let state = TempDir::new("type-nl-state");
-    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
-    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime.0);
-    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state.0);
-    write_bus_config(&home.0, true);
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state);
+    write_bus_config(&home, true);
     let session_id = unique_session_id("tnl");
-    let _listener = bind_l1(&runtime.0, &home.0, &session_id);
+    let _listener = bind_l1(&runtime, &home, &session_id);
 
     let mut app = test_app_with_agent();
     arm_app(&mut app, &session_id);
 
     let type_origin = origin_id(&session_id, "type");
     act::type_text(act_request(
-        &runtime.0,
-        &home.0,
-        &state.0,
+        &runtime,
+        &home,
+        &state,
         &session_id,
         &type_origin,
         NEWLINE_TYPED,
@@ -515,9 +516,9 @@ fn bus_type_stdin_keeps_newlines_in_the_composer() {
 
     let key_origin = origin_id(&session_id, "key");
     act::key(act_request(
-        &runtime.0,
-        &home.0,
-        &state.0,
+        &runtime,
+        &home,
+        &state,
         &session_id,
         &key_origin,
         "Enter",
@@ -549,21 +550,21 @@ fn bus_interject_and_queue_keep_newlines() {
     let home = TempDir::new("iq-nl-home");
     let runtime = TempDir::new("iq-nl-run");
     let state = TempDir::new("iq-nl-state");
-    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
-    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime.0);
-    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state.0);
-    write_bus_config(&home.0, true);
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state);
+    write_bus_config(&home, true);
     let session_id = unique_session_id("iqnl");
-    let _listener = bind_l1(&runtime.0, &home.0, &session_id);
+    let _listener = bind_l1(&runtime, &home, &session_id);
 
     let mut app = test_app_with_agent();
     arm_app(&mut app, &session_id);
 
     let interject_origin = origin_id(&session_id, "interject");
     act::interject(act_request(
-        &runtime.0,
-        &home.0,
-        &state.0,
+        &runtime,
+        &home,
+        &state,
         &session_id,
         &interject_origin,
         NEWLINE_TYPED,
@@ -582,9 +583,9 @@ fn bus_interject_and_queue_keep_newlines() {
 
     let queue_origin = origin_id(&session_id, "queue");
     act::queue(act_request(
-        &runtime.0,
-        &home.0,
-        &state.0,
+        &runtime,
+        &home,
+        &state,
         &session_id,
         &queue_origin,
         NEWLINE_TYPED,
@@ -611,21 +612,21 @@ fn bus_type_plan_slash_then_enter_takes_live_submit_not_ack_stall_without_handle
     let home = TempDir::new("plan-enter-home");
     let runtime = TempDir::new("plan-enter-run");
     let state = TempDir::new("plan-enter-state");
-    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
-    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime.0);
-    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state.0);
-    write_bus_config(&home.0, true);
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state);
+    write_bus_config(&home, true);
     let session_id = unique_session_id("p");
-    let _listener = bind_l1(&runtime.0, &home.0, &session_id);
+    let _listener = bind_l1(&runtime, &home, &session_id);
 
     let mut app = test_app_with_agent();
     arm_app(&mut app, &session_id);
 
     let type_origin = origin_id(&session_id, "type");
     act::type_text(act_request(
-        &runtime.0,
-        &home.0,
-        &state.0,
+        &runtime,
+        &home,
+        &state,
         &session_id,
         &type_origin,
         PLAN_SLASH,
@@ -643,9 +644,9 @@ fn bus_type_plan_slash_then_enter_takes_live_submit_not_ack_stall_without_handle
 
     let key_origin = origin_id(&session_id, "key");
     act::key(act_request(
-        &runtime.0,
-        &home.0,
-        &state.0,
+        &runtime,
+        &home,
+        &state,
         &session_id,
         &key_origin,
         "Enter",
@@ -691,21 +692,21 @@ fn bus_type_rebuild_slash_then_enter_does_not_start_fake_turn() {
     let home = TempDir::new("rebuild-enter-home");
     let runtime = TempDir::new("rebuild-enter-run");
     let state = TempDir::new("rebuild-enter-state");
-    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
-    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime.0);
-    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state.0);
-    write_bus_config(&home.0, true);
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state);
+    write_bus_config(&home, true);
     let session_id = unique_session_id("rb");
-    let _listener = bind_l1(&runtime.0, &home.0, &session_id);
+    let _listener = bind_l1(&runtime, &home, &session_id);
 
     let mut app = test_app_with_agent();
     arm_app(&mut app, &session_id);
 
     let type_origin = origin_id(&session_id, "type");
     act::type_text(act_request(
-        &runtime.0,
-        &home.0,
-        &state.0,
+        &runtime,
+        &home,
+        &state,
         &session_id,
         &type_origin,
         REBUILD_SLASH,
@@ -723,9 +724,9 @@ fn bus_type_rebuild_slash_then_enter_does_not_start_fake_turn() {
 
     let key_origin = origin_id(&session_id, "key");
     act::key(act_request(
-        &runtime.0,
-        &home.0,
-        &state.0,
+        &runtime,
+        &home,
+        &state,
         &session_id,
         &key_origin,
         "Enter",
@@ -788,12 +789,12 @@ fn bus_touch_revise_comment_exit_drive_the_real_plan_panel() {
         let home = TempDir::new(&format!("touch-{label}-home"));
         let runtime = TempDir::new(&format!("touch-{label}-run"));
         let state = TempDir::new(&format!("touch-{label}-state"));
-        let _g1 = EnvGuard::set("GROK_HOME", &home.0);
-        let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime.0);
-        let _g3 = EnvGuard::set("XDG_STATE_HOME", &state.0);
-        write_bus_config(&home.0, true);
+        let _g1 = EnvGuard::set("GROK_HOME", &home);
+        let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime);
+        let _g3 = EnvGuard::set("XDG_STATE_HOME", &state);
+        write_bus_config(&home, true);
         let session_id = unique_session_id("r");
-        let _listener = bind_l1(&runtime.0, &home.0, &session_id);
+        let _listener = bind_l1(&runtime, &home, &session_id);
 
         let mut app = test_app_with_agent();
         arm_app(&mut app, &session_id);
@@ -801,9 +802,9 @@ fn bus_touch_revise_comment_exit_drive_the_real_plan_panel() {
 
         let origin = origin_id(&session_id, label);
         act::touch(act_request(
-            &runtime.0,
-            &home.0,
-            &state.0,
+            &runtime,
+            &home,
+            &state,
             &session_id,
             &origin,
             label,
@@ -872,16 +873,16 @@ fn bus_touch_approve_is_rejected_and_plan_approve_has_no_bus_path() {
     let home = TempDir::new("approve-home");
     let runtime = TempDir::new("approve-run");
     let state = TempDir::new("approve-state");
-    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
-    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime.0);
-    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state.0);
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state);
     std::fs::write(
-        home.0.join("config.toml"),
+        home.join("config.toml"),
         "[bus]\nallow_act = true\nallow_approve = false\nallow_plan_approve = false\n",
     )
     .unwrap();
     let session_id = unique_session_id("a");
-    let _listener = bind_l1(&runtime.0, &home.0, &session_id);
+    let _listener = bind_l1(&runtime, &home, &session_id);
 
     let mut app = test_app_with_agent();
     arm_app(&mut app, &session_id);
@@ -889,9 +890,9 @@ fn bus_touch_approve_is_rejected_and_plan_approve_has_no_bus_path() {
 
     let origin = origin_id(&session_id, "approve");
     let err = act::touch(act_request(
-        &runtime.0,
-        &home.0,
-        &state.0,
+        &runtime,
+        &home,
+        &state,
         &session_id,
         &origin,
         "approve",
@@ -922,16 +923,16 @@ fn bus_touch_approve_approves_parked_plan_when_allow_plan_approve_is_true() {
     let home = TempDir::new("approve-on-home");
     let runtime = TempDir::new("approve-on-run");
     let state = TempDir::new("approve-on-state");
-    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
-    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime.0);
-    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state.0);
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state);
     std::fs::write(
-        home.0.join("config.toml"),
+        home.join("config.toml"),
         "[bus]\nallow_act = true\nallow_approve = true\nallow_plan_approve = true\n",
     )
     .unwrap();
     let session_id = unique_session_id("approve-on");
-    let _listener = bind_l1(&runtime.0, &home.0, &session_id);
+    let _listener = bind_l1(&runtime, &home, &session_id);
 
     let mut app = test_app_with_agent();
     arm_app(&mut app, &session_id);
@@ -944,9 +945,9 @@ fn bus_touch_approve_approves_parked_plan_when_allow_plan_approve_is_true() {
     );
 
     act::touch(act_request(
-        &runtime.0,
-        &home.0,
-        &state.0,
+        &runtime,
+        &home,
+        &state,
         &session_id,
         &origin_id(&session_id, "approve-on"),
         "approve",
@@ -979,12 +980,12 @@ fn bus_scroll_moves_the_real_transcript_and_plan_body() {
     let home = TempDir::new("scroll-home");
     let runtime = TempDir::new("scroll-run");
     let state = TempDir::new("scroll-state");
-    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
-    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime.0);
-    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state.0);
-    write_bus_config(&home.0, true);
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state);
+    write_bus_config(&home, true);
     let session_id = unique_session_id("s");
-    let _listener = bind_l1(&runtime.0, &home.0, &session_id);
+    let _listener = bind_l1(&runtime, &home, &session_id);
 
     let mut app = test_app_with_agent();
     arm_app(&mut app, &session_id);
@@ -1011,9 +1012,9 @@ fn bus_scroll_moves_the_real_transcript_and_plan_body() {
 
     let origin = origin_id(&session_id, "scroll");
     act::scroll(act_request(
-        &runtime.0,
-        &home.0,
-        &state.0,
+        &runtime,
+        &home,
+        &state,
         &session_id,
         &origin,
         "3",
@@ -1049,12 +1050,12 @@ fn bus_act_on_non_focused_agent_is_drained() {
     let home = TempDir::new("non-focused-home");
     let runtime = TempDir::new("non-focused-run");
     let state = TempDir::new("non-focused-state");
-    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
-    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime.0);
-    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state.0);
-    write_bus_config(&home.0, true);
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state);
+    write_bus_config(&home, true);
     let session_id = unique_session_id("nf");
-    let _listener = bind_l1(&runtime.0, &home.0, &session_id);
+    let _listener = bind_l1(&runtime, &home, &session_id);
 
     let mut app = test_app_with_agent();
     let focused = active_agent_id(&app);
@@ -1077,9 +1078,9 @@ fn bus_act_on_non_focused_agent_is_drained() {
 
     let origin = origin_id(&session_id, "type");
     act::type_text(act_request(
-        &runtime.0,
-        &home.0,
-        &state.0,
+        &runtime,
+        &home,
+        &state,
         &session_id,
         &origin,
         TYPED,
@@ -1331,8 +1332,8 @@ fn bus_queue_list_shows_local_and_shared_rows_in_display_order() {
 #[serial(eyes_live_grok_home)]
 fn look_shows_queue_rows_and_count() {
     let home = TempDir::new("f1-look");
-    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
-    let mut app = f1_armed(&home.0, true);
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let mut app = f1_armed(&home, true);
     let agent = active_agent_id(&app);
     {
         let av = app.agents.get_mut(&agent).unwrap();
@@ -1369,8 +1370,8 @@ fn look_shows_queue_rows_and_count() {
 #[serial(eyes_live_grok_home)]
 fn bus_queue_cancel_removes_the_row_like_the_cancel_button() {
     let home = TempDir::new("f1-home");
-    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
-    let mut app = f1_armed(&home.0, true);
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let mut app = f1_armed(&home, true);
     let agent = active_agent_id(&app);
     app.agents
         .get_mut(&agent)
@@ -1402,8 +1403,8 @@ fn bus_queue_cancel_removes_the_row_like_the_cancel_button() {
 #[serial(eyes_live_grok_home)]
 fn bus_queue_edit_replaces_text_like_the_edit_button() {
     let home = TempDir::new("f1-home");
-    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
-    let mut app = f1_armed(&home.0, true);
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let mut app = f1_armed(&home, true);
     let agent = active_agent_id(&app);
     app.agents
         .get_mut(&agent)
@@ -1465,8 +1466,8 @@ fn bus_queue_edit_replaces_text_like_the_edit_button() {
 #[serial(eyes_live_grok_home)]
 fn bus_queue_send_now_interjects_like_the_send_now_button() {
     let home = TempDir::new("f1-home");
-    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
-    let mut app = f1_armed(&home.0, true);
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let mut app = f1_armed(&home, true);
     let agent = active_agent_id(&app);
     app.agents
         .get_mut(&agent)
@@ -1501,8 +1502,8 @@ fn bus_queue_send_now_interjects_like_the_send_now_button() {
 #[serial(eyes_live_grok_home)]
 fn bus_queue_move_reorders_rows() {
     let home = TempDir::new("f1-home");
-    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
-    let mut app = f1_armed(&home.0, true);
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let mut app = f1_armed(&home, true);
     let agent = active_agent_id(&app);
     {
         let av = app.agents.get_mut(&agent).unwrap();
@@ -1531,8 +1532,8 @@ fn bus_queue_move_reorders_rows() {
 #[serial(eyes_live_grok_home)]
 fn bus_queue_clear_empties_the_queue() {
     let home = TempDir::new("f1-home");
-    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
-    let mut app = f1_armed(&home.0, true);
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let mut app = f1_armed(&home, true);
     let agent = active_agent_id(&app);
     f1_seed_local_and_shared(&mut app, agent);
     let effects = bus_queue_act(&mut app, agent, BusQueueAct::Clear).unwrap();
@@ -1554,8 +1555,8 @@ fn bus_queue_clear_empties_the_queue() {
 #[serial(eyes_live_grok_home)]
 fn bus_queue_act_refuses_a_stale_index() {
     let home = TempDir::new("f1-home");
-    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
-    let mut app = f1_armed(&home.0, true);
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let mut app = f1_armed(&home, true);
     let agent = active_agent_id(&app);
     app.agents
         .get_mut(&agent)
@@ -1577,8 +1578,8 @@ fn bus_queue_act_refuses_a_stale_index() {
 #[serial(eyes_live_grok_home)]
 fn bus_queue_acts_need_allow_act() {
     let home = TempDir::new("f1-no-act");
-    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
-    let mut app = f1_armed(&home.0, false);
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let mut app = f1_armed(&home, false);
     let agent = active_agent_id(&app);
     app.agents
         .get_mut(&agent)
@@ -1611,8 +1612,8 @@ fn bus_queue_acts_need_allow_act() {
 #[serial(eyes_live_grok_home)]
 fn bus_pause_on_twice_changes_nothing_the_second_time() {
     let home = TempDir::new("f1-home");
-    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
-    let mut app = f1_armed(&home.0, true);
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let mut app = f1_armed(&home, true);
     let agent = active_agent_id(&app);
     assert!(!look_paused(&app));
     let first = bus_press_control(&mut app, agent, "pause.on").unwrap();
@@ -1630,8 +1631,8 @@ fn bus_pause_on_twice_changes_nothing_the_second_time() {
 #[serial(eyes_live_grok_home)]
 fn bus_soft_stop_sets_state_and_look_shows_it() {
     let home = TempDir::new("f1-home");
-    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
-    let mut app = f1_armed(&home.0, true);
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let mut app = f1_armed(&home, true);
     let agent = active_agent_id(&app);
     assert_eq!(look_soft_stop(&app).as_str(), "off");
     let first = bus_press_control(&mut app, agent, "soft_stop.on").unwrap();
@@ -1655,8 +1656,8 @@ fn bus_soft_stop_sets_state_and_look_shows_it() {
 #[serial(eyes_live_grok_home)]
 fn bus_press_dispatches_the_same_action_as_a_click() {
     let home = TempDir::new("f1-home");
-    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
-    let mut app = f1_armed(&home.0, true);
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let mut app = f1_armed(&home, true);
     let agent = active_agent_id(&app);
     app.agents.get_mut(&agent).unwrap().session.state = AgentState::TurnRunning;
     let mut click_app = test_app_with_agent();
@@ -1684,8 +1685,8 @@ fn bus_press_dispatches_the_same_action_as_a_click() {
 #[serial(eyes_live_grok_home)]
 fn bus_press_plan_approve_needs_allow_plan_approve() {
     let home = TempDir::new("f1-home");
-    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
-    write_bus_config_flags(&home.0, true, false, false);
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    write_bus_config_flags(&home, true, false, false);
     let mut app = test_app_with_agent();
     arm_app(&mut app, SESSION);
     let agent = active_agent_id(&app);
@@ -1704,8 +1705,8 @@ fn bus_press_plan_approve_needs_allow_plan_approve() {
 #[serial(eyes_live_grok_home)]
 fn bus_press_tool_permission_needs_allow_approve() {
     let home = TempDir::new("f1-home");
-    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
-    write_bus_config_flags(&home.0, true, false, false);
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    write_bus_config_flags(&home, true, false, false);
     let mut app = test_app_with_agent();
     arm_app(&mut app, SESSION);
     let agent = active_agent_id(&app);
@@ -1728,8 +1729,8 @@ fn bus_press_tool_permission_needs_allow_approve() {
 #[serial(eyes_live_grok_home)]
 fn operator_keystroke_still_preempts_press() {
     let home = TempDir::new("f1-home");
-    let _g1 = EnvGuard::set("GROK_HOME", &home.0);
-    let mut app = f1_armed(&home.0, true);
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let mut app = f1_armed(&home, true);
     let agent = active_agent_id(&app);
     let at = Instant::now();
     send_terminal_char(&mut app, 'x', at);

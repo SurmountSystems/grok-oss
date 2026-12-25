@@ -8,6 +8,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use xai_grok_shell::session_bus::act::{self, ActAccepted, ActRequest};
@@ -794,11 +795,13 @@ fn look_reply_fields(session_id: &str, snap: &SessionLookState) -> Value {
 }
 
 fn unique_origin(method: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    format!("bus-{method}-{}-{nanos}", std::process::id())
+    static N: AtomicU32 = AtomicU32::new(0);
+    format!(
+        "o{:.4}-{:x}-{:x}",
+        method,
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 fn run_type(name: &str, client: &str, text: &[String], stdin: bool, submit: bool) -> Result<()> {
@@ -1697,7 +1700,8 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
     use tempfile::TempDir;
     use xai_grok_shell::session_bus::events::{RaiseEventRequest, raise_event};
     use xai_grok_shell::session_bus::listen::{
@@ -1726,12 +1730,19 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
     }
 
+    /// Bind temp is `$XDG_RUNTIME_DIR/grok-oss/{id}.sock.{pid}.tmp`.
+    /// Linux `sockaddr_un.sun_path` is 108 bytes. Pin under `/tmp` with prefix `e`.
+    fn short_temp(expect: &'static str) -> TempDir {
+        tempfile::Builder::new()
+            .prefix("e")
+            .tempdir_in("/tmp")
+            .expect(expect)
+    }
+
     fn unique_session_id(tag: &str) -> String {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        format!("sess-b1c-{tag}-{}-{nanos}", std::process::id())
+        static N: AtomicU32 = AtomicU32::new(0);
+        // `as_nanos()` was 19 digits and overflowed sun_path. Truncated tag + hex tick.
+        format!("e{:.6}-{:x}", tag, N.fetch_add(1, Ordering::Relaxed))
     }
 
     fn l1_bind<'a>(xdg: &'a Path, session_id: &'a str) -> BindRequest<'a> {
@@ -2014,8 +2025,8 @@ mod tests {
     }
 
     fn start_nested_look(tag: &str) -> NestedLookLive {
-        let xdg = TempDir::new().expect("xdg runtime dir");
-        let grok_home = TempDir::new().expect("grok home");
+        let xdg = short_temp("xdg runtime dir");
+        let grok_home = short_temp("grok home");
         prepare_runtime(xdg.path(), grok_home.path());
         let session_id = unique_session_id(tag);
         let mut listener =
@@ -2036,8 +2047,8 @@ mod tests {
     #[test]
     #[serial_test::serial(bus_b1c_cli)]
     fn wait_for_session_row_or_fail_times_out_with_error_toon() {
-        let xdg = TempDir::new().expect("xdg runtime dir");
-        let grok_home = TempDir::new().expect("grok home");
+        let xdg = short_temp("xdg runtime dir");
+        let grok_home = short_temp("grok home");
         prepare_runtime(xdg.path(), grok_home.path());
         let session_id = unique_session_id("wait-timeout");
         let _listener =
@@ -2067,8 +2078,8 @@ mod tests {
 
     #[test]
     fn bus_sessions_reports_id_binary_version_and_built_at() {
-        let xdg = TempDir::new().expect("xdg runtime dir");
-        let grok_home = TempDir::new().expect("grok home");
+        let xdg = short_temp("xdg runtime dir");
+        let grok_home = short_temp("grok home");
         prepare_runtime(xdg.path(), grok_home.path());
         let session_id = unique_session_id("stamp");
         let _listener =
@@ -2094,8 +2105,8 @@ mod tests {
 
     #[test]
     fn bus_sessions_reports_running_binary_not_installed_binary() {
-        let xdg = TempDir::new().expect("xdg runtime dir");
-        let grok_home = TempDir::new().expect("grok home");
+        let xdg = short_temp("xdg runtime dir");
+        let grok_home = short_temp("grok home");
         prepare_runtime(xdg.path(), grok_home.path());
         let session_id = unique_session_id("running");
         let mut listener =
@@ -2124,8 +2135,8 @@ mod tests {
     #[test]
     #[serial_test::serial(bus_b1c_cli)]
     fn grok_oss_bus_sessions_stdout_is_toon_v1() {
-        let xdg = TempDir::new().expect("xdg runtime dir");
-        let grok_home = TempDir::new().expect("grok home");
+        let xdg = short_temp("xdg runtime dir");
+        let grok_home = short_temp("grok home");
         prepare_runtime(xdg.path(), grok_home.path());
         let session_id = unique_session_id("sessions-toon");
         let mut listener =
@@ -2161,8 +2172,8 @@ mod tests {
     #[test]
     #[serial_test::serial(bus_b1c_cli)]
     fn grok_oss_bus_connect_by_session_id_arms_that_session() {
-        let xdg = TempDir::new().expect("xdg runtime dir");
-        let grok_home = TempDir::new().expect("grok home");
+        let xdg = short_temp("xdg runtime dir");
+        let grok_home = short_temp("grok home");
         prepare_runtime(xdg.path(), grok_home.path());
         let session_id = unique_session_id("connect-id");
         let mut listener =
@@ -2184,8 +2195,8 @@ mod tests {
     #[test]
     #[serial_test::serial(bus_b1c_cli)]
     fn grok_oss_bus_connect_by_id_ignores_duplicate_titles() {
-        let xdg = TempDir::new().expect("xdg runtime dir");
-        let grok_home = TempDir::new().expect("grok home");
+        let xdg = short_temp("xdg runtime dir");
+        let grok_home = short_temp("grok home");
         prepare_runtime(xdg.path(), grok_home.path());
         let id_a = unique_session_id("dup-a");
         let id_b = unique_session_id("dup-b");
@@ -2215,8 +2226,8 @@ mod tests {
     #[test]
     #[serial_test::serial(bus_b1c_cli)]
     fn grok_oss_bus_connect_by_generated_title_from_summary_json() {
-        let xdg = TempDir::new().expect("xdg runtime dir");
-        let grok_home = TempDir::new().expect("grok home");
+        let xdg = short_temp("xdg runtime dir");
+        let grok_home = short_temp("grok home");
         prepare_runtime(xdg.path(), grok_home.path());
         let session_id = unique_session_id("generated-title");
         let _listener =
@@ -2257,8 +2268,8 @@ mod tests {
     #[test]
     #[serial_test::serial(bus_b1c_cli)]
     fn grok_oss_bus_disconnect_by_session_id() {
-        let xdg = TempDir::new().expect("xdg runtime dir");
-        let grok_home = TempDir::new().expect("grok home");
+        let xdg = short_temp("xdg runtime dir");
+        let grok_home = short_temp("grok home");
         prepare_runtime(xdg.path(), grok_home.path());
         let session_id = unique_session_id("disconnect-id");
         let mut listener =
@@ -2289,8 +2300,8 @@ mod tests {
     #[test]
     #[serial_test::serial(bus_b1c_cli)]
     fn grok_oss_bus_connect_ambiguous_name_error_lists_binary_per_match() {
-        let xdg = TempDir::new().expect("xdg runtime dir");
-        let grok_home = TempDir::new().expect("grok home");
+        let xdg = short_temp("xdg runtime dir");
+        let grok_home = short_temp("grok home");
         prepare_runtime(xdg.path(), grok_home.path());
         let id_a = unique_session_id("amb-a");
         let id_b = unique_session_id("amb-b");
@@ -2347,8 +2358,8 @@ mod tests {
     #[test]
     #[serial_test::serial(bus_b1c_cli)]
     fn grok_oss_bus_connect_requires_allow_act() {
-        let xdg = TempDir::new().expect("xdg runtime dir");
-        let grok_home = TempDir::new().expect("grok home");
+        let xdg = short_temp("xdg runtime dir");
+        let grok_home = short_temp("grok home");
         prepare_runtime(xdg.path(), grok_home.path());
         write_bus_config(grok_home.path(), "[bus]\nallow_act = false\n");
         let session_id = unique_session_id("allow-act");
@@ -2390,8 +2401,8 @@ mod tests {
     #[test]
     #[serial_test::serial(bus_b1c_cli)]
     fn grok_oss_bus_connect_arms_and_records_client() {
-        let xdg = TempDir::new().expect("xdg runtime dir");
-        let grok_home = TempDir::new().expect("grok home");
+        let xdg = short_temp("xdg runtime dir");
+        let grok_home = short_temp("grok home");
         prepare_runtime(xdg.path(), grok_home.path());
         let session_id = unique_session_id("record-client");
         let _listener =
@@ -2421,8 +2432,8 @@ mod tests {
     #[test]
     #[serial_test::serial(bus_b1c_cli)]
     fn grok_oss_bus_disconnect_always_allowed() {
-        let xdg = TempDir::new().expect("xdg runtime dir");
-        let grok_home = TempDir::new().expect("grok home");
+        let xdg = short_temp("xdg runtime dir");
+        let grok_home = short_temp("grok home");
         prepare_runtime(xdg.path(), grok_home.path());
         let session_id = unique_session_id("disc-allow");
         let _listener =
@@ -2454,8 +2465,8 @@ mod tests {
     #[serial_test::serial(bus_b1c_cli)]
     #[allow(non_snake_case)]
     fn grok_oss_bus_connect_without_client_flag_uses_GROK_BUS_CLIENT() {
-        let xdg = TempDir::new().expect("xdg runtime dir");
-        let grok_home = TempDir::new().expect("grok home");
+        let xdg = short_temp("xdg runtime dir");
+        let grok_home = short_temp("grok home");
         prepare_runtime(xdg.path(), grok_home.path());
         let session_id = unique_session_id("env-client");
         let _listener =
@@ -2500,8 +2511,8 @@ mod tests {
     #[test]
     #[serial_test::serial(bus_b1c_cli)]
     fn bus_connect_cli_accepts_omitted_client_and_resolves_display_name() {
-        let xdg = TempDir::new().expect("xdg runtime dir");
-        let grok_home = TempDir::new().expect("grok home");
+        let xdg = short_temp("xdg runtime dir");
+        let grok_home = short_temp("grok home");
         prepare_runtime(xdg.path(), grok_home.path());
         fs::write(
             grok_home.path().join("bus_client.json"),
@@ -2700,8 +2711,8 @@ mod tests {
     #[test]
     #[serial_test::serial(bus_b1c_cli)]
     fn grok_oss_bus_expect_sends_length_prefixed_toon_on_the_live_session_socket() {
-        let xdg = TempDir::new().expect("xdg runtime dir");
-        let grok_home = TempDir::new().expect("grok home");
+        let xdg = short_temp("xdg runtime dir");
+        let grok_home = short_temp("grok home");
         prepare_runtime(xdg.path(), grok_home.path());
         let session_id = unique_session_id("expect-socket");
         let listener = bind_session_socket(l1_bind(xdg.path(), &session_id)).expect("bind session");
@@ -2810,8 +2821,8 @@ mod tests {
     #[test]
     #[serial_test::serial(bus_b1c_cli)]
     fn bus_act_from_other_client_is_refused_with_not_armed() {
-        let xdg = TempDir::new().expect("xdg runtime dir");
-        let grok_home = TempDir::new().expect("grok home");
+        let xdg = short_temp("xdg runtime dir");
+        let grok_home = short_temp("grok home");
         prepare_runtime(xdg.path(), grok_home.path());
         let session_id = unique_session_id("other-act");
         let _listener =
@@ -2843,8 +2854,8 @@ mod tests {
     #[test]
     #[serial_test::serial(bus_b1c_cli)]
     fn grok_oss_bus_connect_ambiguous_name_errors_and_arms_nothing() {
-        let xdg = TempDir::new().expect("xdg runtime dir");
-        let grok_home = TempDir::new().expect("grok home");
+        let xdg = short_temp("xdg runtime dir");
+        let grok_home = short_temp("grok home");
         prepare_runtime(xdg.path(), grok_home.path());
         let id_a = unique_session_id("amb-orig-a");
         let id_b = unique_session_id("amb-orig-b");
@@ -3254,8 +3265,8 @@ mod tests {
         }
 
         {
-            let xdg = TempDir::new().expect("xdg runtime dir");
-            let grok_home = TempDir::new().expect("grok home");
+            let xdg = short_temp("xdg runtime dir");
+            let grok_home = short_temp("grok home");
             prepare_runtime(xdg.path(), grok_home.path());
             let session_id = unique_session_id("no-session");
             let sock = grok_oss_dir(xdg.path()).join(format!("{session_id}.sock"));
@@ -3271,8 +3282,8 @@ mod tests {
         }
 
         {
-            let xdg = TempDir::new().expect("xdg runtime dir");
-            let grok_home = TempDir::new().expect("grok home");
+            let xdg = short_temp("xdg runtime dir");
+            let grok_home = short_temp("grok home");
             prepare_runtime(xdg.path(), grok_home.path());
             let session_id = unique_session_id("unknown-turn");
             let mut listener =
@@ -3294,8 +3305,8 @@ mod tests {
         }
 
         {
-            let xdg = TempDir::new().expect("xdg runtime dir");
-            let grok_home = TempDir::new().expect("grok home");
+            let xdg = short_temp("xdg runtime dir");
+            let grok_home = short_temp("grok home");
             prepare_runtime(xdg.path(), grok_home.path());
             let session_id = unique_session_id("too-large");
             let sock = grok_oss_dir(xdg.path()).join(format!("{session_id}.sock"));
@@ -3338,8 +3349,8 @@ mod tests {
     #[test]
     #[serial_test::serial(bus_b1c_cli)]
     fn bus_type_over_the_size_limit_prints_text_too_large() {
-        let xdg = TempDir::new().expect("xdg runtime dir");
-        let grok_home = TempDir::new().expect("grok home");
+        let xdg = short_temp("xdg runtime dir");
+        let grok_home = short_temp("grok home");
         prepare_runtime(xdg.path(), grok_home.path());
         let session_id = unique_session_id("type-too-large");
         let listener = bind_session_socket(l1_bind(xdg.path(), &session_id)).expect("bind session");
@@ -3646,8 +3657,8 @@ mod tests {
     #[test]
     #[serial_test::serial(bus_b1c_cli)]
     fn bus_plan_cli_prints_plans_table_from_inventory() {
-        let xdg = TempDir::new().expect("xdg runtime dir");
-        let grok_home = TempDir::new().expect("grok home");
+        let xdg = short_temp("xdg runtime dir");
+        let grok_home = short_temp("grok home");
         prepare_runtime(xdg.path(), grok_home.path());
         let session_id = unique_session_id("plan-inventory");
         let _listener =
@@ -3762,8 +3773,8 @@ mod tests {
     #[test]
     #[serial_test::serial(bus_b1c_cli)]
     fn bus_command_with_stdout_already_closed_exits_zero_without_panic() {
-        let xdg = TempDir::new().expect("xdg runtime dir");
-        let grok_home = TempDir::new().expect("grok home");
+        let xdg = short_temp("xdg runtime dir");
+        let grok_home = short_temp("grok home");
         prepare_runtime(xdg.path(), grok_home.path());
         let session_id = unique_session_id("closed-stdout");
         let _listener =

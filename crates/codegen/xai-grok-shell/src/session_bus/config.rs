@@ -341,20 +341,28 @@ mod plan_approve_touch_tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
+    /// sun_path is 108 bytes. Pin under `/tmp` with prefix `e` so a long
+    /// `$TMPDIR` plus `.sock.<pid>.tmp` cannot overflow bind.
     fn unique_xdg() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "grok-bus-plan-approve-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dir = match tempfile::Builder::new().prefix("e").tempdir_in("/tmp") {
+            Ok(dir) => dir,
+            Err(_) => tempfile::Builder::new()
+                .prefix("e")
+                .tempdir()
+                .expect("short xdg"),
+        };
+        let dir = dir.keep();
         let grok = dir.join("grok-oss");
         std::fs::create_dir_all(&grok).expect("mkdir grok-oss");
         std::fs::set_permissions(&grok, std::fs::Permissions::from_mode(0o700)).expect("chmod");
         dir
+    }
+
+    /// Short labels only. `unique_xdg` already unique-izes the runtime dir.
+    /// pid + nanos in the session id overflowed Unix `SUN_LEN` on
+    /// `$XDG_RUNTIME_DIR/grok-oss/<session>.sock`.
+    fn unique_session(label: &str) -> String {
+        label.to_string()
     }
 
     fn write_config(grok_home: &Path, body: &str) {
@@ -400,7 +408,7 @@ mod plan_approve_touch_tests {
             &grok_home,
             "[bus]\nallow_act = true\nallow_plan_approve = false\n",
         );
-        let session_id = format!("plan-approve-false-{}", std::process::id());
+        let session_id = unique_session("plan-approve-false");
         let _listener = bind_armed(&xdg, &session_id);
         let err = act::touch(act_request(
             &xdg,
@@ -425,7 +433,7 @@ mod plan_approve_touch_tests {
             &grok_home,
             "[bus]\nallow_act = true\nallow_plan_approve = true\n",
         );
-        let session_id = format!("plan-approve-true-{}", std::process::id());
+        let session_id = unique_session("plan-approve-true");
         let _listener = bind_armed(&xdg, &session_id);
         let accepted = act::touch(act_request(
             &xdg,

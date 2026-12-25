@@ -453,19 +453,25 @@ mod wave1_live_socket_tests {
         transcript_over_socket, unregister_live,
     };
     use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
+    /// sun_path is 108 bytes. Pin under `/tmp` with prefix `e` so a long
+    /// `$TMPDIR` plus `.sock.<pid>.tmp` cannot overflow bind.
     fn unique_xdg() -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "grok-oss-wave1-methods-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&path).expect("xdg");
-        path
+        let dir = match tempfile::Builder::new().prefix("e").tempdir_in("/tmp") {
+            Ok(dir) => dir,
+            Err(_) => tempfile::Builder::new()
+                .prefix("e")
+                .tempdir()
+                .expect("short xdg"),
+        };
+        dir.keep()
+    }
+
+    /// Short labels only. `unique_xdg` already unique-izes the runtime dir.
+    /// pid + nanos in the session id overflowed Unix `SUN_LEN` on
+    /// `$XDG_RUNTIME_DIR/grok-oss/<session>.sock`.
+    fn unique_session(label: &str) -> String {
+        label.to_string()
     }
 
     fn bind_live(
@@ -488,7 +494,7 @@ mod wave1_live_socket_tests {
         let xdg = unique_xdg();
         let grok_home = xdg.join("home");
         std::fs::create_dir_all(&grok_home).expect("home");
-        let session_id = format!("wave1-sessions-{}", std::process::id());
+        let session_id = unique_session("wave1-sessions");
         let mut listener = bind_live(&xdg, &session_id);
         listener.set_title("Goldfish");
         listener.set_binary_identity("1.0.45 (deadbeef)", "2026-12-11T00:00:00Z");
@@ -530,7 +536,7 @@ mod wave1_live_socket_tests {
         let xdg = unique_xdg();
         let grok_home = xdg.join("home");
         std::fs::create_dir_all(&grok_home).expect("home");
-        let session_id = format!("wave1-look-{}", std::process::id());
+        let session_id = unique_session("wave1-look");
         let mut listener = bind_live(&xdg, &session_id);
         listener.set_look_state(SessionLookState {
             turns: vec![
@@ -586,7 +592,7 @@ mod wave1_live_socket_tests {
     #[test]
     fn transcript_over_socket_survives_empty_process_local_map() {
         let xdg = unique_xdg();
-        let session_id = format!("wave1-transcript-{}", std::process::id());
+        let session_id = unique_session("wave1-transcript");
         let mut listener = bind_live(&xdg, &session_id);
         listener.set_transcript_turns(vec![
             TranscriptTurn {
@@ -619,7 +625,7 @@ mod wave1_live_socket_tests {
         let xdg = unique_xdg();
         let grok_home = xdg.join("home");
         std::fs::create_dir_all(&grok_home).expect("home");
-        let session_id = format!("sess-resolve-{}", std::process::id());
+        let session_id = unique_session("sess-resolve");
         let mut listener = bind_live(&xdg, &session_id);
         listener.set_title("Goldfish");
         unregister_live(&session_id);
@@ -648,7 +654,7 @@ mod wave1_live_socket_tests {
         let xdg = unique_xdg();
         let grok_home = xdg.join("home");
         std::fs::create_dir_all(&grok_home).expect("home");
-        let session_id = format!("sess-score-{}", std::process::id());
+        let session_id = unique_session("sess-score");
         let _listener = bind_live(&xdg, &session_id);
         unregister_live(&session_id);
         score(LookRequest {
@@ -664,7 +670,7 @@ mod wave1_live_socket_tests {
         let xdg = unique_xdg();
         let grok_home = xdg.join("home");
         std::fs::create_dir_all(&grok_home).expect("home");
-        let session_id = format!("sess-subagents-{}", std::process::id());
+        let session_id = unique_session("sess-subagents");
         let _listener = bind_live(&xdg, &session_id);
         unregister_live(&session_id);
         subagents(LookRequest {
@@ -680,7 +686,7 @@ mod wave1_live_socket_tests {
         let xdg = unique_xdg();
         let grok_home = xdg.join("home");
         std::fs::create_dir_all(&grok_home).expect("home");
-        let session_id = format!("wave1-owns-{}", std::process::id());
+        let session_id = unique_session("wave1-owns");
         let mut listener = bind_live(&xdg, &session_id);
         listener.set_write_paths(SessionLayer::L1, &["src/foo.rs"]);
         unregister_live(&session_id);
@@ -762,13 +768,27 @@ mod bus_plan_tests {
         .expect("plan_mode.json");
     }
 
+    fn short_temp(label: &'static str) -> TempDir {
+        match tempfile::Builder::new().prefix("e").tempdir_in("/tmp") {
+            Ok(dir) => dir,
+            Err(_) => tempfile::Builder::new().prefix("e").tempdir().expect(label),
+        }
+    }
+
+    /// Short labels only. `short_temp` already unique-izes the runtime dir.
+    /// pid + nanos in the session id overflowed Unix `SUN_LEN` on
+    /// `$XDG_RUNTIME_DIR/grok-oss/<session>.sock`.
+    fn unique_session(label: &str) -> String {
+        label.to_string()
+    }
+
     fn plan_fixture() -> PlanFixture {
         assert!(is_crockford_ulid(OLDER_ULID));
         assert!(is_crockford_ulid(NEWER_ULID));
         assert!(NEWER_ULID > OLDER_ULID, "ULID string order is time order");
-        let xdg = TempDir::new().expect("xdg");
-        let grok_home = TempDir::new().expect("grok home");
-        let session_id = format!("bus-plan-{}", std::process::id());
+        let xdg = short_temp("xdg");
+        let grok_home = short_temp("grok home");
+        let session_id = unique_session("bus-plan");
         let session_dir = grok_home
             .path()
             .join("sessions")
@@ -876,9 +896,9 @@ mod bus_plan_tests {
 
     #[test]
     fn bus_plan_does_not_mint_a_ulid_when_the_session_dir_is_missing() {
-        let xdg = TempDir::new().expect("xdg");
-        let grok_home = TempDir::new().expect("grok home");
-        let session_id = format!("bus-plan-missing-{}", std::process::id());
+        let xdg = short_temp("xdg");
+        let grok_home = short_temp("grok home");
+        let session_id = unique_session("bus-plan-missing");
         let sessions = grok_home.path().join("sessions");
         fs::create_dir_all(&sessions).expect("sessions");
         let session_dir = sessions.join(&session_id);

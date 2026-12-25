@@ -35,15 +35,18 @@ fn chmod_0700(path: &Path) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
 }
 
+/// Short labels only. `short_temp` already unique-izes the runtime dir.
+/// pid + nanos in the session id overflowed Unix `SUN_LEN` on
+/// `$XDG_RUNTIME_DIR/grok-oss/<session>.sock`.
 fn unique_session(label: &str) -> String {
-    format!(
-        "{label}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    )
+    label.to_string()
+}
+
+fn short_temp(label: &'static str) -> TempDir {
+    match tempfile::Builder::new().prefix("e").tempdir_in("/tmp") {
+        Ok(dir) => dir,
+        Err(_) => tempfile::Builder::new().prefix("e").tempdir().expect(label),
+    }
 }
 
 fn l1_bind<'a>(xdg: &'a Path, session_id: &'a str) -> BindRequest<'a> {
@@ -94,8 +97,8 @@ fn bind_live_transcript(
     session_id: &str,
     turns: Vec<TranscriptTurn>,
 ) -> (TempDir, TempDir, SessionListener) {
-    let xdg = TempDir::new().expect("xdg runtime dir");
-    let grok_home = TempDir::new().expect("grok home");
+    let xdg = short_temp("xdg runtime dir");
+    let grok_home = short_temp("grok home");
     let grok_oss = grok_oss_dir(xdg.path());
     fs::create_dir_all(&grok_oss).expect("mkdir grok-oss");
     chmod_0700(&grok_oss);
@@ -126,8 +129,8 @@ fn in_process_transcript(
 
 #[test]
 fn transcript_since_turn_id_returns_deltas_only() {
-    let xdg = TempDir::new().expect("xdg runtime dir");
-    let grok_home = TempDir::new().expect("grok home");
+    let xdg = short_temp("xdg runtime dir");
+    let grok_home = short_temp("grok home");
     let listener = bind_with_six_turns(xdg.path(), &grok_oss_dir(xdg.path()), "sess-transcript");
     let slice = transcript(TranscriptRequest {
         xdg_runtime_dir: xdg.path(),
@@ -155,8 +158,8 @@ fn transcript_since_turn_id_returns_deltas_only() {
 
 #[test]
 fn transcript_does_not_return_the_full_session_text() {
-    let xdg = TempDir::new().expect("xdg runtime dir");
-    let grok_home = TempDir::new().expect("grok home");
+    let xdg = short_temp("xdg runtime dir");
+    let grok_home = short_temp("grok home");
     let listener = bind_with_six_turns(
         xdg.path(),
         &grok_oss_dir(xdg.path()),

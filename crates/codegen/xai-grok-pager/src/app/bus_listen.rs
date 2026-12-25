@@ -119,14 +119,6 @@ pub(crate) fn publish_live_sessions(app: &AppView) {
                 listener.set_transcript_turns(transcript_turns_from_agent(agent));
                 publish_write_paths(listener, agent);
             }
-            if agent.bus_arm.connected_session() == Some(id.as_str())
-                && let (Some(client_id), Some(display)) = (
-                    agent.bus_arm.connected_client_id(),
-                    agent.bus_arm.connected_client(),
-                )
-            {
-                let _ = set_session_connected_identity(&id, client_id, display);
-            }
             ingest_look_if_changed(agent, &next_look);
         }
         // A session replaced inside this process (a new session in the same
@@ -2593,16 +2585,23 @@ mod look_stream_d_activity_tests {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant};
     use tempfile::TempDir;
     use xai_grok_shell::session_bus::listen::{send_look, set_session_connected_client};
 
+    /// Bind temp is `$XDG_RUNTIME_DIR/grok-oss/{id}.sock.{pid}.tmp`.
+    /// Linux `sockaddr_un.sun_path` is 108 bytes. Pin under `/tmp` with prefix `e`.
+    fn short_temp(expect: &'static str) -> TempDir {
+        tempfile::Builder::new()
+            .prefix("e")
+            .tempdir_in("/tmp")
+            .expect(expect)
+    }
+
     fn unique_session_id(tag: &str) -> String {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        format!("chip-{tag}-{nanos}-{}", std::process::id())
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        format!("e{:.6}-{:x}", tag, N.fetch_add(1, Ordering::Relaxed))
     }
 
     struct ArmedListen {
@@ -2620,7 +2619,7 @@ mod look_stream_d_activity_tests {
     }
 
     fn arm_listen(tag: &str) -> ArmedListen {
-        let xdg = TempDir::new().expect("xdg temp");
+        let xdg = short_temp("xdg temp");
         let session_id = unique_session_id(tag);
         let listener = bind_session_socket(BindRequest {
             xdg_runtime_dir: xdg.path(),
@@ -2877,13 +2876,13 @@ mod look_stream_d_activity_tests {
     }
 
     fn bind_unconnected(tag: &str) -> (ArmedListen, tempfile::TempDir) {
-        let grok_home = tempfile::TempDir::new().expect("grok home");
+        let grok_home = short_temp("grok home");
         std::fs::write(
             grok_home.path().join("config.toml"),
             "[bus]\nallow_act = true\n",
         )
         .expect("write bus config");
-        let xdg = TempDir::new().expect("xdg temp");
+        let xdg = short_temp("xdg temp");
         let session_id = unique_session_id(tag);
         let listener = bind_session_socket(BindRequest {
             xdg_runtime_dir: xdg.path(),
@@ -3100,14 +3099,7 @@ mod look_stream_d_activity_tests {
         buffer.set_string(0, 0, "[↗]", ratatui::style::Style::default());
         buffer.set_string(0, 1, "Isolated Preview", ratatui::style::Style::default());
         super::publish_last_presented_buffer(&armed.session_id, &buffer);
-        let path = std::env::temp_dir().join(format!(
-            "grok-oss-bus-screen-pager-{}-{}.png",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let path = PathBuf::from("/tmp").join(format!("e{:.6}.png", armed.session_id));
         let _ = std::fs::remove_file(&path);
         let request = xai_grok_shell::session_bus::screen::ScreenRequest {
             ansi: false,
@@ -3216,16 +3208,23 @@ mod session_replaced_tests {
     use tempfile::TempDir;
     use xai_grok_test_support::EnvGuard;
 
+    fn short_temp() -> TempDir {
+        tempfile::Builder::new()
+            .prefix("e")
+            .tempdir_in("/tmp")
+            .expect("short temp dir")
+    }
+
     /// Grok OSS: #301. Starting a new session in the same process must close
     /// the old session's bus socket and unlink it, so `bus sessions` shows one
     /// live entry per process.
     #[test]
     #[serial_test::serial]
     fn starting_a_new_session_in_the_same_process_unbinds_the_old_bus_socket() {
-        let xdg = TempDir::new().expect("xdg temp");
+        let xdg = short_temp();
         let _env = EnvGuard::set("XDG_RUNTIME_DIR", xdg.path());
-        let old_id = format!("replaced-old-{}", std::process::id());
-        let new_id = format!("replaced-new-{}", std::process::id());
+        let old_id = "eold".to_string();
+        let new_id = "enew".to_string();
         let mut app = test_app();
         let mut agent = make_agent();
         let agent_id = agent.session.id;
@@ -3271,14 +3270,16 @@ mod publish_live_sessions_rearm_tests {
     use xai_grok_test_support::EnvGuard;
 
     fn unique_session(tag: &str) -> String {
-        format!(
-            "rearm-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        )
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        format!("e{:.6}-{:x}", tag, N.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn short_temp(expect: &'static str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("e")
+            .tempdir_in("/tmp")
+            .expect(expect)
     }
 
     /// After bind, LiveMeta can be cleared while `bus_arm` is still armed.
@@ -3287,8 +3288,8 @@ mod publish_live_sessions_rearm_tests {
     #[test]
     #[serial_test::serial]
     fn publish_live_sessions_after_live_meta_cleared_does_not_rearm() {
-        let xdg = tempfile::TempDir::new().expect("xdg");
-        let grok_home = tempfile::TempDir::new().expect("grok_home");
+        let xdg = short_temp("xdg");
+        let grok_home = short_temp("grok_home");
         let _xdg = EnvGuard::set("XDG_RUNTIME_DIR", xdg.path());
         let _thread_home = xai_dirs::set_thread_grok_home_for_tests(grok_home.path());
         let session = unique_session("cleared");
@@ -3374,10 +3375,17 @@ mod ingest_plan_path_resolve_tests {
         xai_grok_shell::util::grok_home::sessions_cwd_dir(cwd).join(session_id)
     }
 
+    fn short_temp() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("e")
+            .tempdir_in("/tmp")
+            .expect("home")
+    }
+
     #[serial_test::serial(GROK_HOME)]
     #[test]
     fn ingest_plan_path_reads_newer_ulid_when_older_plan_md_exists_without_plan_file() {
-        let home = tempfile::tempdir().expect("home");
+        let home = short_temp();
         let _guard = xai_dirs::set_thread_grok_home_for_tests(home.path());
         let cwd = "/tmp/ingest-plan-mtime";
         let session_id = "ingest-plan-mtime";
@@ -3396,7 +3404,7 @@ mod ingest_plan_path_resolve_tests {
     #[serial_test::serial(GROK_HOME)]
     #[test]
     fn ingest_plan_path_reads_ulid_named_in_plan_mode_json() {
-        let home = tempfile::tempdir().expect("home");
+        let home = short_temp();
         let _guard = xai_dirs::set_thread_grok_home_for_tests(home.path());
         let cwd = "/tmp/ingest-plan-json";
         let session_id = "ingest-plan-json";
@@ -3421,7 +3429,7 @@ mod ingest_plan_path_resolve_tests {
     #[serial_test::serial(GROK_HOME)]
     #[test]
     fn ingest_plan_path_reads_plan_ulid_when_plan_md_is_missing() {
-        let home = tempfile::tempdir().expect("home");
+        let home = short_temp();
         let _guard = xai_dirs::set_thread_grok_home_for_tests(home.path());
         let cwd = "/tmp/ingest-plan-missing";
         let session_id = "ingest-plan-missing";
