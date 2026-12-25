@@ -5,6 +5,9 @@ edition.workspace = true
 license = "Apache-2.0"
 description = "Image validation and transcoding shared by Grok tools and clients"
 
+[lib]
+doctest = false
+
 [dependencies]
 crc32fast = { workspace = true }
 image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"] }

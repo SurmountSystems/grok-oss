@@ -617,6 +617,24 @@ pub struct SubagentSnapshot {
     pub duration_ms: u64,
     /// Persona used by this subagent, if any.
     pub persona: Option<String>,
+    /// Nested child model-retry / auth retry loop from the live progress sample.
+    /// Absent when the child is not retrying. Never tokens. Never a `/login` CTA.
+    pub retry_state: Option<xai_tool_types::ChildRetryState>,
+}
+
+impl Default for SubagentSnapshot {
+    fn default() -> Self {
+        Self {
+            subagent_id: String::new(),
+            description: String::new(),
+            subagent_type: String::new(),
+            status: SubagentSnapshotStatus::Initializing,
+            started_at_epoch_ms: 0,
+            duration_ms: 0,
+            persona: None,
+            retry_state: None,
+        }
+    }
 }
 
 /// Lifecycle metadata returned to shell presentation and extension callers.
@@ -1662,6 +1680,7 @@ mod tests {
                 started_at_epoch_ms: 0,
                 duration_ms: 1500,
                 persona: None,
+                retry_state: None,
             },
             loop_task_id: None,
             tool_calls: 7,
@@ -1718,6 +1737,7 @@ mod tests {
                 started_at_epoch_ms: 1000,
                 duration_ms: 500,
                 persona: None,
+                retry_state: None,
             }),
             None,
         ];

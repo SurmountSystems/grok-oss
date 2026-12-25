@@ -13,7 +13,7 @@
 //!
 //! - **Process ring** for fast same-process reads.
 //! - **Durable** under `$GROK_HOME/included_poll_history/{identity}.json` with
-//!   exclusive flock (same spirit as `rate_limits/` and `exhausted_credits/`).
+//!   exclusive file lock (same spirit as `rate_limits/` and `exhausted_credits/`).
 //!   Cold CLI processes share the series so `flat_poll` honesty can fire across
 //!   sequential multipolls. Never stores tokens or secrets — only meter
 //!   samples (timestamp, usage %, optional Build %, optional extras cents).
@@ -201,6 +201,9 @@ fn sample_from_durable(d: &DurableSample) -> IncludedPollSample {
 }
 
 fn grok_home_path() -> PathBuf {
+    if let Some(home) = xai_dirs::thread_grok_home_for_tests() {
+        return home;
+    }
     if let Ok(v) = std::env::var("GROK_HOME") {
         return PathBuf::from(v);
     }
@@ -240,7 +243,7 @@ fn durable_path_for(identity_id: &str) -> PathBuf {
     durable_dir().join(format!("{}.json", safe_identity_filename(identity_id)))
 }
 
-// ── Flock-backed disk ring ──────────────────────────────────────────────────
+// ── File-lock-backed disk ring ──────────────────────────────────────────────
 
 /// Openable store root for multi-process tests (same dir, separate handles).
 ///
@@ -263,7 +266,7 @@ impl IncludedPollHistoryStore {
             .join(format!("{}.json", safe_identity_filename(identity_id)))
     }
 
-    /// Append a sample for one identity (flock merge + cap). No process map.
+    /// Append a sample for one identity (file lock merge + cap). No process map.
     pub fn record(&self, identity_id: &str, sample: IncludedPollSample) -> std::io::Result<()> {
         let id = identity_id.trim();
         if id.is_empty() {
@@ -417,7 +420,7 @@ fn clear_durable_dir_at(dir: &Path) {
     }
 }
 
-/// Flock-append under process default `$GROK_HOME` durable dir; update process map.
+/// File-lock-append under process default `$GROK_HOME` durable dir; update process map.
 fn durable_record_and_mirror(identity_id: &str, sample: IncludedPollSample) {
     let store = match IncludedPollHistoryStore::open(grok_home_path()) {
         Ok(s) => s,
@@ -672,17 +675,17 @@ fn durable_path_for_test(identity_id: &str) -> PathBuf {
 
 /// Serialize tests that mutate process-global poll history.
 ///
-/// Isolates `$GROK_HOME` to a temp dir so durable writes never touch the
+/// Isolates this thread's grok home to a temp dir so durable writes never touch the
 /// operator's real home. Clears process + durable before and after `f`.
 #[cfg(test)]
 pub fn with_history_lock<R>(f: impl FnOnce() -> R) -> R {
     use tempfile::TempDir;
-    use xai_grok_test_support::EnvGuard;
 
     static LOCK: Mutex<()> = Mutex::new(());
     let _g = LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = TempDir::new().expect("temp GROK_HOME for included poll history tests");
-    let _home = EnvGuard::set("GROK_HOME", dir.path());
+    // This thread's home only: a process-wide GROK_HOME would race tests on other threads.
+    let _home = xai_dirs::set_thread_grok_home_for_tests(dir.path());
     clear_included_poll_history();
     let out = f();
     clear_included_poll_history();

@@ -143,6 +143,7 @@ mod system_prompt_label_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn env_wins_over_all_tiers() {
         let _guard = ENV_LOCK.lock().unwrap();
         // Safety: test-only, locked.

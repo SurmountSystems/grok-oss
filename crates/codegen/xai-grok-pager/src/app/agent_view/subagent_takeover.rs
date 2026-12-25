@@ -108,8 +108,9 @@ impl AgentView {
     }
 
     /// Empty Enter on an L2 floor opens the L3 and remembers the L2.
-    /// A selected child row wins. Otherwise the single running specialist
-    /// whose parent session is this L2. Does not close or cancel the L2.
+    /// A selected L2 dock Subagents row wins. Otherwise a selected child
+    /// scrollback row. Otherwise the single running specialist whose parent
+    /// session is this L2. Does not close or cancel the L2.
     fn open_l3_from_l2(&mut self) -> bool {
         let Some(l2_sid) = self.active_subagent.clone() else {
             return false;
@@ -121,6 +122,32 @@ impl AgentView {
         if !is_floor {
             return false;
         }
+        let openable = |sid: &str| sid != l2_sid.as_str() && self.subagent_views.contains_key(sid);
+        let from_dock = self.subagent_views.get(&l2_sid).and_then(|l2| {
+            if l2.active_pane != super::AgentPane::Dock {
+                return None;
+            }
+            let selected = l2.dock_items().get(l2.dock_cursor).copied().or_else(|| {
+                let dock = l2.pane_areas.dock;
+                if dock.height == 0 {
+                    return None;
+                }
+                let y = dock
+                    .y
+                    .saturating_add(u16::try_from(l2.dock_cursor).unwrap_or(u16::MAX));
+                l2.dock_item_at(dock, y)
+            });
+            match selected {
+                Some(crate::views::dock::DockItem::Row(
+                    crate::views::dock::Section::Subagents,
+                    i,
+                )) => l2
+                    .dock_subagent_rows()
+                    .get(i)
+                    .and_then(|(sid, _, row)| row.openable.then(|| sid.clone())),
+                _ => None,
+            }
+        });
         let from_row = self.subagent_views.get(&l2_sid).and_then(|l2| {
             l2.scrollback
                 .selected()
@@ -128,8 +155,9 @@ impl AgentView {
                 .and_then(|entry| entry.block.child_session_id())
                 .map(str::to_owned)
         });
-        let target = from_row
-            .filter(|sid| sid != &l2_sid && self.subagent_views.contains_key(sid))
+        let target = from_dock
+            .filter(|sid| openable(sid))
+            .or_else(|| from_row.filter(|sid| openable(sid)))
             .or_else(|| {
                 let mut running: Vec<String> = crate::app::subagent::l3_rows_for_l2(
                     self.subagent_sessions.values(),
@@ -275,7 +303,7 @@ impl AgentView {
         Option<(u16, u16)>,
         Option<crate::terminal::overlay::PostFlush>,
     ) {
-        use crate::app::subagent::{format_context_badge, format_subagent_label};
+        use crate::app::subagent::{format_context_badge, format_subagent_hierarchy_label};
         use ratatui::style::Modifier;
         use unicode_width::UnicodeWidthStr;
         self.hit_overlay_nested_status.clear();
@@ -334,7 +362,7 @@ impl AgentView {
                 .map(|s| crate::util::format_duration(s.display_elapsed()))
                 .unwrap_or_default();
             let (type_label, description): (String, String) = match info {
-                Some(s) => format_subagent_label(s),
+                Some(s) => format_subagent_hierarchy_label(s),
                 None => (String::new(), raw_description.to_string()),
             };
             let completed = info.is_some_and(|s| {
@@ -583,7 +611,7 @@ impl AgentView {
             child_cursor = cursor;
             child_post_flush = post_flush;
         }
-        self.record_overlay_specialist_status_hit(buf, area, child_sid, reserved_wait_row);
+        self.record_overlay_specialist_status_hit(buf, area, child_sid, title_y, reserved_wait_row);
         self.drop_mirrored_overlay_specialists(child_sid, &borrowed_specialists);
         if let Some(band) = l1_composer_band {
             self.paint_l1_composer_under_takeover(buf, band);
@@ -699,8 +727,19 @@ impl AgentView {
         buf: &mut Buffer,
         area: Rect,
         child_sid: &str,
+        title_y: u16,
         reserved_wait_row: Option<Rect>,
     ) {
+        let dock = self
+            .subagent_views
+            .get(child_sid)
+            .map(|child| child.pane_areas.dock)
+            .unwrap_or_default();
+        let skip = OverlayOpenControlSkip {
+            header_y: area.y,
+            title_y,
+            dock,
+        };
         let mut specialists: Vec<(String, String, std::time::Instant)> =
             crate::app::subagent::l3_rows_for_l2(self.subagent_sessions.values(), child_sid)
                 .into_iter()
@@ -738,8 +777,9 @@ impl AgentView {
                     }
                     if painted_phrase_rect(buf, area, WAITING_ON_ONE_TASK)
                         .is_some_and(|title| rect.y > title.y)
+                        && !skip.skips(rect.y)
                     {
-                        let hit = paint_waiting_row_open_arrow(buf, area, rect);
+                        let hit = paint_waiting_row_open_arrow(buf, area, rect, title_y);
                         self.record_overlay_nested_status_hit(id.clone(), hit);
                         return;
                     }
@@ -754,16 +794,23 @@ impl AgentView {
             // Wait-chrome `{prefix}…: {tool}` wins for overlay hit paint when
             // the specialist list also painted a dedicated prefix. The named
             // test looks at the `read_file` wait-chrome row, not the list.
-            if let Some(rect) = painted_last_tool_wait_chrome_phrase_rect(buf, area, &phrase) {
+            // Overlay header and the child's dock are not wait chrome. Title
+            // LABEL (L2 hierarchy / model text) is not wait chrome.
+            // Title-row wait-chrome status still is.
+            if let Some(rect) = painted_last_tool_wait_chrome_phrase_rect(buf, area, &phrase, skip)
+            {
                 rects.push(rect);
             }
-            if let Some(rect) = painted_specialist_phrase_rect(buf, area, &phrase)
+            if let Some(rect) = painted_specialist_phrase_rect(buf, area, &phrase, skip)
                 && !rects.iter().any(|existing| existing.y == rect.y)
             {
                 rects.push(rect);
             }
             for rect in rects {
-                let hit = paint_waiting_row_open_arrow(buf, area, rect);
+                if skip.skips(rect.y) {
+                    continue;
+                }
+                let hit = paint_waiting_row_open_arrow(buf, area, rect, title_y);
                 self.record_overlay_nested_status_hit(id.clone(), hit);
             }
         }
@@ -784,65 +831,118 @@ impl AgentView {
         }
     }
 
+    /// Map a painted dock or list id to the L3 view on L1. The L2 child's
+    /// `subagent_views` map is empty; L3 views live on this view.
+    fn overlay_l3_open_sid(&self, sid: &str, overlay_l2: &str) -> Option<String> {
+        if self.subagent_views.contains_key(sid) && sid != overlay_l2 {
+            return Some(sid.to_string());
+        }
+        let resolved = self
+            .subagent_sessions
+            .iter()
+            .find(|(key, info)| {
+                key.as_str() == sid
+                    || info.subagent_id.as_ref() == sid
+                    || info.child_session_id.as_ref() == sid
+            })
+            .and_then(|(key, info)| {
+                [
+                    info.child_session_id.as_ref(),
+                    key.as_str(),
+                    sid,
+                    info.subagent_id.as_ref(),
+                ]
+                .into_iter()
+                .find(|id| self.subagent_views.contains_key(*id) && *id != overlay_l2)
+                .map(str::to_owned)
+            });
+        if resolved.is_some() {
+            return resolved;
+        }
+        let mut running: Vec<String> =
+            crate::app::subagent::l3_rows_for_l2(self.subagent_sessions.values(), sid)
+                .into_iter()
+                .filter(|info| {
+                    self.subagent_views
+                        .contains_key(info.child_session_id.as_ref())
+                })
+                .map(|info| info.child_session_id.to_string())
+                .collect();
+        running.sort();
+        running.into_iter().next()
+    }
+
     /// Left-click target for an overlay L3 open-arrow. The live L2 overlay
     /// tasks pane paints `[↗]` on the child view. Those hits open that L3
-    /// on this view. Per-row overlay hits still win over the single status
-    /// sid so two named specialists do not share the first painted sid.
-    fn overlay_nested_open_sid_at(&self, column: u16, row: u16) -> Option<String> {
+    /// on this view. Dock row hits on the overlay and on L1 are the same
+    /// control. Per-row overlay hits still win over the single status sid
+    /// so two named specialists do not share the first painted sid.
+    pub(crate) fn overlay_nested_open_sid_at(&self, column: u16, row: u16) -> Option<String> {
         let point = (column, row).into();
-        // Live L2 overlay: the inner tasks pane `[↗]` is the control the
-        // Operator clicks. It lives on the child view, not on L1 hits.
-        if let Some(child_sid) = self.active_subagent.as_deref()
-            && let Some(child) = self.subagent_views.get(child_sid)
-        {
+        let overlay_l2 = self.active_subagent.as_deref().unwrap_or("");
+        if let Some(child) = self.subagent_views.get(overlay_l2) {
+            for (rect, sid) in &child.dock_specialist_hits {
+                if rect.contains(point)
+                    && let Some(open) = self.overlay_l3_open_sid(sid, overlay_l2)
+                {
+                    return Some(open);
+                }
+            }
+            let dock = child.pane_areas.dock;
+            if dock.height > 0
+                && dock.contains(point)
+                && let Some(crate::views::dock::DockItem::Row(
+                    crate::views::dock::Section::Subagents,
+                    i,
+                )) = child.dock_item_at(dock, row)
+                && let Some((sid, _, dock_row)) = child.dock_subagent_rows().get(i)
+                && dock_row.openable
+                && let Some(open) = self.overlay_l3_open_sid(sid, overlay_l2)
+            {
+                return Some(open);
+            }
             for (id, rect) in &child.tasks.view_button_rects {
                 if rect.contains(point)
                     && let TaskEntryId::Agent(sid) = id
+                    && let Some(open) = self.overlay_l3_open_sid(sid, overlay_l2)
                 {
-                    // Native chip stores TaskEntry.subagent_id (sa-l3-first),
-                    // not the L1 view key (l3-first). Match registry key,
-                    // subagent_id, or child_session_id, then pick the id that
-                    // is actually in subagent_views. Skip the L2 floor.
-                    if self.subagent_views.contains_key(sid) && sid.as_str() != child_sid {
-                        return Some(sid.clone());
-                    }
-                    let native_sid = sid.as_str();
-                    let resolved = self
-                        .subagent_sessions
-                        .iter()
-                        .find(|(key, info)| {
-                            key.as_str() == native_sid
-                                || info.subagent_id.as_ref() == native_sid
-                                || info.child_session_id.as_ref() == native_sid
-                        })
-                        .and_then(|(key, info)| {
-                            [
-                                info.child_session_id.as_ref(),
-                                key.as_str(),
-                                native_sid,
-                                info.subagent_id.as_ref(),
-                            ]
-                            .into_iter()
-                            .find(|id| self.subagent_views.contains_key(*id))
-                            .map(str::to_owned)
-                        });
-                    if let Some(view_sid) = resolved
-                        && view_sid != child_sid
-                    {
-                        return Some(view_sid);
-                    }
+                    return Some(open);
                 }
             }
+        }
+        for (rect, sid) in &self.dock_specialist_hits {
+            if rect.contains(point)
+                && let Some(open) = self.overlay_l3_open_sid(sid, overlay_l2)
+            {
+                return Some(open);
+            }
+        }
+        let dock = self.pane_areas.dock;
+        if dock.height > 0
+            && dock.contains(point)
+            && let Some(crate::views::dock::DockItem::Row(
+                crate::views::dock::Section::Subagents,
+                i,
+            )) = self.dock_item_at(dock, row)
+            && let Some((sid, _, dock_row)) = self.dock_subagent_rows().get(i)
+            && dock_row.openable
+            && let Some(open) = self.overlay_l3_open_sid(sid, overlay_l2)
+        {
+            return Some(open);
         }
         for (id, rect) in &self.tasks.view_button_rects {
             if rect.contains(point)
                 && let TaskEntryId::Agent(sid) = id
+                && let Some(open) = self.overlay_l3_open_sid(sid, overlay_l2)
             {
-                return Some(sid.clone());
+                return Some(open);
             }
         }
         if self.hit_overlay_nested_status.contains(column, row) {
-            self.overlay_nested_status_child_sid.clone()
+            self.overlay_nested_status_child_sid
+                .as_deref()
+                .and_then(|sid| self.overlay_l3_open_sid(sid, overlay_l2))
+                .or_else(|| self.overlay_nested_status_child_sid.clone())
         } else {
             None
         }
@@ -948,6 +1048,27 @@ impl AgentView {
             }
             return Some(InputOutcome::Changed);
         }
+        // Parent-registry L3s must be on the L2 dock for hit-test and Enter.
+        let borrowed_specialists = self.mirror_parented_specialists_for_overlay(&child_sid);
+        if let Some(child) = self.subagent_views.get_mut(&child_sid) {
+            child
+                .tasks
+                .set_overlay_l2_session_id(Some(child_sid.as_str()));
+        }
+        let outcome =
+            self.intercept_takeover_input_mirrored(ev, registry, prompt_paging, &child_sid, key);
+        self.drop_mirrored_overlay_specialists(&child_sid, &borrowed_specialists);
+        outcome
+    }
+
+    fn intercept_takeover_input_mirrored(
+        &mut self,
+        ev: &Event,
+        registry: &ActionRegistry,
+        prompt_paging: bool,
+        child_sid: &str,
+        key: Option<&crossterm::event::KeyEvent>,
+    ) -> Option<InputOutcome> {
         if let Event::Mouse(mouse) = ev
             && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
             && let Some(sid) = self.overlay_nested_open_sid_at(mouse.column, mouse.row)
@@ -955,10 +1076,10 @@ impl AgentView {
         {
             let open_is_l2_floor = self
                 .subagent_views
-                .get(&child_sid)
+                .get(child_sid)
                 .is_some_and(|view| view.composer_route() == super::ComposerRoute::L2Floor);
             if open_is_l2_floor {
-                self.overlay_return_sid = Some(child_sid.clone());
+                self.overlay_return_sid = Some(child_sid.to_string());
                 self.active_subagent = Some(sid);
             } else {
                 self.open_subagent_fullscreen(sid);
@@ -975,7 +1096,7 @@ impl AgentView {
         }
         let child_in_scrollback = self
             .subagent_views
-            .get(&child_sid)
+            .get(child_sid)
             .is_some_and(|c| c.is_bare_scrollback());
         if child_in_scrollback
             && key.is_some_and(|key| key!('q').matches(key) || key.code == KeyCode::Esc)
@@ -985,7 +1106,7 @@ impl AgentView {
         }
         let l2_floor = self
             .subagent_views
-            .get(&child_sid)
+            .get(child_sid)
             .is_some_and(|view| view.composer_route() == super::ComposerRoute::L2Floor);
         if l2_floor {
             if key
@@ -997,7 +1118,7 @@ impl AgentView {
             if key.is_some_and(|key| key!('q').matches(key)) {
                 let draft_empty = self
                     .subagent_views
-                    .get(&child_sid)
+                    .get(child_sid)
                     .map(|view| view.prompt.text().trim().is_empty())
                     .unwrap_or(true);
                 if draft_empty {
@@ -1010,11 +1131,11 @@ impl AgentView {
             }) {
                 let draft = self
                     .subagent_views
-                    .get(&child_sid)
+                    .get(child_sid)
                     .map(|view| view.prompt.text().to_string())
                     .unwrap_or_default();
                 if !draft.trim().is_empty() {
-                    let _ = self.l2_floor_send_interject(&child_sid, draft);
+                    let _ = self.l2_floor_send_interject(child_sid, draft);
                     return Some(InputOutcome::Changed);
                 }
                 if self.open_l3_from_l2() {
@@ -1022,12 +1143,12 @@ impl AgentView {
                 }
             }
         }
-        if self.plain_key_reaches_l1_while_hidden_specialist_runs(key, &child_sid) {
+        if self.plain_key_reaches_l1_while_hidden_specialist_runs(key, child_sid) {
             return None;
         }
         let child_quote = key.and_then(|key| {
             self.subagent_views
-                .get_mut(&child_sid)
+                .get_mut(child_sid)
                 .map(|child| child.try_take_idle_enter_quote(key))
         });
         match child_quote {
@@ -1039,12 +1160,8 @@ impl AgentView {
             Some(IdleEnterQuote::ConsumedEmpty) => return Some(InputOutcome::Changed),
             Some(IdleEnterQuote::NotHandled) | None => {}
         }
-        // Paint copies parent-registry L3 rows onto this L2, then drops them.
-        // A click after that drop hit-tests an empty dock and misses `show N more`.
-        let borrowed_specialists = self.mirror_parented_specialists_for_overlay(&child_sid);
         let outcome = {
-            let Some(child_view) = self.subagent_views.get_mut(&child_sid) else {
-                self.drop_mirrored_overlay_specialists(&child_sid, &borrowed_specialists);
+            let Some(child_view) = self.subagent_views.get_mut(child_sid) else {
                 return Some(InputOutcome::Unchanged);
             };
             let outcome = child_view.handle_input_inner(ev, registry, prompt_paging);
@@ -1052,7 +1169,6 @@ impl AgentView {
             self.pending_effects.append(&mut child_effects);
             outcome
         };
-        self.drop_mirrored_overlay_specialists(&child_sid, &borrowed_specialists);
         if l2_floor {
             let redirected = match &outcome {
                 InputOutcome::Action(Action::SendPrompt(text)) if !text.trim().is_empty() => {
@@ -1064,7 +1180,7 @@ impl AgentView {
                 _ => None,
             };
             if let Some(text) = redirected {
-                let _ = self.l2_floor_send_interject(&child_sid, text);
+                let _ = self.l2_floor_send_interject(child_sid, text);
                 return Some(InputOutcome::Changed);
             }
         }
@@ -1150,9 +1266,11 @@ fn paint_one_task_wait_over_still_running(buf: &mut Buffer, area: Rect) {
 /// two do not share glyphs (`[↗]ad_file` from `read_file`). A clamped
 /// `{prefix}…: {tool}` row is the same last-tool chrome. When that left
 /// gap is the spinner, the arrow sits after the tool or over the spinner
-/// so a normal-width L2 overlay still shows the button. The hit covers
-/// the phrase and that arrow.
-fn paint_waiting_row_open_arrow(buf: &mut Buffer, area: Rect, phrase: Rect) -> Rect {
+/// so a normal-width L2 overlay still shows the button. Title-row wait
+/// chrome does not overwrite L2 hierarchy / model text (`grok-[↗]Dest`).
+/// Packed title last-tool chrome sits on the ` · elapsed` suffix instead.
+/// The hit covers the phrase and that arrow.
+fn paint_waiting_row_open_arrow(buf: &mut Buffer, area: Rect, phrase: Rect, title_y: u16) -> Rect {
     let arrow = crate::glyphs::enlarge_button();
     let arrow_w: u16 = 3;
     let right = area.x.saturating_add(area.width);
@@ -1160,11 +1278,19 @@ fn paint_waiting_row_open_arrow(buf: &mut Buffer, area: Rect, phrase: Rect) -> R
         return phrase;
     }
     let after_phrase = phrase.x.saturating_add(phrase.width);
+    let on_title = phrase.y == title_y;
     let arrow_x = if phrase_followed_by_last_tool_sep(buf, phrase) {
         match open_arrow_x_left_of_last_tool(buf, area, phrase, arrow_w)
             .or_else(|| open_arrow_x_after_last_tool(buf, area, phrase, arrow_w))
-            .or_else(|| open_arrow_x_over_spinner(area, phrase, arrow_w))
-        {
+            .or_else(|| {
+                on_title
+                    .then(|| open_arrow_x_on_wait_suffix(buf, area, phrase, arrow_w))
+                    .flatten()
+            })
+            .or_else(|| {
+                open_arrow_x_over_spinner(area, phrase, arrow_w)
+                    .filter(|&x| !on_title || cells_are_blank(buf, x, phrase.y, arrow_w))
+            }) {
             Some(x) => x,
             None => return phrase,
         }
@@ -1173,7 +1299,9 @@ fn paint_waiting_row_open_arrow(buf: &mut Buffer, area: Rect, phrase: Rect) -> R
     } else if after_phrase.saturating_add(arrow_w) <= right {
         after_phrase
     } else {
-        match open_arrow_x_over_spinner(area, phrase, arrow_w) {
+        match open_arrow_x_over_spinner(area, phrase, arrow_w)
+            .filter(|&x| !on_title || cells_are_blank(buf, x, phrase.y, arrow_w))
+        {
             Some(x) => x,
             None => return phrase,
         }
@@ -1203,6 +1331,33 @@ fn phrase_followed_by_last_tool_sep(buf: &Buffer, phrase: Rect) -> bool {
     buf.cell((x, y)).is_some_and(|cell| cell.symbol() == ":")
 }
 
+/// Title-row wait chrome: `{description}…: {tool}`, or the specialist
+/// subject after `Subagent: ` / ` subagents: `. The L2 hierarchy label
+/// and model text are not wait chrome.
+fn title_row_wait_chrome_status(buf: &Buffer, phrase: Rect) -> bool {
+    phrase_followed_by_last_tool_sep(buf, phrase)
+        || phrase_follows_subagent_wait_prefix(buf, phrase)
+}
+
+fn phrase_follows_subagent_wait_prefix(buf: &Buffer, phrase: Rect) -> bool {
+    const PREFIXES: [&str; 2] = ["Subagent: ", " subagents: "];
+    PREFIXES.iter().any(|prefix| {
+        let glyphs: Vec<String> = prefix.chars().map(|ch| ch.to_string()).collect();
+        let n = u16::try_from(glyphs.len()).unwrap_or(u16::MAX);
+        if n == 0 || n == u16::MAX || phrase.x < n {
+            return false;
+        }
+        let start = phrase.x.saturating_sub(n);
+        glyphs.iter().enumerate().all(|(i, glyph)| {
+            buf.cell((
+                start.saturating_add(u16::try_from(i).unwrap_or(u16::MAX)),
+                phrase.y,
+            ))
+            .is_some_and(|cell| cell.symbol() == glyph)
+        })
+    })
+}
+
 fn cells_are_blank(buf: &Buffer, x: u16, y: u16, width: u16) -> bool {
     (0..width).all(|i| {
         buf.cell((x.saturating_add(i), y)).is_none_or(|cell| {
@@ -1230,6 +1385,31 @@ fn open_arrow_x_left_of_last_tool(
         return None;
     };
     (candidate >= area.x && cells_are_blank(buf, candidate, phrase.y, arrow_w)).then_some(candidate)
+}
+
+/// Cell after `{description}…: {tool}` (and a trailing ellipsis). None when
+/// the last-tool separator is missing.
+fn last_tool_end_x(buf: &Buffer, phrase: Rect, right: u16) -> Option<u16> {
+    let y = phrase.y;
+    let mut x = skip_ellipsis_cells(buf, phrase.x.saturating_add(phrase.width), y);
+    if !buf.cell((x, y)).is_some_and(|cell| cell.symbol() == ":") {
+        return None;
+    }
+    x = x.saturating_add(1);
+    if buf.cell((x, y)).is_some_and(|cell| cell.symbol() == " ") {
+        x = x.saturating_add(1);
+    }
+    while x < right {
+        let symbol = buf
+            .cell((x, y))
+            .map(|cell| cell.symbol().to_owned())
+            .unwrap_or_default();
+        if symbol.is_empty() || symbol == " " || is_ellipsis_symbol(&symbol) {
+            break;
+        }
+        x = x.saturating_add(1);
+    }
+    Some(skip_ellipsis_cells(buf, x, y))
 }
 
 fn is_ellipsis_symbol(symbol: &str) -> bool {
@@ -1265,25 +1445,7 @@ fn open_arrow_x_after_last_tool(
 ) -> Option<u16> {
     let y = phrase.y;
     let right = area.x.saturating_add(area.width);
-    let mut x = skip_ellipsis_cells(buf, phrase.x.saturating_add(phrase.width), y);
-    if !buf.cell((x, y)).is_some_and(|cell| cell.symbol() == ":") {
-        return None;
-    }
-    x = x.saturating_add(1);
-    if buf.cell((x, y)).is_some_and(|cell| cell.symbol() == " ") {
-        x = x.saturating_add(1);
-    }
-    while x < right {
-        let symbol = buf
-            .cell((x, y))
-            .map(|cell| cell.symbol().to_owned())
-            .unwrap_or_default();
-        if symbol.is_empty() || symbol == " " || is_ellipsis_symbol(&symbol) {
-            break;
-        }
-        x = x.saturating_add(1);
-    }
-    x = skip_ellipsis_cells(buf, x, y);
+    let x = last_tool_end_x(buf, phrase, right)?;
     let with_gap = x.saturating_add(1);
     if with_gap.saturating_add(arrow_w) <= right && cells_are_blank(buf, with_gap, y, arrow_w) {
         return Some(with_gap);
@@ -1294,6 +1456,19 @@ fn open_arrow_x_after_last_tool(
     None
 }
 
+/// Packed title-row last-tool chrome: sit `[↗]` on the ` · elapsed` suffix
+/// after the tool so the tool and L2 title label stay whole.
+fn open_arrow_x_on_wait_suffix(
+    buf: &Buffer,
+    area: Rect,
+    phrase: Rect,
+    arrow_w: u16,
+) -> Option<u16> {
+    let right = area.x.saturating_add(area.width);
+    let x = last_tool_end_x(buf, phrase, right)?;
+    (x.saturating_add(arrow_w) <= right).then_some(x)
+}
+
 /// Last resort on a packed wait row: paint `[↗]` over the spinner left of
 /// the phrase so a normal-width overlay still shows the button. Does not
 /// sit on the phrase (the last-tool name stays whole).
@@ -1302,11 +1477,41 @@ fn open_arrow_x_over_spinner(area: Rect, phrase: Rect, arrow_w: u16) -> Option<u
     (candidate >= area.x && candidate.saturating_add(arrow_w) <= phrase.x).then_some(candidate)
 }
 
+/// Overlay header (`area.y`) and the child's dock must not host wait-chrome
+/// `[↗]`. Title LABEL (L2 hierarchy / model text such as `grok-…`) is not
+/// wait chrome. Title-row wait-chrome status (`Subagent: ` / ` subagents: `
+/// after the L2 label, or `{description}…: {tool}`) still hosts `[↗]`.
+/// Body wait chrome still does. Dock `[↗]` is the dock's own paint.
+#[derive(Clone, Copy)]
+struct OverlayOpenControlSkip {
+    header_y: u16,
+    title_y: u16,
+    dock: Rect,
+}
+
+impl OverlayOpenControlSkip {
+    fn skips(self, y: u16) -> bool {
+        if y == self.header_y {
+            return true;
+        }
+        self.dock.height > 0 && y >= self.dock.y && y < self.dock.y.saturating_add(self.dock.height)
+    }
+
+    fn is_title_row(self, y: u16) -> bool {
+        y == self.title_y
+    }
+}
+
 /// Painted specialist phrase, including a clamped wait-chrome prefix when
 /// the full description is not on screen. Prefers a dedicated L3-row run,
 /// then last-tool chrome.
-fn painted_specialist_phrase_rect(buf: &Buffer, area: Rect, phrase: &str) -> Option<Rect> {
-    painted_specialist_phrase_matching(buf, area, phrase, false)
+fn painted_specialist_phrase_rect(
+    buf: &Buffer,
+    area: Rect,
+    phrase: &str,
+    skip: OverlayOpenControlSkip,
+) -> Option<Rect> {
+    painted_specialist_phrase_matching(buf, area, phrase, false, skip)
 }
 
 /// Last-tool wait chrome (`{prefix}…: {tool}`), including a clamped prefix
@@ -1316,8 +1521,9 @@ fn painted_last_tool_wait_chrome_phrase_rect(
     buf: &Buffer,
     area: Rect,
     phrase: &str,
+    skip: OverlayOpenControlSkip,
 ) -> Option<Rect> {
-    painted_specialist_phrase_matching(buf, area, phrase, true)
+    painted_specialist_phrase_matching(buf, area, phrase, true, skip)
 }
 
 fn painted_specialist_phrase_matching(
@@ -1325,18 +1531,21 @@ fn painted_specialist_phrase_matching(
     area: Rect,
     phrase: &str,
     last_tool_only: bool,
+    skip: OverlayOpenControlSkip,
 ) -> Option<Rect> {
     let phrase = phrase.trim();
     if phrase.is_empty() {
         return None;
     }
-    if let Some(rect) = painted_open_control_phrase_rect_kind(buf, area, phrase, last_tool_only) {
+    if let Some(rect) =
+        painted_open_control_phrase_rect_kind(buf, area, phrase, last_tool_only, skip)
+    {
         return Some(rect);
     }
     let clamped = crate::acp::tracker::clamp_activity_subject(phrase);
     if clamped != phrase
         && let Some(rect) =
-            painted_open_control_phrase_rect_kind(buf, area, &clamped, last_tool_only)
+            painted_open_control_phrase_rect_kind(buf, area, &clamped, last_tool_only, skip)
     {
         return Some(rect);
     }
@@ -1351,7 +1560,7 @@ fn painted_specialist_phrase_matching(
         };
         let prefix: String = prefix_chars.iter().copied().collect();
         if let Some(rect) =
-            painted_open_control_phrase_rect_kind(buf, area, &prefix, last_tool_only)
+            painted_open_control_phrase_rect_kind(buf, area, &prefix, last_tool_only, skip)
         {
             return Some(rect);
         }
@@ -1363,12 +1572,15 @@ fn painted_specialist_phrase_matching(
 /// chrome) unless `last_tool_only`. Last-tool-only skips specialist-list
 /// rows so wait chrome still hosts `[↗]`. Otherwise falls back to the
 /// first last-tool occurrence so that row can still host an open arrow
-/// left of the tool name.
+/// left of the tool name. Does not scan overlay `area.y` header or
+/// `child.pane_areas.dock`. Overlay `title_y` is scanned only for
+/// title-row wait-chrome status, never for the L2 title label.
 fn painted_open_control_phrase_rect_kind(
     buf: &Buffer,
     area: Rect,
     phrase: &str,
     last_tool_only: bool,
+    skip: OverlayOpenControlSkip,
 ) -> Option<Rect> {
     let glyphs: Vec<String> = phrase.chars().map(|ch| ch.to_string()).collect();
     if glyphs.is_empty() || area.width == 0 || area.height == 0 {
@@ -1378,6 +1590,9 @@ fn painted_open_control_phrase_rect_kind(
     let right = area.x.saturating_add(area.width);
     let mut last_tool_fallback = None;
     for y in area.y..bottom {
+        if skip.skips(y) {
+            continue;
+        }
         let symbols: Vec<String> = (area.x..right)
             .filter_map(|x| buf.cell((x, y)).map(|cell| cell.symbol().to_owned()))
             .collect();
@@ -1394,6 +1609,9 @@ fn painted_open_control_phrase_rect_kind(
                 .x
                 .saturating_add(u16::try_from(start).unwrap_or(u16::MAX));
             let rect = Rect::new(x, y, width, 1);
+            if skip.is_title_row(y) && !title_row_wait_chrome_status(buf, rect) {
+                continue;
+            }
             if phrase_followed_by_last_tool_sep(buf, rect) {
                 if last_tool_only {
                     return Some(rect);

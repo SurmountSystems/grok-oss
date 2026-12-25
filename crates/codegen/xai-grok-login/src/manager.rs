@@ -16,6 +16,8 @@ pub(super) mod lock;
 #[path = "manager/remedy.rs"]
 mod remedy;
 pub use remedy::{AuthRemedy, BoundedRefresh, SilentRefresh};
+#[path = "manager/auth_leader.rs"]
+mod auth_leader;
 #[path = "manager/refresh_chain.rs"]
 mod refresh_chain;
 #[path = "manager/sleep_gate.rs"]
@@ -32,6 +34,7 @@ use super::model::{
 use super::refresh::{RefreshOutcome, TokenRefresher, resolve_refresh_credential};
 #[cfg(test)]
 use super::storage::read_auth_json_or_empty;
+use super::storage::session_secrets_stored;
 use super::storage::{
     AuthFileLock, auth_json_path, read_auth_json, read_auth_json_or_empty_recovering_corrupt,
     reread_session_secrets_before_refresh, write_auth_json,
@@ -80,6 +83,9 @@ pub enum DiskTokenDecline {
     LaggingMemoryMint,
     /// `ServerRejected` only: the disk key matches the rejected bearer, so no sibling has refreshed yet.
     SameKeyAsRejected,
+    /// The disk login carries a refresh token this session already spent; its rotated successor is held in memory
+    /// but could not be stored yet (#330). Adopting it would send the spent token again.
+    SpentRefreshToken,
 }
 /// Timeout for acquiring the advisory `auth.json.lock` file lock.
 /// Used by advisory (non-critical) lock sites: `flow.rs`, `enrichment.rs`, `recovery.rs`.
@@ -178,6 +184,16 @@ pub struct AuthManager {
     /// Drives transition-level unified logging: hot retry loops read the disk every few seconds, so per-read logging would flood.
     /// No logging at all would leave auth.json loss invisible in production captures.
     disk_state: RwLock<Option<DiskAuthState>>,
+    /// Consecutive stored-login checks that found the held login missing from storage (#325).
+    stored_login_missing_checks: std::sync::atomic::AtomicU32,
+    /// When this session last saw its login stored (loaded, written, or checked) (#325).
+    /// A deliberate logout recorded after this wins over a write-back.
+    stored_login_seen_at: RwLock<Option<Timestamp>>,
+    /// The auth leader file lock and socket server while this session is the auth leader (#330).
+    /// Only the leader exchanges refresh tokens with the auth server; see manager/auth_leader.rs.
+    auth_leader: parking_lot::Mutex<Option<auth_leader::AuthLeaderHold>>,
+    /// The refresh token an unstored rotated login replaced (#330); never adopted back from disk. Cleared once a login is stored.
+    spent_refresh_token: parking_lot::Mutex<Option<String>>,
     /// See [`Self::cached_disk_api_key`].
     static_key_cache: parking_lot::Mutex<Option<StaticKeyCacheEntry>>,
     /// Model `api_key` / resolved `env_key` for voice/tools without a session.
@@ -481,7 +497,13 @@ impl AuthManager {
             login_changes,
             login_generation: std::sync::atomic::AtomicU64::new(0),
             wake_notify: tokio::sync::Notify::new(),
+            stored_login_missing_checks: std::sync::atomic::AtomicU32::new(0),
+            stored_login_seen_at: RwLock::new(
+                (disk_state == Some(DiskAuthState::Ok)).then(Timestamp::now),
+            ),
             disk_state: RwLock::new(disk_state),
+            auth_leader: parking_lot::Mutex::new(None),
+            spent_refresh_token: parking_lot::Mutex::new(None),
             static_key_cache: parking_lot::Mutex::new(None),
             process_static_api_key: parking_lot::RwLock::new(None),
             sleep_gate: SleepGate::default(),
@@ -600,6 +622,8 @@ impl AuthManager {
     /// Non-sticky verdicts read absent once their scoped key is gone.
     fn clear_inner(&self) {
         self.with_inner_write(|inner| *inner = None);
+        // A session without a login cannot refresh for others (#330).
+        self.resign_auth_leader();
     }
     /// Re-read `auth.json` and reconcile the in-memory cache with it.
     /// A disk read returning "no usable token" has very different meanings that must not be conflated: [`DiskAuthState::EntryMissing`]: the file is readable but our scope is gone.
@@ -939,9 +963,9 @@ impl AuthManager {
                     None,
                     Some(serde_json::json!({ "error": e.to_string() })),
                 );
-                self.with_inner_write(|inner| *inner = Some(auth.clone()));
-                self.spawn_user_info_enrichment(auth.clone());
-                return Ok(auth);
+                // #330: keep the rotated refresh token (the old one is spent) but do not serve a login that is not stored.
+                self.hold_unstored_login(&auth);
+                return Err(e);
             }
         };
         let mut map = map;
@@ -969,10 +993,27 @@ impl AuthManager {
             ),
         }
         *self.permanent_failure.write() = None;
+        if let Err(e) = write_result {
+            // #330: keep the rotated refresh token (the old one is spent) but do not serve a login that is not stored.
+            self.hold_unstored_login(&auth);
+            return Err(e);
+        }
+        *self.spent_refresh_token.lock() = None;
         self.with_inner_write(|inner| *inner = Some(auth.clone()));
         self.spawn_user_info_enrichment(auth.clone());
-        write_result?;
+        self.note_stored_login_seen();
         Ok(auth)
+    }
+    /// Holds a login whose store write failed (#330). The refresh call that minted it returns an error, so it is not
+    /// handed out as a fresh login. It stays in memory, so a disk hiccup does not strand the session, and its
+    /// refresh token replaces the spent one: the spent token is recorded and never adopted back from the stale store.
+    fn hold_unstored_login(self: &Arc<Self>, auth: &GrokAuth) {
+        let spent = self.current_or_expired().and_then(|a| a.refresh_token);
+        if spent.is_some() && spent != auth.refresh_token {
+            *self.spent_refresh_token.lock() = spent;
+        }
+        self.with_inner_write(|inner| *inner = Some(auth.clone()));
+        self.spawn_user_info_enrichment(auth.clone());
     }
     /// Persist to disk and cache without spawning the background `/user` task (already merged inline, or a stale fetch must not race a fresh write).
     pub async fn save_without_enrichment(&self, auth: GrokAuth) -> std::io::Result<GrokAuth> {
@@ -1016,6 +1057,9 @@ impl AuthManager {
         }
         *self.permanent_failure.write() = None;
         self.with_inner_write(|inner| *inner = Some(auth.clone()));
+        if write_result.is_ok() {
+            self.note_stored_login_seen();
+        }
         write_result?;
         Ok(auth)
     }
@@ -1125,6 +1169,11 @@ impl AuthManager {
         };
         if self.is_token_expired(disk_auth) {
             return Err(DiskTokenDecline::Expired);
+        }
+        if disk_auth.refresh_token.is_some()
+            && *self.spent_refresh_token.lock() == disk_auth.refresh_token
+        {
+            return Err(DiskTokenDecline::SpentRefreshToken);
         }
         const DISK_MINT_SKEW_TOLERANCE: SignedDuration = SignedDuration::from_secs(60);
         if let Some(current) = self.current_or_expired()
@@ -1893,8 +1942,11 @@ impl AuthManager {
         tokio::spawn(async move {
             let mut consecutive_failures: u32 = 0;
             loop {
-                let sleep_dur = compute_proactive_sleep(&this)
+                let due = compute_proactive_sleep(&this)
                     .max(proactive_failure_backoff(consecutive_failures));
+                // While a login is held, wake at least every STORED_LOGIN_CHECK_INTERVAL to check it is still stored (#325).
+                let sleep_dur = proactive_wake_interval(&this, due);
+                let mut stored_login_check_only = sleep_dur < due;
                 tokio::select! {
                     _ = cancel.cancelled() => {
                         tracing::debug!("auth: proactive refresh task cancelled");
@@ -1906,11 +1958,17 @@ impl AuthManager {
                     // It should not inherit a backoff cap accumulated across overnight dark-wake misses
                     _ = this.wake_notify.notified() => {
                         consecutive_failures = 0;
+                        stored_login_check_only = false;
                         tracing::debug!("auth: proactive refresh re-armed by OS wake");
                     }
                 }
                 #[cfg(test)]
                 this.proactive_iter_count.fetch_add(1, Ordering::SeqCst);
+                if stored_login_check_only {
+                    // An early wake only checks storage; the refresh schedule is recomputed next pass.
+                    let _ = this.write_back_if_stored_login_missing().await;
+                    continue;
+                }
                 if this.permanent_failure().is_some() {
                     if let Some(_refreshed) = this.try_adopt_disk_token(
                         RefreshReason::PreRequest,
@@ -1925,6 +1983,12 @@ impl AuthManager {
                     continue;
                 }
                 if !this.token_type().is_refreshable() {
+                    // A session holding no login adopts one a sibling wrote to storage, without
+                    // waiting for a config-watcher event or a user turn.
+                    if this.adopt_stored_login_when_none_held() {
+                        consecutive_failures = 0;
+                        continue;
+                    }
                     tracing::debug!(
                         "auth: skipping proactive refresh, token type is not refreshable"
                     );
@@ -2146,3 +2210,263 @@ const _: fn() = || {
 #[cfg(test)]
 #[path = "manager_tests.rs"]
 mod tests;
+
+// #325: a session that holds a valid login writes it back when storage loses it.
+/// How often the proactive loop checks that a held login is still stored (#325).
+/// Without it the loop sleeps until the next refresh, up to about 6 hours.
+pub const STORED_LOGIN_CHECK_INTERVAL: StdDuration = BACKOFF_INTERVAL;
+/// Consecutive checks that must find the stored login missing before a write-back (#325).
+/// The first miss is a grace check, so a deliberate logout's AuthCleared (which drops the
+/// in-memory login) always lands first.
+const STORED_LOGIN_MISSES_BEFORE_WRITE_BACK: u32 = 2;
+/// Next to auth.json: scope -> unix milliseconds of the last deliberate logout (no secrets).
+/// A session that still holds a login never writes back over a logout recorded after it last
+/// saw its login stored.
+pub const LOGOUT_RECORD_FILE_NAME: &str = "auth-logout.json";
+/// What one stored-login check found or did (#325).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredLoginCheck {
+    /// No login worth keeping is held (none, expired, no refresh token, permanent failure).
+    NoLogin,
+    /// The held login is stored (auth.json entry and its credential-store items).
+    Present,
+    /// First miss: nothing written yet, so a logout event can win.
+    MissingGrace,
+    /// The held login was written back to the credential store and auth.json.
+    WrittenBack,
+    /// A sibling session's newer login was in storage and is now served.
+    AdoptedSibling,
+    /// A deliberate logout was recorded; the in-memory login was dropped.
+    LoggedOut,
+    /// Storage could not be judged (file missing or unreadable, store down, lock busy).
+    Skipped,
+}
+/// What storage holds for this scope, compared with the held login.
+enum StoredLogin {
+    Same,
+    Sibling(Box<GrokAuth>),
+    Missing(&'static str),
+    Unknown,
+}
+/// The proactive loop's next sleep: the refresh schedule, but at most
+/// [STORED_LOGIN_CHECK_INTERVAL] while a login worth keeping is held (#325).
+pub fn proactive_wake_interval(this: &AuthManager, due: StdDuration) -> StdDuration {
+    if this.held_login_worth_keeping().is_some() {
+        due.min(STORED_LOGIN_CHECK_INTERVAL)
+    } else {
+        due
+    }
+}
+impl AuthManager {
+    /// A held login that is worth writing back: wire-valid, refreshable, has a refresh token,
+    /// and no permanent refresh failure.
+    fn held_login_worth_keeping(&self) -> Option<GrokAuth> {
+        if self.permanent_failure().is_some() || !self.token_type().is_refreshable() {
+            return None;
+        }
+        self.current_wire_valid().filter(|auth| {
+            auth.refresh_token
+                .as_deref()
+                .is_some_and(|rt| !rt.is_empty())
+        })
+    }
+    /// When this session holds no login at all, look for one in storage past the process
+    /// keyring cache (a sibling process wrote it) and adopt it. Returns whether it adopted.
+    fn adopt_stored_login_when_none_held(&self) -> bool {
+        if self.current_or_expired().is_some() {
+            return false;
+        }
+        reread_session_secrets_before_refresh(&self.path, &self.scope, true);
+        let adopted = self.pick_up_sibling_token();
+        if adopted {
+            self.note_stored_login_seen();
+        }
+        adopted
+    }
+    fn note_stored_login_seen(&self) {
+        *self.stored_login_seen_at.write() = Some(Timestamp::now());
+    }
+    fn reset_stored_login_misses(&self) {
+        self.stored_login_missing_checks
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn logout_record_path(&self) -> PathBuf {
+        self.path.with_file_name(LOGOUT_RECORD_FILE_NAME)
+    }
+    fn read_logout_records(&self) -> std::collections::BTreeMap<String, i64> {
+        std::fs::read_to_string(self.logout_record_path())
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+    /// Record a deliberate logout of scope (None: this manager's scope) so sessions that still
+    /// hold the login follow it instead of writing it back (#325). Best-effort.
+    pub fn record_deliberate_logout(&self, scope: Option<&str>) {
+        let scope = scope.unwrap_or(&self.scope).to_owned();
+        let mut records = self.read_logout_records();
+        records.insert(scope.clone(), Timestamp::now().as_millisecond());
+        let result = serde_json::to_string_pretty(&records)
+            .map_err(std::io::Error::other)
+            .and_then(|json| std::fs::write(self.logout_record_path(), json));
+        if let Err(e) = result {
+            xai_grok_telemetry::unified_log::warn(
+                "auth: could not record deliberate logout",
+                None,
+                Some(serde_json::json!({ "scope": scope, "error": e.to_string() })),
+            );
+        }
+    }
+    /// Whether a deliberate logout of this scope was recorded after this session last saw its
+    /// login stored. A session that never saw it stored treats any record as a logout.
+    fn deliberate_logout_recorded(&self) -> bool {
+        let Some(logged_out_at) = self.read_logout_records().get(&self.scope).copied() else {
+            return false;
+        };
+        match *self.stored_login_seen_at.read() {
+            Some(seen) => logged_out_at >= seen.as_millisecond(),
+            None => true,
+        }
+    }
+    /// Compare storage with the held login. A session-mode login counts as stored only when
+    /// its credential-store items exist, read past the process cache.
+    fn stored_login(&self, held: &GrokAuth) -> StoredLogin {
+        let (disk, state) = self.read_disk_auth_with_state();
+        match (state, disk) {
+            (DiskAuthState::Ok, Some(disk)) => {
+                if is_supergrok_session_mode(disk.auth_mode) {
+                    match session_secrets_stored(&self.path, &self.scope) {
+                        Some(true) => {}
+                        Some(false) => return StoredLogin::Missing("credential store item"),
+                        None => return StoredLogin::Unknown,
+                    }
+                }
+                if disk.key.is_empty() {
+                    StoredLogin::Missing("stored key")
+                } else if disk.key == held.key {
+                    StoredLogin::Same
+                } else {
+                    StoredLogin::Sibling(Box::new(disk))
+                }
+            }
+            (DiskAuthState::EntryMissing, _) => StoredLogin::Missing("auth.json entry"),
+            // A missing auth.json is also what logging out of the last scope leaves, and an
+            // unreadable one must not be overwritten: never write back over either.
+            _ => StoredLogin::Unknown,
+        }
+    }
+    fn adopt_stored_sibling(&self, disk: &GrokAuth) -> StoredLoginCheck {
+        match self.try_use_disk_token(Some(disk), RefreshReason::PreRequest) {
+            Ok(adopted) => {
+                self.note_stored_login_seen();
+                xai_grok_telemetry::unified_log::info(
+                    "auth: stored-login check adopted sibling login",
+                    None,
+                    Some(serde_json::json!({ "adopted_key_prefix": bearer_suffix(&adopted.key) })),
+                );
+                StoredLoginCheck::AdoptedSibling
+            }
+            // An older or rejected login on disk is not ours to replace here; the refresh path owns that.
+            Err(_) => StoredLoginCheck::Present,
+        }
+    }
+    /// One stored-login check (#325), run by the proactive loop every
+    /// [STORED_LOGIN_CHECK_INTERVAL] while a login is held. When the held login's stored entry
+    /// (auth.json entry or its credential-store items) is missing on two consecutive checks, it
+    /// is written back under the auth file lock, the same way [Self::save_without_enrichment]
+    /// persists: credential store first, then auth.json. A recorded deliberate logout wins and
+    /// drops the in-memory login; a sibling's login in storage is adopted, never overwritten.
+    pub async fn write_back_if_stored_login_missing(&self) -> StoredLoginCheck {
+        let Some(held) = self.held_login_worth_keeping() else {
+            self.reset_stored_login_misses();
+            return StoredLoginCheck::NoLogin;
+        };
+        let missing = match self.stored_login(&held) {
+            StoredLogin::Same => {
+                self.reset_stored_login_misses();
+                self.note_stored_login_seen();
+                return StoredLoginCheck::Present;
+            }
+            StoredLogin::Sibling(disk) => {
+                self.reset_stored_login_misses();
+                return self.adopt_stored_sibling(disk.as_ref());
+            }
+            StoredLogin::Unknown => return StoredLoginCheck::Skipped,
+            StoredLogin::Missing(what) => what,
+        };
+        if self.deliberate_logout_recorded() {
+            self.reset_stored_login_misses();
+            self.drop_in_memory_credentials("deliberate logout recorded by another session");
+            return StoredLoginCheck::LoggedOut;
+        }
+        let misses = self
+            .stored_login_missing_checks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        if misses < STORED_LOGIN_MISSES_BEFORE_WRITE_BACK {
+            xai_grok_telemetry::unified_log::warn(
+                "auth: stored login missing; write-back after one grace check",
+                None,
+                Some(serde_json::json!({
+                    "missing": missing,
+                    "scope": &self.scope,
+                    "key_prefix": bearer_suffix(&held.key),
+                })),
+            );
+            return StoredLoginCheck::MissingGrace;
+        }
+        let Some(_lock) = self
+            .try_lock_auth_file_async(AUTH_LOCK_TIMEOUT, lock::Heartbeat::Skip)
+            .await
+            .into_guard()
+        else {
+            return StoredLoginCheck::Skipped;
+        };
+        // Re-judge under the lock: a logout, a sibling login or a refresh may have landed.
+        let Some(held) = self.held_login_worth_keeping() else {
+            self.reset_stored_login_misses();
+            return StoredLoginCheck::NoLogin;
+        };
+        let missing = match self.stored_login(&held) {
+            StoredLogin::Same => {
+                self.reset_stored_login_misses();
+                self.note_stored_login_seen();
+                return StoredLoginCheck::Present;
+            }
+            StoredLogin::Sibling(disk) => {
+                self.reset_stored_login_misses();
+                return self.adopt_stored_sibling(disk.as_ref());
+            }
+            StoredLogin::Unknown => return StoredLoginCheck::Skipped,
+            StoredLogin::Missing(what) => what,
+        };
+        if self.deliberate_logout_recorded() {
+            self.reset_stored_login_misses();
+            self.drop_in_memory_credentials("deliberate logout recorded by another session");
+            return StoredLoginCheck::LoggedOut;
+        }
+        match self.save_without_enrichment(held.clone()).await {
+            Ok(_) => {
+                self.reset_stored_login_misses();
+                xai_grok_telemetry::unified_log::info(
+                    "auth: wrote in-memory login back to missing stored entry",
+                    None,
+                    Some(serde_json::json!({
+                        "missing": missing,
+                        "scope": &self.scope,
+                        "key_prefix": bearer_suffix(&held.key),
+                        "rt_prefix": held.refresh_token.as_deref().map(bearer_suffix),
+                    })),
+                );
+                StoredLoginCheck::WrittenBack
+            }
+            Err(e) => {
+                xai_grok_telemetry::unified_log::error(
+                    "auth: write-back of in-memory login failed",
+                    None,
+                    Some(serde_json::json!({ "missing": missing, "error": e.to_string() })),
+                );
+                StoredLoginCheck::Skipped
+            }
+        }
+    }
+}

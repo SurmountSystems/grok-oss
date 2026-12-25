@@ -300,6 +300,7 @@ pub(crate) fn handle_queue_changed(notif: &acp::ExtNotification, app: &mut AppVi
     // Wake-turn marker reconcile: `running_prompt_id` is authoritative
     // A broadcast naming a wake prompt lets the user stop it even before its first delta
     // Any other value retires a stale marker (recovery for a lost wake terminal)
+    let mut drain_after_wake_clear = false;
     if let Some(aid) = agent_id
         && let Some(agent) = app.agents.get_mut(&aid)
     {
@@ -310,6 +311,10 @@ pub(crate) fn handle_queue_changed(notif: &acp::ExtNotification, app: &mut AppVi
             .is_some_and(|wake| Some(wake.prompt_id.as_str()) != running)
         {
             agent.running_wake_turn = None;
+            // No running prompt: drain so a queued /compact starts without another submit.
+            if agent.session.state.is_idle() && running.is_none() {
+                drain_after_wake_clear = true;
+            }
         }
         if let Some(pid) = running
             && is_wake_prompt(pid)
@@ -318,6 +323,10 @@ pub(crate) fn handle_queue_changed(notif: &acp::ExtNotification, app: &mut AppVi
             agent.finished_wake_prompts.remove(pid);
             agent.note_streaming_wake_turn(pid);
         }
+    }
+    if drain_after_wake_clear && let Some(aid) = agent_id {
+        let effects = crate::app::dispatch::maybe_drain_queue_and_note_peek(app, aid);
+        app.pending_effects.extend(effects);
     }
 
     // Adoption and turn-start correlation

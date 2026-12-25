@@ -5,6 +5,9 @@ edition.workspace = true
 license = "Apache-2.0"
 authors = ["xAI"]
 
+[lib]
+doctest = false
+
 [dependencies]
 # ANSI escape parsing for the line splitter (production). Same VTE-style
 # state machine family as the prior termwiz-based parser; already present in

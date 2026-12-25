@@ -15,8 +15,8 @@ syntect = { git = "https://github.com/trishume/syntect", rev = "1932e0ebb201b78a
 # generic-array req that includes 0.14.9. Do not path-vendor those crates.
 # One-line Cargo.toml patches live under patches/*.toml.patch for an
 # Operator-owned git fork. Until that remote exists, cargo resolves
-# crates.io matchit 0.8.4 and generic-array 0.14.7. sse-stream 0.3.0 is
-# leftover as a git patch of rmcp, not a copied tree.
+# crates.io matchit 0.8.4, generic-array 0.14.7, and sse-stream 0.2.6.
+# That is not a copied tree.
 
 [workspace]
 resolver = "2"
@@ -202,9 +202,9 @@ gix = { version = "0.91.0", default-features = false, features = ["sha1"] }
 glob = "0.3"
 globset = "0.4"
 grep = "0.4"
-hayro = "0.9.0"
+hayro = "0.10.0"
 hmac = "0.13.0"
-htmd = "0.7.0"
+htmd = "0.8.1"
 html-escape = "0.3.1"
 http = "1"
 http-body-util = "0.1"
@@ -215,9 +215,9 @@ indexmap = { version = "2", features = ["serde"] }
 indicatif = "0.18"
 infer = "0.22.0"
 insta = "1"
-itertools = "0.15.0"
+itertools = "0.16.0"
 jiff = { version = "1.1.0", features = ["serde"] }
-jsonschema = "0.64.0"
+jsonschema = "0.67.0"
 kamadak-exif = "0.6.2"
 # OS credential store (v4 `v1` API). Defaults use secret-service 5 → zbus 6
 # on Linux (keyring 3 pulled secret-service 4 → zbus 4).
@@ -265,7 +265,7 @@ prost = "0.14"
 prost-build = "0.14"
 prost-reflect = "0.16"
 pulldown-cmark = "0.13"
-quick-xml = "0.42.0"
+quick-xml = "0.43.0"
 rand = "0.10.4"
 ratatui = { version = "0.30" }
 ratatui-core = "0.1"
@@ -275,16 +275,16 @@ reflink-copy = "0.1"
 regex = "1"
 reqwest = { version = "0.13.5", features = ["rustls", "stream", "json", "multipart", "http2", "blocking", "socks"], default-features = false }
 reqwest-middleware = { version = "0.5.2", features = ["json", "multipart"] }
-resvg = { version = "0.50.0", default-features = false, features = ["text"] }
+resvg = { version = "0.51.0", default-features = false, features = ["text"] }
 rhai = { version = "1.27.0", features = ["serde"] }
 ring = "0.17"
-rpassword = "7"
+rpassword = "8"
 
 rstest = "0.29.1"
-runfiles = "0.3.0"
+runfiles = "0.5.0"
 rustc-hash = "2"
 # RUSTSEC-2026-0346 through 0349. See https://rustsec.org/advisories/RUSTSEC-2026-0346 (accessed: 2026-10-15).
-rustls = { version = "0.23.47", features = ["aws-lc-rs"] }
+rustls = { version = "0.23.49", features = ["aws-lc-rs"] }
 rustls-native-certs = "0.8"
 same-file = "1"
 schemars = "1"
@@ -293,7 +293,7 @@ semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_path_to_error = "0.1"
-serde-saphyr = "2.2.0"
+serde-saphyr = "3.1.0"
 serial_test = "4"
 sha1 = "0.11.0"
 sha2 = "0.11.3"
@@ -320,9 +320,9 @@ termwiz = { version = "0.23", default-features = false }
 tesseract-rs = { version = "0.6.0", features = ["build-tesseract", "embed-tessdata"] }
 textwrap = "0.16"
 thiserror = "2"
-tikv-jemalloc-ctl = "0.7"
-tikv-jemalloc-sys = "0.7"
-tikv-jemallocator = { version = "0.7", features = ["profiling", "unprefixed_malloc_on_supported_platforms"] }
+tikv-jemalloc-ctl = "0.8"
+tikv-jemalloc-sys = "0.8"
+tikv-jemallocator = { version = "0.8", features = ["profiling", "unprefixed_malloc_on_supported_platforms"] }
 time = "0.3"
 tiny-skia = "0.12"
 tokio = { version = "1", features = ["full"] }
@@ -355,7 +355,7 @@ ulid = "3.0.0"
 uuid = { version = "1", features = ["serde", "v4", "v5"] }
 vte = "0.15.0"
 wait-timeout = "0.2"
-walkdir = "2"
+walkdir = "3"
 webbrowser = { version = "1.2.8" }
 webpki-roots = "1.0.12"
 which = "8"
@@ -442,6 +442,13 @@ zstd = "0.14.5"
 [profile.release]
 incremental = true
 panic = "abort"
+lto = false
+opt-level = 3
+# Default 16 CGUs. grok-oss-remote sets CARGO_PROFILE_RELEASE_CODEGEN_UNITS=80.
+codegen-units = 16
+# Rust 1.101.0 stable profile.trim-paths (RFC 3127). "object" sanitizes
+# paths in the compiled artifact. grok-oss-remote overrides to "all".
+trim-paths = "object"
 
 # Hardened release profile for shipping to end users (alpha + stable).
 # Use `cargo build --profile release-dist` for distribution builds.

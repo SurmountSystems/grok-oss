@@ -6,6 +6,9 @@ edition.workspace = true
 description = "Shared test-support for grok-build crates: mock inference server, SSE generators, ACP stdio client, headless runner, env sandbox"
 publish = false
 
+[lib]
+doctest = false
+
 [dependencies]
 # `unstable` enables the model-selection types these fixtures build.
 agent-client-protocol = { workspace = true, features = ["unstable"] }

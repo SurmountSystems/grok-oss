@@ -52,6 +52,7 @@ src/
 | `!` | Prompt (empty) | Enter bash mode |
 | `Ctrl+C` | Prompt (with text) | Clear prompt (even while turn running) |
 | `Ctrl+C` | Prompt (empty) + turn running | Cancel running turn |
+| `Ctrl+C` or `Ctrl+Shift+C`; `Ctrl+Q` | Agent screen | `Ctrl+C` or `Ctrl+Shift+C` cancels, and a second press inside the confirm window quits, including while nested agents are running. `Ctrl+Q` quits with a double press within 1000 ms. In VS Code family terminals the quit key is `Ctrl+D`. |
 | `Ctrl+B` | Agent screen + foreground command running | Send the command to the background |
 | `Ctrl+G` | Agent screen (full TUI) | Toggle the tasks pane |
 | `Ctrl+G` | Ordinary composer (minimal mode) | Edit the draft externally; use the command-palette entry if the chord is reserved |

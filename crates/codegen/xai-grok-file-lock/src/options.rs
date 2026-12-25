@@ -8,7 +8,7 @@ pub const DEFAULT_SLOT_GRACE: Duration = Duration::from_secs(2);
 /// How long to wait for a contended target lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wait {
-    /// One open+flock attempt; contention is `LockError::Contended`. Behind a wedged sibling this
+    /// One open+file lock attempt; contention is `LockError::Contended`. Behind a wedged sibling this
     /// still blocks up to the slot grace before returning `AcquireInProgress`.
     NoWait,
     /// Re-open and retry every `interval` (clamped to at least 1 ms) until acquired or `timeout`

@@ -893,6 +893,7 @@ mod tests {
             truncated: false,
             truncation_hint: String::new(),
             raw_output_bytes: 0,
+            ..Default::default()
         }
     }
     #[test]
@@ -902,9 +903,9 @@ mod tests {
             ("failed", Some(1)),
             ("timed_out", None),
         ] {
-            let output = ToolOutput::TaskOutput(TaskOutputOutput::Result(task_result(
+            let output = ToolOutput::TaskOutput(TaskOutputOutput::Result(Box::new(task_result(
                 "t1", status, exit_code,
-            )));
+            ))));
             assert_eq!(
                 consumed_completion_ids(&output),
                 vec!["t1"],
@@ -912,8 +913,9 @@ mod tests {
             );
         }
         for status in ["running", "cancelled"] {
-            let output =
-                ToolOutput::TaskOutput(TaskOutputOutput::Result(task_result("t1", status, None)));
+            let output = ToolOutput::TaskOutput(TaskOutputOutput::Result(Box::new(task_result(
+                "t1", status, None,
+            ))));
             assert!(
                 consumed_completion_ids(&output).is_empty(),
                 "{status} result must not count as consumed"
@@ -1650,7 +1652,7 @@ mod tests {
     async fn suppressed_after_get_task_output_completed() {
         let shared = shared_with(vec![make_completed("t1")]);
         let reminder = TaskCompletionReminder;
-        let output = ToolOutput::TaskOutput(TaskOutputOutput::Result(TaskOutputResult {
+        let output = ToolOutput::TaskOutput(TaskOutputOutput::Result(Box::new(TaskOutputResult {
             task_id: "t1".into(),
             command: "echo test".into(),
             status: "completed".into(),
@@ -1663,7 +1665,8 @@ mod tests {
             truncated: false,
             truncation_hint: String::new(),
             raw_output_bytes: 4,
-        }));
+            ..Default::default()
+        })));
         let r = reminder.collect_reminders(shared.clone(), &output).await;
         assert!(
             r.is_empty(),
@@ -1859,7 +1862,7 @@ mod tests {
         let shared =
             shared_with_subagent_completions(vec![], vec![make_subagent_completion("sub-1", true)]);
         let reminder = TaskCompletionReminder;
-        let output = ToolOutput::TaskOutput(TaskOutputOutput::Result(TaskOutputResult {
+        let output = ToolOutput::TaskOutput(TaskOutputOutput::Result(Box::new(TaskOutputResult {
             task_id: "sub-1".into(),
             command: String::new(),
             status: "completed".into(),
@@ -1872,7 +1875,8 @@ mod tests {
             truncated: false,
             truncation_hint: String::new(),
             raw_output_bytes: 0,
-        }));
+            ..Default::default()
+        })));
         let r = reminder.collect_reminders(shared, &output).await;
         assert!(
             r.is_empty(),
@@ -1905,6 +1909,7 @@ mod tests {
                     truncated: false,
                     truncation_hint: String::new(),
                     raw_output_bytes: 0,
+                    ..Default::default()
                 },
                 TaskOutputResult {
                     task_id: "sub-2".into(),
@@ -1919,6 +1924,7 @@ mod tests {
                     truncated: false,
                     truncation_hint: String::new(),
                     raw_output_bytes: 0,
+                    ..Default::default()
                 },
             ],
             summary: "2/2 tasks completed (wait_all)".into(),
@@ -2089,7 +2095,7 @@ mod tests {
                 persona.map(str::to_owned),
                 1_700_000_000_000,
             );
-            let tool = TaskOutputOutput::Result(terminal_subagent_result(&snapshot));
+            let tool = TaskOutputOutput::Result(Box::new(terminal_subagent_result(&snapshot)));
             let tool_text = ToolOutput::TaskOutput(tool).to_prompt_format();
             let c = completion_summary(&request, &result, &snapshot);
             let msg = format_subagent_completion(&c, Some("get_task_output"), None, None);

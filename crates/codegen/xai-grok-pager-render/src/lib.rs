@@ -1,6 +1,7 @@
 #![deny(clippy::indexing_slicing)]
 #![cfg_attr(feature = "test-support", allow(dead_code, unused_imports))]
 pub mod appearance;
+pub mod buffer_text;
 pub mod clipboard;
 pub mod eyes_framebuffer;
 pub mod eyes_tesseract;

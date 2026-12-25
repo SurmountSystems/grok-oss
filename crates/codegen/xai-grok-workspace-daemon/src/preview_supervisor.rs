@@ -1673,7 +1673,7 @@ mod tests {
     const PDEATHSIG_HELPER_OK: i32 = 42;
 
     /// End-to-end PDEATHSIG: a grandchild set up like the proxy child must not outlive its parent. The reverse is covered by the shutdown test.
-    /// Runs in a re-exec'd helper so `O_CLOEXEC` drops other tests' flock'd fds; forking the multi-threaded runner directly could pin their locks.
+    /// Runs in a re-exec'd helper so `O_CLOEXEC` drops other tests' file-locked fds; forking the multi-threaded runner directly could pin their locks.
     #[cfg(target_os = "linux")]
     #[test]
     fn pdeathsig_does_not_let_a_child_outlive_its_parent() {

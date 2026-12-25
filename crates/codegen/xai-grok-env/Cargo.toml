@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "Backend environment for the Grok CLI crate family: endpoint URL presets, shared GROK_*/XAI_* readers, the credentials-path resolver, and the first-party credential list."
 
+[lib]
+doctest = false
+
 [features]
 # Exposes `EnvVarGuard` (and its process-wide env lock) to downstream
 # crates' test targets.
@@ -12,8 +15,6 @@ test-support = []
 default-bazel = ["test-support"]
 
 [dependencies]
-tracing = { workspace = true }
-url = { workspace = true }
 
 [lints]
 workspace = true

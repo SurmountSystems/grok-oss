@@ -348,6 +348,164 @@
         );
     }
 
+    fn thought_chunk_update(text: &str) -> acp::SessionUpdate {
+        acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(acp::ContentBlock::Text(
+            acp::TextContent::new(text.to_string()),
+        )))
+    }
+
+    fn running_thinking_header(scrollback: &ScrollbackState) -> String {
+        use crate::appearance::AppearanceConfig;
+        use crate::scrollback::block::BlockContent;
+        use crate::scrollback::types::{BlockContext, DisplayMode};
+        for i in 0..scrollback.len() {
+            let Some(entry) = scrollback.get(i) else {
+                continue;
+            };
+            if !entry.is_running {
+                continue;
+            }
+            let RenderBlock::Thinking(t) = &entry.block else {
+                continue;
+            };
+            let output = t.output(&BlockContext {
+                mode: DisplayMode::Collapsed,
+                is_running: true,
+                width: 80,
+                raw: false,
+                max_lines: None,
+                appearance: AppearanceConfig::default(),
+                is_selected: false,
+                cwd: None,
+            });
+            return output
+                .lines
+                .iter()
+                .map(|l| crate::scrollback::types::line_plain_text(&l.content))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        panic!("no running thinking block");
+    }
+
+    #[test]
+    fn retrying_after_thought_chunks_resets_live_thinking_block() {
+        crate::appearance::cache::set_show_thinking_blocks(true);
+        let mut session = make_session(Some("s1"));
+        let mut scrollback = ScrollbackState::new();
+        let first = "first-attempt-thought-UNIQUE-alpha";
+        let second = "second-attempt-thought-UNIQUE-beta";
+        assert!(session.tracker.handle_update(
+            thought_chunk_update(first),
+            &NotificationMeta::default(),
+            &mut scrollback,
+        ));
+        apply_retry_state(
+            &RetryState::Retrying {
+                attempt: 2,
+                max_retries: 5,
+                reason: "API error (status 500 Internal Server Error)".into(),
+                error_type: Some("api".into()),
+            },
+            &mut session,
+            &mut scrollback,
+            false,
+        );
+        assert!(session.tracker.handle_update(
+            thought_chunk_update(second),
+            &NotificationMeta::default(),
+            &mut scrollback,
+        ));
+        let mut live = None;
+        let mut aborted_first = false;
+        for i in 0..scrollback.len() {
+            let Some(entry) = scrollback.get(i) else {
+                continue;
+            };
+            let RenderBlock::Thinking(t) = &entry.block else {
+                continue;
+            };
+            if entry.is_running {
+                live = Some(t.text().to_string());
+            } else if t.is_aborted() {
+                assert!(
+                    t.text().contains(first),
+                    "aborted thinking should keep first-attempt text, got {:?}",
+                    t.text()
+                );
+                assert!(
+                    !t.text().contains(second),
+                    "aborted thinking should not include second-attempt text, got {:?}",
+                    t.text()
+                );
+                aborted_first = true;
+            }
+        }
+        let live = live.expect("live thinking block after retry");
+        assert!(
+            live.contains(second),
+            "live thinking should be the second attempt, got {live:?}"
+        );
+        assert!(
+            !live.contains(first),
+            "live thinking must not keep first-attempt text, got {live:?}"
+        );
+        assert!(aborted_first, "prior thinking block should be mark_aborted()");
+    }
+
+    #[test]
+    fn thinking_header_shows_retrying_attempt_and_reason() {
+        crate::appearance::cache::set_show_thinking_blocks(true);
+        let mut session = make_session(Some("s1"));
+        let mut scrollback = ScrollbackState::new();
+        assert!(session.tracker.handle_update(
+            thought_chunk_update("first-attempt-thought-UNIQUE-alpha"),
+            &NotificationMeta::default(),
+            &mut scrollback,
+        ));
+        apply_retry_state(
+            &RetryState::Retrying {
+                attempt: 2,
+                max_retries: 5,
+                reason: "API error (status 500 Internal Server Error)".into(),
+                error_type: Some("api".into()),
+            },
+            &mut session,
+            &mut scrollback,
+            false,
+        );
+        match session.tracker.activity() {
+            Some(TurnActivity::Retrying { attempt, max_retries, .. }) => {
+                assert_eq!(attempt, 2);
+                assert_eq!(max_retries, 5);
+            }
+            other => panic!("expected Retrying activity, got {other:?}"),
+        }
+        let header = running_thinking_header(&scrollback);
+        assert!(
+            header.contains("Retrying 2/5"),
+            "thinking header should include retry attempt, got {header:?}"
+        );
+        assert!(
+            header.contains("HTTP 500"),
+            "thinking header should include HTTP 500, got {header:?}"
+        );
+        assert!(session.tracker.handle_update(
+            thought_chunk_update("second-attempt-thought-UNIQUE-beta"),
+            &NotificationMeta::default(),
+            &mut scrollback,
+        ));
+        let header = running_thinking_header(&scrollback);
+        assert!(
+            !header.contains("Retrying 2/5"),
+            "retry chrome should clear after the next thought chunk, got {header:?}"
+        );
+        assert!(
+            !header.contains("HTTP 500"),
+            "retry chrome should clear after the next thought chunk, got {header:?}"
+        );
+    }
+
     /// Same send failure must not append a new identical yellow row per attempt.
     /// One notice while retries continue. After they stop, that sentence stays.
     #[test]
@@ -1483,15 +1641,34 @@
             saved_too_little: false,
         };
         assert!(apply_session_event(&update, &mut session, &mut scrollback, false));
+        match last_session_event(&scrollback) {
+            Some(SessionEvent::CompactionCompleted {
+                tokens_before,
+                tokens_after,
+                ..
+            }) => {
+                assert_eq!(tokens_before, Some(858_000));
+                assert_eq!(
+                    tokens_after, 66_000,
+                    "live compact completion must push the compact remainder, not wait for finish_turn"
+                );
+            }
+            other => panic!("expected CompactionCompleted on auto compact completed, got {other:?}"),
+        }
+        let n = scrollback.len();
+        session.note_context_used(43_000);
         assert_eq!(
-            scrollback.len(),
-            0,
-            "live compaction completion must be deferred, not pushed immediately"
+            session.tracker.compact_occupancy_ceiling(),
+            Some(43_000),
+            "note_context_used occupancy ceiling still tracks confirmed occupancy"
         );
 
-        session.note_context_used(43_000);
-
         session.finish_turn(&mut scrollback,
+        );
+        assert_eq!(
+            scrollback.len(),
+            n,
+            "finish_turn must not push a second CompactionCompleted"
         );
         match last_session_event(&scrollback) {
             Some(SessionEvent::CompactionCompleted {
@@ -1501,11 +1678,11 @@
             }) => {
                 assert_eq!(tokens_before, Some(858_000));
                 assert_eq!(
-                    tokens_after, 43_000,
-                    "must flush the model-confirmed count, not the 66k estimate"
+                    tokens_after, 66_000,
+                    "banner keeps trigger remainder, not a later occupancy note"
                 );
             }
-            other => panic!("expected deferred CompactionCompleted, got {other:?}"),
+            other => panic!("expected CompactionCompleted, got {other:?}"),
         }
     }
 
@@ -1521,17 +1698,19 @@
             saved_too_little: false,
         };
         assert!(apply_session_event(&update, &mut session, &mut scrollback, false));
-        session.finish_turn(&mut scrollback,
-        );
         match last_session_event(&scrollback) {
             Some(SessionEvent::CompactionCompleted { tokens_after, .. }) => {
                 assert_eq!(
                     tokens_after, 20_000,
-                    "fallback to estimate when unconfirmed"
+                    "completed banner uses compact tokens_after immediately"
                 );
             }
-            other => panic!("expected fallback CompactionCompleted, got {other:?}"),
+            other => panic!("expected CompactionCompleted, got {other:?}"),
         }
+        let n = scrollback.len();
+        session.finish_turn(&mut scrollback,
+        );
+        assert_eq!(scrollback.len(), n, "finish_turn must not duplicate the banner");
     }
 
     #[test]
@@ -1577,11 +1756,6 @@
             &mut agent.session,
             &mut agent.scrollback, false));
 
-        refresh_context_used(&mut agent, 66_000);
-        confirm_context_used(&mut agent, 43_000);
-
-        agent.session.finish_turn(&mut agent.scrollback,
-        );
         match last_session_event(&agent.scrollback) {
             Some(SessionEvent::CompactionCompleted {
                 tokens_before,
@@ -1590,12 +1764,39 @@
             }) => {
                 assert_eq!(tokens_before, Some(858_000));
                 assert_eq!(
-                    tokens_after, 43_000,
-                    "deferred line must flush the confirmed 43k, not the 66k \
-                     estimate refresh that updated the bar first"
+                    tokens_after, 66_000,
+                    "banner uses compact tokens_after, not a later occupancy confirm"
                 );
             }
-            other => panic!("expected deferred CompactionCompleted, got {other:?}"),
+            other => panic!("expected CompactionCompleted on auto compact completed, got {other:?}"),
+        }
+
+        refresh_context_used(&mut agent, 66_000);
+        confirm_context_used(&mut agent, 43_000);
+        assert_eq!(
+            agent.session.tracker.compact_occupancy_ceiling(),
+            Some(43_000),
+            "occupancy ceiling still takes the confirmed count"
+        );
+
+        let n = agent.scrollback.len();
+        agent.session.finish_turn(&mut agent.scrollback,
+        );
+        assert_eq!(
+            agent.scrollback.len(),
+            n,
+            "finish_turn must not push a second CompactionCompleted"
+        );
+        match last_session_event(&agent.scrollback) {
+            Some(SessionEvent::CompactionCompleted {
+                tokens_before,
+                tokens_after,
+                ..
+            }) => {
+                assert_eq!(tokens_before, Some(858_000));
+                assert_eq!(tokens_after, 66_000);
+            }
+            other => panic!("expected CompactionCompleted, got {other:?}"),
         }
     }
 
@@ -1649,10 +1850,6 @@
             "stale pre-compact totalTokens 474k must not raise the chip after compact to 422.1k"
         );
 
-        {
-            let agent = app.agents.get_mut(&AgentId(0)).unwrap();
-            agent.session.finish_turn(&mut agent.scrollback);
-        }
         match last_session_event(&app.agents[&AgentId(0)].scrollback) {
             Some(SessionEvent::CompactionCompleted { tokens_after, .. }) => {
                 assert_eq!(
@@ -1660,8 +1857,18 @@
                     "transcript must keep compact tokens_after, not the stale 474k estimate"
                 );
             }
-            other => panic!("expected CompactionCompleted, got {other:?}"),
+            other => panic!("expected CompactionCompleted on auto compact completed, got {other:?}"),
         }
+        let n = app.agents[&AgentId(0)].scrollback.len();
+        {
+            let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+            agent.session.finish_turn(&mut agent.scrollback);
+        }
+        assert_eq!(
+            app.agents[&AgentId(0)].scrollback.len(),
+            n,
+            "finish_turn must not push a second CompactionCompleted"
+        );
     }
 
     /// Named contract: AUTO compact must not re-enqueue the occupancy

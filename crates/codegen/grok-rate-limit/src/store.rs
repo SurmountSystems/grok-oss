@@ -1,4 +1,4 @@
-//! Flock-backed shared cooldown map under `$GROK_HOME/rate_limits/`.
+//! File-lock-backed shared cooldown map under `$GROK_HOME/rate_limits/`.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -148,7 +148,7 @@ struct StoredRecord {
 #[derive(Debug, Clone)]
 pub struct SharedRateLimitStore {
     root: PathBuf,
-    /// Process-local cache: key → not_before_unix_ms (fast path without flock).
+    /// Process-local cache: key → not_before_unix_ms (fast path without a file lock).
     cache: Arc<Mutex<HashMap<String, AtomicU64>>>,
 }
 
@@ -204,7 +204,7 @@ impl SharedRateLimitStore {
 
     /// Current snapshot (None if no record or disabled).
     ///
-    /// Always reads the flock file for full metadata (status/reason). The
+    /// Always reads the file lock file for full metadata (status/reason). The
     /// in-process cache is only a fast path for [`Self::remaining`].
     pub fn snapshot(&self, key: &ProviderKey) -> Option<RateLimitSnapshot> {
         if shared_rate_limits_disabled() {
@@ -274,7 +274,7 @@ impl SharedRateLimitStore {
 
     /// Async sleep until the shared cooldown expires (if any).
     ///
-    /// Each loop reads the flock JSON (not only the process cache) so a peer
+    /// Each loop reads the file lock JSON (not only the process cache) so a peer
     /// grok-oss process that just observed HTTP 429 is visible before we
     /// sample. This is C1 on one machine, not a daemon.
     pub async fn wait_if_limited(&self, key: &ProviderKey) {
@@ -493,7 +493,7 @@ mod tests {
             let rem = snap.remaining(SharedRateLimitStore::now_ms());
             // Strictest wins: a later 1s observe must not replace the 5s
             // cooldown. Compare against the weaker wait, not wall now+3s —
-            // flock on a busy builder can eat a couple of seconds.
+            // file lock on a busy builder can eat a couple of seconds.
             assert!(
                 rem > Duration::from_secs(1),
                 "weaker 1s observe must not shorten the 5s cooldown, remaining={rem:?}"
@@ -572,7 +572,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = SharedRateLimitStore::open(dir.path()).unwrap();
         let key = ProviderKey::new("wait-me");
-        // Flock plus sync_all on the Nix builder can take longer than 40ms, so
+        // File lock plus sync_all on the Nix builder can take longer than 40ms, so
         // a 40ms cooldown is already zero before remaining() runs. The asserts
         // stay: remaining is live after observe, then zero after wait.
         store

@@ -3,18 +3,12 @@
 use xai_grok_sampling_types::{ConversationItem, ConversationRequest, ToolSpec, TraceContext};
 
 use super::ChatStateActor;
+use super::prune::{prune_conversation, should_prune};
+use super::prune_elide::elide_plan_args;
 use crate::events::ChatStateEvent;
 use crate::image_budget::{
     ImageBudgetOutcome, apply_image_budget_with_limits, image_budget_limits,
 };
-use crate::types::PruningConfig;
-
-/// Placeholder inserted when a tool result is hard-cleared.
-/// `pub(super)` so `mutations.rs` can use the same string on the retained conversation.
-pub(super) const HARD_CLEAR_PLACEHOLDER: &str = "[Tool result omitted — too old]";
-
-/// Separator inserted between head and tail in soft-trimmed results.
-const SOFT_TRIM_SEPARATOR: &str = "\n\n[…trimmed…]\n\n";
 
 impl ChatStateActor {
     /// Build a `ConversationRequest` from current actor state (image eviction, prune, memory reminder).
@@ -115,71 +109,15 @@ impl ChatStateActor {
         &self,
         mut items: Vec<ConversationItem>,
     ) -> Vec<ConversationItem> {
-        if should_prune(
-            self.state.total_tokens,
-            self.state.sampling_config.context_window,
-        ) {
+        let window = self.state.sampling_config.context_window;
+        if should_prune(self.state.total_tokens, window) {
             prune_conversation(&mut items, &self.pruning_config);
         }
+        // Plan-write args only. Rewriting older Reasoning (k=1) would change
+        // already-sent items including encrypted_content on a later
+        // build_request in the same compaction epoch (KV-cache prefix).
+        elide_plan_args(&mut items, &self.pruning_config);
         items
-    }
-}
-
-// ============================================================================
-// Pruning (standalone functions, no actor state needed)
-// ============================================================================
-
-/// Check whether pruning should run based on context utilization.
-///
-/// Returns `true` when `total_tokens` exceeds 50% of `context_window`.
-pub(crate) fn should_prune(total_tokens: u64, context_window: std::num::NonZeroU64) -> bool {
-    total_tokens > context_window.get() / 2
-}
-
-/// Prune old, large tool results from the conversation in place.
-/// Turn age is estimated by walking backward and counting `User` items.
-pub(crate) fn prune_conversation(conversation: &mut [ConversationItem], config: &PruningConfig) {
-    if !config.enabled {
-        return;
-    }
-
-    let mut turn_from_end: usize = 0;
-    let mut seen_first_user = false;
-
-    for item in conversation.iter_mut().rev() {
-        if matches!(item, ConversationItem::User(_)) {
-            if seen_first_user {
-                turn_from_end += 1;
-            }
-            seen_first_user = true;
-            continue;
-        }
-
-        let ConversationItem::ToolResult(tool_result) = item else {
-            continue;
-        };
-
-        // Never prune recent turns.
-        if turn_from_end < config.keep_last_n_turns {
-            continue;
-        }
-
-        // Hard clear: very old tool results → replace entirely.
-        if turn_from_end >= config.hard_clear_age_turns {
-            if tool_result.content.as_ref() != HARD_CLEAR_PLACEHOLDER {
-                tool_result.content = std::sync::Arc::<str>::from(HARD_CLEAR_PLACEHOLDER);
-            }
-            continue;
-        }
-
-        // Soft trim: large tool results → keep head + tail.
-        let content_len = tool_result.content.chars().count();
-        if content_len > config.soft_trim_threshold {
-            let head = safe_char_slice(&tool_result.content, 0, config.soft_trim_head);
-            let tail = safe_char_slice_tail(&tool_result.content, config.soft_trim_tail);
-            tool_result.content =
-                std::sync::Arc::<str>::from(format!("{head}{SOFT_TRIM_SEPARATOR}{tail}"));
-        }
     }
 }
 
@@ -241,48 +179,9 @@ fn upsert_memory_reminder_text(system_prompt: &mut std::sync::Arc<str>, reminder
     }
 }
 
-// ============================================================================
-// String helpers
-// ============================================================================
-
-fn safe_char_slice(s: &str, start: usize, count: usize) -> String {
-    s.chars().skip(start).take(count).collect()
-}
-
-fn safe_char_slice_tail(s: &str, count: usize) -> String {
-    let total = s.chars().count();
-    if count >= total {
-        return s.to_string();
-    }
-    s.chars().skip(total - count).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn should_prune_gating() {
-        use std::num::NonZeroU64;
-        let cw = NonZeroU64::new(10000).unwrap();
-        assert!(!should_prune(1000, cw)); // 10%
-        assert!(should_prune(6000, cw)); // 60%
-        assert!(!should_prune(5000, cw)); // 50% exact (> not >=)
-    }
-
-    #[test]
-    fn prune_disabled_is_noop() {
-        let mut conv = vec![ConversationItem::tool_result("c1", "x".repeat(10_000))];
-        let config = PruningConfig {
-            enabled: false,
-            ..Default::default()
-        };
-        prune_conversation(&mut conv, &config);
-        let [ConversationItem::ToolResult(tr)] = conv.as_slice() else {
-            panic!("expected one tool result: {conv:?}")
-        };
-        assert_eq!(tr.content.len(), 10_000);
-    }
 
     #[test]
     fn inject_memory_into_existing_system() {

@@ -481,7 +481,7 @@ pub struct SweepEnv {
 
 /// SAFETY: call before any agent threads exist; mock workers never read env.
 pub fn sweep_env_init() -> SweepEnv {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    xai_grok_extra_ca::ensure_default_crypto_provider();
     // The spawn pipeline reports failures via tracing only.
     let filter = std::env::var("GROK_SWEEP_LOG").unwrap_or_else(|_| "warn".to_string());
     let _ = tracing_subscriber::fmt()

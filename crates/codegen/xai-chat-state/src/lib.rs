@@ -47,6 +47,9 @@ pub use actor::state::{
     estimate_system_message_tokens, estimate_tool_definition_tokens,
     estimate_tool_definitions_tokens, estimate_tool_specs_tokens,
 };
+pub use actor::{
+    SUPERSEDED_PLAN_WRITE_PLACEHOLDER, contains_superseded_plan_placeholder, is_session_plan_file,
+};
 pub use commands::{ModelMetadata, StrictAppendAck, StrictAppendError};
 pub use compaction_mode::CompactionMode;
 pub use events::ChatStateEvent;

@@ -42,16 +42,27 @@ pub mod auth {
     pub mod accounts_tab;
     #[path = "allowance_exhaust_from_billing.rs"]
     pub mod allowance_exhaust_from_billing;
+    #[path = "detected_plan.rs"]
+    pub mod detected_plan;
     #[path = "dual_auth_status.rs"]
     pub mod dual_auth_status;
     #[path = "free_period_debit_unproven_guard.rs"]
     pub mod free_period_debit_unproven_guard;
     #[path = "included_poll_history.rs"]
     pub mod included_poll_history;
+    #[path = "limits_leader.rs"]
+    pub mod limits_leader;
     #[path = "limits_pins.rs"]
     pub mod limits_pins;
     #[path = "limits_snapshot_hub.rs"]
     pub mod limits_snapshot_hub;
+    #[path = "pool_live_identity.rs"]
+    mod pool_live_identity;
+    #[path = "pool_usage.rs"]
+    pub mod pool_usage;
+    #[path = "unified_included_percent.rs"]
+    mod unified_included_percent;
+    pub use unified_included_percent::copy_matching_unified_included_percent;
     #[path = "supergrok_identity_rank.rs"]
     pub mod supergrok_identity_rank;
     #[path = "xai_management.rs"]
@@ -78,6 +89,7 @@ pub mod auth {
         supergrok_billing_poll_outcomes_snapshot, supergrok_identity_last_poll_auth_failed,
         supergrok_identity_last_poll_ok, supergrok_out_of_allowance_with_console_ready,
     };
+    pub use detected_plan::detect_plan;
     pub use dual_auth_status::{
         DualAuthStatus, NOTE_SINGLE_SUPERGROK_SESSION_CANNOT_SEE_TEAM_PLAN,
         collect_dual_auth_status, collect_dual_auth_status_with,
@@ -98,6 +110,9 @@ pub mod auth {
         included_debit_unproven, included_poll_history_for, record_included_poll_now,
         record_included_poll_sample,
     };
+    pub use limits_leader::{
+        ensure_limits_leader, limits_leader_report, pool_usage_snapshot_report,
+    };
     pub use limits_snapshot_hub::{
         LimitsSnapshotDocument, LimitsSnapshotIdentity, LimitsSnapshotManagement,
         LimitsSnapshotMode, LimitsSnapshotRole, POLL_OUTCOME_AUTH, POLL_OUTCOME_NETWORK,
@@ -107,6 +122,10 @@ pub mod auth {
         fetch_management_into_snapshot, read_limits_snapshot_file, select_team_prepaid_meter,
         shared_limits_snapshot_disabled, should_also_call_management_prepaid_balance,
         snapshot_is_stale, snapshot_json_contains_secrets, write_limits_snapshot_file,
+    };
+    pub use pool_usage::{
+        PoolAccountUsage, PoolTotalUsage, PoolUsageLeader, PoolUsageReport,
+        build_pool_usage_report, pool_usage_look_line, refresh_pool_usage,
     };
     pub use supergrok_identity_rank::{
         AutoCredentialOrder, AutoSupergrokOrder, CombinedIncludedRemaining, IncludedBillingFields,
@@ -200,6 +219,8 @@ pub mod relay;
 pub mod remote;
 pub mod sampling;
 pub mod session;
+/// Session bus name matchers. Socket and CLI wiring land in other files.
+pub mod session_bus;
 pub use xai_grok_shell_terminal as terminal;
 #[cfg(test)]
 pub(crate) mod test_support;

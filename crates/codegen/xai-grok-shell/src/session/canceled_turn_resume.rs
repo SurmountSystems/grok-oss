@@ -359,6 +359,12 @@ mod tests {
     use xai_grok_test_support::EnvGuard;
 
     fn isolate_grok_home() -> (TempDir, EnvGuard) {
+        // About 115 other tests in this crate swap GROK_HOME under the unkeyed #[serial] lock. A keyed lock does not
+        // exclude them, so they could swap GROK_HOME in the middle of this test (issue #309).
+        assert!(
+            serial_test::is_locked_serially(None),
+            "GROK_HOME tests must hold the unkeyed #[serial] lock every other GROK_HOME test in this crate holds (issue #309)"
+        );
         let home = TempDir::new().unwrap();
         let env = EnvGuard::set("GROK_HOME", home.path());
         (home, env)
@@ -380,7 +386,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(GROK_HOME)]
+    #[serial_test::serial]
     fn round_trip_write_load_clear() {
         let (_home, _env) = isolate_grok_home();
         let dir = TempDir::new().unwrap();
@@ -434,7 +440,7 @@ mod tests {
     /// Named contract: armed process-shutdown payload writes the same marker
     /// without AppView (signal hard-exit / first SIGTERM before Quit).
     #[test]
-    #[serial_test::serial(GROK_HOME)]
+    #[serial_test::serial]
     fn armed_process_shutdown_writes_cancel_resume_marker() {
         let (_home, _env) = isolate_grok_home();
         let dir = TempDir::new().unwrap();
@@ -462,7 +468,7 @@ mod tests {
     /// Named contract: turn-start arm+persist leaves a marker without waiting
     /// for SIGTERM / Action::Quit (killall race dogfood).
     #[test]
-    #[serial_test::serial(GROK_HOME)]
+    #[serial_test::serial]
     fn arm_and_persist_writes_cancel_resume_marker_eagerly() {
         let (_home, _env) = isolate_grok_home();
         let dir = TempDir::new().unwrap();

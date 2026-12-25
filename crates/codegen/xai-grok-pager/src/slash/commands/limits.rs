@@ -5,6 +5,7 @@
 //! (`/cost`). Footer stays one-line; this is the full snapshot.
 //!
 //! - `/limits` — dismissible popup modal (live countdown).
+//! - `/limits pool` — same modal, scrolled to the SuperGrok pool section.
 //! - `/limits --json` — pretty JSON into conversation scrollback (same shape
 //!   as CLI `grok limits --json`; bypasses the modal).
 
@@ -24,7 +25,7 @@ impl SlashCommand for LimitsCommand {
     }
 
     fn usage(&self) -> &str {
-        "/limits [--help | --json | stay-supergrok | use-limits | use-console | use-personal | use-business | --use-credits | meter included|dollar-credits|console|combined | refresh]"
+        "/limits [--help | --json | stay-supergrok | use-limits | use-console | use-personal | use-business | --use-credits | meter included|dollar-credits|console|combined | refresh | pool]"
     }
 
     /// Works once an agent view exists (billing cache is app/agent scoped).
@@ -88,6 +89,12 @@ impl SlashCommand for LimitsCommand {
                 description: "Force-refresh live meters".into(),
             },
             ArgItem {
+                display: crate::limits_cmd::LIMITS_WORD_POOL.into(),
+                match_text: crate::limits_cmd::LIMITS_WORD_POOL.into(),
+                insert_text: crate::limits_cmd::LIMITS_WORD_POOL.into(),
+                description: "Open the pool section".into(),
+            },
+            ArgItem {
                 display: "--help".into(),
                 match_text: "--help".into(),
                 insert_text: "--help".into(),
@@ -113,6 +120,9 @@ impl SlashCommand for LimitsCommand {
             }
             Ok(crate::limits_cmd::LimitsNamedAction::Json) => {
                 CommandResult::Action(Action::ShowLimitsJson)
+            }
+            Ok(crate::limits_cmd::LimitsNamedAction::Pool) => {
+                CommandResult::Action(Action::ShowLimitsPool)
             }
             Ok(action) => match crate::limits_cmd::apply_limits_named_action(action) {
                 Ok(msg) => CommandResult::Message(msg),
@@ -178,6 +188,64 @@ mod tests {
         }
     }
 
+    fn pool_suggestion_description() -> String {
+        let models = ModelState::default();
+        let app_ctx = crate::slash::command::AppCtx {
+            models: &models,
+            cwd: std::path::Path::new("."),
+            has_session_announcements: false,
+            billing_surface_visible: true,
+            usage_command_visible: true,
+            workflows_available: false,
+            saved_workflows: &[],
+            workflow_runs: &[],
+            screen_mode: crate::app::ScreenMode::Inline,
+            current_title: None,
+        };
+        let items = LimitsCommand
+            .suggest_args(&app_ctx, "")
+            .expect("slash /limits suggestions");
+        items
+            .into_iter()
+            .find(|item| item.insert_text == crate::limits_cmd::LIMITS_WORD_POOL)
+            .map(|item| item.description)
+            .expect("pool suggestion")
+    }
+
+    #[test]
+    fn limits_pool_slash_description_omits_snapshot_only() {
+        let description = pool_suggestion_description();
+        assert_eq!(description, "Open the pool section");
+        assert!(
+            !description.to_ascii_lowercase().contains("snapshot-only"),
+            "slash /limits pool description must not say snapshot-only: {description}"
+        );
+    }
+
+    #[test]
+    fn limits_pool_slash_description_has_no_snapshot_only_disclaimer() {
+        let description = pool_suggestion_description();
+        assert_eq!(description, "Open the pool section");
+        assert!(
+            !description.contains("snapshot-only")
+                && !description.contains("not xAI billing truth"),
+            "slash /limits pool description must not carry a snapshot-only disclaimer: {description}"
+        );
+    }
+
+    #[test]
+    fn limits_pool_slash_opens_modal_action() {
+        let models = ModelState::default();
+        let mut ctx = make_ctx(&models);
+        for args in ["pool", "--pool", "pool --json", "pool --format toon"] {
+            let result = LimitsCommand.run(&mut ctx, args);
+            assert!(
+                matches!(result, CommandResult::Action(Action::ShowLimitsPool)),
+                "expected ShowLimitsPool for {args:?}, got {result:?}"
+            );
+        }
+    }
+
     #[test]
     fn limits_command_rejects_unknown_args() {
         let models = ModelState::default();
@@ -186,8 +254,9 @@ mod tests {
         assert!(
             usage.contains("use-console")
                 && usage.contains("use-personal")
-                && usage.contains("use-business"),
-            "slash usage must list use-personal and use-business next to use-console: {usage}"
+                && usage.contains("use-business")
+                && usage.contains("pool"),
+            "slash usage must list use-personal, use-business, and pool next to use-console: {usage}"
         );
         let result = LimitsCommand.run(&mut ctx, "extra");
         assert!(
@@ -197,7 +266,8 @@ mod tests {
                 && e.contains("use-personal")
                 && e.contains("use-business")
                 && e.contains("meter")
-                && e.contains("refresh")),
+                && e.contains("refresh")
+                && e.contains("pool")),
             "expected usage error listing the named words, got {result:?}"
         );
     }
@@ -287,12 +357,14 @@ mod tests {
         let use_business = crate::limits_cmd::LIMITS_WORD_USE_BUSINESS;
         let meter = crate::limits_cmd::LIMITS_WORD_METER;
         let refresh = crate::limits_cmd::LIMITS_WORD_REFRESH;
+        let pool = crate::limits_cmd::LIMITS_WORD_POOL;
         assert_eq!(stay, "stay-supergrok");
         assert_eq!(use_console, "use-console");
         assert_eq!(use_personal, "use-personal");
         assert_eq!(use_business, "use-business");
         assert_eq!(meter, "meter");
         assert_eq!(refresh, "refresh");
+        assert_eq!(pool, "pool");
 
         let usage = LimitsCommand.usage();
         assert!(
@@ -323,8 +395,9 @@ mod tests {
         assert!(
             suggested.iter().any(|w| w == use_personal)
                 && suggested.iter().any(|w| w == use_business)
-                && suggested.iter().any(|w| w == use_console),
-            "suggest_args must offer use-personal and use-business next to use-console, got {suggested:?}"
+                && suggested.iter().any(|w| w == use_console)
+                && suggested.iter().any(|w| w == pool),
+            "suggest_args must offer use-personal, use-business, and pool next to use-console, got {suggested:?}"
         );
 
         let mut ctx = make_ctx(&models);
@@ -332,6 +405,7 @@ mod tests {
             (stay, "stay-supergrok"),
             (use_console, "use-console"),
             (refresh, "refresh"),
+            (pool, "pool"),
             ("meter included", "meter included"),
             ("meter dollar-credits", "meter dollar-credits"),
             ("meter console", "meter console"),
@@ -350,6 +424,7 @@ mod tests {
             vec!["grok-oss", "limits", use_personal],
             vec!["grok-oss", "limits", use_business],
             vec!["grok-oss", "limits", refresh],
+            vec!["grok-oss", "limits", pool],
             vec!["grok-oss", "limits", meter, "included"],
             vec!["grok-oss", "limits", meter, "dollar-credits"],
             vec!["grok-oss", "limits", meter, "console"],
@@ -416,6 +491,7 @@ mod tests {
                             && msg.contains("--use-credits")
                             && msg.contains("meter")
                             && msg.contains("refresh")
+                            && msg.contains("pool")
                             && msg.contains("included SuperGrok period limits")
                             && msg.contains("SuperGrok dollar credits"),
                         "/limits {args} help must list named words and hyphen aliases: {msg}"
@@ -448,6 +524,7 @@ mod tests {
             ("use-personal", "--use-personal"),
             ("use-business", "--use-business"),
             ("refresh", "--refresh"),
+            ("pool", "--pool"),
         ];
         for (bare, hyphen) in pairs {
             let a = parse_limits_named_args(bare).expect(bare);

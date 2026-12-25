@@ -103,7 +103,7 @@ pub fn ws_url_suffix_from_paths(lock_path: &Path, socket_path: &Path) -> Option<
     }
 }
 
-/// Lock manager for the leader process using OS-level file locking (flock). The lock file serves two purposes: Exclusive lock indicates who is the leader (or who is spawning)
+/// Lock manager for the leader process using OS-level file locking (file lock). The lock file serves two purposes: Exclusive lock indicates who is the leader (or who is spawning)
 /// File contents store the leader's PID for diagnostics How the lock is used: Leader holds exclusive lock for its entire lifetime Clients use try_lock to check if leader exists and coordinate spawning
 /// Cleanup behavior: If lock is held when dropped (crash/exit), files are cleaned up If `release()` is called before drop, files are NOT cleaned up (handoff to leader)
 /// Every acquisition runs behind the machine-local acquire slot of `xai_grok_file_lock`, so a grok home on a stalled
@@ -266,7 +266,7 @@ impl LeaderLock {
 
 impl Drop for LeaderLock {
     fn drop(&mut self) {
-        // The flock itself releases when the file closes
+        // The file lock itself releases when the file closes
         // `was_leader` is set on acquisition and cleared by `release()`, so a spawner that handed off does not delete the leader's files here
         if self.was_leader {
             let _ = fs::remove_file(&self.lock_path);
@@ -535,7 +535,7 @@ mod tests {
     }
 
     /// Hold the acquire slot for `lock_path` in this thread, standing in for a process wedged inside its own
-    /// open+flock of the lock file. Dropping the returned file releases it.
+    /// open+file lock of the lock file. Dropping the returned file releases it.
     #[cfg(unix)]
     fn hold_slot(slot_dir: &Path, lock_path: &Path) -> File {
         let mut slot = File::create(xai_grok_file_lock::slot_path_in(slot_dir, lock_path)).unwrap();
@@ -592,7 +592,7 @@ mod tests {
         assert!(!lock.is_held());
     }
 
-    /// A held lock is ordinary contention, not a wedge: the slot is taken and released around the failed flock.
+    /// A held lock is ordinary contention, not a wedge: the slot is taken and released around the failed file lock.
     #[cfg(unix)]
     #[test]
     fn try_acquire_contended_stays_ok_false_under_guarded_slot() {
@@ -606,7 +606,7 @@ mod tests {
         assert!(!contender.is_held());
     }
 
-    /// `lock1` holds the flock on the ORIGINAL (now-unlinked) inode for the whole test.
+    /// `lock1` holds the file lock on the ORIGINAL (now-unlinked) inode for the whole test.
     /// Re-opening the path each poll lets the waiter acquire on a fresh inode; a single-fd waiter would time out here.
     #[tokio::test]
     async fn acquire_reopen_timeout_tolerates_unlinked_recreated_lock_file() {
@@ -621,7 +621,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(200));
             // Simulate the old flow, where a client's Drop unlinks the lock file while it still holds the (now-anonymous) inode
             fs::remove_file(&lock_path).unwrap();
-            lock1 // return to keep inode A flock-held until the waiter has acquired
+            lock1 // return to keep inode A file-lock-held until the waiter has acquired
         });
 
         lock2
@@ -633,7 +633,7 @@ mod tests {
         let _lock1 = handle.join().unwrap();
     }
 
-    /// Mirrors `run_leader`'s lock-then-socket guard: only the flock winner binds the socket; a loser returns `false` without touching it.
+    /// Mirrors `run_leader`'s lock-then-socket guard: only the file lock winner binds the socket; a loser returns `false` without touching it.
     fn try_start_leader(lock: &mut LeaderLock, socket_contents: &str) -> bool {
         match lock.try_acquire() {
             Ok(true) => {
@@ -645,7 +645,7 @@ mod tests {
         }
     }
 
-    /// Single-leader invariant: a racing would-be leader that loses the flock must not touch the socket.
+    /// Single-leader invariant: a racing would-be leader that loses the file lock must not touch the socket.
     #[test]
     fn racing_leader_without_flock_cannot_clobber_socket() {
         let temp = TempDir::new().unwrap();
@@ -663,7 +663,7 @@ mod tests {
         );
     }
 
-    /// The leader holds the flock for its lifetime (released only on `Drop`), so no second leader can acquire it while the leader is alive.
+    /// The leader holds the file lock for its lifetime (released only on `Drop`), so no second leader can acquire it while the leader is alive.
     #[test]
     fn flock_held_continuously_blocks_second_leader_until_drop() {
         let temp = TempDir::new().unwrap();
@@ -676,7 +676,7 @@ mod tests {
 
             assert!(!contender.try_acquire().unwrap());
             assert!(!contender.try_acquire().unwrap());
-            // leader dropped here (simulating exit), releasing the flock and cleaning up the files
+            // leader dropped here (simulating exit), releasing the file lock and cleaning up the files
         }
 
         assert!(contender.try_acquire().unwrap());

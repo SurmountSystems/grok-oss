@@ -266,16 +266,17 @@ impl SessionActor {
                 }
                 return;
             }
-            // Parked / awaiting plan approval has no running_task (resume
-            // re-park is detached). Promoting a queued prompt would start a
-            // new turn while exit_plan_mode is still waiting on the user —
-            // that hijacks the in-flight plan decision. Hold until approve /
-            // revise / abandon clears the gate. An implement sentence
-            // is already the decision, so that hold must not eat it.
-            let plan_approval_open = self.plan_mode.lock().is_awaiting_plan_approval()
-                || crate::session::pending_interaction::has_parked_plan_approval(
-                    &self.pending_interactions,
-                );
+            // A live PlanApproval waiter is the Operator still answering
+            // Approve / Revise / Comment / Exit. Hold queued prompts then.
+            // `awaiting_plan_approval` alone is not that waiter: RecvFailed
+            // used to leave the bit true with nobody to answer, and the next
+            // prompt sat behind plan_approval_open for 102 minutes. Resume
+            // re-park registers the waiter before the oneshot parks.
+            // An implement sentence is already the decision, so that hold
+            // must not eat it.
+            let plan_approval_open = crate::session::pending_interaction::has_parked_plan_approval(
+                &self.pending_interactions,
+            );
             if plan_approval_open && !resume_sentence_queued {
                 let queue_depth = state.pending_inputs.len();
                 if queue_depth > 0 {
@@ -383,10 +384,9 @@ impl SessionActor {
             return;
         }
         if !resume_sentence_queued
-            && (self.plan_mode.lock().is_awaiting_plan_approval()
-                || crate::session::pending_interaction::has_parked_plan_approval(
-                    &self.pending_interactions,
-                ))
+            && crate::session::pending_interaction::has_parked_plan_approval(
+                &self.pending_interactions,
+            )
         {
             return;
         }
@@ -1066,6 +1066,7 @@ mod live_orphan_hook_tests {
                 started_at_epoch_ms: 0,
                 duration_ms: 50,
                 persona: None,
+                retry_state: None,
             },
             parent_session_id: String::new(),
             child_session_id: format!("child-{id}"),

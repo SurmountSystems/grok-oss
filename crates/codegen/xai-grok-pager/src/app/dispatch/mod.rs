@@ -10,6 +10,8 @@
 //! Imports in this tree use at most one `super::` hop (absolute `crate::` paths otherwise); tests/ shares a fixture prelude via `use super::*;`.
 mod auth;
 mod billing;
+#[cfg(test)]
+mod completed_reserved_description_occupancy;
 mod cta;
 mod ctx;
 mod dashboard;
@@ -30,6 +32,8 @@ mod queue;
 pub(crate) mod rebuild;
 #[cfg(test)]
 mod rebuild_wal_already_issued;
+#[cfg(test)]
+mod resume_approved_plan;
 mod rewind;
 mod router;
 mod running;
@@ -55,6 +59,7 @@ pub(crate) use billing::{
     background_billing_poll_fetch_billing, background_billing_poll_snapshot_mode,
     is_credit_limit_error,
 };
+pub(crate) use ctx::sync_sleep_inhibitor;
 #[cfg(test)]
 pub(crate) use ctx::{SwitchCause, switch_to_agent};
 pub(crate) use dashboard::{DashboardStopReadiness, dashboard_stop_readiness};
@@ -85,7 +90,7 @@ pub(crate) use status::commit_minimal_update_notice;
 pub(crate) use turn::{CANCEL_RESEND_GRACE, TURN_END_RECONCILE_GRACE};
 pub(crate) use turn::{
     maybe_auto_background_l1_blocking_execute, reconcile_overdue_cancels,
-    reconcile_overdue_turn_ends,
+    reconcile_overdue_subagent_kills, reconcile_overdue_turn_ends, sweep_stale_pending_kills,
 };
 #[cfg(test)]
 mod tests;

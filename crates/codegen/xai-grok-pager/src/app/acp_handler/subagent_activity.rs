@@ -50,7 +50,9 @@ pub(super) fn subagent_activity_label(child_view: &AgentView) -> Option<String> 
     }
 }
 
-/// Synthesize a finish for a stuck row when a kill found nothing live to stop (otherwise `pending_kill` times out and the row reads "running").
+/// Synthesize a finish for a stuck row when a kill found nothing live to stop,
+/// or when StoppedLive never received SubagentFinished before the kill timeout
+/// (otherwise `pending_kill` times out and the row reads "running").
 /// `status` is the real terminal status for an already-finished orphan, else `"cancelled"`.
 /// When the child had already finished, the retained terminal status wins over the call's default (`cancelled`).
 pub(crate) fn finalize_killed_subagent(

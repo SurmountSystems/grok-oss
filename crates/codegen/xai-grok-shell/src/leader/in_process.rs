@@ -5,11 +5,12 @@ use std::sync::Arc;
 
 use agent_client_protocol::ByteStreams;
 use agent_client_protocol::v1::schema as acp;
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, simplex};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
+use tokio_util::io::simplex;
 use xai_acp_lib::{
     AcpAgentGatewayReceiver as GatewayReceiver, AcpAgentGatewaySender as GatewaySender,
     agent_inbound_table, agent_v1, run_agent_inbound,
@@ -41,8 +42,8 @@ pub async fn spawn_agent(
     mut to_agent: UnboundedReceiver<String>,
     from_agent: UnboundedSender<String>,
 ) -> InProcessAgent {
-    let (agent_in_read, mut agent_in_write) = simplex(SIMPLEX_BUF);
-    let (agent_out_read, agent_out_write) = simplex(SIMPLEX_BUF);
+    let (mut agent_in_write, agent_in_read) = simplex::new(SIMPLEX_BUF);
+    let (agent_out_write, agent_out_read) = simplex::new(SIMPLEX_BUF);
     let (keepalive_tx, keepalive_rx) = oneshot::channel();
 
     // Built inside the task so the agent's bootstrap state lives on the task's heap-boxed future, not on the caller's

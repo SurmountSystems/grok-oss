@@ -467,13 +467,16 @@ impl SessionActor {
                 xai_grok_telemetry::unified_log::warn(
                     "shell.turn.inference_retry",
                     Some(self.session_info.id.0.as_ref()),
-                    Some(serde_json::json!({
-                        "sampler_request_id": request_id.as_str(),
-                        "attempt": attempt,
-                        "max_retries": max_retries,
-                        "kind": kind.as_ref(),
-                        "reason": crate::util::truncate(&reason, 300),
-                    })),
+                    Some(
+                        self.with_pooled_slot_log_ctx(serde_json::json!({
+                            "sampler_request_id": request_id.as_str(),
+                            "attempt": attempt,
+                            "max_retries": max_retries,
+                            "kind": kind.as_ref(),
+                            "reason": crate::util::truncate(&reason, 300),
+                        }))
+                        .await,
+                    ),
                 );
                 self.send_xai_notification(XaiSessionUpdate::RetryState(
                     crate::extensions::notification::RetryState::Retrying {

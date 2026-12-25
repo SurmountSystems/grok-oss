@@ -354,6 +354,16 @@ pub(super) fn maybe_drain_queue(agent: &mut AgentView, notices: &mut Vec<String>
         log_blocked("hook_block_hold", sid.as_deref());
         return QueueDrain::blocked();
     }
+    // Isolated Preview still sends Human Enter; queued `/compact` (kind command) waits.
+    if agent.plan_approval_view.is_some()
+        && agent.session.pending_prompts.front().is_some_and(|p| {
+            p.kind == QueueEntryKind::Command
+                && crate::slash::queue_schedule::is_compact_slash(&p.text)
+        })
+    {
+        log_blocked("plan_review_waiting", sid.as_deref());
+        return QueueDrain::blocked();
+    }
     // Server-owned next turn: a non-running server row (including this client's own in-flight send-now echo) drains shell-side
     // Draining a local row now would optimistically promote it as the running turn while the shell runs the server row
     // The server row's deltas then fail the prompt-id gate and render nothing (the FIFO invariant documented on `immediate_server_send_eligible`)
@@ -399,6 +409,8 @@ pub(super) fn maybe_drain_queue(agent: &mut AgentView, notices: &mut Vec<String>
         Some(q) => q,
         None => return QueueDrain::blocked(),
     };
+    // pending_prompts.json must match memory. An empty list deletes the file.
+    agent.persist_pending_prompts();
 
     // A new turn is starting: follow-up chips belong to the previous response and must not linger into it
     agent.clear_follow_ups();
@@ -1166,6 +1178,9 @@ pub(crate) fn note_peek_page_flip(
 }
 
 /// Drain the next queued prompt and, when that page-flips under a lease, note it.
+///
+/// Bus queue on idle L1 calls this after enqueue so a follow-up can start a turn.
+/// Global work pause and soft stop still block drain.
 pub(crate) fn maybe_drain_queue_and_note_peek(app: &mut AppView, agent_id: AgentId) -> Vec<Effect> {
     maybe_drain_queue_and_note_peek_protecting(app, agent_id, None)
 }

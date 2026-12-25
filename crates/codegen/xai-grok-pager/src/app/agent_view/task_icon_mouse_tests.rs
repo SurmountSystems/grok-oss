@@ -918,15 +918,16 @@ fn dock_subagent_icons_hover_and_click_where_painted() {
     assert!(agent.dock_on, "dock must be on for this test");
     let dock = agent.pane_areas.dock;
     assert!(dock.height >= 2, "dock painted: {dock:?}");
-    let row_y = dock.y + 1;
-    let row: String = (0..area.width)
-        .map(|x| cell_symbol(&buf, x, row_y))
-        .collect::<Vec<_>>()
-        .concat();
-    assert!(
-        row.contains("Subagent test"),
-        "subagent row painted: {row:?}"
-    );
+    // Nameless hierarchy kind is `"L2"`, not `"L2 Subagent"` (issue 347).
+    let row_y = (dock.y..dock.bottom())
+        .find(|y| {
+            let text: String = (0..area.width)
+                .map(|x| cell_symbol(&buf, x, *y))
+                .collect::<Vec<_>>()
+                .concat();
+            text.contains("L2 test")
+        })
+        .expect("subagent row painted");
     let _ = agent.handle_mouse(&mouse(MouseEventKind::Moved, dock.x + 5, row_y));
     let buf = draw_frame(&mut agent, area);
     let row: String = (0..area.width)

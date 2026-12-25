@@ -898,13 +898,7 @@ fn leftover_isolated_preview_body(app: &AppView) -> Option<String> {
 }
 
 fn write_mill_session_plan_md(cwd: &std::path::Path, sid: &str, body: &str) {
-    let cwd_str = cwd.to_string_lossy();
-    let encoded = urlencoding::encode(&cwd_str);
-    let plan_md = xai_grok_shell::util::grok_home::grok_home()
-        .join("sessions")
-        .join(encoded.as_ref())
-        .join(sid)
-        .join("plan.md");
+    let plan_md = session_plan_dir(cwd, sid).join("plan.md");
     std::fs::create_dir_all(plan_md.parent().unwrap()).unwrap();
     std::fs::write(&plan_md, body).unwrap();
     let later = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
@@ -914,6 +908,42 @@ fn write_mill_session_plan_md(cwd: &std::path::Path, sid: &str, body: &str) {
         .unwrap()
         .set_modified(later)
         .unwrap();
+}
+
+fn session_plan_dir(cwd: &std::path::Path, sid: &str) -> std::path::PathBuf {
+    let cwd_str = cwd.to_string_lossy();
+    let encoded = urlencoding::encode(&cwd_str);
+    xai_grok_shell::util::grok_home::grok_home()
+        .join("sessions")
+        .join(encoded.as_ref())
+        .join(sid)
+}
+
+fn read_session_plan_identity(cwd: &std::path::Path, sid: &str, identity: &str) -> String {
+    std::fs::read_to_string(session_plan_dir(cwd, sid).join(identity))
+        .unwrap_or_else(|_| panic!("session plan identity {identity}"))
+}
+
+fn concurrent_ulid_plan_files(cwd: &std::path::Path, sid: &str) -> Vec<(String, String)> {
+    let dir = session_plan_dir(cwd, sid);
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !xai_grok_shell::session::plan_file::is_plan_ulid_basename(&name) {
+            continue;
+        }
+        let Ok(body) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        out.push((name, body));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 /// Operator: "Still suffering from stale plans :(" Isolated Preview
@@ -2621,8 +2651,153 @@ fn plan_soft_identity_collision_does_not_reset_primary() {
     }
 }
 
+/// Exclusive covering stays covering when `/plan --soft` starts a concurrent
+/// plan. Nested implementers stay Working. Primary `plan.md` is unchanged.
+#[test]
+#[serial_test::serial(GROK_HOME)]
+fn plan_soft_does_not_collapse_exclusive_covering() {
+    let grok_home = tempfile::tempdir().expect("home");
+    let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", grok_home.path());
+    let proj = tempfile::tempdir().expect("cwd");
+    let cwd = proj.path().to_path_buf();
+    let sid = "plan-soft-exclusive-covering";
+    let mut app = make_app_with_agent(sid);
+    bind_session_home(&mut app, cwd.clone(), sid);
+    write_mill_session_plan_md(&cwd, sid, MILL_PLAN_MD);
+    {
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        agent.session.state = crate::app::agent::AgentState::TurnRunning;
+        let mut nested = make_subagent_info("nested-covering");
+        nested.status = Some(std::sync::Arc::from("Working"));
+        agent
+            .subagent_sessions
+            .insert("nested-covering".into(), nested);
+        agent.enter_exclusive_plan_covering();
+    }
+    {
+        let agent = app.agents.get(&AgentId(0)).unwrap();
+        let viewer = agent
+            .line_viewer
+            .as_ref()
+            .expect("exclusive covering must open a plan viewer");
+        assert!(
+            viewer.fullscreen
+                && viewer.kind
+                    == crate::views::file_search::line_viewer::LineViewerKind::PlanPreview,
+            "fixture must open exclusive covering before `/plan --soft`"
+        );
+    }
+    let primary_before = read_session_plan_identity(&cwd, sid, "plan.md");
+    let effects = crate::app::dispatch::dispatch(
+        Action::SendPrompt("/plan --soft add other".into()),
+        &mut app,
+    );
+    assert!(
+        effects.iter().all(|e| !matches!(
+            e,
+            Effect::CancelTurn { .. } | Effect::KillSubagent { .. } | Effect::SetSessionMode { .. }
+        )),
+        "`/plan --soft` must not exclusive-block nested implementers; effects={effects:?}"
+    );
+    let agent = app.agents.get(&AgentId(0)).unwrap();
+    let viewer = agent
+        .line_viewer
+        .as_ref()
+        .expect("exclusive covering must stay open");
+    assert!(
+        viewer.fullscreen
+            && viewer.kind == crate::views::file_search::line_viewer::LineViewerKind::PlanPreview
+            && !viewer.is_soft_plan_side_pane(),
+        "`/plan --soft` must not collapse exclusive covering to Isolated Preview"
+    );
+    let nested = &agent.subagent_sessions["nested-covering"];
+    assert!(
+        !nested.attempt.pending_kill && !nested.finished,
+        "nested row must not be pending_kill under `/plan --soft`; nested L2/L3 stay Working"
+    );
+    assert_eq!(
+        nested.status.as_deref(),
+        Some("Working"),
+        "nested L2 must stay Working"
+    );
+    assert_eq!(
+        read_session_plan_identity(&cwd, sid, "plan.md"),
+        primary_before,
+        "`/plan --soft` must not rewrite primary plan.md"
+    );
+}
+
+/// A second `/plan --soft` while the first Isolated Preview is still in
+/// flight stores a new identity. It does not overwrite the first secondary
+/// body. It does not rewrite primary `plan.md`.
+#[test]
+#[serial_test::serial(GROK_HOME)]
+fn plan_soft_second_identity_keeps_the_first_secondary_body() {
+    let grok_home = tempfile::tempdir().expect("home");
+    let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", grok_home.path());
+    let proj = tempfile::tempdir().expect("cwd");
+    let cwd = proj.path().to_path_buf();
+    let sid = "plan-soft-second-identity";
+    let primary = "# Primary plan stays\n\nDo not overwrite this primary plan.\n";
+    let mut app = make_app_with_agent(sid);
+    bind_session_home(&mut app, cwd.clone(), sid);
+    write_mill_session_plan_md(&cwd, sid, primary);
+    let _ = crate::app::dispatch::dispatch(
+        Action::SendPrompt("/plan --soft add feature one".into()),
+        &mut app,
+    );
+    let first =
+        read_session_plan_identity(&cwd, sid, xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY);
+    assert!(
+        first.contains("add feature one"),
+        "first `/plan --soft` must store feature one under secondary-plan.md; got {first:?}"
+    );
+    let _ = crate::app::dispatch::dispatch(
+        Action::SendPrompt("/plan --soft add feature two".into()),
+        &mut app,
+    );
+    let first_after =
+        read_session_plan_identity(&cwd, sid, xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY);
+    assert!(
+        first_after.contains("add feature one"),
+        "second `/plan --soft` must keep the first secondary body; got {first_after:?}"
+    );
+    assert!(
+        !first_after.contains("add feature two"),
+        "second `/plan --soft` must not overwrite the first secondary body with feature two; got {first_after:?}"
+    );
+    let ulid_files = concurrent_ulid_plan_files(&cwd, sid);
+    assert!(
+        ulid_files.iter().any(|(name, body)| {
+            xai_grok_shell::session::plan_file::is_plan_ulid_basename(name)
+                && body.contains("add feature two")
+        }),
+        "second `/plan --soft` must mint plan-<26 Crockford ULID>.md with feature two; got {ulid_files:?}"
+    );
+    assert_eq!(
+        read_session_plan_identity(&cwd, sid, "plan.md"),
+        primary,
+        "second `/plan --soft` must not rewrite primary plan.md"
+    );
+    let db = xai_grok_shell::util::grok_home::grok_home().join("grok_oss.db");
+    if db.is_file() {
+        let store = xai_grok_shell::grok_oss::open_at(&db).expect("grok_oss.db");
+        let secondary = store
+            .load_session_plan_body(sid, xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY)
+            .ok()
+            .flatten();
+        if let Some(secondary) = secondary {
+            assert!(
+                secondary.contains("add feature one") && !secondary.contains("add feature two"),
+                "SQL secondary identity must keep feature one; got {secondary:?}"
+            );
+        }
+    }
+}
+
 /// A second `/plan --soft` updates the session plan. It does not write a
-/// file under `docs/features`. It does not erase primary `plan.md`.
+/// file under `docs/features`. It does not erase primary `plan.md`. Feature
+/// one stays stored under the first identity after feature two starts.
 #[test]
 #[serial_test::serial(GROK_HOME)]
 fn soft_plan_writes_a_new_feature_file_and_does_not_erase_the_older_one() {
@@ -2647,43 +2822,35 @@ fn soft_plan_writes_a_new_feature_file_and_does_not_erase_the_older_one() {
         feature_markdown_names(&cwd.join("docs").join("features")).is_empty(),
         "a soft plan must not create a file under docs/features"
     );
-    let session_plan = {
-        let cwd_str = cwd.to_string_lossy();
-        let encoded = urlencoding::encode(&cwd_str);
-        xai_grok_shell::util::grok_home::grok_home()
-            .join("sessions")
-            .join(encoded.as_ref())
-            .join(sid)
-            .join("secondary-plan.md")
-    };
-    let body = std::fs::read_to_string(&session_plan).expect("session plan");
+    let first =
+        read_session_plan_identity(&cwd, sid, xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY);
     assert!(
-        body.contains("add feature two"),
-        "the session plan must hold the second soft plan; got {body:?}"
+        first.contains("add feature one"),
+        "feature one must remain stored under the first identity after feature two starts; got {first:?}"
     );
-    let disk = std::fs::read_to_string({
-        let cwd_str = cwd.to_string_lossy();
-        let encoded = urlencoding::encode(&cwd_str);
-        xai_grok_shell::util::grok_home::grok_home()
-            .join("sessions")
-            .join(encoded.as_ref())
-            .join(sid)
-            .join("plan.md")
-    })
-    .expect("primary plan.md");
+    let disk = read_session_plan_identity(&cwd, sid, "plan.md");
     assert_eq!(
         disk, primary,
         "a second soft plan must not erase primary plan.md"
     );
     let agent = app.agents.get(&AgentId(0)).unwrap();
-    assert_eq!(
-        agent
-            .line_viewer
-            .as_ref()
-            .and_then(|viewer| viewer.title_override.as_deref()),
-        Some("secondary-plan.md"),
-        "the preview must show the session plan file"
+    let docked = agent
+        .line_viewer
+        .as_ref()
+        .and_then(|viewer| viewer.title_override.as_deref())
+        .expect("the preview must show the docked session plan identity");
+    assert!(
+        docked == xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY
+            || xai_grok_shell::session::plan_file::is_plan_ulid_basename(docked),
+        "the preview must show the docked identity, not docs/features; got {docked:?}"
     );
+    if docked != xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY {
+        let body = read_session_plan_identity(&cwd, sid, docked);
+        assert!(
+            body.contains("add feature two"),
+            "the docked identity must hold the second soft plan; got {body:?}"
+        );
+    }
     let painted = leftover_isolated_preview_body(&app)
         .expect("second `/plan --soft` must paint Isolated Preview");
     assert!(

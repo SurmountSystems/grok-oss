@@ -1187,7 +1187,43 @@ pub(crate) struct SessionActor {
     /// Last live-orphan disk scan.
     /// SessionActor is `!Send`, so a `Cell` is enough to throttle mid-turn ticks without a lock.
     pub(crate) last_live_orphan_reconcile: std::cell::Cell<Option<std::time::Instant>>,
+    /// Nested spawn inherit: reconstruct copies these after zeros. Ranked auto home stays off.
+    pub(crate) inherit_pool_snapshot: InheritPoolSnapshot,
 }
+
+/// Nested spawn inherit pool. Reconstruct copies these after zeros.
+#[derive(Clone, Default)]
+pub(crate) struct InheritPoolSnapshot {
+    pub auth_pool: Vec<xai_grok_sampler::auth::AuthEntry>,
+    pub pool_token_refresher: Option<xai_grok_sampler::pool_failover::SharedPoolTokenRefresher>,
+    pub pool_event_observer: Option<xai_grok_sampler::pool_failover::SharedPoolEventObserver>,
+    pub pool_health_probe: Option<xai_grok_sampler::pool_failover::SharedPoolHealthProbe>,
+    pub pool_headroom_order: Option<xai_grok_sampler::pool_failover::SharedPoolHeadroomOrder>,
+    pub pool_limited_wait_observer: Option<xai_grok_sampler::auth::SharedPoolLimitedWaitObserver>,
+}
+
+impl InheritPoolSnapshot {
+    pub(crate) fn from_sampler_config(config: &xai_grok_sampler::SamplerConfig) -> Self {
+        Self {
+            auth_pool: config.auth_pool.clone(),
+            pool_token_refresher: config.pool_token_refresher.clone(),
+            pool_event_observer: config.pool_event_observer.clone(),
+            pool_health_probe: config.pool_health_probe.clone(),
+            pool_headroom_order: config.pool_headroom_order.clone(),
+            pool_limited_wait_observer: config.pool_limited_wait_observer.clone(),
+        }
+    }
+
+    pub(crate) fn apply_to(&self, config: &mut xai_grok_sampler::SamplerConfig) {
+        config.auth_pool = self.auth_pool.clone();
+        config.pool_token_refresher = self.pool_token_refresher.clone();
+        config.pool_event_observer = self.pool_event_observer.clone();
+        config.pool_health_probe = self.pool_health_probe.clone();
+        config.pool_headroom_order = self.pool_headroom_order.clone();
+        config.pool_limited_wait_observer = self.pool_limited_wait_observer.clone();
+    }
+}
+
 /// Template for building trace configs on synthetic auto-wake turns.
 /// Captured from the first real user prompt's `TraceExportConfig`.
 /// Synthetic turns can then upload artifacts to the same GCS bucket using the same upload method (direct / proxy).
@@ -1197,6 +1233,11 @@ pub(crate) struct TraceConfigTemplate {
     pub(crate) upload_method: crate::session::repo_changes::UploadMethod,
 }
 impl SessionActor {
+    /// Nested spawn: keep inherit pool after reconstruct zeros.
+    pub(crate) fn store_spawn_inherit_pool(&mut self, config: &xai_grok_sampler::SamplerConfig) {
+        self.inherit_pool_snapshot = InheritPoolSnapshot::from_sampler_config(config);
+    }
+
     fn signals_handle(&self) -> SessionSignalsHandle {
         self.feedback_manager.signals_handle()
     }
@@ -1224,6 +1265,12 @@ impl SessionActor {
     }
     fn session_id_string(&self) -> String {
         self.session_info.id.0.to_string()
+    }
+
+    /// Compact is allowed at a safe point between tool calls while L1 waits
+    /// on nested agents. A wait depth of zero is still a compact-safe idle.
+    pub(crate) fn allows_compact_while_waiting_on_subagents(&self) -> bool {
+        true
     }
     /// Send a before-turn hook via the local workspace channel.
     /// Fire-and-forget; failures are logged but do not interrupt the turn.
@@ -2065,11 +2112,18 @@ mod parallel_dispatch_tests;
 #[path = "acp_session_tests/parent_paste_describes_not_inline.rs"]
 mod parent_paste_describes_not_inline;
 #[cfg(test)]
+#[path = "acp_session_tests/turn/pooled_session_failover_jsonl_tests.rs"]
+mod pooled_session_failover_jsonl_tests;
+#[cfg(test)]
 #[path = "acp_session_tests/prompt_context_persistence_tests.rs"]
 mod prompt_context_persistence_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/turn/rate_limit_backoff_tests.rs"]
 mod rate_limit_backoff_tests;
+/// Nested reconstruct inherit pool, post-output cap API suffix, and 1-based pool_slot logs.
+#[cfg(test)]
+#[path = "acp_session_tests/turn/reconstruct_pool_suffix_tests.rs"]
+mod reconstruct_pool_suffix_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/turn/sampling_trace_tests.rs"]
 mod sampling_trace_tests;

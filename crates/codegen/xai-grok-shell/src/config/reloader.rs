@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info};
 
-use xai_grok_login::{GrokAuth, read_auth_json};
+use xai_grok_login::{GrokAuth, read_auth_json_fresh};
 
 use super::watcher::ConfigChangeEvent;
 
@@ -226,7 +226,9 @@ impl ConfigReloader {
 
     pub(crate) fn reload_auth(&mut self) -> anyhow::Result<()> {
         let auth_path = self.grok_home.join("auth.json");
-        let store = read_auth_json(&auth_path)?;
+        // Past the process keyring cache: auth.json keeps session keys empty, so a cached read
+        // would hand back the login this process already had and hide a sibling's new one.
+        let store = read_auth_json_fresh(&auth_path)?;
 
         match xai_grok_login::lookup_auth(&store, &self.auth_scope) {
             Some(auth) => {

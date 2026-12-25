@@ -6,6 +6,9 @@ edition.workspace = true
 description = "Local data collection: upload queueing and blob storage"
 authors = ["xAI"]
 
+[lib]
+doctest = false
+
 [dependencies]
 anyhow = { workspace = true }
 base64.workspace = true

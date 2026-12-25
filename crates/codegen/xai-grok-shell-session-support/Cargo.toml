@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "Session-support modules for the grok shell crate family: managed MCP gateway catalog/call caching and file-access tracking."
 
+[lib]
+doctest = false
+
 [dependencies]
 reqwest = { workspace = true }
 serde = { workspace = true }

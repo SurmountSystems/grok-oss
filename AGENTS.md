@@ -27,7 +27,9 @@ Always parallelize with separate L2 coordinators. One L2 per remaining failing n
 
 L0 is the laptop coordinator. The crate name is `surmount-coordinator-gui`. L0 queues prompts and is not a nested agent. The call name `grok-oss gui` is informative. L1 is the main session, where the agent talks to the Operator. The word coordinator means L2 only. The Operator can still prompt an L2 they are watching. The word specialist means L3 only. An L3 does not spawn. There is no L4. An attached client is not a layer. Default: L1 spawns an L2, and that L2 spawns and manages L3s. Do not keep implement work on L1. Specification 0016, through clause 6.6, lives in [`FORK.md`](FORK.md) § *Hierarchical subagents (specification 0016)*. This file is the pointer. It does not copy that contract.
 
-The Hierarchical fast path on L1 is four acts: one already-named command, one already-named file read, the asked-for short report, and one already-named one-line edit. "Just a quick look" is not that path. The fast path does not appear in the task description given to an L2. Nested sampling figures in FORK are informative. They are not a cap. A finished nested agent is a same-turn next action. Silence after a finish looks like a stall. Detail: [`FORK.md`](FORK.md) § *Hierarchical subagents (specification 0016)*.
+The Hierarchical fast path on L1 is four acts: one already-named command, one already-named file read, the asked-for short report, and one already-named one-line edit. "Just a quick look" is not that path. The fast path does not appear in the task description given to an L2. Nested sampling figures in FORK are informative. They are not a cap. A finished nested agent is a same-turn next action. Silence after a finish looks like a stall.
+
+L1 fire-and-return: a live nested L2 must not occupy this session as a long blocking wait. Snapshot (`timeout_ms` 0) is allowed. Report, keep going, spawn the next disjoint L2 when the plan allows it. Completion is a notification. A one-hour join that leaves the Operator staring at an idle L1 is forbidden. Dual-pin: [`FORK.md`](FORK.md) § *Hierarchical subagents (specification 0016)* item *L1 fire-and-return spawn*.
 
 Speaker labels are Operator and Agent. Nested agents are L1, L2, and L3. Do not use kinship words for a layer. Do not compare layers to operating system process trees. Files that pass work between layers are reports under `~/.agents/reports/` on the host, not in this repository.
 
@@ -77,7 +79,7 @@ Nested 401 `reason=no auth context` while the L1 session still talks does not pa
 
 ### File lock
 
-Operator-facing language for the Unix lock on the login auth file is **file lock**. Do not say bare flock in chat, board titles, spawn descriptions, reports, residual, plans, user-guide, or comments humans read. Nextest names the Operator pastes must say file_lock / file lock. libc `flock(2)` wrapper identifiers may stay when they name the syscall, with a short comment that this is the file lock. Dual-pin: [`FORK.md`](FORK.md) and host `~/.grok/AGENTS.md` same headings.
+Operator-facing language for any exclusive Unix lock (login auth file, named-test wait at `/tmp/grok-oss-builder.lock`, and the same class) is **file lock**. Do not say **builder lock**. Example title: "Wait for the file lock, then run the pager hierarchy tests". Never write the bare word flock in titles, spawn descriptions, reports, residual, plans, user-guide, comments humans read, or the PR description. Put this in every L2 and L3 spawn instruction. Nextest names the Operator pastes must say file_lock / file lock. The flock command and libc `flock(2)` identifiers may stay in shell commands and code, with a short comment that this is the file lock. Dual-pin: [`FORK.md`](FORK.md) and host `~/.grok/AGENTS.md` same headings.
 
 ### A direct instruction is work
 

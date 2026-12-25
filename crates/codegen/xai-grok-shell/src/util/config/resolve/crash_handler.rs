@@ -178,6 +178,7 @@ mod crash_handler_gate_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn env_overrides_config_and_remote() {
         let _g = guard();
         unsafe { std::env::set_var(ENV_CRASH_HANDLER, "1") };
@@ -189,6 +190,7 @@ mod crash_handler_gate_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn env_can_force_disable_over_config() {
         let _g = guard();
         unsafe { std::env::set_var(ENV_CRASH_HANDLER, "0") };
@@ -200,6 +202,7 @@ mod crash_handler_gate_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn requirement_beats_env() {
         let _g = guard();
         unsafe { std::env::set_var(ENV_CRASH_HANDLER, "1") };

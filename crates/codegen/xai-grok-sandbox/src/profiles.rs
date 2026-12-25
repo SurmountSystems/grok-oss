@@ -5,7 +5,7 @@
 #[cfg(all(feature = "enforce", unix))]
 use nono::{AccessMode, CapabilitySet};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::allow_path::normalize_allow_path;
@@ -44,6 +44,83 @@ pub struct SandboxProfile {
 
 fn resolve_write_deny(profile: &ProfileName) -> anyhow::Result<Vec<GlobalHookSource>> {
     profile_hook_write_deny(profile)
+}
+
+/// fstype values that must not be `stat`ed during the Devbox `/` scan.
+/// Unresponsive FUSE and network filesystems block forever in `path.is_dir()`.
+fn fstype_skips_devbox_top_level_stat(fstype: &str) -> bool {
+    let fstype = fstype.to_ascii_lowercase();
+    fstype.starts_with("fuse")
+        || matches!(
+            fstype.as_str(),
+            "nfs"
+                | "nfs4"
+                | "cifs"
+                | "smb3"
+                | "smbfs"
+                | "9p"
+                | "afs"
+                | "ceph"
+                | "cephfs"
+                | "glusterfs"
+                | "lustre"
+                | "autofs"
+                | "gpfs"
+        )
+}
+
+/// Top-level mountpoints from mountinfo text that Devbox must not `stat`.
+/// Nested mounts are not `/` scan entries.
+#[cfg(target_os = "linux")]
+fn devbox_skip_stat_paths_from_mountinfo(mountinfo: &str) -> HashSet<PathBuf> {
+    mountinfo
+        .lines()
+        .filter_map(|line| crate::read_deny_verify::parse_mountinfo_entry(line).ok())
+        .filter(|entry| {
+            entry.mountpoint.parent() == Some(Path::new("/"))
+                && fstype_skips_devbox_top_level_stat(&entry.fstype)
+        })
+        .map(|entry| entry.mountpoint)
+        .collect()
+}
+
+fn load_devbox_skip_stat_paths() -> HashSet<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/mountinfo")
+            .ok()
+            .map(|text| devbox_skip_stat_paths_from_mountinfo(&text))
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        HashSet::new()
+    }
+}
+
+fn collect_devbox_read_write(
+    workspace: &Path,
+    top_level: impl IntoIterator<Item = PathBuf>,
+    skip_stat: &HashSet<PathBuf>,
+    mut is_dir: impl FnMut(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let exclude = [PathBuf::from("/data")];
+    let mut read_write = vec![workspace.to_path_buf()];
+    for path in top_level {
+        if exclude.contains(&path) {
+            continue;
+        }
+        if matches!(path.to_str(), Some("/proc" | "/sys" | "/dev")) {
+            continue;
+        }
+        if skip_stat.contains(&path) {
+            continue;
+        }
+        if is_dir(&path) {
+            read_write.push(path);
+        }
+    }
+    read_write
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -422,27 +499,21 @@ impl ProfileName {
                 // Everything writable except /data Can't grant "/" because Landlock has no deny_path; sub-path exceptions are only
                 // possible by not granting the parent. /data is excluded from read_write here (so it is not writable) but is
                 // deliberately NOT a kernel-deny. It stays readable via default_read.
-                let exclude = [PathBuf::from("/data")];
-                let mut read_write = vec![workspace.to_path_buf()];
-                if let Ok(entries) = std::fs::read_dir("/") {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if exclude.contains(&path) {
-                            continue;
-                        }
-                        // Skip virtual filesystems (handled separately)
-                        if matches!(path.to_str(), Some("/proc" | "/sys" | "/dev")) {
-                            continue;
-                        }
-                        if path.is_dir() {
-                            read_write.push(path);
-                        }
-                    }
-                }
+                // Skip fuse*/nfs/cifs and other network FS top-level mounts before is_dir/stat.
+                let skip_stat = load_devbox_skip_stat_paths();
+                let top_level = match std::fs::read_dir("/") {
+                    Ok(entries) => entries.flatten().map(|entry| entry.path()).collect(),
+                    Err(_) => Vec::new(),
+                };
                 Ok(SandboxProfile {
                     name: "devbox".to_string(),
                     read_only: vec![],
-                    read_write,
+                    read_write: collect_devbox_read_write(
+                        workspace,
+                        top_level,
+                        &skip_stat,
+                        Path::is_dir,
+                    ),
                     deny: vec![],
                     write_deny: vec![],
                     default_read: true,
@@ -832,6 +903,110 @@ mod tests {
             "custom profile extending devbox must not inherit /data into deny: {:?}",
             resolved.deny
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn devbox_resolve_skips_unresponsive_fuse_top_level_mount_without_blocking() {
+        // Fixture mountinfo and paths only. Do not probe live /keybase.
+        let mountinfo = "\
+15 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n\
+36 15 0:32 / /keybase rw,nosuid,nodev,relatime - fuse.keybase-redirector keybase-redirector rw\n\
+40 15 0:40 / /nfs rw,relatime - nfs example-host:/export rw\n\
+41 15 0:41 / /share rw,relatime - cifs //example-host/share rw\n\
+45 15 0:45 / /sshfs rw,relatime - fuse.sshfs user1@example.com: rw\n\
+42 15 8:2 / /home rw,relatime - ext4 /dev/sda2 rw\n\
+43 15 8:3 / /data rw,relatime - ext4 /dev/sdb1 rw\n\
+44 15 8:1 / /usr rw,relatime - ext4 /dev/sda1 rw\n\
+50 15 0:50 / /home/fuse-nested rw,relatime - fuse.sshfs user1@example.com: rw\n";
+        let skip = devbox_skip_stat_paths_from_mountinfo(mountinfo);
+        assert!(
+            skip.contains(Path::new("/keybase")),
+            "Devbox must skip fuse.keybase-redirector before is_dir/stat: {skip:?}"
+        );
+        assert!(
+            skip.contains(Path::new("/nfs")),
+            "Devbox must skip nfs before is_dir/stat: {skip:?}"
+        );
+        assert!(
+            skip.contains(Path::new("/share")),
+            "Devbox must skip cifs before is_dir/stat: {skip:?}"
+        );
+        assert!(
+            skip.contains(Path::new("/sshfs")),
+            "Devbox must skip fuse.sshfs before is_dir/stat: {skip:?}"
+        );
+        assert!(
+            !skip.contains(Path::new("/home")),
+            "local ext4 top-level must still be stated: {skip:?}"
+        );
+        assert!(
+            !skip.contains(Path::new("/usr")),
+            "local ext4 top-level must still be stated: {skip:?}"
+        );
+        assert!(
+            !skip.contains(Path::new("/data")),
+            "/data exclusion is separate from the network-FS skip: {skip:?}"
+        );
+        assert!(
+            !skip.contains(Path::new("/home/fuse-nested")),
+            "nested fuse is not a top-level / scan entry: {skip:?}"
+        );
+
+        let workspace = PathBuf::from("/workspace");
+        let top_level = [
+            PathBuf::from("/keybase"),
+            PathBuf::from("/nfs"),
+            PathBuf::from("/share"),
+            PathBuf::from("/sshfs"),
+            PathBuf::from("/home"),
+            PathBuf::from("/data"),
+            PathBuf::from("/usr"),
+            PathBuf::from("/proc"),
+            PathBuf::from("/sys"),
+            PathBuf::from("/dev"),
+        ];
+        let mut stated = Vec::new();
+        let read_write = collect_devbox_read_write(&workspace, top_level, &skip, |path| {
+            stated.push(path.to_path_buf());
+            true
+        });
+        assert!(
+            !stated.iter().any(|p| p == Path::new("/keybase")),
+            "must not is_dir/stat unresponsive FUSE: stated={stated:?}"
+        );
+        assert!(
+            !stated.iter().any(|p| p == Path::new("/nfs")),
+            "must not is_dir/stat nfs: stated={stated:?}"
+        );
+        assert!(
+            !stated.iter().any(|p| p == Path::new("/share")),
+            "must not is_dir/stat cifs: stated={stated:?}"
+        );
+        assert!(
+            !stated.iter().any(|p| p == Path::new("/sshfs")),
+            "must not is_dir/stat fuse.sshfs: stated={stated:?}"
+        );
+        assert!(
+            stated.iter().any(|p| p == Path::new("/home")),
+            "local dirs stay: {stated:?}"
+        );
+        assert!(
+            stated.iter().any(|p| p == Path::new("/usr")),
+            "local dirs stay: {stated:?}"
+        );
+        assert!(
+            !stated.iter().any(|p| p == Path::new("/data")),
+            "/data stays excluded from the / scan: {stated:?}"
+        );
+        assert!(
+            !stated.iter().any(|p| p == Path::new("/proc")),
+            "/proc stays skipped: {stated:?}"
+        );
+        assert!(!read_write.contains(&PathBuf::from("/keybase")));
+        assert!(!read_write.contains(&PathBuf::from("/data")));
+        assert!(read_write.contains(&PathBuf::from("/home")));
+        assert!(read_write.contains(&workspace));
     }
 
     #[test]

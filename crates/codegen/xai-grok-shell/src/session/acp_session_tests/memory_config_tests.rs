@@ -207,6 +207,7 @@ pub(super) async fn create_test_actor_with_memory(
             prefire: crate::session::compaction_config::PrefireState::default(),
             prefix_released: std::sync::atomic::AtomicBool::new(false),
             cancel: Default::default(),
+            regrowth_gap: Default::default(),
         },
         long_reasoning_reminder: crate::session::long_reasoning_reminder::LongReasoningReminder {
             enabled: false,
@@ -366,6 +367,7 @@ pub(super) async fn create_test_actor_with_memory(
         user_input_generation: std::sync::atomic::AtomicU64::new(0),
         laziness_debug_log: None,
         last_live_orphan_reconcile: std::cell::Cell::new(None),
+        inherit_pool_snapshot: Default::default(),
         deferred_prefix: DeferredPrefix::new(),
         mcp_startup_waits: Default::default(),
         mcp_init_tasks: Default::default(),

@@ -1514,7 +1514,8 @@ pub(crate) async fn strip_rewrite_gated(
 }
 
 pub use jsonl::JsonlStorageAdapter;
-#[cfg(any(test, feature = "test-support"))]
+/// Always exported so implicit `tests/*.rs` can use the typed replay reader
+/// without cfg(test) of this lib or the crate `test-support` feature.
 pub use replay::load_updates_for_replay_at;
 pub use replay::{
     PreparedReplay, ReplayEmission, ReplayLookupFallback, ReplayPathHint, ReplayedUpdate,

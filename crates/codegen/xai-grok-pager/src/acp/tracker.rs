@@ -389,6 +389,8 @@ pub struct AcpUpdateTracker {
     /// Suppressed-but-blocking tool calls, keyed by tool-call ID, holding the reason the turn is waiting. The turn *is*
     /// blocked on them, though; without this map the spinner falls back to a generic "Waiting…".
     blocking_waits: std::collections::HashMap<String, BlockingWait>,
+    /// Wait-tool finish status after stall kill or bind-first block.
+    wait_tool_finishes: std::collections::HashMap<String, String>,
     /// Task tool `run_in_background` flags, keyed by `task_id` (subagent_id).
     /// Populated when a task tool call is detected (variant == "Task"), consumed by the acp_handler when `SubagentSpawned` arrives.
     pub(crate) task_tool_background: std::collections::HashMap<String, bool>,
@@ -639,6 +641,20 @@ impl AcpUpdateTracker {
             })
             .collect()
     }
+    pub(crate) fn record_wait_tool_finish(&mut self, tool_call_id: &str, status: &str) {
+        self.wait_tool_finishes
+            .insert(tool_call_id.to_owned(), status.to_owned());
+    }
+    pub(crate) fn wait_tool_finish_status(&self, tool_call_id: &str) -> Option<&str> {
+        self.wait_tool_finishes
+            .get(tool_call_id)
+            .map(String::as_str)
+    }
+    pub(crate) fn wait_tool_finishes_cancelled_or_blocked(&self) -> bool {
+        self.wait_tool_finishes
+            .values()
+            .any(|status| status == "cancelled" || status == "blocked")
+    }
     pub(crate) fn remove_blocking_waits(&mut self, keys: &[String]) {
         for key in keys {
             self.blocking_waits.remove(key);
@@ -703,6 +719,8 @@ impl AcpUpdateTracker {
     pub fn set_compaction_activity(&mut self, activity: Option<TurnActivity>) {
         self.compaction_activity = activity;
     }
+    /// Store compact remainder for the occupancy ceiling. Does not push a banner.
+    /// Live AUTO completion uses [`Self::complete_compaction`].
     pub fn defer_compaction(
         &mut self,
         tokens_before: Option<u64>,
@@ -717,6 +735,31 @@ impl AcpUpdateTracker {
             last_used: None,
             saved_too_little,
         });
+    }
+
+    /// Push `CompactionCompleted` when AUTO compact finishes, not at `finish_turn`.
+    ///
+    /// Plan mode never ends the turn, so deferring the banner to `close_turn`
+    /// left "Context N% full. Compacting…" in scrollback after occupancy dropped.
+    /// `pending_compaction` still holds the occupancy ceiling for
+    /// [`Self::note_context_used`].
+    pub fn complete_compaction(
+        &mut self,
+        scrollback: &mut ScrollbackState,
+        tokens_before: Option<u64>,
+        estimate_after: u64,
+        elapsed_ms: Option<i64>,
+        saved_too_little: bool,
+    ) {
+        self.defer_compaction(tokens_before, estimate_after, elapsed_ms, saved_too_little);
+        scrollback.push_block(RenderBlock::session_event(
+            SessionEvent::CompactionCompleted {
+                tokens_before,
+                tokens_after: estimate_after,
+                elapsed_ms,
+                saved_too_little,
+            },
+        ));
     }
     pub fn note_context_used(&mut self, used: u64) {
         let Some(pending) = self.pending_compaction.as_mut() else {
@@ -748,6 +791,69 @@ impl AcpUpdateTracker {
     /// Auto-cleared when normal streaming data resumes (in `handle_update` and `note_tool_call_arguments_delta`) and on `finish_turn()`.
     pub fn set_retry_activity(&mut self, activity: Option<TurnActivity>) {
         self.retry_activity = activity;
+    }
+
+    /// `RetryState::Retrying` after thought chunks: abort the live thinking block so the next
+    /// thought opens a new attempt, then pre-create a live `Thinking…` with retry chrome.
+    pub fn abort_thinking_on_retry(
+        &mut self,
+        scrollback: &mut ScrollbackState,
+        activity: &TurnActivity,
+    ) {
+        let TurnActivity::Retrying {
+            attempt,
+            max_retries,
+            reason,
+            error_type,
+        } = activity
+        else {
+            return;
+        };
+        let had_thinking = self.current_thinking.is_some();
+        self.finish_thinking(scrollback, true);
+        if !had_thinking {
+            return;
+        }
+        self.pre_create_thinking(scrollback);
+        self.stamp_thinking_retry_chrome(
+            scrollback,
+            *attempt,
+            *max_retries,
+            reason,
+            error_type.as_deref(),
+        );
+    }
+
+    fn stamp_thinking_retry_chrome(
+        &mut self,
+        scrollback: &mut ScrollbackState,
+        attempt: u32,
+        max_retries: u32,
+        reason: &str,
+        error_type: Option<&str>,
+    ) {
+        let chrome = Some(format!(
+            "Retrying {attempt}/{max_retries}: {}",
+            short_thinking_retry_reason(reason, error_type)
+        ));
+        if self.current_thinking.is_none() {
+            self.pre_create_thinking(scrollback);
+        }
+        if let Some(id) = self.current_thinking
+            && let Some(entry) = scrollback.get_by_id_mut(id)
+            && let RenderBlock::Thinking(t) = &mut entry.block
+        {
+            t.set_retry_chrome(chrome);
+        }
+    }
+
+    fn clear_thinking_retry_chrome(&mut self, scrollback: &mut ScrollbackState) {
+        if let Some(id) = self.current_thinking
+            && let Some(entry) = scrollback.get_by_id_mut(id)
+            && let RenderBlock::Thinking(t) = &mut entry.block
+        {
+            t.set_retry_chrome(None);
+        }
     }
     /// Record the awaited batch from `HookRunStarted`; the spinner shows it after [`HOOK_REVEAL_DELAY`].
     pub fn set_hooks_running(
@@ -1083,15 +1189,23 @@ impl AcpUpdateTracker {
         scrollback: &mut ScrollbackState,
     ) -> bool {
         if !meta.is_replay {
-            debug!(
-                target: crate::tracing::ACP_UPDATE_TARGET,
-                "[acp] {} | {}",
-                update_summary(&update),
-                meta_summary(meta),
-            );
+            // Token flood: log the first agent/thought chunk of a stream, not every word.
+            let token_flood = matches!(
+                &update,
+                acp::SessionUpdate::AgentMessageChunk(_) | acp::SessionUpdate::AgentThoughtChunk(_)
+            ) && (self.current_agent_msg.is_some()
+                || self.current_thinking.is_some());
+            if !token_flood {
+                debug!(
+                    target: crate::tracing::ACP_UPDATE_TARGET,
+                    "[acp] {} | {}",
+                    update_summary(&update),
+                    meta_summary(meta),
+                );
+            }
         }
-        if self.retry_activity.is_some() {
-            self.retry_activity = None;
+        if self.retry_activity.take().is_some() {
+            self.clear_thinking_retry_chrome(scrollback);
         }
         if matches!(
             update,
@@ -1217,20 +1331,14 @@ impl AcpUpdateTracker {
                 scrollback.finish_running(entry_id);
             }
         }
-        if let Some(pending) = self.pending_compaction.take() {
-            scrollback.push_block(RenderBlock::session_event(
-                SessionEvent::CompactionCompleted {
-                    tokens_before: pending.tokens_before,
-                    tokens_after: pending.last_used.unwrap_or(pending.estimate_after),
-                    elapsed_ms: pending.elapsed_ms,
-                    saved_too_little: pending.saved_too_little,
-                },
-            ));
-        }
+        // Banner already pushed from [`Self::complete_compaction`]. Drop the
+        // occupancy ceiling; do not emit a second CompactionCompleted.
+        let _ = self.pending_compaction.take();
         self.last_thinking_elapsed_ms = None;
         self.last_stream_start_ms = None;
         self.compaction_activity = None;
         self.retry_activity = None;
+        self.clear_thinking_retry_chrome(scrollback);
         self.hooks_running = None;
         self.writing_tool_call = None;
         self.writing_tool_names.clear();
@@ -1375,11 +1483,10 @@ impl AcpUpdateTracker {
         {
             entry.created_at = Some(utc_ms_to_local(ts_ms));
         }
-        if meta.is_replay {
-            scrollback.push_chunk_to_agent_deferred(id, &text)
-        } else {
-            scrollback.push_chunk_to_agent(id, &text)
-        }
+        // Render on the next paint (`ensure_wrapped`) or `finish`, not per token.
+        // Word-by-word CommonMark of a long soft-break paragraph is quadratic if
+        // each chunk calls `push_and_render`.
+        scrollback.push_chunk_to_agent_deferred(id, &text)
     }
     /// Handle an agent thought chunk (streaming thinking).
     fn handle_thought_chunk(
@@ -1414,11 +1521,8 @@ impl AcpUpdateTracker {
         {
             self.last_thinking_elapsed_ms = Some(agent_ts - stream_start);
         }
-        let pushed = if meta.is_replay {
-            scrollback.push_chunk_to_thinking_deferred(id, text)
-        } else {
-            scrollback.push_chunk_to_thinking(id, text)
-        };
+        // Same deferred render as live agent chunks: next paint or `finish`.
+        let pushed = scrollback.push_chunk_to_thinking_deferred(id, text);
         // Contract D: a reply that leaked into thought chunks is not reasoning.
         // Peel it while streaming so pause cannot freeze a half-apology as the
         // expanded thought the operator reads as the answer.
@@ -3613,6 +3717,55 @@ fn make_relative_path(path: &str) -> String {
     }
     path.to_string()
 }
+
+/// Short retry cause for the thinking header. HTTP 500, idle timeout, else a
+/// trimmed reason with URI/IP/key paths dropped.
+fn short_thinking_retry_reason(reason: &str, error_type: Option<&str>) -> String {
+    if crate::app::error_display::parse_http_status(reason) == Some(500) {
+        return "HTTP 500".to_string();
+    }
+    if matches!(
+        crate::app::error_display::wire_error_kind(error_type),
+        Some(crate::app::error_display::WireErrorType::IdleTimeout)
+    ) || reason.to_ascii_lowercase().contains("idle timeout")
+    {
+        return "idle timeout".to_string();
+    }
+    strip_retry_reason_paths(reason)
+}
+
+fn strip_retry_reason_paths(reason: &str) -> String {
+    let line = reason.lines().next().unwrap_or(reason).trim();
+    let mut out = Vec::new();
+    for token in line.split_whitespace() {
+        let t = token.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';' | '[' | ']'));
+        if t.contains("://") || looks_like_ip(t) || looks_like_key_path(t) {
+            continue;
+        }
+        out.push(token.trim_matches(|c: char| matches!(c, '(' | ')')));
+    }
+    let joined = out.join(" ");
+    if joined.is_empty() {
+        "retrying".to_string()
+    } else {
+        joined
+    }
+}
+
+fn looks_like_ip(token: &str) -> bool {
+    let parts: Vec<&str> = token.split('.').collect();
+    parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok())
+}
+
+fn looks_like_key_path(token: &str) -> bool {
+    let t = token.trim_matches(|c: char| matches!(c, '"' | '\'' | '`'));
+    t.contains('/')
+        || t.starts_with("sk-")
+        || t.starts_with("xai-")
+        || t.contains("api_key")
+        || t.contains("apikey")
+}
+
 #[cfg(test)]
 #[path = "tracker_tests.rs"]
 mod tests;

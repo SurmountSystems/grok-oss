@@ -1,6 +1,6 @@
 //! Shared multi-process HTTP cooldowns for SuperGrok billing and Management API.
 //!
-//! Product IPC is the flock JSON store in [`grok_rate_limit`] under
+//! Product IPC is the file lock JSON store in [`grok_rate_limit`] under
 //! `$GROK_HOME/rate_limits/` (same path the sampler and OSS GitHub update use).
 //! This module does **not** invent a Unix-socket daemon and does **not** fold
 //! into the exhausted-credit memo (credit hop only).
@@ -289,6 +289,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn observe_http_rate_limit_writes_shared_store() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = std::env::var_os(DISABLE_ENV);
@@ -338,6 +339,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn wait_before_http_respects_shared_cooldown() {
         let prev = {
             let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());

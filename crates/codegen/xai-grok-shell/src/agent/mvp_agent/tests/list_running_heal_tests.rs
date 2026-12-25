@@ -65,6 +65,7 @@ fn running_inspection(id: &str, parent: &str) -> SubagentInspection {
             started_at_epoch_ms: 0,
             duration_ms: 50,
             persona: None,
+            retry_state: None,
         },
         parent_session_id: parent.to_string(),
         child_session_id: format!("child-{id}"),

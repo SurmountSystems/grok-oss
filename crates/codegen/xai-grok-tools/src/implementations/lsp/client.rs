@@ -664,10 +664,20 @@ impl LspClient {
                 return None;
             }
         };
-        let uri_str = uri.to_string();
+        let uri_str = uri.as_str().to_string();
         let new_end = end_position(content);
+        let previous = self.documents.get(&uri_str);
         let update = self.documents.plan(&uri_str);
         let version = update.version();
+
+        // Credit this revision before the socket write. A fast publisher
+        // answers on the main loop before this function continues; if
+        // `latest_sent` were still None, that push would be stored as
+        // `NO_VERSION` and the drain would skip it while pending waits
+        // on this version. The check that only the push channel runs
+        // would never appear in a summary.
+        self.documents
+            .commit(&uri_str, version, language_id, new_end);
 
         let mut save_now = true;
         let sent = match update {
@@ -729,17 +739,23 @@ impl LspClient {
 
         if let Err(e) = sent {
             tracing::debug!(server = %self.server_name, error = %e, "failed to send document update");
+            match previous {
+                Some(tracked) => self.documents.commit(
+                    &uri_str,
+                    tracked.version,
+                    &tracked.language_id,
+                    tracked.end,
+                ),
+                None => {
+                    self.documents.take(&uri_str);
+                }
+            }
             return None;
         }
 
-        // Only now, with the notification actually on the wire, does our record of the server's copy advance. It describes the
-        // text the *server* has; advancing it after a send that failed would compute every later incremental range against a
-        // revision the server never received — the same protocol violation the range exists to avoid.
-        // A deferred didChange is assigned this version here so a later edit
+        // A deferred didChange is assigned this version above so a later edit
         // plans against it; flush sends that same version once the leftover
         // pull has left stdin.
-        self.documents
-            .commit(&uri_str, version, language_id, new_end);
 
         // Some servers only emit diagnostics on save, not change — but only
         // notify the ones that asked, and only include the text when they said

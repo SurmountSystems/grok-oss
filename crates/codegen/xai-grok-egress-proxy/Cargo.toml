@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "Hidden exact-origin local HTTP and CONNECT proxy for Grok"
 
+[lib]
+doctest = false
+
 [dependencies]
 async-trait = { workspace = true }
 base64 = { workspace = true }

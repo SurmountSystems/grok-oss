@@ -2139,6 +2139,46 @@
     }
 
     #[test]
+    fn turn_end_via_acp_handler_releases_sleep_inhibitor() {
+        // Issue #333: when an agent turn ends through acp_handler and the session returns to idle,
+        // the sleep inhibitor (systemd-inhibit child on Linux) must be released and reaped instead
+        // of lingering until an unrelated UI action runs dispatch.
+        let mut app = make_app_with_agent("sess-inhibit");
+        app.notification_service.sleep_inhibitor =
+            crate::notifications::sleep::SleepInhibitor::new(true);
+        app.agents.get_mut(&AgentId(0)).unwrap().attached_as_viewer = true;
+
+        let _ = handle(
+            make_agent_chunk_message_with_prompt("sess-inhibit", "chunk", "pid-inhibit", false),
+            &mut app,
+        );
+        assert!(matches!(
+            app.agents.get(&AgentId(0)).unwrap().session.state,
+            AgentState::TurnRunning
+        ));
+        // Simulate the inhibitor held while the turn is running (as dispatch does on submit).
+        app.notification_service.sleep_inhibitor.inhibit();
+        let was_active = app.notification_service.sleep_inhibitor.is_active();
+
+        let (response_tx, _rx) = tokio::sync::oneshot::channel();
+        let _ = handle(
+            AcpClientMessage::ExtNotification(xai_acp_lib::AcpArgs {
+                request: prompt_complete_ext("sess-inhibit"),
+                response_tx,
+            }),
+            &mut app,
+        );
+        assert!(
+            app.agents.get(&AgentId(0)).unwrap().session.state.is_idle(),
+            "prompt_complete must return the session to Idle"
+        );
+        assert!(
+            !app.notification_service.sleep_inhibitor.is_active(),
+            "sleep inhibitor must be released when acp_handler returns the session to Idle (was_active={was_active})"
+        );
+    }
+
+    #[test]
     fn viewer_mid_turn_reattach_shows_running_chrome_after_replay_window() {
         // (1) the viewer subscribes on its load request, so it receives a LIVE delta DURING its replay window (loading_replay = true)
         // Before the fix, step (3) never flipped the viewer to TurnRunning: the TurnRunning entry lived inside the mismatch-only adopt block

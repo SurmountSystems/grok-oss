@@ -141,7 +141,7 @@ impl InstallRegistry {
         }
     }
 
-    /// Save the registry to disk. Every writer holds the registry flock across load→mutate→save
+    /// Save the registry to disk. Every writer holds the registry file lock across load→mutate→save
     /// (shell `lock_install_registry`, agent [`lock_registry`] — same lock file).
     pub fn save(&self) -> Result<(), InstallError> {
         self.save_atomic()
@@ -294,14 +294,14 @@ impl InstallRegistry {
     }
 }
 
-/// Exclusive advisory flock over `<install_dir>/registry.lock` (drop releases it) — the same lock
+/// Exclusive advisory file lock over `<install_dir>/registry.lock` (drop releases it) — the same lock
 /// file and [`acquire_file_lock`] as the shell's `plugin::acquire::lock_install_registry`.
 #[derive(Debug)]
 pub struct RegistryLockGuard {
     _file: std::fs::File,
 }
 
-/// Take the registry flock, polling up to `timeout`. The error string names
+/// Take the registry file lock, polling up to `timeout`. The error string names
 /// the lock path; "timeout" means another plugin operation is in progress.
 pub fn lock_registry(
     install_dir: &Path,
@@ -320,8 +320,8 @@ pub fn lock_registry(
 /// How often lock acquisition retries while polling toward its timeout.
 const LOCK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// Exclusive advisory flock on `lock_path`, polled until `timeout`; per open file description,
-/// so it conflicts in-process too. The ONE flock helper for every plugin lock site.
+/// Exclusive advisory file lock on `lock_path`, polled until `timeout`; per open file description,
+/// so it conflicts in-process too. The ONE file lock helper for every plugin lock site.
 pub fn acquire_file_lock(
     label: &str,
     lock_path: &Path,
@@ -665,7 +665,7 @@ mod tests {
         }
     }
 
-    /// Writer exclusion (per-OFD flock, so in-process too): a second holder times out while held, then acquires after release.
+    /// Writer exclusion (per-OFD file lock, so in-process too): a second holder times out while held, then acquires after release.
     #[test]
     fn lock_registry_excludes_second_holder_until_released() {
         use std::time::Duration;

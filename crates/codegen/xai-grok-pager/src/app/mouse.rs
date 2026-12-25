@@ -29,6 +29,11 @@ pub(crate) fn last_opened_path_for_test() -> Option<std::path::PathBuf> {
     LAST_OPENED_PATH.with(|slot| slot.borrow().clone())
 }
 
+#[cfg(test)]
+pub(crate) fn clear_last_opened_path_for_test() {
+    LAST_OPENED_PATH.with(|slot| *slot.borrow_mut() = None);
+}
+
 fn spawn_file_manager(path: &std::path::Path) {
     #[cfg(test)]
     LAST_OPENED_PATH.with(|slot| *slot.borrow_mut() = Some(path.to_path_buf()));
@@ -447,7 +452,9 @@ impl AgentView {
                     }
                     return InputOutcome::Changed;
                 }
-                if self.hit_bg_status.contains(mouse.column, mouse.row) {
+                if self.hit_bg_status.contains(mouse.column, mouse.row)
+                    || self.hit_tasks.contains(mouse.column, mouse.row)
+                {
                     self.tasks.overlay.toggle();
                     self.tasks.on_state_change();
                     if self.tasks.overlay.focused {
@@ -455,6 +462,13 @@ impl AgentView {
                     } else if self.active_pane == AgentPane::Tasks {
                         self.set_active_pane(AgentPane::Scrollback, false);
                     }
+                    return InputOutcome::Changed;
+                }
+                // Path and tasks stay ahead of Goal, token, limits, and plan
+                // so those chips cannot eat the header hits.
+                if self.hit_cwd.contains(mouse.column, mouse.row) {
+                    let cwd = self.session.cwd.clone();
+                    self.open_path(&cwd);
                     return InputOutcome::Changed;
                 }
                 if self.hit_goal_status.contains(mouse.column, mouse.row) {
@@ -648,11 +662,6 @@ impl AgentView {
                 }
                 if self.hit_overlay_next.contains(mouse.column, mouse.row) {
                     return InputOutcome::Action(Action::DashboardOverlayNext);
-                }
-                if self.hit_cwd.contains(mouse.column, mouse.row) {
-                    let path = self.location_path().display().to_string();
-                    self.copy_to_clipboard(&path);
-                    return InputOutcome::Changed;
                 }
                 if self.hit_follow_indicator.contains(mouse.column, mouse.row) {
                     self.scrollback.goto_bottom();
@@ -1535,6 +1544,7 @@ impl AgentView {
                     .hit_voice_stop_button
                     .update_hover(mouse.column, mouse.row);
                 changed |= self.hit_bg_status.update_hover(mouse.column, mouse.row);
+                changed |= self.hit_tasks.update_hover(mouse.column, mouse.row);
                 changed |= self.hit_goal_status.update_hover(mouse.column, mouse.row);
                 changed |= self.hit_bg_close.update_hover(mouse.column, mouse.row);
                 changed |= self.hit_cwd.update_hover(mouse.column, mouse.row);

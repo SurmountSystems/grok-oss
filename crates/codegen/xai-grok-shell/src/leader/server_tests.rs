@@ -137,35 +137,80 @@ fn decide_relaunch_is_idempotent_and_directional() {
 
     // An equal version is declined, and the flag is NOT set
     assert!(matches!(
-        decide_relaunch_for_update(&control_state, "0.1.100".to_string(), &relaunching),
+        decide_relaunch_for_update(&control_state, "0.1.100".to_string(), &relaunching, false),
         Ok(ControlPayload::RelaunchDeclined { .. })
     ));
     assert!(!relaunching.load(Ordering::SeqCst));
 
     // A strictly-older target (a downgrade) is declined; never downgrade
     assert!(matches!(
-        decide_relaunch_for_update(&control_state, "0.1.0".to_string(), &relaunching),
+        decide_relaunch_for_update(&control_state, "0.1.0".to_string(), &relaunching, false),
         Ok(ControlPayload::RelaunchDeclined { .. })
     ));
     // An unparseable target is declined (dev "unknown" builds)
     assert!(matches!(
-        decide_relaunch_for_update(&control_state, "unknown".to_string(), &relaunching),
+        decide_relaunch_for_update(&control_state, "unknown".to_string(), &relaunching, false),
         Ok(ControlPayload::RelaunchDeclined { .. })
     ));
     assert!(!relaunching.load(Ordering::SeqCst));
 
     // A newer target is accepted and sets the flag
     assert!(matches!(
-        decide_relaunch_for_update(&control_state, "0.2.0".to_string(), &relaunching),
+        decide_relaunch_for_update(&control_state, "0.2.0".to_string(), &relaunching, false),
         Ok(ControlPayload::Relaunching { .. })
     ));
     assert!(relaunching.load(Ordering::SeqCst));
 
     // A second request while the flag is set is declined (idempotent)
     assert!(matches!(
-        decide_relaunch_for_update(&control_state, "0.3.0".to_string(), &relaunching),
+        decide_relaunch_for_update(&control_state, "0.3.0".to_string(), &relaunching, false),
         Ok(ControlPayload::RelaunchDeclined { .. })
     ));
+}
+
+#[test]
+fn decide_relaunch_for_update_reports_active_work() {
+    let temp = TempDir::new().unwrap();
+    let sock = temp.path().join("leader.sock");
+    let control_state = LeaderServerControlState::new(LeaderServerMetadata {
+        pid: std::process::id(),
+        socket_path: sock.clone(),
+        lock_path: sock.with_extension("lock"),
+        ws_url_suffix: String::new(),
+        leader_binary_version: "0.1.100".to_string(),
+    });
+
+    let idle = AtomicBool::new(false);
+    match decide_relaunch_for_update(&control_state, "0.2.0".to_string(), &idle, false) {
+        Ok(ControlPayload::Relaunching {
+            active_work: false, ..
+        }) => {}
+        other => panic!("idle accept must report active_work false, got {other:?}"),
+    }
+
+    let busy = AtomicBool::new(false);
+    match decide_relaunch_for_update(&control_state, "0.2.0".to_string(), &busy, true) {
+        Ok(ControlPayload::Relaunching {
+            active_work: true, ..
+        }) => {}
+        other => panic!("busy accept must report active_work true, got {other:?}"),
+    }
+
+    match decide_relaunch_for_update(&control_state, "0.3.0".to_string(), &busy, true) {
+        Ok(ControlPayload::RelaunchDeclined {
+            active_work: true,
+            reason,
+        }) if reason.contains("already") => {}
+        other => panic!("busy in-progress decline must report active_work true, got {other:?}"),
+    }
+
+    let declined = AtomicBool::new(false);
+    match decide_relaunch_for_update(&control_state, "0.1.100".to_string(), &declined, false) {
+        Ok(ControlPayload::RelaunchDeclined {
+            active_work: false, ..
+        }) => {}
+        other => panic!("idle directional decline must report active_work false, got {other:?}"),
+    }
 }
 
 #[derive(Debug)]
@@ -523,14 +568,18 @@ async fn control_requests_bypass_acp_routing() {
         response,
         ServerMessage::ControlResult {
             request_id,
-            result: Ok(ControlPayload::CpuProfileStatus {
-                active: false,
-                stopping: false,
-                started_at: None,
-                svg_path: None,
-                frequency_hz: None,
-            }),
+            result,
         } if request_id == "status-1"
+            && matches!(
+                *result,
+                Ok(ControlPayload::CpuProfileStatus {
+                    active: false,
+                    stopping: false,
+                    started_at: None,
+                    svg_path: None,
+                    frequency_hz: None,
+                })
+            )
     ));
 
     assert!(
@@ -664,6 +713,69 @@ async fn runtime_profile_reports_unsupported_build_end_to_end() {
         stop_err.code,
         crate::cpu_profile::ControlErrorCode::ProfileNotActive
     );
+
+    client.cancel();
+    handle.cancel.cancel();
+}
+
+/// Agent leader answers `GetPoolUsage` on the control channel with `PoolUsage`.
+/// Temp `$GROK_HOME` plus the mock marker; this does not call xAI.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // SNAPSHOT_TEST_ENV_LOCK serializes GROK_HOME.
+#[serial_test::serial]
+async fn agent_leader_serves_pool_usage_over_control_command() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let sock_path = temp.path().join("agent-leader.sock");
+    let _env = crate::auth::limits_snapshot_hub::SharedSnapshotEnvGuard::acquire(&home);
+    let rows: Vec<serde_json::Value> = (1u8..=4)
+        .map(|order| {
+            serde_json::json!({
+                "email": format!("user{order}@example.com"),
+                "user_id": format!("user-{order}"),
+                "order": order,
+            })
+        })
+        .collect();
+    std::fs::write(
+        home.join("supergrok_pool.json"),
+        serde_json::json!({ "slots": rows }).to_string(),
+    )
+    .expect("pool file");
+    std::fs::write(home.join(".limits_leader_mock"), b"1").expect("mock marker");
+
+    let handle = spawn_leader_server(sock_path.clone()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let client = super::super::client::LeaderClient::connect(
+        sock_path,
+        "client",
+        ClientMode::Stdio,
+        ClientCapabilities::default(),
+    )
+    .await
+    .unwrap();
+
+    let payload = client
+        .send_control(ControlCommand::GetPoolUsage { refresh: false })
+        .await
+        .unwrap()
+        .unwrap();
+    match payload {
+        ControlPayload::PoolUsage(report) => {
+            assert_eq!(report.schema_version, "1");
+            assert_eq!(report.kind, "supergrok_pool_usage");
+            assert_eq!(report.mode, "pooled");
+            assert!(report.printout_not_billing_truth);
+            let accounts = report
+                .accounts
+                .as_array()
+                .expect("pool usage accounts are an array");
+            assert_eq!(accounts.len(), 4);
+        }
+        other => panic!("expected PoolUsage, got {other:?}"),
+    }
 
     client.cancel();
     handle.cancel.cancel();

@@ -856,6 +856,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn effective_auto_for_launch_cli_auto_not_yolo() {
         // This function is feature-gated; force the gate ON (and serialize with the other env-sensitive gate tests) so the auto-activation paths run
         let _g = crate::util::config::resolve::AUTO_PERMISSION_MODE_ENV_LOCK
@@ -912,6 +913,7 @@ mod tests {
     /// With the gate forced OFF (`GROK_AUTO_PERMISSION_MODE=0`), `--permission-mode auto` or config auto is inert, so the classifier never launches.
     /// (Compiled-in default is ON; this pins the env kill-switch.)
     #[test]
+    #[serial_test::serial]
     fn effective_auto_for_launch_inert_when_gate_off() {
         let _g = crate::util::config::resolve::AUTO_PERMISSION_MODE_ENV_LOCK
             .lock()
@@ -933,6 +935,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn interactive_default_slot() {
         let _g = crate::util::config::resolve::AUTO_PERMISSION_MODE_ENV_LOCK
             .lock()

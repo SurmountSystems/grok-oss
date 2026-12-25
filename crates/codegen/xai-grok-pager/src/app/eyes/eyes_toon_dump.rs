@@ -55,6 +55,9 @@ pub fn short_toon_look(session: &impl SessionUiState) -> String {
         "status",
         Value::String(super::one_line(&session.status_text())),
     );
+    if session.is_pty_simulation() {
+        push_row(&mut lines, "simulation", Value::Bool(true));
+    }
     push_row(
         &mut lines,
         "composer",

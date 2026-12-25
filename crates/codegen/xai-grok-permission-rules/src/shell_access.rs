@@ -473,7 +473,13 @@ pub fn edit_target_protection(path: &Path) -> Option<ProtectedEditReason> {
     if let Some(reason) = protected_edit_reason(&resolved) {
         return Some(reason);
     }
-    resolved_path_is_within_root(&resolved, Path::new("/etc"))
+    if resolved_path_is_within_root(&resolved, Path::new("/etc")) {
+        return Some(ProtectedEditReason::Sensitive);
+    }
+    // NixOS: /etc/hosts is a symlink into /nix/store, so an edit reached through
+    // /etc resolves outside /etc. Store paths are system files; prompt for them.
+    resolved
+        .starts_with("/nix/store")
         .then_some(ProtectedEditReason::Sensitive)
 }
 
@@ -1432,6 +1438,23 @@ mod tests {
         assert_eq!(
             deny.evaluate_shell_file_access_gate("cat /elsewhere/src/secret.txt", cwd()),
             None
+        );
+    }
+
+    #[test]
+    fn nix_store_edit_targets_prompt() {
+        for path in [
+            "/nix/store/2b2l5wr8v6g6iq9xapx29hc1kjz9bj9k-hosts",
+            "/nix/store/km7zw6m8dpb3c3aiv5kq4mm4vc60sm1l-etc/etc/hosts",
+        ] {
+            assert!(
+                edit_target_protection(Path::new(path)).is_some(),
+                "Nix store edit target must prompt: {path}"
+            );
+        }
+        assert!(
+            edit_target_protection(Path::new("/nix/storefront/main.rs")).is_none(),
+            "a sibling of /nix/store is an ordinary edit target"
         );
     }
 

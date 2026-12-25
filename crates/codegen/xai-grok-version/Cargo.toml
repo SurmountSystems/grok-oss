@@ -5,6 +5,9 @@ version = "1.0.45"
 edition.workspace = true
 description = "Lockstepped grok CLI version."
 
+[lib]
+doctest = false
+
 [dependencies]
 semver = { workspace = true }
 

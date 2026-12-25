@@ -5,12 +5,20 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
-use xai_grok_sampling_types::{ConversationItem, SamplingConfig, SyntheticReason};
+use xai_grok_compaction::DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT;
+use xai_grok_sampling_types::{
+    ContentPart, ConversationItem, SamplingConfig, SyntheticReason, ToolCall, rs,
+};
+use xai_token_estimation::{BYTES_PER_TOKEN, exceeds_threshold};
 
+use super::prune::HARD_CLEAR_PLACEHOLDER;
+use super::prune_elide::elide_plan_args_and_reasoning;
+use super::state::estimate_conversation_tokens;
 use crate::StrictAppendAck;
 use crate::actor::ChatStateActor;
 use crate::events::ChatStateEvent;
 use crate::persistence::{MockChatPersistence, MockPersistenceReceiver, PersistenceRecord};
+use crate::types::PruningConfig;
 
 /// Helper to build a `SamplingConfig` for tests.
 fn test_config() -> SamplingConfig {
@@ -5784,4 +5792,488 @@ async fn restore_snapshot_restores_all_fields() {
     assert_eq!(idx, 1);
     let tokens = h.handle.get_total_tokens().await;
     assert_eq!(tokens, 500);
+}
+
+// ============================================================================
+// Issue 281: plan-mode start over 200k, production prune path
+// ============================================================================
+
+const PLAN_MODE_200K_WINDOW: u64 = 256_000;
+const PLAN_MODE_200K_START_213953: u64 = 213_953;
+const PLAN_MODE_200K_START_240000: u64 = 240_000;
+const PLAN_MODE_200K_REVISE_CYCLES: u32 = 8;
+const PLAN_MODE_200K_SPIKE_TOKENS: u64 = 60_000;
+const PLAN_MODE_200K_THRESHOLD_98: u8 = 98;
+const PLAN_MODE_200K_PLAN_PATH: &str = "/tmp/session/plan.md";
+const PLAN_MODE_200K_PAD_PREFIX: &str = "OCCUPANCY_PAD:";
+const PLAN_MODE_200K_OLDER_REASONING: &str = "start-reasoning-UNIQUE_OLD";
+
+struct PlanMode200kEightCycleRun {
+    compact_count: usize,
+    occupancy_after_last_compact: Option<u64>,
+    occupancy_after_eight: u64,
+    pruned_after_eight: Vec<ConversationItem>,
+}
+
+fn plan_mode_200k_tool_call(id: &str, name: &str, arguments: impl Into<String>) -> ToolCall {
+    ToolCall {
+        id: std::sync::Arc::<str>::from(id),
+        name: name.to_string(),
+        arguments: std::sync::Arc::<str>::from(arguments.into()),
+    }
+}
+
+fn plan_mode_200k_reasoning(encrypted: impl Into<String>) -> ConversationItem {
+    let encrypted = encrypted.into();
+    ConversationItem::Reasoning(rs::ReasoningItem {
+        id: Some("rsn".to_string()),
+        summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
+            text: encrypted.clone(),
+        })],
+        content: None,
+        encrypted_content: Some(encrypted),
+        status: None,
+    })
+}
+
+fn plan_mode_200k_is_pad_user(item: &ConversationItem) -> bool {
+    match item {
+        ConversationItem::User(u) => u.content.iter().any(|part| match part {
+            ContentPart::Text { text } => text.starts_with(PLAN_MODE_200K_PAD_PREFIX),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+fn occupancy_sits_at_least_25_percent_of_window_below_trigger(
+    occupancy: u64,
+    window: u64,
+    threshold_percent: u8,
+) -> bool {
+    !exceeds_threshold(
+        occupancy.saturating_add(window / 4),
+        window,
+        threshold_percent,
+    )
+}
+
+fn pad_items_to_tokens(mut items: Vec<ConversationItem>, target: u64) -> Vec<ConversationItem> {
+    let current = estimate_conversation_tokens(&items);
+    assert!(
+        current < target,
+        "skeleton occupancy {current} already at or above target {target}"
+    );
+    let need_bytes = (target - current) * BYTES_PER_TOKEN;
+    let prefix = PLAN_MODE_200K_PAD_PREFIX;
+    assert!(
+        need_bytes as usize > prefix.len(),
+        "pad target too small for occupancy pad prefix"
+    );
+    let mut body = String::from(prefix);
+    body.push_str(&"P".repeat(need_bytes as usize - prefix.len()));
+    items.push(ConversationItem::user(body));
+    let got = estimate_conversation_tokens(&items);
+    assert_eq!(
+        got, target,
+        "occupancy pad must land on the named start token count"
+    );
+    items
+}
+
+fn latest_plan_write_index(items: &[ConversationItem], plan_path: &str) -> Option<usize> {
+    items
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, item)| match item {
+            ConversationItem::Assistant(a)
+                if a.tool_calls
+                    .iter()
+                    .any(|c| c.name == "write" && c.arguments.contains(plan_path)) =>
+            {
+                Some(i)
+            }
+            _ => None,
+        })
+}
+
+fn latest_plan_write_args(items: &[ConversationItem], plan_path: &str) -> Option<String> {
+    latest_plan_write_index(items, plan_path).and_then(|i| match items.get(i) {
+        Some(ConversationItem::Assistant(a)) => a
+            .tool_calls
+            .iter()
+            .find(|c| c.name == "write" && c.arguments.contains(plan_path))
+            .map(|c| c.arguments.to_string()),
+        _ => None,
+    })
+}
+
+fn live_tool_result_count(items: &[ConversationItem]) -> usize {
+    items
+        .iter()
+        .filter(|item| match item {
+            ConversationItem::ToolResult(t) => t.content.as_ref() != HARD_CLEAR_PLACEHOLDER,
+            _ => false,
+        })
+        .count()
+}
+
+fn reasoning_encrypted_blob(items: &[ConversationItem]) -> String {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::Reasoning(r) => r.encrypted_content.clone(),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn plan_mode_200k_start_skeleton(plan_path: &str) -> Vec<ConversationItem> {
+    let args = serde_json::json!({
+        "file_path": plan_path,
+        "content": "# Plan start\n",
+    })
+    .to_string();
+    vec![
+        ConversationItem::system("You are Grok."),
+        ConversationItem::user("Write the plan."),
+        plan_mode_200k_reasoning(PLAN_MODE_200K_OLDER_REASONING),
+        ConversationItem::assistant_tool_calls(vec![plan_mode_200k_tool_call(
+            "write-start",
+            "write",
+            args,
+        )]),
+        ConversationItem::tool_result("write-start", "Wrote plan.md"),
+    ]
+}
+
+fn append_plan_mode_revise_cycle(store: &mut Vec<ConversationItem>, cycle: u32, plan_path: &str) {
+    store.push(plan_mode_200k_reasoning(format!(
+        "cycle-{cycle}-reasoning-{}",
+        "R".repeat(8_000)
+    )));
+    let plan_body = format!("# Plan cycle {cycle}\n{}", "L".repeat(40_000));
+    let args = serde_json::json!({
+        "file_path": plan_path,
+        "content": plan_body,
+    })
+    .to_string();
+    let write_id = format!("write-{cycle}");
+    store.push(ConversationItem::assistant_tool_calls(vec![
+        plan_mode_200k_tool_call(&write_id, "write", args),
+    ]));
+    store.push(ConversationItem::tool_result(
+        write_id,
+        format!("Wrote plan.md cycle {cycle}"),
+    ));
+    let exit_id = format!("exit-{cycle}");
+    store.push(ConversationItem::assistant_tool_calls(vec![
+        plan_mode_200k_tool_call(&exit_id, "exit_plan_mode", r#"{"cta":"Revise"}"#),
+    ]));
+    store.push(ConversationItem::tool_result(exit_id, "Revise"));
+    let spike_id = format!("spike-{cycle}");
+    let spike_chars = (PLAN_MODE_200K_SPIKE_TOKENS * BYTES_PER_TOKEN) as usize;
+    store.push(ConversationItem::assistant_tool_calls(vec![
+        plan_mode_200k_tool_call(&spike_id, "bash", r#"{"command":"dump"}"#),
+    ]));
+    store.push(ConversationItem::tool_result(
+        spike_id,
+        "T".repeat(spike_chars),
+    ));
+}
+
+fn compact_remainder_keeping_floors(
+    store: &[ConversationItem],
+    plan_path: &str,
+    keep_n: usize,
+) -> Vec<ConversationItem> {
+    let mut keep_idx = std::collections::BTreeSet::new();
+    for (i, item) in store.iter().enumerate() {
+        if matches!(
+            item,
+            ConversationItem::System(_) | ConversationItem::Reasoning(_)
+        ) {
+            keep_idx.insert(i);
+        }
+    }
+    if let Some(i) = store.iter().position(|item| {
+        matches!(item, ConversationItem::User(_)) && !plan_mode_200k_is_pad_user(item)
+    }) {
+        keep_idx.insert(i);
+    }
+    if let Some(i) = latest_plan_write_index(store, plan_path) {
+        keep_idx.insert(i);
+        if let Some(ConversationItem::Assistant(a)) = store.get(i) {
+            for call in &a.tool_calls {
+                if let Some(j) = store.iter().position(|item| match item {
+                    ConversationItem::ToolResult(t) => t.tool_call_id.as_str() == call.id.as_ref(),
+                    _ => false,
+                }) {
+                    keep_idx.insert(j);
+                }
+            }
+        }
+    }
+    let tool_idxs: Vec<usize> = store
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| matches!(item, ConversationItem::ToolResult(_)).then_some(i))
+        .collect();
+    let start = tool_idxs.len().saturating_sub(keep_n);
+    if let Some(floors) = tool_idxs.get(start..) {
+        for &i in floors {
+            keep_idx.insert(i);
+            if i > 0 {
+                if let Some(prev) = store.get(i - 1) {
+                    if matches!(prev, ConversationItem::Assistant(_)) {
+                        keep_idx.insert(i - 1);
+                    }
+                }
+            }
+        }
+    }
+    let mut out: Vec<ConversationItem> = keep_idx
+        .iter()
+        .filter_map(|&i| store.get(i).cloned())
+        .collect();
+    let insert_at = out
+        .iter()
+        .position(|item| matches!(item, ConversationItem::User(_)))
+        .map(|i| i + 1)
+        .unwrap_or(1.min(out.len()));
+    out.insert(
+        insert_at,
+        ConversationItem::user_meta("Compacted history before the latest plan-mode work."),
+    );
+    out
+}
+
+async fn run_plan_mode_start_over_200k_eight_revise_cycles(
+    start_tokens: u64,
+) -> PlanMode200kEightCycleRun {
+    assert_eq!(DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT, 95);
+    let keep_n = PruningConfig::default().keep_last_n_turns;
+    let plan_path = PLAN_MODE_200K_PLAN_PATH;
+    let mut store = pad_items_to_tokens(plan_mode_200k_start_skeleton(plan_path), start_tokens);
+    let h = TestHarness::with_context_window(PLAN_MODE_200K_WINDOW);
+    h.handle.replace_conversation(store.clone());
+    let _ = h.handle.get_conversation().await;
+    h.handle.record_token_usage(start_tokens);
+    let recorded = h.handle.get_total_tokens().await;
+    assert_eq!(recorded, start_tokens);
+
+    let mut compact_count = 0usize;
+    let mut occupancy_after_last_compact = None;
+    let mut occupancy_after_eight = estimate_conversation_tokens(&store);
+    let mut pruned_after_eight = store.clone();
+
+    for cycle in 1..=PLAN_MODE_200K_REVISE_CYCLES {
+        append_plan_mode_revise_cycle(&mut store, cycle, plan_path);
+        h.handle.replace_conversation(store.clone());
+        let _ = h.handle.get_conversation().await;
+        let store_tokens = estimate_conversation_tokens(&store);
+        h.handle.record_token_usage(store_tokens);
+        let _ = h.handle.get_total_tokens().await;
+
+        let pruned = h.handle.apply_turn_request_pruning(store.clone()).await;
+        let occupancy = estimate_conversation_tokens(&pruned);
+        occupancy_after_eight = occupancy;
+        pruned_after_eight = pruned.clone();
+        h.handle.record_token_usage(occupancy);
+        let _ = h.handle.get_total_tokens().await;
+
+        let fire_95 = h
+            .handle
+            .check_auto_compact_needed(DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT)
+            .await
+            .is_some();
+        let fire_98 = h
+            .handle
+            .check_auto_compact_needed(PLAN_MODE_200K_THRESHOLD_98)
+            .await
+            .is_some();
+        if fire_95 || fire_98 {
+            compact_count += 1;
+            store = compact_remainder_keeping_floors(&store, plan_path, keep_n);
+            h.handle.replace_conversation_for_compaction(store.clone());
+            let _ = h.handle.get_conversation().await;
+            let store_tokens = estimate_conversation_tokens(&store);
+            h.handle.record_token_usage(store_tokens);
+            let _ = h.handle.get_total_tokens().await;
+            let pruned_after = h.handle.apply_turn_request_pruning(store.clone()).await;
+            let occ_after = estimate_conversation_tokens(&pruned_after);
+            occupancy_after_last_compact = Some(occ_after);
+            occupancy_after_eight = occ_after;
+            pruned_after_eight = pruned_after;
+            h.handle.record_token_usage(occ_after);
+            let _ = h.handle.get_total_tokens().await;
+        }
+    }
+
+    PlanMode200kEightCycleRun {
+        compact_count,
+        occupancy_after_last_compact,
+        occupancy_after_eight,
+        pruned_after_eight,
+    }
+}
+
+#[tokio::test]
+async fn plan_mode_start_over_200k_compacts_at_most_once_per_eight_revise_cycles() {
+    for start in [PLAN_MODE_200K_START_213953, PLAN_MODE_200K_START_240000] {
+        let run = run_plan_mode_start_over_200k_eight_revise_cycles(start).await;
+        assert!(
+            run.compact_count <= 1,
+            "start {start}: eight Revise cycles must AUTO compact at most once, got {}",
+            run.compact_count
+        );
+    }
+}
+
+#[tokio::test]
+async fn plan_mode_start_over_200k_post_compact_occupancy_is_at_least_25_percent_of_window_below_trigger()
+ {
+    let run = run_plan_mode_start_over_200k_eight_revise_cycles(PLAN_MODE_200K_START_213953).await;
+    let occupancies = match run.occupancy_after_last_compact {
+        Some(after_compact) => vec![after_compact, run.occupancy_after_eight],
+        None => vec![run.occupancy_after_eight],
+    };
+    for occupancy in occupancies {
+        assert!(
+            occupancy_sits_at_least_25_percent_of_window_below_trigger(
+                occupancy,
+                PLAN_MODE_200K_WINDOW,
+                DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
+            ),
+            "occupancy {occupancy} must sit at least 25% of the window below the 95% trigger"
+        );
+        assert!(
+            occupancy_sits_at_least_25_percent_of_window_below_trigger(
+                occupancy,
+                PLAN_MODE_200K_WINDOW,
+                PLAN_MODE_200K_THRESHOLD_98,
+            ),
+            "occupancy {occupancy} must sit at least 25% of the window below the 98% trigger"
+        );
+    }
+
+    let pruned = &run.pruned_after_eight;
+    let latest_args = latest_plan_write_args(pruned, PLAN_MODE_200K_PLAN_PATH)
+        .expect("latest plan.md write must remain after compact and prune");
+    assert!(
+        !latest_args.contains(crate::SUPERSEDED_PLAN_WRITE_PLACEHOLDER),
+        "latest plan.md write args must stay verbatim"
+    );
+    assert!(
+        latest_args.contains("# Plan cycle"),
+        "latest plan.md write must keep plan body"
+    );
+    assert!(
+        live_tool_result_count(pruned) >= PruningConfig::default().keep_last_n_turns,
+        "tool-result keep-N floors must remain as items"
+    );
+    let reasoning = reasoning_encrypted_blob(pruned);
+    assert!(
+        reasoning.contains(PLAN_MODE_200K_OLDER_REASONING),
+        "production prune must keep older Reasoning"
+    );
+    assert!(
+        reasoning.contains("cycle-8-reasoning-"),
+        "production prune must keep Reasoning growth from later Revise cycles"
+    );
+}
+
+#[tokio::test]
+async fn plan_mode_fixture_uses_the_production_prune_path_not_the_test_only_reasoning_elide() {
+    let request_builder = include_str!("request_builder.rs");
+    let prune_src = include_str!("prune.rs");
+    assert!(
+        !request_builder.contains("elide_old_reasoning"),
+        "elide_old_reasoning must not be wired onto prune_items_for_turn_request"
+    );
+    assert!(
+        !prune_src.contains("elide_old_reasoning"),
+        "elide_old_reasoning must not be wired onto prune_conversation"
+    );
+
+    let plan_path = PLAN_MODE_200K_PLAN_PATH;
+    let older_args = serde_json::json!({
+        "file_path": plan_path,
+        "content": "# Plan older\nOLDER_PLAN_BODY",
+    })
+    .to_string();
+    let latest_args = serde_json::json!({
+        "file_path": plan_path,
+        "content": "# Plan latest\nLATEST_PLAN_BODY",
+    })
+    .to_string();
+    let items = pad_items_to_tokens(
+        vec![
+            ConversationItem::system("You are Grok."),
+            ConversationItem::user("Write the plan."),
+            plan_mode_200k_reasoning(PLAN_MODE_200K_OLDER_REASONING),
+            ConversationItem::assistant_tool_calls(vec![plan_mode_200k_tool_call(
+                "write-older",
+                "write",
+                older_args,
+            )]),
+            ConversationItem::tool_result("write-older", "Wrote older plan.md"),
+            plan_mode_200k_reasoning("latest-reasoning-UNIQUE_NEW"),
+            ConversationItem::assistant_tool_calls(vec![plan_mode_200k_tool_call(
+                "write-latest",
+                "write",
+                latest_args,
+            )]),
+            ConversationItem::tool_result("write-latest", "Wrote latest plan.md"),
+        ],
+        PLAN_MODE_200K_WINDOW / 2 + 1,
+    );
+
+    let h = TestHarness::with_context_window(PLAN_MODE_200K_WINDOW);
+    h.handle.replace_conversation(items.clone());
+    let _ = h.handle.get_conversation().await;
+    let store_tokens = estimate_conversation_tokens(&items);
+    h.handle.record_token_usage(store_tokens);
+    let _ = h.handle.get_total_tokens().await;
+
+    let production = h.handle.apply_turn_request_pruning(items.clone()).await;
+    let production_reasoning = reasoning_encrypted_blob(&production);
+    assert!(
+        production_reasoning.contains(PLAN_MODE_200K_OLDER_REASONING),
+        "production prune_items_for_turn_request must keep older Reasoning"
+    );
+    assert!(
+        production_reasoning.contains("latest-reasoning-UNIQUE_NEW"),
+        "production prune_items_for_turn_request must keep latest Reasoning"
+    );
+
+    assert!(
+        production.iter().any(|item| match item {
+            ConversationItem::Assistant(a) => a.tool_calls.iter().any(|c| {
+                c.name == "write" && crate::contains_superseded_plan_placeholder(&c.arguments)
+            }),
+            _ => false,
+        }),
+        "production path must still elide superseded plan-write args"
+    );
+    let latest = latest_plan_write_args(&production, plan_path)
+        .expect("latest plan.md write must remain on the production prune path");
+    assert!(
+        latest.contains("LATEST_PLAN_BODY"),
+        "latest plan.md write must stay verbatim on the production prune path"
+    );
+
+    let mut test_only = items.clone();
+    elide_plan_args_and_reasoning(&mut test_only, &PruningConfig::default());
+    let test_only_reasoning = reasoning_encrypted_blob(&test_only);
+    assert!(
+        !test_only_reasoning.contains(PLAN_MODE_200K_OLDER_REASONING),
+        "test-only elide_old_reasoning must drop older Reasoning so the production contrast is real"
+    );
+    assert_ne!(
+        production_reasoning, test_only_reasoning,
+        "production prune_items_for_turn_request must not match elide_plan_args_and_reasoning on Reasoning"
+    );
 }

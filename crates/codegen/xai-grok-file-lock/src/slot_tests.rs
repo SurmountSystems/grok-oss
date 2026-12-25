@@ -109,7 +109,7 @@ mod unix {
         let target = root.path().join("state.lock");
         let slot_path = slot_path_in(&slot_dir, &target);
         let options = guarded_in(&slot_dir, Duration::from_millis(100));
-        // Dropping the probe releases the flock it just took.
+        // Dropping the probe releases the file lock it just took.
         let assert_slot_free = || File::open(&slot_path).unwrap().try_lock().unwrap();
 
         let held = lock_file(&target, &options).unwrap();

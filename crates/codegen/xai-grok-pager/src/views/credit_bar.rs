@@ -3553,15 +3553,14 @@ mod tests {
     }
 
     /// Named contract: compact chrome must not stamp `business` or `personal`
-    /// (the live JWT role / `is_unified_billing_user` collapse) on a used
-    /// percent that workspace did not independently poll.
+    /// on a used percent that workspace did not independently poll.
     ///
-    /// If remaining collapsed two polls into one pool (max remaining),
-    /// compact must still not stamp `business` on a percent that workspace
-    /// did not independently poll. Process-cache remaining must not create
-    /// that collapse by copying the live JWT flag. SuperGrok is paid. Do
-    /// not invent remaining. Do not call any pool used up. SuperGrok Heavy
-    /// is not this meter.
+    /// Two distinct SuperGrok identities stay two pools even when both rows
+    /// carry `is_unified_billing_user: Some(true)`. Compact must not stamp
+    /// `business` on a painted percent that workspace did not independently
+    /// poll (`distinct_pool_count == 2` and the painted percent differs from
+    /// the live workspace poll). SuperGrok is paid. Do not invent remaining.
+    /// Do not call any pool used up. SuperGrok Heavy is not this meter.
     #[test]
     fn compact_meter_does_not_stamp_live_workspace_on_unified_collapsed_other_pool_percent() {
         use jiff::Timestamp;
@@ -3571,8 +3570,7 @@ mod tests {
 
         let reset_personal = Timestamp::from_second(1_000).unwrap();
         let reset_business = Timestamp::from_second(2_000).unwrap();
-        // Guard identity chrome if remaining were already collapsed.
-        let collapsed = combined_included_remaining(&[
+        let combined = combined_included_remaining(&[
             IncludedPoolReading {
                 identity_id: "personal".into(),
                 usage_pct: Some(5.0),
@@ -3587,36 +3585,24 @@ mod tests {
             },
         ]);
         let live_business_included_used_pct = 40.0;
+        let live_personal_included_used_pct = 5.0;
         let (known, painted_pct) =
-            chrome_included_usage_from_combined(true, live_business_included_used_pct, &collapsed);
+            chrome_included_usage_from_combined(true, live_business_included_used_pct, &combined);
         assert_eq!(
-            collapsed.distinct_pool_count, 1,
-            "precondition: unified copy collapses two independent polls to one pool"
+            combined.distinct_pool_count, 2,
+            "two distinct SuperGrok identities stay two pools"
         );
-        assert_eq!(
-            painted_pct, 5.0,
-            "precondition: collapse paints max remaining (personal 5%), not business 40%"
+        assert_ne!(
+            painted_pct, live_business_included_used_pct,
+            "painted combined used percent is not the live business poll"
         );
-
-        // Identity count without the copied unified flag: two independent polls.
-        let independent = combined_included_remaining(&[
-            IncludedPoolReading {
-                identity_id: "personal".into(),
-                usage_pct: Some(5.0),
-                reset_at: Some(reset_personal),
-                is_unified_billing_user: None,
-            },
-            IncludedPoolReading {
-                identity_id: "business".into(),
-                usage_pct: Some(40.0),
-                reset_at: Some(reset_business),
-                is_unified_billing_user: None,
-            },
-        ]);
-        assert_eq!(independent.distinct_pool_count, 2);
+        assert_ne!(
+            painted_pct, live_personal_included_used_pct,
+            "painted combined used percent is not the live personal poll"
+        );
 
         let workspace = compact_included_workspace_qualifier_for_painted(
-            independent.distinct_pool_count,
+            combined.distinct_pool_count,
             Some("business"),
             Some(live_business_included_used_pct),
             Some(painted_pct),
@@ -3630,17 +3616,18 @@ mod tests {
             None,
             workspace,
         );
+        let stamped_business = format!("SuperGrok period · business · {painted_pct:.0}%");
         assert_ne!(
-            text, "SuperGrok period · business · 5%",
+            text, stamped_business,
             "must not stamp business on a percent that workspace did not poll: {text}"
         );
         assert!(
             text.contains("combined"),
-            "painted 5% is not the live business poll (40%); say combined: {text}"
+            "distinct_pool_count is 2 and painted percent is not the live business poll; say combined: {text}"
         );
         assert!(
             !text.contains("business") && !text.contains("personal"),
-            "must not wear a live JWT workspace word on the other pool's percent: {text}"
+            "must not wear a live JWT workspace word on a percent that workspace did not independently poll: {text}"
         );
         assert!(
             !text.to_ascii_lowercase().contains("extras"),
@@ -3652,7 +3639,7 @@ mod tests {
         );
 
         let workspace_unknown = compact_included_workspace_qualifier_for_painted(
-            independent.distinct_pool_count,
+            combined.distinct_pool_count,
             None,
             Some(live_business_included_used_pct),
             Some(painted_pct),
@@ -3667,19 +3654,19 @@ mod tests {
             workspace_unknown,
         );
         assert_ne!(
-            unlabeled, "SuperGrok period · 5%",
+            unlabeled,
+            format!("SuperGrok period · {painted_pct:.0}%"),
             "unlabeled only when the painted percent is the live JWT's own poll: {unlabeled}"
         );
         assert!(
             unlabeled.contains("combined"),
-            "unknown role still must not imply one workspace for a collapsed foreign percent: {unlabeled}"
+            "unknown role still must not imply one workspace when painted percent is not the live poll: {unlabeled}"
         );
 
-        let live_personal_included_used_pct = 5.0;
         let (_, painted_from_personal_live) =
-            chrome_included_usage_from_combined(true, live_personal_included_used_pct, &collapsed);
+            chrome_included_usage_from_combined(true, live_personal_included_used_pct, &combined);
         let workspace_personal = compact_included_workspace_qualifier_for_painted(
-            independent.distinct_pool_count,
+            combined.distinct_pool_count,
             Some("personal"),
             Some(live_personal_included_used_pct),
             Some(painted_from_personal_live),
@@ -3693,16 +3680,14 @@ mod tests {
             None,
             workspace_personal,
         );
-        // Live personal 5% matching painted 5% is still one collapsed view of
-        // two independent polls (business independently polled 40%). Do not
-        // stamp personal on that combined remaining either.
         assert_ne!(
-            personal_text, "SuperGrok period · personal · 5%",
+            personal_text,
+            format!("SuperGrok period · personal · {painted_from_personal_live:.0}%"),
             "must not stamp personal when a distinct business poll exists: {personal_text}"
         );
         assert!(
             personal_text.contains("combined"),
-            "independent pools must say combined even if live percent matches painted: {personal_text}"
+            "two distinct pools must say combined even from the personal live poll: {personal_text}"
         );
     }
 

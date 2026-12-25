@@ -1,4 +1,4 @@
-//! Process B must not fire sampling HTTP while process A's flock cooldown is live.
+//! Process B must not fire sampling HTTP while process A's file lock cooldown is live.
 //!
 //! Own integration binary so `$GROK_HOME` is pinned before
 //! [`grok_rate_limit::SharedRateLimitStore::process_default`] latches.
@@ -73,7 +73,7 @@ async fn peer_process_does_not_sample_during_shared_rate_limit_cooldown() {
     let mut cfg = test_config(&base_url, api_key);
     cfg.max_retries = Some(0);
 
-    // Process A: write the flock JSON (as after HTTP 429). Separate store
+    // Process A: write the file lock JSON (as after HTTP 429). Separate store
     // handle so process B's process_default cache stays empty and must read disk.
     let writer = SharedRateLimitStore::open(dir.path()).expect("open writer store");
     let key =

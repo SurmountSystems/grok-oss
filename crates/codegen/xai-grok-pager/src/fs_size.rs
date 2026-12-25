@@ -2,7 +2,6 @@
 //! Totals differ from du(1): clones and hard links cost their full size at every path.
 //! Walks never follow symlinks and stop at [`Volume`] boundaries, since descending into an unresponsive network mount blocks past any timeout.
 use std::collections::HashMap;
-use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use xai_fast_worktree::WORKTREE_DEPTH;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -162,7 +161,7 @@ enum WalkMode {
 enum Visit<'a> {
     Dir(&'a walkdir::DirEntry),
     Elsewhere(&'a walkdir::DirEntry),
-    File(&'a walkdir::DirEntry, &'a Metadata),
+    File(&'a walkdir::DirEntry, &'a walkdir::Metadata),
 }
 fn walk(
     root: &Path,
@@ -228,8 +227,55 @@ pub(crate) fn device_id(path: &Path) -> Option<u64> {
         None
     }
 }
-pub(crate) fn modified_at(meta: &Metadata) -> Option<i64> {
-    let modified = meta.modified().ok()?;
+/// Physical size and mtime from either std or walkdir metadata.
+pub(crate) trait FileStat {
+    fn logical_len(&self) -> u64;
+    fn allocated_blocks(&self) -> u64;
+    fn modified_time(&self) -> std::io::Result<std::time::SystemTime>;
+}
+
+impl FileStat for std::fs::Metadata {
+    fn logical_len(&self) -> u64 {
+        self.len()
+    }
+    fn allocated_blocks(&self) -> u64 {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            self.blocks()
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
+    }
+    fn modified_time(&self) -> std::io::Result<std::time::SystemTime> {
+        self.modified()
+    }
+}
+
+impl FileStat for walkdir::Metadata {
+    fn logical_len(&self) -> u64 {
+        self.len()
+    }
+    fn allocated_blocks(&self) -> u64 {
+        #[cfg(unix)]
+        {
+            use walkdir::os::unix::MetadataExt;
+            self.blocks()
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
+    }
+    fn modified_time(&self) -> std::io::Result<std::time::SystemTime> {
+        self.modified()
+    }
+}
+
+pub(crate) fn modified_at(meta: &impl FileStat) -> Option<i64> {
+    let modified = meta.modified_time().ok()?;
     Some(
         modified
             .duration_since(std::time::UNIX_EPOCH)
@@ -262,16 +308,15 @@ pub(crate) fn volume_bytes(path: &Path) -> Option<(u64, u64)> {
 pub(crate) fn volume_bytes(_path: &Path) -> Option<(u64, u64)> {
     None
 }
-pub(crate) fn physical_file_size(meta: &Metadata) -> u64 {
+pub(crate) fn physical_file_size(meta: &impl FileStat) -> u64 {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
         const ST_BLOCKS_UNIT: u64 = 512;
-        meta.blocks().saturating_mul(ST_BLOCKS_UNIT)
+        meta.allocated_blocks().saturating_mul(ST_BLOCKS_UNIT)
     }
     #[cfg(not(unix))]
     {
-        meta.len()
+        meta.logical_len()
     }
 }
 #[cfg(test)]

@@ -1386,7 +1386,7 @@ fn unregister_best_effort_removes_entry_when_lock_free() {
             "lock-free unregister must remove the entry",
         );
 }
-/// Contended: the quit path must skip the shared flock rather than block.
+/// Contended: the quit path must skip the shared file lock rather than block.
 /// The unregister runs on a worker joined against a deadline so a blocking regression fails fast instead of deadlocking the test binary.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
@@ -3448,5 +3448,26 @@ async fn hydrate_team_capability_adapter_maps_every_reply_to_the_asking_identity
             serde_json::from_str::<HydrateTeamCapabilityResponse>(r#"{"canadministerteam":true}"#)
                 .is_err()
         );
+}
+
+#[test]
+fn unregister_active_session_wires_session_end_ingest() {
+    let src = include_str!("mod.rs");
+    let idx = src
+        .find("Effect::UnregisterActiveSession")
+        .expect("UnregisterActiveSession");
+    let body = &src[idx..idx.saturating_add(600)];
+    assert!(
+        body.contains("emit_ingest_session_end"),
+        "UnregisterActiveSession must emit session_end ingest"
+    );
+    assert!(
+        include_str!("../bus_listen.rs").contains("emit_session_end("),
+        "session_end ingest must call emit_session_end"
+    );
+    assert!(
+        include_str!("../bus_listen.rs").contains("maybe_flush_outbox("),
+        "session_end ingest must flush the outbox"
+    );
 }
 

@@ -1,4 +1,4 @@
-//! Fail loud before `just check-remote` starts Nix or cargo.
+//! Fail loud before a remote just recipe starts Nix or cargo.
 //!
 //! Reuses the trusted-user builders file. Does not bake a host address.
 //! Does not fall back to local Nix store builds. Never prints tokens,
@@ -30,6 +30,17 @@ pub fn known_hosts_path() -> PathBuf {
         })
 }
 
+/// Recipe name used in preflight banners. Unset or empty defaults to
+/// `just check-remote` so a direct `just require_remote_builder` call keeps
+/// the current success text.
+pub fn preflight_label() -> String {
+    env::var("GROK_REMOTE_PREFLIGHT_LABEL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "just check-remote".to_string())
+}
+
 pub fn extra_sshopts(existing: Option<&str>, known_hosts: &Path) -> String {
     let extra = format!(
         "-o UserKnownHostsFile={} -o StrictHostKeyChecking=yes",
@@ -45,6 +56,30 @@ pub fn has_ssh_ng_line(body: &str) -> bool {
     body.lines().any(|l| l.starts_with("ssh-ng://"))
 }
 
+/// First active machines-file ssh dest (`user@host`). Does not use
+/// [`ssh_ng_host`], which drops the user.
+pub fn first_active_ssh_ng_destination(body: &str) -> Option<String> {
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some(field) = trimmed.split_whitespace().next() else {
+            continue;
+        };
+        if !field.starts_with("ssh-ng://") {
+            continue;
+        }
+        let no_query = field.split_once('?').map(|(h, _)| h).unwrap_or(field);
+        let dest = no_query.strip_prefix("ssh-ng://").unwrap_or(no_query);
+        if dest.is_empty() {
+            continue;
+        }
+        return Some(dest.to_string());
+    }
+    None
+}
+
 pub fn ssh_ng_hosts(body: &str) -> Vec<String> {
     body.lines()
         .filter(|l| l.starts_with("ssh-ng://"))
@@ -52,6 +87,26 @@ pub fn ssh_ng_hosts(body: &str) -> Vec<String> {
         .map(ssh_ng_host)
         .filter(|h| !h.is_empty())
         .collect()
+}
+
+fn known_hosts_file_lists_host(host: &str, known_hosts: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(known_hosts) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            return false;
+        }
+        let mut cols = line.split_whitespace();
+        let Some(names) = cols.next() else {
+            return false;
+        };
+        let Some(typ) = cols.next() else {
+            return false;
+        };
+        typ.starts_with("ssh-") && names.split(',').any(|n| n == host)
+    })
 }
 
 pub fn host_key_present(host: &str, known_hosts: &Path) -> bool {
@@ -64,7 +119,7 @@ pub fn host_key_present(host: &str, known_hosts: &Path) -> bool {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .output();
-    match out {
+    let via_keygen = match out {
         Ok(o) => {
             let text = String::from_utf8_lossy(&o.stdout);
             text.lines().any(|line| {
@@ -77,7 +132,12 @@ pub fn host_key_present(host: &str, known_hosts: &Path) -> bool {
             })
         }
         Err(_) => false,
+    };
+    if via_keygen {
+        return true;
     }
+    // Plaintext known_hosts lines still count if ssh-keygen is missing.
+    known_hosts_file_lists_host(host, known_hosts)
 }
 
 pub fn lists_surmount_remote(feats: &str) -> bool {
@@ -120,6 +180,7 @@ fn parse_system_features_line(nix_config: &str) -> Option<String> {
 pub enum RequireError {
     MissingFile(PathBuf),
     NoSshNg(PathBuf),
+    NoSshNgDestination,
     NoHostKey,
     SshBatchModeFailed,
     FeaturesQueryFailed,
@@ -129,30 +190,34 @@ pub enum RequireError {
 
 impl RequireError {
     pub fn message(&self) -> String {
+        let label = preflight_label();
         match self {
             RequireError::MissingFile(file) => format!(
-                "The Nix builders file is missing or empty: {}.\njust check-remote reuses the trusted-user machines file already named in the user Nix config (override with GROK_NIX_BUILDERS_FILE).\nDefault just check stays local and does not need this file.",
+                "The Nix builders file is missing or empty: {}.\n{label} reuses the trusted-user machines file already named in the user Nix config (override with GROK_NIX_BUILDERS_FILE).\nDefault just check stays local and does not need this file.",
                 file.display()
             ),
             RequireError::NoSshNg(file) => format!(
-                "The Nix builders file {} has no ssh-ng:// builder line.\njust check-remote will not fall back to local Nix store builds.",
+                "The Nix builders file {} has no ssh-ng:// builder line.\n{label} will not fall back to local Nix store builds.",
                 file.display()
             ),
-            RequireError::NoHostKey => {
-                "This account's known_hosts has no host key for the machines-file builder.\nUser ssh to Host surmount-1 is not the nix build SSH path (nix-daemon opens ssh-ng).\njust check-remote sets NIX_SSHOPTS to this account's known_hosts and will not fall back to a local rustc.".into()
-            }
-            RequireError::SshBatchModeFailed => {
-                "SSH BatchMode to Host surmount-1 failed.\njust check-remote requires that existing remote builder and will not fall back to local Nix store builds.".into()
-            }
-            RequireError::FeaturesQueryFailed => {
-                "Could not read the remote builder nix-daemon system-features over SSH BatchMode.\njust check-remote will not start the long quality build until that query works.".into()
-            }
-            RequireError::NoFeaturesLine => {
-                "The remote builder SSH reply had no system-features line.\njust check-remote will not start the long quality build until the remote nix-daemon reports its feature list.".into()
-            }
-            RequireError::MissingSurmountRemote => {
-                "The remote nix-daemon does not list surmount-remote in its system-features.\nThe client machines file advertises that feature, so Nix will schedule rustc on the remote, then the daemon will refuse: missing system features.\nAdd surmount-remote to the builder daemon (NixOS extra-system-features / nix.conf) and restart or switch. just check-remote will not start the long quality build until that feature is present.".into()
-            }
+            RequireError::NoSshNgDestination => format!(
+                "The Nix builders file has no ssh-ng destination.\n{label} will not fall back to local Nix store builds."
+            ),
+            RequireError::NoHostKey => format!(
+                "This account's known_hosts has no host key for the machines-file builder.\nUser ssh to Host surmount-1 is not the nix build SSH path (nix-daemon opens ssh-ng).\n{label} sets NIX_SSHOPTS to this account's known_hosts and will not fall back to a local rustc."
+            ),
+            RequireError::SshBatchModeFailed => format!(
+                "SSH BatchMode to the machines-file builder failed.\n{label} requires that existing remote builder and will not fall back to local Nix store builds."
+            ),
+            RequireError::FeaturesQueryFailed => format!(
+                "Could not read the remote builder nix-daemon system-features over SSH BatchMode.\n{label} will not start the long quality build until that query works."
+            ),
+            RequireError::NoFeaturesLine => format!(
+                "The remote builder SSH reply had no system-features line.\n{label} will not start the long quality build until the remote nix-daemon reports its feature list."
+            ),
+            RequireError::MissingSurmountRemote => format!(
+                "The remote nix-daemon does not list surmount-remote in its system-features.\nThe client machines file advertises that feature, so Nix will schedule rustc on the remote, then the daemon will refuse: missing system features.\nAdd surmount-remote to the builder daemon (NixOS extra-system-features / nix.conf) and restart or switch. {label} will not start the long quality build until that feature is present."
+            ),
         }
     }
 
@@ -185,6 +250,9 @@ pub fn check(
     } else if skip_live_ssh {
         return Err(RequireError::FeaturesQueryFailed);
     } else {
+        let dest =
+            first_active_ssh_ng_destination(&body).ok_or(RequireError::NoSshNgDestination)?;
+        let user_known_hosts = format!("UserKnownHostsFile={}", known_hosts.display());
         let ssh_ok = Command::new("ssh")
             .args([
                 "-o",
@@ -192,8 +260,10 @@ pub fn check(
                 "-o",
                 "ConnectTimeout=8",
                 "-o",
+                user_known_hosts.as_str(),
+                "-o",
                 "StrictHostKeyChecking=yes",
-                "surmount-1",
+                dest.as_str(),
                 "true",
             ])
             .stdout(Stdio::null())
@@ -211,8 +281,10 @@ pub fn check(
                 "-o",
                 "ConnectTimeout=8",
                 "-o",
+                user_known_hosts.as_str(),
+                "-o",
                 "StrictHostKeyChecking=yes",
-                "surmount-1",
+                dest.as_str(),
                 "nix config show",
             ])
             .stderr(Stdio::null())
@@ -248,25 +320,25 @@ pub fn run(_args: &[String]) -> ExitCode {
     let inject = env::var("GROK_NIX_REMOTE_SYSTEM_FEATURES").ok();
     match check(&file, &known_hosts, inject.as_deref(), false) {
         Ok(_) => {
+            let label = preflight_label();
+            println!("==> {label}: using builders file {}", file.display());
             println!(
-                "==> just check-remote: using builders file {}",
-                file.display()
+                "==> {label}: NIX_SSHOPTS uses this account's known_hosts (host-key checks stay on)"
             );
             println!(
-                "==> just check-remote: NIX_SSHOPTS uses this account's known_hosts (host-key checks stay on)"
+                "==> {label}: rustc, clippy, and nextest require the remote builder surmount-remote feature (fallback=false). This laptop does not advertise that feature, so local nixbld cannot take the rustc job."
             );
-            println!(
-                "==> just check-remote: rustc, clippy, and nextest require the remote builder surmount-remote feature (fallback=false). This laptop does not advertise that feature, so local nixbld cannot take the rustc job."
-            );
-            println!(
-                "==> just check-remote: force-remote nix sets max-jobs 0. This laptop must not build. Fixed-output derivations and toolchain downloads (crates.io, static.rust-lang.org) go to the remote builder. This laptop must not curl those hosts for this gate. The VPS fetches them from the web (builders-use-substitutes)."
-            );
-            println!(
-                "==> just check-remote: force-remote nix uses --store ssh-ng (same machines-file builder) and --eval-store auto. Cargo-package NARs stay on the VPS. This laptop does not download those NARs from the builder, and does not substitute them from cache.nixos.org. -L logs still stream. nix build --no-link skips a local result symlink."
-            );
-            println!(
-                "==> just check-remote: force-remote nix uses --cores 64. Host machines max-jobs should advertise that many jobs on the builder."
-            );
+            if label == "just check-remote" {
+                println!(
+                    "==> just check-remote: force-remote nix sets max-jobs 0. This laptop must not build. Fixed-output derivations and toolchain downloads (crates.io, static.rust-lang.org) go to the remote builder. This laptop must not curl those hosts for this gate. The VPS fetches them from the web (builders-use-substitutes)."
+                );
+                println!(
+                    "==> just check-remote: force-remote nix uses --store ssh-ng (same machines-file builder) and --eval-store auto. Cargo-package NARs stay on the VPS. This laptop does not download those NARs from the builder, and does not substitute them from cache.nixos.org. -L logs still stream. nix build --no-link skips a local result symlink."
+                );
+                println!(
+                    "==> just check-remote: force-remote nix uses --cores 64. Host machines max-jobs should advertise that many jobs on the builder."
+                );
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -279,6 +351,66 @@ pub fn run(_args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static PATH_MUTATION: Mutex<()> = Mutex::new(());
+
+    struct RestoreEnv {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        old_path: Option<std::ffi::OsString>,
+        dir: PathBuf,
+    }
+
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match &self.old_path {
+                Some(p) => unsafe { env::set_var("PATH", p) },
+                None => unsafe { env::remove_var("PATH") },
+            }
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn sh_single_quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+
+    fn parse_ssh_argv_log(log: &str) -> Vec<Vec<String>> {
+        let mut out = Vec::new();
+        let mut cur = Vec::new();
+        for line in log.lines() {
+            if line == "--end--" {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            } else {
+                cur.push(line.to_string());
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+        out
+    }
+
+    fn ssh_dest_from_argv(argv: &[String]) -> Option<&str> {
+        let mut skip = false;
+        for a in argv {
+            if skip {
+                skip = false;
+                continue;
+            }
+            if a == "-o" {
+                skip = true;
+                continue;
+            }
+            if a.starts_with('-') {
+                continue;
+            }
+            return Some(a.as_str());
+        }
+        None
+    }
 
     #[test]
     fn missing_builders_file_fails_loud() {
@@ -358,5 +490,122 @@ mod tests {
             parse_system_features_line(cfg).as_deref(),
             Some("kvm nixos-test surmount-remote")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_uses_first_active_machines_file_ssh_destination() {
+        let lock = PATH_MUTATION.lock().unwrap_or_else(|p| p.into_inner());
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = env::temp_dir().join(format!(
+            "grok-req-remote-dest-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        let guard = RestoreEnv {
+            _lock: lock,
+            old_path: env::var_os("PATH"),
+            dir: dir.clone(),
+        };
+
+        let machines = dir.join("machines");
+        let hosts = dir.join("known_hosts");
+        let ssh_log = dir.join("ssh-argv.log");
+        let fake_ssh = dir.join("bin").join("ssh");
+        fs::write(
+            &machines,
+            "# ssh-ng://nixbuilder@192.0.2.1 x86_64-linux - 1 1 surmount-remote\n\
+             ssh-ng://nixbuilder@203.0.113.50?remote-program=/x x86_64-linux - 1 1 surmount-remote\n",
+        )
+        .unwrap();
+        fs::write(
+            &hosts,
+            "203.0.113.50 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n",
+        )
+        .unwrap();
+        let log_q = sh_single_quote(&ssh_log.to_string_lossy());
+        let script = format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             {{\n\
+             for a in \"$@\"; do\n\
+             printf '%s\\n' \"$a\"\n\
+             done\n\
+             printf '%s\\n' \"--end--\"\n\
+             }} >>{log_q}\n\
+             show=0\n\
+             for a in \"$@\"; do\n\
+             case \"$a\" in\n\
+             *nix*config*show*) show=1 ;;\n\
+             esac\n\
+             done\n\
+             if [ \"$show\" -eq 1 ]; then\n\
+             printf '%s\\n' 'system-features = kvm surmount-remote'\n\
+             fi\n\
+             exit 0\n"
+        );
+        fs::write(&fake_ssh, script).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&fake_ssh).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_ssh, perms).unwrap();
+        }
+
+        let mut new_path = dir.join("bin").into_os_string();
+        new_path.push(":");
+        if let Some(old) = &guard.old_path {
+            new_path.push(old);
+        }
+        unsafe {
+            env::set_var("PATH", &new_path);
+        }
+
+        let got = check(&machines, &hosts, None, false);
+        assert!(
+            got.is_ok(),
+            "check() failed: {}",
+            got.as_ref().err().map(|e| e.message()).unwrap_or_default()
+        );
+
+        let log = fs::read_to_string(&ssh_log).unwrap_or_default();
+        let invocs = parse_ssh_argv_log(&log);
+        assert!(!invocs.is_empty(), "fake ssh recorded no argv:\n{log}");
+        let kh = format!("UserKnownHostsFile={}", hosts.display());
+        for argv in &invocs {
+            let dest = ssh_dest_from_argv(argv).unwrap_or("");
+            assert_eq!(
+                dest, "nixbuilder@203.0.113.50",
+                "recorded dest must be nixbuilder@203.0.113.50, got {dest:?}; argv {argv:?}"
+            );
+            assert!(
+                !dest.contains('?'),
+                "query string must be stripped from dest: {dest}"
+            );
+            assert!(
+                dest != "surmount-1" && !argv.iter().any(|a| a == "surmount-1"),
+                "recorded dest must not be surmount-1; argv {argv:?}"
+            );
+            assert!(
+                !dest.contains("192.0.2.1") && !argv.iter().any(|a| a.contains("192.0.2.1")),
+                "recorded dest must not be the commented-out machines-file destination; argv {argv:?}"
+            );
+            assert!(
+                argv.iter().any(|a| a == &kh || a.contains(&kh)),
+                "recorded argv must include {kh}: {argv:?}"
+            );
+            assert!(
+                argv.iter()
+                    .any(|a| a == "StrictHostKeyChecking=yes"
+                        || a.contains("StrictHostKeyChecking=yes")),
+                "recorded argv must include StrictHostKeyChecking=yes: {argv:?}"
+            );
+        }
+
+        drop(guard);
     }
 }

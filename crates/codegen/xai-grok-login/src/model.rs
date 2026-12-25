@@ -453,12 +453,40 @@ pub fn list_supergrok_principal_listings(map: &AuthStore) -> Vec<SupergrokPrinci
 
 /// Account email stored on the login. Empty and whitespace are absent.
 /// This does not treat `user_id` or `team_id` as an email.
-fn stored_account_email(auth: &GrokAuth) -> Option<String> {
+pub fn stored_account_email(auth: &GrokAuth) -> Option<String> {
     auth.email
         .as_deref()
         .map(str::trim)
         .filter(|email| !email.is_empty())
         .map(str::to_owned)
+}
+
+/// Whether `email` is on the refused list. Trims both sides and ignores case.
+/// An empty `refused` slice refuses nothing. Empty listed rows do not match.
+pub fn email_is_refused(email: &str, refused: &[String]) -> bool {
+    if refused.is_empty() {
+        return false;
+    }
+    let email = email.trim();
+    if email.is_empty() {
+        return false;
+    }
+    refused.iter().any(|listed| {
+        let listed = listed.trim();
+        !listed.is_empty() && listed.eq_ignore_ascii_case(email)
+    })
+}
+
+/// Copy of `map` for grok-oss use: skip listed emails. Does not mutate `map` or rewrite disk.
+pub fn auth_store_for_grok_oss_use(map: &AuthStore, refused: &[String]) -> AuthStore {
+    map.iter()
+        .filter(|(_, auth)| {
+            stored_account_email(auth)
+                .map(|email| !email_is_refused(&email, refused))
+                .unwrap_or(true)
+        })
+        .map(|(key, auth)| (key.clone(), auth.clone()))
+        .collect()
 }
 
 /// SHA-256 hex of the session token. The digest does not contain the token text.

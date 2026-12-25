@@ -11,8 +11,9 @@
 //! serving-path fingerprints (Chat Completions `system_fingerprint` and
 //! `GET /v1/language-models` id, fingerprint, version, created) are
 //! additive schema v7. Per-job estimate versus actual (`job_cost`) is
-//! additive schema v8. Later Surmount-only durable state can keep adding
-//! tables via additive migrations.
+//! additive schema v8. Nullable `session_plans.github_issue` and
+//! `session_plans.github_pr` are additive schema v9. Later Surmount-only
+//! durable state can keep adding tables via additive migrations.
 //!
 //! Open is multiproc-safe (busy timeout via journal helper) and **fail-open**
 //! for callers that treat open/write errors as non-fatal.
@@ -49,7 +50,7 @@ pub use session_ids::{SessionIdPair, ensure_session_ids_fail_open};
 pub use session_plans::prefer_sql_plan_body_fail_open;
 
 /// Current schema version stamped in `meta`.
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 /// Default filename under `$GROK_HOME`.
 pub const GROK_OSS_DB_FILE: &str = "grok_oss.db";
@@ -194,6 +195,9 @@ CREATE TABLE IF NOT EXISTS meta (
         }
         if version < 8 {
             apply_schema_v8(self)?;
+        }
+        if version < 9 {
+            session_plans::apply_schema_v9(self)?;
         }
         if version < SCHEMA_VERSION {
             self.conn
@@ -448,7 +452,7 @@ mod tests {
                 "fresh open must apply v2/v3/v4/v5/v6/v7/v8 table {name}"
             );
         }
-        assert_eq!(SCHEMA_VERSION, 8, "job_cost is additive schema v8");
+        assert_eq!(SCHEMA_VERSION, 9, "github columns are additive schema v9");
     }
 
     #[test]
@@ -748,9 +752,10 @@ CREATE TABLE IF NOT EXISTS meta (
     fn no_secret_columns_in_schema() {
         // Guard: schema SQL must not mention secret-like columns.
         let lower = format!(
-            "{SCHEMA_V1}\n{SCHEMA_V2}\n{SCHEMA_V3}\n{SCHEMA_V4}\n{SCHEMA_V5}\n{}\n{}\n{SCHEMA_V8}",
+            "{SCHEMA_V1}\n{SCHEMA_V2}\n{SCHEMA_V3}\n{SCHEMA_V4}\n{SCHEMA_V5}\n{}\n{}\n{SCHEMA_V8}\n{}",
             session_plans::SCHEMA_V6,
             serving_fingerprint::SCHEMA_V7,
+            session_plans::SCHEMA_V9,
         )
         .to_ascii_lowercase();
         for banned in [

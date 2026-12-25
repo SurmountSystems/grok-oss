@@ -120,10 +120,20 @@ let
     export TESSERACT_RS_SKIP_TESSDATA=1
     export TESSERACT_RS_TESSDATA_LANGUAGES=eng
     export TESSERACT_EMBED_LANGUAGES=eng
+    # The sandbox sets HOME=/homeless-shelter, which does not exist, and
+    # xai-grok-tools build.rs installs skill-trees under $HOME. Point HOME
+    # at a writable directory in the build tree.
+    export HOME="$NIX_BUILD_TOP/home"
+    mkdir -p "$HOME"
   '';
 
   # Linux: prefer mold for links inside pure crane builds.
   moldRustflags = lib.optionalString pkgs.stdenv.hostPlatform.isLinux "-C link-arg=-fuse-ld=mold";
+
+  # 80-core surmount-2 remote package only. mold --threads=80. Do not put
+  # these on commonArgs: local/GHA keeps CARGO_BUILD_JOBS = "2". Do not
+  # recap link jobs to 32.
+  remoteSpeedRustflags = lib.optionalString pkgs.stdenv.hostPlatform.isLinux "-C link-arg=-fuse-ld=mold -C link-arg=-Wl,--threads=80";
 
   commonArgs = {
     inherit src nativeBuildInputs buildInputs;
@@ -148,14 +158,22 @@ let
     # libduckdb-sys names. Empty off Linux so the build script treats them as unset.
     DUCKDB_LIB_DIR = lib.optionalString pkgs.stdenv.hostPlatform.isLinux "${pkgs.duckdb.lib}/lib";
     DUCKDB_INCLUDE_DIR = lib.optionalString pkgs.stdenv.hostPlatform.isLinux "${pkgs.duckdb.dev}/include";
-    GROK_GIT_SHA = self.shortRev or self.dirtyShortRev or "unknown";
+    # path: trees have no git rev. Read the snapshot stamp when present.
+    GROK_GIT_SHA =
+      if builtins.pathExists ../.grok-git-sha then
+        lib.strings.trim (builtins.readFile ../.grok-git-sha)
+      else
+        self.shortRev or self.dirtyShortRev or "unknown";
     # Cap cargo fan-out inside the pure sandbox (free GHA ~16GB).
     CARGO_BUILD_JOBS = "2";
     RUSTFLAGS = moldRustflags;
   };
 
+  # Deps stubs do not need the pager build-id. GROK_GIT_SHA from
+  # dirtyShortRev would bust this drv on any dirty tree. grok-oss and
+  # grok-oss-remote keep it (pager build.rs).
   cargoArtifacts = craneLib.buildDepsOnly (
-    commonArgs
+    (lib.removeAttrs commonArgs [ "GROK_GIT_SHA" ])
     // {
       cargoExtraArgs = "-p xai-grok-pager-bin";
     }
@@ -166,6 +184,79 @@ let
     // {
       inherit cargoArtifacts;
       cargoExtraArgs = "-p xai-grok-pager-bin";
+      postInstall = ''
+        if [ ! -f ${tesseractEng}/share/tessdata/eng.traineddata ]; then
+          echo "grok-oss: eng.traineddata missing from the bundled tesseract" >&2
+          exit 1
+        fi
+        wrapProgram $out/bin/grok-oss \
+          --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath buildInputs} \
+          --set GROK_TESSERACT_BIN ${tesseractEng}/bin/tesseract \
+          --set TESSDATA_PREFIX ${tesseractEng}/share/tessdata
+      '';
+      meta = {
+        description = "Unofficial open-source Grok Build coding agent (Surmount fork)";
+        homepage = "https://github.com/SurmountSystems/grok-oss";
+        license = lib.licenses.asl20;
+        mainProgram = "grok-oss";
+      };
+    }
+  );
+
+  # Remote 80-core package for surmount-2 (nproc = 80). commonArgs keeps
+  # CARGO_BUILD_JOBS = "2" for the local/GHA package sandbox; only these two
+  # derivations override it. surmount-remote pins them to the remote builder.
+  # Incremental off, 80 codegen units, LTO off, opt-level 3, trim-paths all,
+  # and mold --threads=80 are on both remote drvs.
+  # Skip crane checkPhase and strip symbols only on grok-oss-remote. Local
+  # grok-oss stays default check. CARGO_BUILD_JOBS=80 is at least half of
+  # 80 cores; codegen-units, mold threads, and enableParallelBuilding also
+  # fan out. One-core utilization on this builder is a failure mode.
+  cargoArtifactsRemote = craneLib.buildDepsOnly (
+    (lib.removeAttrs commonArgs [ "GROK_GIT_SHA" ])
+    // {
+      cargoExtraArgs = "-p xai-grok-pager-bin";
+      pnameSuffix = "-deps-remote";
+      preferLocalBuild = false;
+      requiredSystemFeatures = [
+        "big-parallel"
+        "surmount-remote"
+      ];
+      enableParallelBuilding = true;
+      CARGO_BUILD_JOBS = "80";
+      CARGO_INCREMENTAL = "0";
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "80";
+      CARGO_PROFILE_RELEASE_LTO = "off";
+      CARGO_PROFILE_RELEASE_OPT_LEVEL = "3";
+      CARGO_PROFILE_RELEASE_INCREMENTAL = "false";
+      CARGO_PROFILE_RELEASE_TRIM_PATHS = "all";
+      MOLD_JOBS = "80";
+      RUSTFLAGS = remoteSpeedRustflags;
+    }
+  );
+
+  grok-oss-remote = craneLib.buildPackage (
+    commonArgs
+    // {
+      cargoArtifacts = cargoArtifactsRemote;
+      cargoExtraArgs = "-p xai-grok-pager-bin";
+      preferLocalBuild = false;
+      requiredSystemFeatures = [
+        "big-parallel"
+        "surmount-remote"
+      ];
+      enableParallelBuilding = true;
+      CARGO_BUILD_JOBS = "80";
+      doCheck = false;
+      CARGO_INCREMENTAL = "0";
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "80";
+      CARGO_PROFILE_RELEASE_LTO = "off";
+      CARGO_PROFILE_RELEASE_OPT_LEVEL = "3";
+      CARGO_PROFILE_RELEASE_INCREMENTAL = "false";
+      CARGO_PROFILE_RELEASE_TRIM_PATHS = "all";
+      CARGO_PROFILE_RELEASE_STRIP = "symbols";
+      MOLD_JOBS = "80";
+      RUSTFLAGS = remoteSpeedRustflags;
       postInstall = ''
         if [ ! -f ${tesseractEng}/share/tessdata/eng.traineddata ]; then
           echo "grok-oss: eng.traineddata missing from the bundled tesseract" >&2
@@ -214,6 +305,8 @@ in
     commonArgs
     cargoArtifacts
     grok-oss
+    cargoArtifactsRemote
+    grok-oss-remote
     cargoCheck
     openrouter-credentials
     ;

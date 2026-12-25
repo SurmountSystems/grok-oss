@@ -5,6 +5,9 @@ name = "xai-grok-announcements"
 version = "0.1.0"
 description = "Shared announcement types, persistence, and formatting for Grok CLI apps"
 
+[lib]
+doctest = false
+
 [features]
 # TS bindings generation only (grok-desktop consumes the committed output);
 # off by default so Bazel/CI builds never compile ts-rs. See generate.sh.

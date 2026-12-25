@@ -2,8 +2,10 @@
 //! The completion notice and the finished decision are different functions.
 
 use super::*;
+use super::{FAIL_TURN_PROMPT, spawn_child_with};
+use crate::implementations::grok_build::task::backend::SubagentBackend;
 use crate::implementations::grok_build::task::types::{
-    SubagentEvent, SubagentListActiveRequest, SubagentSnapshotStatus,
+    SubagentCancelOutcome, SubagentEvent, SubagentListActiveRequest, SubagentSnapshotStatus,
 };
 use tokio::sync::oneshot;
 
@@ -520,5 +522,126 @@ async fn default_accomplishment_is_l1_spawn_of_l2_not_l1_doing_the_multi_file_jo
         "recorded actions must be exactly spawn, wait, read_l3_report, write_l2_report, got {actions:?}"
     );
 
+    harness.actor.abort();
+}
+
+/// Failed L2 turn with a live L3 must terminalize and buffer the report for L1.
+/// Current HEAD parks in `turn_end_held` because `spawned_child_still_running`
+/// runs before `output.result.success`.
+#[tokio::test]
+async fn failed_nested_l2_with_live_specialist_terminalizes_and_propagates_report() {
+    let mut harness = harness_l2_omits_own_report();
+    let mut fail_req = request("child", true);
+    fail_req.prompt = FAIL_TURN_PROMPT.to_owned();
+    let l2_backend = spawn_child_with(&mut harness, false, fail_req).await;
+    let mut l3 = request("l3", true);
+    l3.runtime_overrides.spawn_depth = Some(2);
+    l3.runtime_overrides.immediate_parent_session_id = Some("child".to_owned());
+    let spawn_l3 = spawn_nested(&mut harness, &l2_backend, l3).await;
+    assert_eq!(harness.started.recv().await.as_deref(), Some("l3"));
+
+    let _ = harness.finish_one.send("child".to_owned());
+    let notice = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        harness.completions.recv(),
+    )
+    .await
+    .expect("failed-turn notice must arrive while the L3 is still running");
+    assert!(notice.is_some(), "completion channel open");
+
+    let snapshot = harness
+        .backend
+        .query("child", false, None)
+        .await
+        .expect("failed L2 stays queryable");
+    assert!(
+        matches!(
+            snapshot.status,
+            SubagentSnapshotStatus::Failed { ref error, .. } if error.contains("401")
+        ),
+        "failed L2 with a live specialist must terminalize, got {:?}",
+        snapshot.status
+    );
+
+    let listed = list_ids(&harness, "parent", SubagentEvent::ListActive).await;
+    assert!(
+        !listed.iter().any(|id| id == "child"),
+        "failed L2 must leave ListActive, got {listed:?}"
+    );
+    let completed = list_ids(&harness, "parent", SubagentEvent::ListCompleted).await;
+    assert!(
+        completed.iter().any(|id| id == "child"),
+        "failed L2 must appear in ListCompleted so L1 sees the report, got {completed:?}"
+    );
+    let buffered = buffered_completion_ids(&harness, Some("parent")).await;
+    assert!(
+        buffered.iter().any(|id| id == "child"),
+        "failed L2 must buffer a completion for L1, got {buffered:?}"
+    );
+
+    spawn_l3.abort();
+    harness.actor.abort();
+}
+
+/// Kill of a turn_end_held L2 must finish the coordinator row.
+/// Current HEAD finds the child in `active`, sends Cancel to an already-idle
+/// session, and never calls `finish_child`.
+#[tokio::test]
+async fn kill_clears_turn_end_held_coordinator_row() {
+    let mut harness = harness_l2_omits_own_report();
+    let l2_backend = spawn_child(&mut harness, false).await;
+    let mut l3 = request("l3", true);
+    l3.runtime_overrides.spawn_depth = Some(2);
+    l3.runtime_overrides.immediate_parent_session_id = Some("child".to_owned());
+    let spawn_l3 = spawn_nested(&mut harness, &l2_backend, l3).await;
+    assert_eq!(harness.started.recv().await.as_deref(), Some("l3"));
+
+    let _ = harness.finish_one.send("child".to_owned());
+    let notice = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        harness.completions.recv(),
+    )
+    .await
+    .expect("turn-end notice while the L3 is still running");
+    assert!(notice.is_some(), "completion channel open");
+
+    let parked = harness
+        .backend
+        .query("child", false, None)
+        .await
+        .expect("turn_end_held L2 stays queryable");
+    assert!(
+        matches!(parked.status, SubagentSnapshotStatus::Running { .. }),
+        "setup: L2 is turn_end_held, got {:?}",
+        parked.status
+    );
+
+    assert!(matches!(
+        harness.backend.cancel("child").await,
+        SubagentCancelOutcome::Cancelled
+    ));
+
+    let snapshot = harness
+        .backend
+        .query("child", false, None)
+        .await
+        .expect("killed L2 stays queryable");
+    assert!(
+        matches!(snapshot.status, SubagentSnapshotStatus::Cancelled { .. }),
+        "kill of a turn_end_held L2 must finish the coordinator row, got {:?}",
+        snapshot.status
+    );
+    let listed = list_ids(&harness, "parent", SubagentEvent::ListActive).await;
+    assert!(
+        !listed.iter().any(|id| id == "child"),
+        "killed turn_end_held L2 must leave ListActive, got {listed:?}"
+    );
+    let completed = list_ids(&harness, "parent", SubagentEvent::ListCompleted).await;
+    assert!(
+        completed.iter().any(|id| id == "child"),
+        "killed turn_end_held L2 must appear in ListCompleted, got {completed:?}"
+    );
+
+    spawn_l3.abort();
     harness.actor.abort();
 }

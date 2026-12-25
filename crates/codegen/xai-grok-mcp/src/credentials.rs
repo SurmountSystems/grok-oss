@@ -209,6 +209,50 @@ impl McpCredentialStore {
         self.entries.is_empty()
     }
 
+    /// Fill `issuer` on this server's token entries that predate rmcp 3.16.
+    ///
+    /// rmcp 3.16+ `initialize_from_store` discards stored tokens when
+    /// `StoredCredentials.issuer` is missing, and `refresh_token` refuses them.
+    /// Already-recorded issuers and entries with no token are left in place.
+    fn stamp_missing_issuer(&mut self, server_name: &str, issuer: &str) -> usize {
+        let prefix = format!("{server_name}:");
+        let mut n = 0;
+        for (key, creds) in self.entries.iter_mut() {
+            if !key.starts_with(&prefix) {
+                continue;
+            }
+            if creds.issuer.is_some() || creds.token_response.is_none() {
+                continue;
+            }
+            creds.issuer = Some(issuer.to_string());
+            n += 1;
+        }
+        n
+    }
+
+    /// Persist [`Self::stamp_missing_issuer`] for credentials saved before rmcp 3.16.
+    /// Does not write when this server has no token entry that lacks an issuer.
+    pub(crate) fn stamp_missing_issuer_for_server(
+        server_name: &str,
+        issuer: &str,
+    ) -> Result<usize> {
+        let mut store = Self::load_default().unwrap_or_default();
+        let prefix = format!("{server_name}:");
+        let needs = store.entries.iter().any(|(key, creds)| {
+            key.starts_with(&prefix) && creds.issuer.is_none() && creds.token_response.is_some()
+        });
+        if !needs {
+            return Ok(0);
+        }
+        let name = server_name.to_string();
+        let issuer = issuer.to_string();
+        let stamped = std::cell::Cell::new(0usize);
+        store.locked_mutate_and_save(&|store: &mut Self| {
+            stamped.set(store.stamp_missing_issuer(&name, &issuer));
+        })?;
+        Ok(stamped.get())
+    }
+
     /// Default path: `$GROK_HOME/mcp_credentials.json`.
     fn default_path() -> Option<PathBuf> {
         Some(xai_grok_config::user_grok_home()?.join(CREDENTIALS_FILENAME))
@@ -356,7 +400,7 @@ impl rmcp::transport::auth::CredentialStore for McpCredentialStoreAdapter {
         let name = self.server_name.clone();
         let url = self.server_url.clone();
         tokio::task::spawn_blocking(move || {
-            // Under the same flock as `insert_and_save`: this is a whole-file read-modify-write
+            // Under the same file lock as `insert_and_save`: this is a whole-file read-modify-write
             // An unlocked snapshot here could silently drop *other servers'* entries another process wrote concurrently
             // Their just-rotated refresh tokens would go with them
             let mut store = McpCredentialStore::load_default().unwrap_or_default();
@@ -450,6 +494,10 @@ mod tests {
         assert_eq!(token.refresh_token().unwrap().secret(), "rt-456");
         assert_eq!(creds.granted_scopes, vec!["read", "write"]);
         assert_eq!(creds.token_received_at, Some(1730000000));
+        assert!(
+            creds.issuer.is_none(),
+            "pre-3.16 on-disk entries have no issuer field"
+        );
 
         // Entry without the `#[serde(default)]` fields on disk still loads.
         let url2 = Url::parse("https://example.com/mcp").unwrap();
@@ -555,6 +603,43 @@ mod tests {
         assert!(
             !disk_entry_is_newer(Some(&no_ts), &older),
             "timestamp-less disk entry keeps pre-guard behavior (writes)"
+        );
+    }
+
+    #[test]
+    fn stamp_missing_issuer_records_server_on_legacy_token_entries() {
+        let mut store = McpCredentialStore::default();
+        let url = Url::parse("https://mcp.example.com/mcp").unwrap();
+        let other_url = Url::parse("https://other.example.com/mcp").unwrap();
+        let legacy: rmcp::transport::auth::StoredCredentials = serde_json::from_str(
+            r#"{"client_id":"c","token_response":{"access_token":"at","token_type":"bearer","refresh_token":"rt"}}"#,
+        )
+        .unwrap();
+        store.insert_rmcp("srv", &url, legacy.clone());
+        store.insert_rmcp("other", &other_url, legacy);
+        store.insert_rmcp("srv", &other_url, test_stored_creds("c"));
+        assert!(store.get("srv", &url).unwrap().issuer.is_none());
+
+        let n = store.stamp_missing_issuer("srv", "https://auth.example.com");
+        assert_eq!(n, 1, "only the token entry without an issuer is stamped");
+        assert_eq!(
+            store.get("srv", &url).unwrap().issuer.as_deref(),
+            Some("https://auth.example.com")
+        );
+        assert!(
+            store.get("other", &other_url).unwrap().issuer.is_none(),
+            "a different server name is left alone"
+        );
+        assert!(
+            store.get("srv", &other_url).unwrap().issuer.is_none(),
+            "a login without a token is not stamped"
+        );
+
+        let n = store.stamp_missing_issuer("srv", "https://other-auth.example.com");
+        assert_eq!(n, 0, "an already-recorded issuer is left in place");
+        assert_eq!(
+            store.get("srv", &url).unwrap().issuer.as_deref(),
+            Some("https://auth.example.com")
         );
     }
 

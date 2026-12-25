@@ -248,6 +248,200 @@ async fn real_exit_plan_mode_disconnect_keeps_awaiting_persisted() {
         .await;
 }
 
+/// RecvFailed while the ACP gateway is still open is not "client disconnected".
+/// The shell must re-issue `x.ai/exit_plan_mode` so Approve, Revise, Comment, or Exit have a live waiter.
+#[tokio::test(flavor = "current_thread")]
+async fn request_plan_approval_recv_failed_while_client_connected_reissues_live_waiter() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (actor, mut gateway_rx, _persistence_rx) = actor_with_channels().await;
+            let reissued = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let reissued_flag = reissued.clone();
+
+            let responder = tokio::task::spawn_local(async move {
+                let mut dropped_first = false;
+                while let Some(msg) = gateway_rx.recv().await {
+                    match msg {
+                        xai_acp_lib::AcpClientMessage::ExtMethod(args) => {
+                            if !dropped_first {
+                                dropped_first = true;
+                                drop(args);
+                                continue;
+                            }
+                            reissued_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            let _ = args
+                                .response_tx
+                                .send(Ok(acp::ExtResponse::new(ext_response("approved"))));
+                            break;
+                        }
+                        xai_acp_lib::AcpClientMessage::SessionNotification(args) => {
+                            let _ = args.response_tx.send(Ok(()));
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let tool_call_id = acp::ToolCallId::new(Arc::from("tc-recv-failed-repark"));
+            let parsed = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                actor.request_plan_approval(&tool_call_id, Some("# Plan".into())),
+            )
+            .await
+            .expect("re-park must finish")
+            .expect("RecvFailed while connected must not end the park as disconnected");
+
+            assert_eq!(parsed.outcome, "approved");
+            assert!(
+                reissued.load(std::sync::atomic::Ordering::SeqCst),
+                "shell must re-issue x.ai/exit_plan_mode after RecvFailed while the client stays connected"
+            );
+            assert!(
+                !actor.plan_mode.lock().is_awaiting_plan_approval(),
+                "a decided re-park must clear awaiting_plan_approval"
+            );
+            assert!(
+                !crate::session::pending_interaction::has_parked_plan_approval(
+                    &actor.pending_interactions
+                ),
+                "the live waiter must drop after the decision"
+            );
+            responder.await.unwrap();
+        })
+        .await;
+}
+
+/// Parked `exit_plan_mode` through `prepare_tool_call`: RecvFailed while the client stays connected
+/// must remount a live waiter. A real Approve on that waiter completes the tool; the session must
+/// not stay Cancelled with `awaiting_plan_approval` and nobody to answer.
+#[tokio::test(flavor = "current_thread")]
+async fn parked_exit_plan_mode_recv_failed_while_client_connected_reissues_live_waiter() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (actor, mut gateway_rx, mut persistence_rx) = actor_with_channels().await;
+            *actor.agent.borrow_mut() = test_agent_with_plan_tools().await;
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("plan.md"), "# Plan\n- step 1\n").unwrap();
+            {
+                let mut tracker = actor.plan_mode.lock();
+                *tracker =
+                    crate::session::plan_mode::PlanModeTracker::new(dir.path().to_path_buf());
+                tracker.activate_from_tool();
+            }
+
+            let reissued = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let reissued_flag = reissued.clone();
+            let responder = tokio::task::spawn_local(async move {
+                let mut dropped_first = false;
+                while let Some(msg) = gateway_rx.recv().await {
+                    match msg {
+                        xai_acp_lib::AcpClientMessage::ExtMethod(args) => {
+                            if !dropped_first {
+                                dropped_first = true;
+                                drop(args);
+                                continue;
+                            }
+                            reissued_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            let _ = args
+                                .response_tx
+                                .send(Ok(acp::ExtResponse::new(ext_response("approved"))));
+                            break;
+                        }
+                        xai_acp_lib::AcpClientMessage::SessionNotification(args) => {
+                            let _ = args.response_tx.send(Ok(()));
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let call = crate::sampling::types::ToolCallResponse {
+                id: "call-exit-recv-failed".to_string(),
+                kind: "function".to_string(),
+                function: crate::sampling::types::ToolCallFunction::new("exit_plan_mode", "{}"),
+            };
+            let mut deferred = Vec::new();
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                actor.prepare_tool_call(call, &mut deferred, None),
+            )
+            .await
+            .expect("re-park must finish")
+            .expect("prepare_tool_call should not error");
+
+            match outcome {
+                Err(ToolLoop::Continue) => {}
+                other => panic!(
+                    "RecvFailed while connected must remount a waiter and complete on Approve, got {other:?}"
+                ),
+            }
+            assert!(
+                reissued.load(std::sync::atomic::Ordering::SeqCst),
+                "shell must re-issue x.ai/exit_plan_mode after RecvFailed while the client stays connected"
+            );
+            assert!(
+                !actor.plan_mode.lock().is_awaiting_plan_approval(),
+                "Approve on the remounted waiter must clear awaiting_plan_approval"
+            );
+            assert!(
+                !crate::session::pending_interaction::has_parked_plan_approval(
+                    &actor.pending_interactions
+                ),
+                "the live waiter must drop after Approve"
+            );
+            let persisted = last_persisted_awaiting(&mut persistence_rx);
+            assert_ne!(
+                persisted,
+                Some(true),
+                "disk must not keep awaiting_plan_approval after Approve on the remounted waiter, got {persisted:?}"
+            );
+            responder.await.unwrap();
+        })
+        .await;
+}
+
+/// `awaiting_plan_approval` with no in-memory PlanApproval waiter must not hold a queued prompt.
+/// That is the 102-minute `plan_approval_open` hold: the bit stayed true after RecvFailed dropped the waiter.
+#[tokio::test(flavor = "current_thread")]
+async fn queued_prompt_starts_when_awaiting_plan_approval_has_no_live_waiter() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (actor, _gateway_rx) = build_actor().await;
+            actor.plan_mode.lock().set_awaiting_plan_approval(true);
+            {
+                let mut state = actor.state.lock().await;
+                state.pending_inputs.push_back(user_item("p-after-stale-park", "alice"));
+            }
+            assert!(
+                !crate::session::pending_interaction::has_parked_plan_approval(
+                    &actor.pending_interactions
+                ),
+                "precondition: no live PlanApproval waiter"
+            );
+
+            let (completion_tx, _completion_rx) = tokio::sync::mpsc::unbounded_channel();
+            actor.clone().maybe_start_running_task(completion_tx).await;
+
+            let live_waiter = crate::session::pending_interaction::has_parked_plan_approval(
+                &actor.pending_interactions,
+            );
+            let state = actor.state.try_lock().expect("uncontended");
+            let started = state.running_prompt_id() == Some("p-after-stale-park");
+            assert!(
+                started || live_waiter,
+                "stale awaiting_plan_approval with no waiter must start the queued prompt or remount a live waiter; running={:?} live_waiter={live_waiter}",
+                state.running_prompt_id()
+            );
+            if let Some(task) = state.running_task.as_ref() {
+                task.handle.abort();
+            }
+        })
+        .await;
+}
+
 /// Headless, no UI client wired: the reverse-request can't be delivered, so `exit_plan_mode` falls through and executes (original behavior).
 /// The proof is `prepare_tool_call` returning a prepared call rather than Cancelled.
 #[tokio::test(flavor = "current_thread")]
@@ -623,6 +817,7 @@ async fn resume_uses_pre_flush_snapshot_when_disk_was_clobbered() {
                 pending_exit_reminder: false,
                 awaiting_plan_approval: true,
                 plan_decision_resolved: false,
+                plan_file: None,
             });
             let (completion_tx, _completion_rx) = tokio::sync::mpsc::unbounded_channel();
             actor.clone().resume_plan_approval(completion_tx).await;

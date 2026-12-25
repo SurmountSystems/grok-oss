@@ -15,6 +15,9 @@ pub mod side_question;
 pub mod tool_input_parsing;
 pub mod turn_summary;
 
+#[cfg(test)]
+mod post_compact_reminder_budget;
+
 pub use assistant_ascii_scrub::{
     OPTION_ID_ALLOW_ALWAYS, OPTION_ID_ALLOW_ONCE, OPTION_ID_REJECT, ScrubDisableApproval,
     ScrubDisableFlowResult, ScrubDisablePermissionOption, apply_agent_scrub_disable_request,

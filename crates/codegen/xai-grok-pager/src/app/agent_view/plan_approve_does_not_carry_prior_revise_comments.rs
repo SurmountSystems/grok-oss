@@ -14,6 +14,7 @@ use crate::app::agent_view::test_fixtures::make_agent;
 use crate::app::app_view::InputOutcome;
 use crate::views::plan_approval_view::{
     ExitPlanModeExtRequest, PLAN_APPROVED_REVIEW_COMMENTS_LEAD, PlanApprovalViewState,
+    PlanReviewSource,
 };
 
 use super::AgentView;
@@ -87,6 +88,64 @@ fn parse_exit_plan_response(
         .and_then(|v| v.as_str())
         .map(str::to_owned);
     (outcome, feedback)
+}
+
+const FILE_BACKED_ISOLATED_PREVIEW_SESSION: &str = "file-backed-isolated-preview-approve";
+const FILE_BACKED_ISOLATED_PREVIEW_FIRST_DRAFT: &str = "# Isolated Preview\n\nDo something\n";
+const FILE_BACKED_ISOLATED_PREVIEW_REWRITTEN: &str =
+    "# Isolated Preview\n\nRewritten after Revise\n";
+
+fn write_file_backed_isolated_preview_draft(cwd: &str, session_id: &str, body: &str) {
+    let encoded = urlencoding::encode(cwd);
+    let plan_md = xai_grok_shell::util::grok_home::grok_home()
+        .join("sessions")
+        .join(encoded.as_ref())
+        .join(session_id)
+        .join("plan.md");
+    std::fs::create_dir_all(plan_md.parent().unwrap()).expect("session plan.md dir");
+    std::fs::write(&plan_md, body).expect("write session plan.md");
+    assert!(
+        plan_md.is_file(),
+        "Isolated Preview draft must be a real file on disk: {}",
+        plan_md.display()
+    );
+}
+
+fn park_file_backed_isolated_preview_draft(
+    agent: &mut AgentView,
+    session_id: &str,
+    tool_call_id: &str,
+    body: &str,
+) -> tokio::sync::oneshot::Receiver<
+    xai_acp_lib::AcpResult<agent_client_protocol::v1::schema::ExtResponse>,
+> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let request = ExitPlanModeExtRequest {
+        session_id: session_id.into(),
+        tool_call_id: tool_call_id.into(),
+        plan_content: Some(body.to_owned()),
+    };
+    agent.plan_approval_view = Some(PlanApprovalViewState::with_source(
+        request,
+        PlanReviewSource::FileBacked,
+        agent.prompt.stash(),
+        tx,
+    ));
+    agent.plan_mode_active = true;
+    agent.plan_decision_resolved = false;
+    agent.plan_approved_implement = false;
+    agent.plan_feedback_in_flight = None;
+    agent.show_plan_preview_if_available();
+    assert_eq!(
+        agent.plan_approval_view.as_ref().map(|pav| pav.source),
+        Some(PlanReviewSource::FileBacked),
+        "Isolated Preview draft must be FileBacked"
+    );
+    assert!(
+        agent.line_viewer.is_some(),
+        "Isolated Preview must be docked for the file-backed draft"
+    );
+    rx
 }
 
 /// Revise still completes the parked tool as cancelled, not approved.
@@ -184,4 +243,77 @@ fn approve_after_revise_and_represent_still_sends_new_notes() {
         !notes.contains(PRIOR_REVISE),
         "prior Revise comment must not mix into this Approve; got {notes:?}"
     );
+}
+
+/// After Revise, then re-present, then Approve: leftover Revise text still
+/// sitting in the composer is not this Approve's review comments when the
+/// parked Isolated Preview draft is session `plan.md` on disk.
+#[serial_test::serial(GROK_HOME)]
+#[test]
+fn approve_after_revise_and_represent_with_file_backed_isolated_preview_draft_does_not_carry_prior_revise_comment()
+ {
+    let mut fx = crate::test_util::GrokHomeFixture::new();
+    let cwd = fx.cwd_str();
+    let session_id = FILE_BACKED_ISOLATED_PREVIEW_SESSION;
+    fx.write_summary(&cwd, session_id, serde_json::json!({}));
+    write_file_backed_isolated_preview_draft(
+        &cwd,
+        session_id,
+        FILE_BACKED_ISOLATED_PREVIEW_FIRST_DRAFT,
+    );
+
+    let mut agent =
+        crate::app::agent_view::test_agent_view(Some(session_id), std::path::PathBuf::from(&cwd));
+    let rx_revise = park_file_backed_isolated_preview_draft(
+        &mut agent,
+        session_id,
+        "call-plan-1",
+        FILE_BACKED_ISOLATED_PREVIEW_FIRST_DRAFT,
+    );
+    agent.prompt.set_text(PRIOR_REVISE);
+    let _ = agent.send_plan_feedback(Some(PRIOR_REVISE.to_string()));
+    let (revise_outcome, _) = parse_exit_plan_response(rx_revise);
+    assert_eq!(
+        revise_outcome, "cancelled",
+        "fixture: first click is Revise"
+    );
+    assert!(
+        !agent.plan_approved_implement,
+        "fixture: Revise must not Approve"
+    );
+
+    write_file_backed_isolated_preview_draft(
+        &cwd,
+        session_id,
+        FILE_BACKED_ISOLATED_PREVIEW_REWRITTEN,
+    );
+    let rx_approve = park_file_backed_isolated_preview_draft(
+        &mut agent,
+        session_id,
+        "call-plan-2",
+        FILE_BACKED_ISOLATED_PREVIEW_REWRITTEN,
+    );
+    // The leak: leftover Revise text is still in the composer on the new present.
+    agent.prompt.set_text(PRIOR_REVISE);
+    let outcome = agent.approve_plan();
+    assert!(
+        matches!(outcome, InputOutcome::Changed | InputOutcome::Action(_)),
+        "Approve must complete the parked tool; got {outcome:?}"
+    );
+    assert!(agent.plan_approved_implement, "click Approve is Approve");
+    let (decision, feedback) = parse_exit_plan_response(rx_approve);
+    assert_eq!(
+        decision, "approved",
+        "after Revise plus re-present, click Approve must name Approve; got {decision}"
+    );
+    if let Some(notes) = feedback.as_deref() {
+        assert!(
+            !notes.contains(PRIOR_REVISE),
+            "Approve after Revise plus re-present must not attach the prior Revise comment as this decision's review comments; got {notes:?}"
+        );
+        assert!(
+            !notes.contains(PLAN_APPROVED_REVIEW_COMMENTS_LEAD) || !notes.contains(PRIOR_REVISE),
+            "stale Revise comments on an Approve return must not convert Approve into mixed review comments; got {notes:?}"
+        );
+    }
 }

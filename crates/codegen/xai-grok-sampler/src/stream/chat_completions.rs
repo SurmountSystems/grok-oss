@@ -26,6 +26,28 @@ pub fn stream_chat_completions<'a>(
     idle_timeout: Duration,
 ) -> impl Stream<Item = SamplingEvent> + Send + 'a {
     async_stream::stream! {
+        let mut repetition = super::StreamRepetitionGuard::default();
+        let mut inner = std::pin::pin!(stream_chat_completions_with_guard(
+            raw_stream,
+            model_metadata,
+            request_id,
+            idle_timeout,
+            &mut repetition,
+        ));
+        while let Some(ev) = futures_util::StreamExt::next(&mut inner).await {
+            yield ev;
+        }
+    }
+}
+
+pub(crate) fn stream_chat_completions_with_guard<'a>(
+    raw_stream: BoxStream<'a, Result<ChatCompletionChunk, SamplingError>>,
+    model_metadata: Option<ResponseModelMetadata>,
+    request_id: RequestId,
+    idle_timeout: Duration,
+    repetition: &'a mut super::StreamRepetitionGuard,
+) -> impl Stream<Item = SamplingEvent> + Send + 'a {
+    async_stream::stream! {
         let decode_region = crate::span_timing::Region::from_span(tracing::info_span!(
             "sampling.stream_decode",
             ttft_ms = tracing::field::Empty,
@@ -61,7 +83,6 @@ pub fn stream_chat_completions<'a>(
 
         let mut content_acc = String::new();
         let mut reasoning_acc = String::new();
-        let mut repetition = super::StreamRepetitionGuard::default();
         // Tool call deltas keyed by positional index; each entry is (id, name, arguments_buffer)
         // The first chunk for an index carries the id and name and starts the arguments buffer; later chunks append to arguments only
         let mut tool_call_acc: BTreeMap<u32, (String, String, String)> = BTreeMap::new();

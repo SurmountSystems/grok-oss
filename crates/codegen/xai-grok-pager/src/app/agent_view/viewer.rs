@@ -449,6 +449,18 @@ impl AgentView {
         self.activate_selected_plan_cta(choice)
     }
 
+    /// Same living click as Isolated Preview Approve: parked review, or the
+    /// painted Approve footer after `/view-plan` with no waiter.
+    pub(crate) fn bus_approve_plan(&mut self) -> InputOutcome {
+        if self.plan_approval_view.is_some() {
+            return self.click_plan_cta(SelectedPlanCta::Approve);
+        }
+        if self.is_plan_viewer() {
+            return self.approve_unmounted_plan_footer();
+        }
+        InputOutcome::Unchanged
+    }
+
     /// Enter (and a second click) run the marked idle CTA.
     fn activate_selected_plan_cta(&mut self, choice: SelectedPlanCta) -> InputOutcome {
         // Operator: "I can't even revise plans now... exit won't work too.
@@ -1132,6 +1144,20 @@ impl AgentView {
         {
             let cwd = self.session.cwd.clone();
             self.open_path(&cwd);
+            return InputOutcome::Changed;
+        }
+        // Header `tasks N/N` and diamond bg-tasks stay live the same way.
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && (self.hit_bg_status.contains(mouse.column, mouse.row)
+                || self.hit_tasks.contains(mouse.column, mouse.row))
+        {
+            self.tasks.overlay.toggle();
+            self.tasks.on_state_change();
+            if self.tasks.overlay.focused {
+                self.set_active_pane(AgentPane::Tasks, false);
+            } else if self.active_pane == AgentPane::Tasks {
+                self.set_active_pane(AgentPane::Scrollback, false);
+            }
             return InputOutcome::Changed;
         }
 

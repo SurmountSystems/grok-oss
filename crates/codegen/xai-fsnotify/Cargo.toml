@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "Local-filesystem event source: single causal stream of semantic FsEvents"
 
+[lib]
+doctest = false
+
 [dependencies]
 dunce = { workspace = true }
 notify = { workspace = true }

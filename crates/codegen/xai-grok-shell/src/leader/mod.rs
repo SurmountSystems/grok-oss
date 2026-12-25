@@ -97,7 +97,7 @@ const RELAY_ON_DEMAND_FLAG: &str = "--relay-on-demand";
 const CLIENT_LEADER_VERSION: &str = xai_grok_version::VERSION;
 /// Max wait for an evicted leader to exit before force-killing (relaunch drain ~5s).
 const EVICT_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
-/// How long the SAME live grok flock-holder may stay unconnectable before
+/// How long the SAME live grok file-lock holder may stay unconnectable before
 /// `connect_or_spawn` treats it as a "zombie leader" and evicts it.
 const ZOMBIE_EVICT_DEADLINE: Duration = Duration::from_secs(30);
 /// Package semver plus an optional parenthetical git sha. A bracket channel is ignored.
@@ -657,7 +657,7 @@ pub async fn signal_leaders_to_relaunch(installed_version: &str) -> Vec<LeaderRe
                 to_version,
                 pid,
             },
-            Ok(Ok(ControlPayload::RelaunchDeclined { reason })) => {
+            Ok(Ok(ControlPayload::RelaunchDeclined { reason, .. })) => {
                 LeaderRelaunchOutcome::Declined { reason, pid }
             }
             Ok(Ok(_)) => LeaderRelaunchOutcome::Skipped {
@@ -1247,27 +1247,48 @@ fn should_evict_conn(conn: &LeaderConnection) -> bool {
         CLIENT_LEADER_VERSION,
     )
 }
-/// Ask a stale leader to vacate so it releases the flock: graceful `RelaunchForUpdate` if relaunch-capable (the leader dedupes concurrent requests
+/// Whether a vacate request should proceed to teardown, or the caller should keep this leader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VacateDecision {
+    Proceed,
+    DeferredBusy,
+}
+
+/// Result of [`evict_leader`]: teardown completed, or the older leader stayed because it has active work.
+enum EvictOutcome {
+    Evicted,
+    AdoptedBusy(LeaderConnection),
+}
+
+/// Ask a stale leader to vacate so it releases the file lock: graceful `RelaunchForUpdate` if relaunch-capable (the leader dedupes concurrent requests
 /// and re-checks the directional guard, so this is idempotent and never downgrades), else SIGTERM its pid.
-/// Best-effort and non-waiting; the caller retries the spawn loop, where the replacement is created under the flock.
-async fn request_leader_vacate(conn: &LeaderConnection, pid: Option<u32>) {
+/// Best-effort and non-waiting; the caller retries the spawn loop, where the replacement is created under the file lock.
+async fn request_leader_vacate(conn: &LeaderConnection, pid: Option<u32>) -> VacateDecision {
     let leader_version = conn.registration().leader_binary_version.clone();
-    let (method, outcome) = if conn.registration().supports_relaunch() {
-        let outcome = match conn
+    let (method, outcome, decision) = if conn.registration().supports_relaunch() {
+        let (outcome, decision) = match conn
             .send_control(ControlCommand::RelaunchForUpdate {
                 to_version: CLIENT_LEADER_VERSION.to_string(),
             })
             .await
         {
-            Ok(Ok(ControlPayload::Relaunching { .. })) => "accepted",
-            Ok(Ok(ControlPayload::RelaunchDeclined { .. })) => "declined",
-            Ok(Ok(_)) | Ok(Err(_)) => "send_failed",
+            Ok(Ok(ControlPayload::Relaunching {
+                active_work: true, ..
+            })) => ("accepted", VacateDecision::DeferredBusy),
+            Ok(Ok(ControlPayload::RelaunchDeclined {
+                active_work: true, ..
+            })) => ("declined", VacateDecision::DeferredBusy),
+            Ok(Ok(ControlPayload::Relaunching { .. })) => ("accepted", VacateDecision::Proceed),
+            Ok(Ok(ControlPayload::RelaunchDeclined { .. })) => {
+                ("declined", VacateDecision::Proceed)
+            }
+            Ok(Ok(_)) | Ok(Err(_)) => ("send_failed", VacateDecision::Proceed),
             Err(e) => {
                 debug!(error = %e, "Relaunch request to stale leader failed");
-                "send_failed"
+                ("send_failed", VacateDecision::Proceed)
             }
         };
-        ("relaunch", outcome)
+        ("relaunch", outcome, decision)
     } else {
         let outcome = match pid {
             Some(pid) => match crate::util::kill_process_by_pid(pid) {
@@ -1279,7 +1300,7 @@ async fn request_leader_vacate(conn: &LeaderConnection, pid: Option<u32>) {
             },
             None => "signal_failed",
         };
-        ("sigterm", outcome)
+        ("sigterm", outcome, VacateDecision::Proceed)
     };
     xai_grok_telemetry::unified_log::warn(
         "leader.evict.vacate_requested",
@@ -1290,16 +1311,29 @@ async fn request_leader_vacate(conn: &LeaderConnection, pid: Option<u32>) {
             "leader_pid": pid,
             "leader_version": leader_version,
             "client_version": CLIENT_LEADER_VERSION,
+            "deferred_busy": decision == VacateDecision::DeferredBusy,
         })),
     );
+    decision
 }
-/// Evict a below-floor leader that holds the socket but NOT the flock (the caller
-/// MUST hold the flock, so this teardown is serialized against other clients).
+/// Evict a below-floor leader that holds the socket but NOT the file lock (the caller
+/// MUST hold the file lock, so this teardown is serialized against other clients).
 /// Signals it to vacate, waits for the pid to exit, then re-sends SIGTERM if it overran the grace window, so the caller can reclaim the socket and respawn.
-async fn evict_leader(conn: LeaderConnection, lock: &LeaderLock) {
+async fn evict_leader(conn: LeaderConnection, lock: &LeaderLock) -> EvictOutcome {
     let pid = lock.read_pid();
     let leader_version = conn.registration().leader_binary_version.clone();
-    request_leader_vacate(&conn, pid).await;
+    if request_leader_vacate(&conn, pid).await == VacateDecision::DeferredBusy {
+        xai_grok_telemetry::unified_log::info(
+            "leader.evict.adopted_busy",
+            None,
+            Some(serde_json::json!({
+                "leader_pid": pid,
+                "leader_version": leader_version,
+                "client_version": CLIENT_LEADER_VERSION,
+            })),
+        );
+        return EvictOutcome::AdoptedBusy(conn);
+    }
     drop(conn);
     let wait_start = std::time::Instant::now();
     let outcome = if let Some(pid) = pid {
@@ -1331,6 +1365,7 @@ async fn evict_leader(conn: LeaderConnection, lock: &LeaderLock) {
             "waited_ms": wait_start.elapsed().as_millis() as u64,
         })),
     );
+    EvictOutcome::Evicted
 }
 /// PID-keyed timer state: the holder PID being timed and when we first saw it live-but-unconnectable.
 type ZombieTimer = Option<(u32, Instant)>;
@@ -1372,15 +1407,15 @@ fn zombie_evict_decision(
         }
     }
 }
-/// The live *grok* PID that ACTUALLY holds the flock on the lock file, if any.
-/// `None` for a dead / non-grok PID, OR when the file PID can't be confirmed to be the real flock holder, so the auto-kill zombie net never SIGKILLs a process that does not hold the flock (a stale-but-live PID left in `leader.lock`, or a brief spawner that held the flock without rewriting the file).
+/// The live *grok* PID that ACTUALLY holds the file lock on the lock file, if any.
+/// `None` for a dead / non-grok PID, OR when the file PID can't be confirmed to be the real file-lock holder, so the auto-kill zombie net never SIGKILLs a process that does not hold the file lock (a stale-but-live PID left in `leader.lock`, or a brief spawner that held the file lock without rewriting the file).
 /// Uses the stricter (name-matching) grok check since this drives the auto-kill path. macOS/BSD have no `/proc/locks`, so the holder is unconfirmable and this returns `None` (eviction skipped), accepting that a genuine zombie there is not auto-killed.
 fn live_grok_lock_holder(lock: &LeaderLock) -> Option<u32> {
     let file_pid = lock.read_pid()?;
     let pid = evictable_holder(file_pid, confirmed_flock_holder(lock.lock_path()))?;
     (crate::util::is_process_alive(pid) && crate::util::is_grok_process_strict(pid)).then_some(pid)
 }
-/// Safety gate: a file PID is evictable only when the confirmed flock `holder` is
+/// Safety gate: a file PID is evictable only when the confirmed file-lock `holder` is
 /// known AND equals it. An unknown holder, or a file PID that differs from the real
 /// holder, is NOT evictable. Pure so the "do not evict" invariant is unit-testable.
 fn evictable_holder(file_pid: u32, holder: Option<u32>) -> Option<u32> {
@@ -1389,9 +1424,9 @@ fn evictable_holder(file_pid: u32, holder: Option<u32>) -> Option<u32> {
         _ => None,
     }
 }
-/// PID that actually holds the exclusive flock on the lock file, or `None` when it can't be determined.
+/// PID that actually holds the exclusive file lock on the lock file, or `None` when it can't be determined.
 /// Linux reads `/proc/locks`; other platforms lack that interface,
-/// so the holder is unknowable there and we return `None` (callers must not auto-kill a PID they can't confirm holds the flock).
+/// so the holder is unknowable there and we return `None` (callers must not auto-kill a PID they can't confirm holds the file lock).
 fn confirmed_flock_holder(lock_path: &Path) -> Option<u32> {
     #[cfg(target_os = "linux")]
     {
@@ -1403,7 +1438,7 @@ fn confirmed_flock_holder(lock_path: &Path) -> Option<u32> {
         None
     }
 }
-/// The flock-holder PID for `lock_path` per `/proc/locks`: stat the path for its
+/// The file-lock holder PID for `lock_path` per `/proc/locks`: stat the path for its
 /// device:inode, then find the matching `FLOCK`/`WRITE` (fs2's exclusive lock)
 /// entry. Linux-only.
 #[cfg(target_os = "linux")]
@@ -1486,7 +1521,7 @@ fn is_connect_level_failure(error: &ConnectionError) -> bool {
 fn is_terminal_refusal(error: &ConnectionError) -> bool {
     matches!(error, ConnectionError::SandboxConfinement(_))
 }
-/// Evict a suspected zombie leader (holds the flock but is not connectable).
+/// Evict a suspected zombie leader (holds the file lock but is not connectable).
 /// SIGTERM, wait, then escalate to SIGKILL if it overran the grace window.
 async fn evict_zombie_leader(pid: u32, sock_path: &Path, waited: Duration) {
     use crate::util::KillSignal;
@@ -1524,7 +1559,7 @@ async fn evict_zombie_leader(pid: u32, sock_path: &Path, waited: Duration) {
         })),
     );
 }
-/// Connect to existing leader or spawn a new one. Uses OS-level file locking (flock) to coordinate: Try to connect to existing socket (fast path) If connection fails, try to acquire exclusive lock
+/// Connect to existing leader or spawn a new one. Uses OS-level file locking (`flock(2)`) to coordinate: Try to connect to existing socket (fast path) If connection fails, try to acquire exclusive lock
 /// If lock acquired, we are responsible for spawning the leader If lock not acquired, another process is leader/spawning; wait and retry The `env_urls.grok_ws_url` determines which leader instance to connect to.
 /// Different WS URLs get different leader processes (via hashed socket paths).
 pub async fn connect_or_spawn(
@@ -1560,6 +1595,15 @@ pub async fn connect_or_spawn(
                         info!(
                             elapsed_ms = start.elapsed().as_millis() as u64,
                             "Adopted leader"
+                        );
+                        return Ok(conn);
+                    }
+                    if request_leader_vacate(&conn, lock.read_pid()).await
+                        == VacateDecision::DeferredBusy
+                    {
+                        info!(
+                            elapsed_ms = start.elapsed().as_millis() as u64,
+                            "Adopted busy older leader"
                         );
                         return Ok(conn);
                     }
@@ -1607,8 +1651,24 @@ pub async fn connect_or_spawn(
                         );
                         return Ok(conn);
                     }
-                    evict_leader(conn, &lock).await;
-                    replacing_stale = true;
+                    match evict_leader(conn, &lock).await {
+                        EvictOutcome::AdoptedBusy(conn) => {
+                            if let Err(e) = lock.release() {
+                                warn!(
+                                    error = %e,
+                                    "Failed to release lock after adopting busy older leader"
+                                );
+                            }
+                            info!(
+                                elapsed_ms = start.elapsed().as_millis() as u64,
+                                "Adopted busy older leader under lock"
+                            );
+                            return Ok(conn);
+                        }
+                        EvictOutcome::Evicted => {
+                            replacing_stale = true;
+                        }
+                    }
                 }
                 info!("Acquired lock, spawning leader subprocess");
                 if let Err(e) = lock.release() {
@@ -1677,7 +1737,15 @@ pub async fn connect_or_spawn(
                     );
                     return Ok(conn);
                 }
-                request_leader_vacate(&conn, lock.read_pid()).await;
+                if request_leader_vacate(&conn, lock.read_pid()).await
+                    == VacateDecision::DeferredBusy
+                {
+                    info!(
+                        elapsed_ms = start.elapsed().as_millis() as u64,
+                        "Adopted busy older leader"
+                    );
+                    return Ok(conn);
+                }
                 drop(conn);
                 replacing_stale = true;
                 tokio::time::sleep(SPAWN_POLL_INTERVAL).await;
@@ -1895,7 +1963,7 @@ mod tests {
         }
     }
     use crate::leader::test_support::{
-        FakeLeaderBehavior, FakeVersions, fake_caps, spawn_fake_leader,
+        FakeLeaderBehavior, FakeLeaderHandle, FakeVersions, fake_caps, spawn_fake_leader,
     };
     use tempfile::TempDir;
     const TEST_DEADLINE: Duration = Duration::from_secs(30);
@@ -1966,7 +2034,7 @@ mod tests {
         );
         assert_eq!(timer, None);
     }
-    /// Eviction safety gate: a file PID is evictable only when the confirmed flock
+    /// Eviction safety gate: a file PID is evictable only when the confirmed file-lock
     /// holder is known AND equals it. An unknown holder or a mismatch is not evicted.
     #[test]
     fn evictable_holder_requires_confirmed_matching_holder() {
@@ -1981,7 +2049,7 @@ mod tests {
         assert_eq!(glibc_dev_major_minor(0xfd01), (253, 1));
         assert_eq!(glibc_dev_major_minor(0), (0, 0));
     }
-    /// `/proc/locks` parsing: match an exclusive FLOCK holder by device:inode and
+    /// `/proc/locks` parsing: match an exclusive `FLOCK` holder by device:inode and
     /// return its PID; skip waiters, POSIX locks, and non-matching dev/inode.
     #[test]
     fn parse_flock_holder_matches_dev_inode_and_pid() {
@@ -2003,7 +2071,7 @@ mod tests {
 ";
         assert_eq!(parse_flock_holder(sample, 253, 1, 1000), Some(592));
     }
-    /// A stale-but-live PID in the lock file, one that differs from the real flock holder,
+    /// A stale-but-live PID in the lock file, one that differs from the real file-lock holder,
     /// is classified "do not evict" end-to-end through the parse and gate helpers.
     #[test]
     fn stale_file_pid_not_matching_holder_is_not_evictable() {
@@ -2215,7 +2283,7 @@ mod tests {
         assert!(!should_evict(Some("unknown"), client));
     }
     /// Under-lock eviction decision for the concurrent-clients race: against one stale leader, only clients strictly newer than it evict; same-or-older clients keep it.
-    /// With flock mutual exclusion (lock.rs `try_acquire_fails_when_held`) and eviction running only under the flock, this yields exactly one client that evicts and spawns, so no split-brain.
+    /// With file-lock mutual exclusion (lock.rs `try_acquire_fails_when_held`) and eviction running only under the file lock, this yields exactly one client that evicts and spawns, so no split-brain.
     #[test]
     fn concurrent_clients_only_newer_evict_same_stale_leader() {
         let stale_leader = "0.1.219";
@@ -2402,6 +2470,106 @@ mod tests {
         assert!(!should_evict_conn(&conn));
         fake.cancel();
     }
+
+    fn older_than_client() -> String {
+        let client: semver::Version = CLIENT_LEADER_VERSION.parse().expect("semver");
+        if client.patch > 0 {
+            format!("{}.{}.{}", client.major, client.minor, client.patch - 1)
+        } else if client.minor > 0 {
+            format!("{}.{}.0", client.major, client.minor - 1)
+        } else if client.major > 0 {
+            format!("{}.0.0", client.major - 1)
+        } else {
+            format!("{}.{}.{}-0", client.major, client.minor, client.patch)
+        }
+    }
+
+    async fn evict_with_fake_ack(
+        active_work: bool,
+    ) -> (EvictOutcome, std::time::Duration, FakeLeaderHandle, TempDir) {
+        let temp = TempDir::new().unwrap();
+        let sock_path = temp.path().join("leader.sock");
+        let lock_path = temp.path().join("leader.lock");
+        const DEAD_FAKE_PID: u32 = 4_000_000_000;
+        fs::write(&lock_path, DEAD_FAKE_PID.to_string()).unwrap();
+        let lock = LeaderLock::from_paths(lock_path, sock_path.clone());
+        let older = older_than_client();
+        let fake = spawn_fake_leader(
+            sock_path.clone(),
+            FakeLeaderBehavior::AckRelaunch {
+                versions: FakeVersions {
+                    protocol_version: Some(LEADER_PROTOCOL_VERSION),
+                    binary_version: Some(older.clone()),
+                },
+                caps: fake_caps(true, true),
+                payload: Box::new(ControlPayload::Relaunching {
+                    from_version: older,
+                    to_version: CLIENT_LEADER_VERSION.to_string(),
+                    grace_ms: 0,
+                    active_work,
+                }),
+            },
+        )
+        .await;
+        let conn = connect_to_leader(
+            &sock_path,
+            "test",
+            ClientMode::Stdio,
+            ClientCapabilities::default(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            conn.registration().supports_relaunch(),
+            "fake must advertise relaunch_v1"
+        );
+        let self_pid = std::process::id();
+        assert_ne!(
+            lock.read_pid(),
+            Some(self_pid),
+            "evict_leader must never target this test process"
+        );
+        let start = Instant::now();
+        let outcome = evict_leader(conn, &lock).await;
+        let elapsed = start.elapsed();
+        assert!(
+            crate::util::is_process_alive(self_pid),
+            "evict_leader must not SIGTERM this test process"
+        );
+        (outcome, elapsed, fake, temp)
+    }
+
+    #[tokio::test]
+    async fn evict_leader_adopts_busy_older_leader_without_sigterm() {
+        let (busy_outcome, busy_elapsed, busy_fake, _busy_temp) = evict_with_fake_ack(true).await;
+        match busy_outcome {
+            EvictOutcome::AdoptedBusy(_conn) => {
+                assert!(
+                    busy_elapsed < EVICT_WAIT_TIMEOUT / 2,
+                    "busy adopt must not wait EVICT_WAIT_TIMEOUT, elapsed={busy_elapsed:?}"
+                );
+            }
+            EvictOutcome::Evicted => {
+                panic!("busy older leader reporting active_work must be adopted, not evicted")
+            }
+        }
+        busy_fake.cancel();
+
+        let (idle_outcome, idle_elapsed, idle_fake, _idle_temp) = evict_with_fake_ack(false).await;
+        match idle_outcome {
+            EvictOutcome::Evicted => {
+                assert!(
+                    idle_elapsed < EVICT_WAIT_TIMEOUT / 2,
+                    "idle dead-pid evict must not wait EVICT_WAIT_TIMEOUT, elapsed={idle_elapsed:?}"
+                );
+            }
+            EvictOutcome::AdoptedBusy(_) => {
+                panic!("idle older leader reporting no active_work must still be evicted")
+            }
+        }
+        idle_fake.cancel();
+    }
+
     #[tokio::test]
     async fn spawn_server_and_connect() {
         use protocol::ClientMode;

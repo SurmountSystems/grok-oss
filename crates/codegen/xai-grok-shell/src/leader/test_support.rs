@@ -4,8 +4,8 @@
 //! All stalls wait on `cancel.cancelled().await`, never on a timer.
 //! `#[tokio::test(start_paused = true)]` auto-advance can therefore jump the client-side timeouts under test without waking the fake.
 use super::protocol::{
-    ClientMessage, LEADER_PROTOCOL_VERSION, LeaderCapabilities, ServerMessage, read_message,
-    write_message,
+    ClientMessage, ControlCommand, ControlPayload, LEADER_PROTOCOL_VERSION, LeaderCapabilities,
+    ServerMessage, read_message, write_message,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -55,6 +55,13 @@ pub(crate) enum FakeLeaderBehavior {
     GarbageFrame,
     /// Well-formed `Registered { ready: true }`, then closes the connection.
     CloseAfterRegister,
+    /// `Registered { ready: true }` with relaunch-capable metadata, then acks
+    /// `RelaunchForUpdate` with `payload` and holds the socket until cancelled.
+    AckRelaunch {
+        versions: FakeVersions,
+        caps: LeaderCapabilities,
+        payload: Box<ControlPayload>,
+    },
 }
 /// Handle for a running fake leader; cancelling stops the accept loop and any held-open connections, and removes the socket.
 pub(crate) struct FakeLeaderHandle {
@@ -168,6 +175,41 @@ async fn serve_client(
                 &registered(true, &FakeVersions::current(), &fake_caps(true, false)),
             )
             .await;
+        }
+        FakeLeaderBehavior::AckRelaunch {
+            versions,
+            caps,
+            payload,
+        } => {
+            let register: Result<ClientMessage, _> = read_message(&mut reader).await;
+            if register.is_err() {
+                return;
+            }
+            let _ = write_message(&mut writer, &registered(true, versions, caps)).await;
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    msg = read_message(&mut reader) => {
+                        match msg {
+                            Ok(ClientMessage::Control {
+                                request_id,
+                                command: ControlCommand::RelaunchForUpdate { .. },
+                            }) => {
+                                let _ = write_message(
+                                    &mut writer,
+                                    &ServerMessage::ControlResult {
+                                        request_id,
+                                        result: Box::new(Ok(payload.as_ref().clone())),
+                                    },
+                                )
+                                .await;
+                            }
+                            Ok(_) => {}
+                            Err(_) => return,
+                        }
+                    }
+                }
+            }
         }
     }
 }

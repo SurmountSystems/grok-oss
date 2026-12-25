@@ -495,6 +495,16 @@ impl CursorState {
             }
         }
     }
+
+    /// After a cell-only flush, put the cursor back where the last full draw
+    /// left it. A glyph-only modem-light write must not leave the cursor on
+    /// the status bar.
+    pub fn restore_after_cell_writes<W: Write>(&mut self, w: &mut W) {
+        match self.last_pos {
+            Some((x, y)) => self.apply(CursorAction::Reposition(x, y), w),
+            None => self.apply(CursorAction::Hide, w),
+        }
+    }
 }
 /// Bypasses ratatui `try_draw()` so cursor management stays conditional. OSC 8 spans go out before the diff, in lockstep with cells.
 /// `PostFlush` stays inside the synchronized update so images appear atomically with the cell diff.

@@ -153,6 +153,9 @@ pub struct ThinkingBlock {
     /// Generation was paused or truncated while this thought was live.
     /// Aborted thoughts collapse; they must not keep an expanded draft.
     aborted: bool,
+    /// Live retry chrome next to `Thinking…`, e.g. `Retrying 2/5: HTTP 500`.
+    /// Cleared when the next thought/text chunk arrives or the turn finishes.
+    retry_chrome: Option<String>,
 }
 impl ThinkingBlock {
     /// Create a new thinking block with complete text.
@@ -162,6 +165,7 @@ impl ThinkingBlock {
             elapsed_time_ms: None,
             started_at: None,
             aborted: false,
+            retry_chrome: None,
         }
     }
 
@@ -172,6 +176,7 @@ impl ThinkingBlock {
             elapsed_time_ms: None,
             started_at: Some(std::time::Instant::now()),
             aborted: false,
+            retry_chrome: None,
         }
     }
 
@@ -183,6 +188,7 @@ impl ThinkingBlock {
             elapsed_time_ms: None,
             started_at: None,
             aborted: false,
+            retry_chrome: None,
         }
     }
 
@@ -199,6 +205,11 @@ impl ThinkingBlock {
 
     pub fn is_aborted(&self) -> bool {
         self.aborted
+    }
+
+    /// Paint `Retrying N/M: short` next to a live `Thinking…` header.
+    pub fn set_retry_chrome(&mut self, chrome: Option<String>) {
+        self.retry_chrome = chrome;
     }
 
     pub fn is_empty_or_whitespace(&self) -> bool {
@@ -359,7 +370,14 @@ impl ThinkingBlock {
         let detail_style = theme.muted();
 
         if ctx.is_running {
-            Line::from(Span::styled("Thinking…", label_style))
+            if let Some(chrome) = self.retry_chrome.as_deref() {
+                Line::from(vec![
+                    Span::styled("Thinking…", label_style),
+                    Span::styled(format!(" {chrome}"), detail_style),
+                ])
+            } else {
+                Line::from(Span::styled("Thinking…", label_style))
+            }
         } else if let Some(time_str) = self.format_time() {
             Line::from(vec![
                 Span::styled("Thought", label_style),

@@ -8,9 +8,10 @@ use std::sync::Arc;
 use std::thread;
 
 use anyhow::Result;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, simplex};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex as TokioMutex, mpsc};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+use tokio_util::io::simplex;
 use tokio_util::sync::CancellationToken;
 
 use agent_client_protocol::schema::ProtocolVersion;
@@ -139,8 +140,8 @@ pub(crate) fn bridge_channels(
 ) -> Result<LeaderBridge> {
     let (client_channel, agent_channel) = acp_channels();
 
-    let (incoming_read, incoming_write) = simplex(MAX_BUF);
-    let (outgoing_read, outgoing_write) = simplex(MAX_BUF);
+    let (incoming_write, incoming_read) = simplex::new(MAX_BUF);
+    let (outgoing_write, outgoing_read) = simplex::new(MAX_BUF);
 
     let bridge_cancel = cancel.clone();
     let thread_handle = thread::Builder::new()

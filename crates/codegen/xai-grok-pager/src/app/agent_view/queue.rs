@@ -6,8 +6,9 @@ use super::{AgentPane, AgentView, PromptMode, overlay_action_to_outcome};
 use crate::actions::{ActionId, ActionRegistry};
 use crate::app::actions::Action;
 use crate::app::app_view::InputOutcome;
-use crate::views::queue_mutation::ServerRowCapabilities;
-use crossterm::event::KeyEvent;
+use crate::views::queue_mutation::{QueueMutation, ServerRowCapabilities};
+use crate::views::queue_pane::QueueRowOrigin;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 impl AgentView {
     /// Remove a local queue row: fix selection, drop the entry, hide the pane if the merged view emptied.
@@ -84,6 +85,11 @@ impl AgentView {
             return None;
         }
         self.sync_queue_pane();
+        // Queued `/compact` (and other non-prompt-like rows) cannot interject.
+        // Hide Send now rather than cancel the waiting L1 turn.
+        if !self.held_queue_top_sendable() {
+            return None;
+        }
         let ids = self.queue.entry_ids();
         let id = *ids.first()?;
         let outcome = self.force_interject_queue_row(id);
@@ -216,7 +222,14 @@ impl AgentView {
     /// Whether bare Enter on the empty composer would actually send the top visible held row, the "Enter to send now" half of the inline hint.
     /// A server top row sends only when its wire-kind capabilities allow it.
     /// A local top row sends only when its capabilities allow it and it is prompt-like (`force_interject_queue_row` refuses bash and client-expanded rows with a toast).
+    /// While L1 waits on nested agents, queued `/compact` cannot interject:
+    /// hide Send now so Enter does not cancel that wait. Compact still runs
+    /// at a safe point between tool calls. `force_interject_queue_row` is
+    /// Unchanged for that compact row only.
     pub(crate) fn held_queue_top_sendable(&self) -> bool {
+        if self.queued_compact_cannot_run() {
+            return false;
+        }
         let running = self.session.current_prompt_id.as_deref();
         let send_now = self.expect_send_now_cancel.as_deref();
         let mutation = self.queue.mutation();
@@ -231,9 +244,28 @@ impl AgentView {
         }) {
             return ServerRowCapabilities::for_pane(&top.kind, mutation).can_send_now();
         }
+        let Some(front) = self.session.pending_prompts.front() else {
+            return false;
+        };
         ServerRowCapabilities::for_local(mutation).can_send_now()
-            && self.session.pending_prompts.front().is_some_and(|p| {
-                p.kind == crate::app::agent::QueueEntryKind::Prompt && p.wire_matches_display()
+            && self.queue_row_prompt_like(front.id) == Some(true)
+    }
+
+    /// `/compact` is a command row. It cannot interject while L1 waits on nested agents.
+    fn queued_compact_cannot_run(&self) -> bool {
+        self.session
+            .pending_prompts
+            .iter()
+            .any(|p| self.compact_row_cannot_interject(p.id))
+    }
+
+    /// This local `/compact` row cannot interject while L1 waits on nested agents.
+    fn compact_row_cannot_interject(&self, id: u64) -> bool {
+        self.is_waiting_on_subagent()
+            && self.session.pending_prompts.iter().any(|p| {
+                p.id == id
+                    && p.kind == crate::app::agent::QueueEntryKind::Command
+                    && p.text.trim().starts_with("/compact")
             })
     }
 
@@ -368,16 +400,27 @@ impl AgentView {
 
     /// Send one merged-queue row now (cancel-and-send), by selection id. The shell cancels the running turn and runs this row as the next turn.
     pub(in crate::app) fn force_interject_queue_row(&mut self, id: u64) -> InputOutcome {
+        // Queued `/compact` cannot interject while L1 waits: hide Send now
+        // and do not cancel that wait. Unchanged for that compact row only.
+        // Bash, expanded-payload, and no-turn paths still report Changed.
+        if self.compact_row_cannot_interject(id) {
+            return InputOutcome::Unchanged;
+        }
         if !self.can_send_now() {
             return InputOutcome::Changed;
         }
         let (is_server, row) = self.resolve_queue_row(id);
-        // Resolve capabilities before any optimistic park, paint, toast, or action.
-        if let Some(row) = row.as_ref()
-            && !self
-                .server_row_capabilities(row)
-                .is_some_and(|capabilities| capabilities.can_send_now())
-        {
+        // Read-only pane and protected server kinds (parent_agent_message)
+        // stay Unchanged. Local bash/expanded still toast even if Send now
+        // is hidden.
+        let protected = row.as_ref().is_some_and(|row| {
+            self.queue.mutation() == QueueMutation::ReadOnly
+                || (row.origin == QueueRowOrigin::Server
+                    && !self
+                        .server_row_capabilities(row)
+                        .is_some_and(|capabilities| capabilities.can_send_now()))
+        });
+        if protected {
             return InputOutcome::Unchanged;
         }
         if is_server {
@@ -398,7 +441,8 @@ impl AgentView {
             }
             return InputOutcome::Changed;
         }
-        // Local rows: only plain prompts and raw skill rows can re-send (others would send display text, not payload)
+        // Local rows: only plain prompts and raw skill rows can re-send
+        // (others would send display text, not payload).
         if self.queue_row_prompt_like(id) != Some(true) {
             self.show_toast("Can't send this now: it runs when the current turn ends");
             return InputOutcome::Changed;
@@ -658,19 +702,23 @@ impl AgentView {
                     self.session.swap_prompt_down(id);
                 }
                 QueueEvent::ForceInterject { id } => {
-                    if row.as_ref().is_some_and(|row| {
-                        !self
-                            .server_row_capabilities(row)
-                            .is_some_and(|capabilities| capabilities.can_send_now())
-                    }) {
-                        return InputOutcome::Unchanged;
-                    }
                     // Same InterjectPrompt chord as the prompt; logged from the queue pane (not When::PromptFocused)
                     crate::actions::log_shortcut_used(key, ActionId::InterjectPrompt, "queue");
                     return self.force_interject_queue_row(id);
                 }
             }
             return InputOutcome::Changed;
+        }
+
+        // Pane hid Send now (capabilities). Compact-while-waiting stays
+        // Unchanged inside force_interject_queue_row. Bash/expanded toast.
+        if registry.matches_id(ActionId::InterjectPrompt, key)
+            || (key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            if let Some(id) = self.queue.selected_id() {
+                crate::actions::log_shortcut_used(key, ActionId::InterjectPrompt, "queue");
+                return self.force_interject_queue_row(id);
+            }
         }
 
         // Down off the last row returns to the composer, as the history panel does past its newest entry.
@@ -2405,3 +2453,7 @@ mod watcher_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "queue_send_now_offer_tests.rs"]
+mod queue_send_now_offer_tests;

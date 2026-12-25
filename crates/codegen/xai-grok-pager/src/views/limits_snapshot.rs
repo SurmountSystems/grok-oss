@@ -383,6 +383,11 @@ pub struct LimitsSnapshot {
     pub flat_poll_observed_dollar_credits: bool,
     /// Stored SuperGrok logins and console key fingerprints (no secrets).
     pub discovered_identities: DiscoveredIdentities,
+    /// SuperGrok pool printout from the shared snapshot / limits leader.
+    /// `None` on hermetic fixtures. TUI does not call xAI. Without an explicit
+    /// refresh this is snapshot-only. grok-oss limits output is a client
+    /// printout, not xAI billing truth.
+    pub pool_usage: Option<xai_grok_shell::auth::PoolUsageReport>,
 }
 
 /// One stored SuperGrok login as the product can see it (role + fingerprint).
@@ -642,6 +647,7 @@ impl LimitsSnapshot {
             flat_poll_observed_build: false,
             flat_poll_observed_dollar_credits: false,
             discovered_identities,
+            pool_usage: None,
         }
     }
 
@@ -649,6 +655,23 @@ impl LimitsSnapshot {
     pub fn with_discovered_identities(mut self, discovered: DiscoveredIdentities) -> Self {
         self.discovered_identities = discovered;
         self
+    }
+
+    /// Attach a SuperGrok pool printout. Does not call xAI.
+    pub fn with_pool_usage(mut self, report: xai_grok_shell::auth::PoolUsageReport) -> Self {
+        self.pool_usage = Some(report);
+        self
+    }
+
+    /// Snapshot-only SuperGrok pool printout. Same read as
+    /// `limits_leader_report(..., refresh = false)`. No network.
+    pub fn with_pool_usage_from_shared_snapshot(self) -> Self {
+        let home = match std::env::var("GROK_HOME") {
+            Ok(home) if !home.trim().is_empty() => std::path::PathBuf::from(home),
+            _ => xai_grok_shell::util::grok_home::grok_home(),
+        };
+        let report = xai_grok_shell::auth::build_pool_usage_report(&home, jiff::Timestamp::now());
+        self.with_pool_usage(report)
     }
 
     /// Fill discovered identities from principal rows when fingerprints are absent.
@@ -876,6 +899,7 @@ impl LimitsSnapshot {
             flat_poll_observed_build: false,
             flat_poll_observed_dollar_credits: false,
             discovered_identities: DiscoveredIdentities::from_principal_inputs(principals),
+            pool_usage: None,
         }
     }
 
@@ -3011,6 +3035,7 @@ mod tests {
             flat_poll_observed_build: false,
             flat_poll_observed_dollar_credits: false,
             discovered_identities: DiscoveredIdentities::default(),
+            pool_usage: None,
         };
         let out = format_limits_detail(&snap);
         assert!(

@@ -28,10 +28,11 @@ const PERMISSION_MASK: u16 = 0o7777;
 
 #[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq, Eq)]
-struct MountInfoEntry {
-    id: u64,
-    mountpoint: PathBuf,
-    is_read_only: bool,
+pub(crate) struct MountInfoEntry {
+    pub(crate) id: u64,
+    pub(crate) mountpoint: PathBuf,
+    pub(crate) is_read_only: bool,
+    pub(crate) fstype: String,
 }
 
 #[cfg(target_os = "linux")]
@@ -203,7 +204,7 @@ fn fstatvfs_is_read_only(fd: std::os::fd::RawFd, path: &Path) -> Result<bool, St
 }
 
 #[cfg(target_os = "linux")]
-fn unescape_mountinfo_field(field: &str) -> Result<PathBuf, String> {
+pub(crate) fn unescape_mountinfo_field(field: &str) -> Result<PathBuf, String> {
     use std::os::unix::ffi::OsStringExt;
 
     let bytes = field.as_bytes();
@@ -239,7 +240,7 @@ fn unescape_mountinfo_field(field: &str) -> Result<PathBuf, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn parse_mountinfo_entry(line: &str) -> Result<MountInfoEntry, String> {
+pub(crate) fn parse_mountinfo_entry(line: &str) -> Result<MountInfoEntry, String> {
     let mut fields = line.split_ascii_whitespace();
     let id = fields
         .next()
@@ -264,10 +265,20 @@ fn parse_mountinfo_entry(line: &str) -> Result<MountInfoEntry, String> {
         .next()
         .ok_or_else(|| "mountinfo row has no mount options".to_string())?;
     let is_read_only = options.split(',').any(|option| option == "ro");
+    let mut fstype = String::new();
+    for field in fields.by_ref() {
+        if field == "-" {
+            if let Some(fs) = fields.next() {
+                fstype = fs.to_string();
+            }
+            break;
+        }
+    }
     Ok(MountInfoEntry {
         id,
         mountpoint,
         is_read_only,
+        fstype,
     })
 }
 

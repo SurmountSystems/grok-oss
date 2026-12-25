@@ -787,6 +787,18 @@ impl SessionActor {
         )
     )]
     pub(crate) async fn run_compact(self: &Arc<Self>) -> Result<(), acp::Error> {
+        // `/compact` at a safe point between tool calls while L1 waits on
+        // nested agents. Do not skip that wait until compact is allowed.
+        if self.tool_context.blocking_wait_depth.depth() > 0
+            && !self.allows_compact_while_waiting_on_subagents()
+        {
+            tracing::debug!("manual compact skipped: nested-agent wait is not compact-safe");
+            return Ok(());
+        }
+        let Some(_compact_guard) = self.compaction.cancel.try_begin_compact() else {
+            tracing::debug!("manual compact skipped: compaction already in progress");
+            return Ok(());
+        };
         let (_cancel, _cancel_scope) = self.compaction.cancel.enter();
         self.record_compaction_variant();
         let total_tokens = self.chat_state_handle.get_total_tokens().await;
@@ -2198,6 +2210,7 @@ impl SessionActor {
         self.chat_state_handle
             .replace_conversation_for_compaction(compacted_history);
         self.reseed_active_goal_after_compaction().await;
+        self.compaction.regrowth_gap.stamp_success();
         let new_len = self.chat_state_handle.get_conversation_len().await;
         if self.startup_hints.inherited_prefix_len.is_some() {
             let post_replace_tokens = self.chat_state_handle.get_total_tokens().await;
@@ -2343,6 +2356,19 @@ impl SessionActor {
         );
         Ok(())
     }
+    /// While L1 waits on nested agents, auto-compact starts at 90% of the
+    /// sampling window so it does not wait until the configured 95% or 100%.
+    const WAITING_ON_SUBAGENTS_AUTO_COMPACT_PERCENT: u8 = 90;
+    fn auto_compact_threshold_percent(&self) -> u8 {
+        let configured = self.compaction.threshold_percent.get();
+        if self.tool_context.blocking_wait_depth.depth() > 0
+            && self.allows_compact_while_waiting_on_subagents()
+        {
+            configured.min(Self::WAITING_ON_SUBAGENTS_AUTO_COMPACT_PERCENT)
+        } else {
+            configured
+        }
+    }
     pub(crate) fn should_auto_compact(
         &self,
         total_tokens: u64,
@@ -2352,7 +2378,7 @@ impl SessionActor {
         if xai_token_estimation::exceeds_threshold_resolved(
             total_tokens,
             cw,
-            self.compaction.threshold_percent.get(),
+            self.auto_compact_threshold_percent(),
             self.compaction.threshold_tokens.get(),
         ) {
             let percentage = xai_token_estimation::usage_percentage_u8(total_tokens, cw);
@@ -2383,6 +2409,9 @@ impl SessionActor {
             return false;
         }
         if self.compaction.is_suppressed() {
+            return false;
+        }
+        if self.compaction.cancel.is_compact_in_progress() {
             return false;
         }
         // No model metadata: still compact when tracked tokens are over the
@@ -2554,6 +2583,17 @@ impl SessionActor {
         {
             return None;
         }
+        if self.compaction.cancel.is_compact_in_progress() {
+            return None;
+        }
+        // A wait on nested agents is compact-safe. Do not skip this check
+        // until the window is full; `should_auto_compact` uses the 90% wait
+        // threshold when `blocking_wait_depth` is non-zero.
+        if self.tool_context.blocking_wait_depth.depth() > 0
+            && !self.allows_compact_while_waiting_on_subagents()
+        {
+            return None;
+        }
         let sampling_cfg = self.chat_state_handle.get_sampling_config().await;
         let stored_window = sampling_cfg.as_ref().map(|c| c.context_window)?;
         let effective_tokens = crate::util::config::session_sampling_window(
@@ -2596,6 +2636,18 @@ impl SessionActor {
             });
         }
         if let Some(trigger_info) = self.should_auto_compact(estimated_total, context_window) {
+            self.bind_auto_compact_regrowth_gap().await;
+            if self.compaction.regrowth_gap.is_inside() {
+                self.emit_regrowth_gap_defer_notice_once().await;
+                tracing::info!(
+                    "Pre-sampling auto-compact deferred (60-minute regrowth gap): model={model}, \
+                     {}% full ({}/{} tokens)",
+                    trigger_info.percentage,
+                    trigger_info.tokens_used,
+                    trigger_info.context_window,
+                );
+                return None;
+            }
             tracing::info!(
                 "Pre-sampling auto-compact trigger: model={model}, \
                  {}% full ({}/{} tokens)",
@@ -2607,7 +2659,42 @@ impl SessionActor {
         }
         None
     }
+
+    /// Bind the 60-minute AUTO gap when a compact already completed in this
+    /// actor but Instant was not stamped (tests call `record_compaction_at`
+    /// and increment `compaction.count` without going through reseed).
+    async fn bind_auto_compact_regrowth_gap(&self) {
+        if self.compaction.regrowth_gap.has_stamp() {
+            return;
+        }
+        let recorded = self
+            .compaction
+            .count
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
+            || self
+                .chat_state_handle
+                .get_last_compaction_prompt_index()
+                .await
+                .is_some();
+        if recorded {
+            self.compaction.regrowth_gap.stamp_success();
+        }
+    }
+
+    /// Persist exactly one `auto_compact_deferred_regrowth_gap` session update
+    /// per gap. A second AUTO check inside the same gap must not emit again.
+    async fn emit_regrowth_gap_defer_notice_once(&self) {
+        if !self.compaction.regrowth_gap.take_defer_notice() {
+            return;
+        }
+        use crate::extensions::notification::SessionUpdate as XaiSessionUpdate;
+        self.send_xai_notification(XaiSessionUpdate::AutoCompactDeferredRegrowthGap)
+            .await;
+    }
+
     /// Returns `Some` when tool call outputs have pushed the estimated token count past the context window, so pre-emptive compaction is needed.
+    /// The 60-minute AUTO 95/98 regrowth gap must not swallow this path.
     pub(crate) async fn check_preflight_overflow(&self) -> Option<AutoCompactTriggerInfo> {
         // L3 never enters auto-compact. A nested session younger than one
         // minute does not enter either, even when the sampling window is full.
@@ -2615,6 +2702,9 @@ impl SessionActor {
             return None;
         }
         if self.compaction.is_suppressed() {
+            return None;
+        }
+        if self.compaction.cancel.is_compact_in_progress() {
             return None;
         }
         let estimated_total = self.chat_state_handle.get_estimated_total_tokens().await;
@@ -2642,6 +2732,24 @@ impl SessionActor {
             percentage,
             reason_override: None,
         })
+    }
+    /// AUTO compact from the blocking wait, before the window is full.
+    /// The wait is a safe point between tool calls. Compact does not cancel it.
+    /// Returns whether compact actually ran.
+    pub(crate) async fn maybe_compact_while_waiting_on_subagents(
+        self: &Arc<Self>,
+    ) -> Result<bool, acp::Error> {
+        if self.tool_context.blocking_wait_depth.depth() == 0 {
+            return Ok(false);
+        }
+        if !self.allows_compact_while_waiting_on_subagents() {
+            return Ok(false);
+        }
+        let Some(trigger_info) = self.check_auto_compact_needed().await else {
+            return Ok(false);
+        };
+        Box::pin(self.run_compact_only(trigger_info, false)).await?;
+        Ok(true)
     }
     /// On model change: clear sticky/other suppress and compact if the window shrank.
     /// Leaves credit/auth suppress (a switch can't fix those) and short-circuits.
@@ -2731,6 +2839,10 @@ impl SessionActor {
         lossy_input: bool,
     ) -> Result<(), acp::Error> {
         use crate::extensions::notification::SessionUpdate as XaiSessionUpdate;
+        let Some(_compact_guard) = self.compaction.cancel.try_begin_compact() else {
+            tracing::debug!("auto-compact skipped: compaction already in progress");
+            return Ok(());
+        };
         let (_cancel, _cancel_scope) = self.compaction.cancel.enter();
         let _compaction_phase = self.turn_phases.begin_compaction();
         self.record_compaction_variant();
@@ -2984,8 +3096,17 @@ impl SessionActor {
     }
 }
 #[cfg(test)]
+#[path = "compaction_auto_compact_regression_lock_tests.rs"]
+mod compaction_auto_compact_regression_lock_tests;
+#[cfg(test)]
 #[path = "compaction_run_compact_l3_delivery_tests.rs"]
 mod compaction_run_compact_l3_delivery_tests;
 #[cfg(test)]
+#[path = "compaction_wait_compact_tests.rs"]
+mod compaction_wait_compact_tests;
+#[cfg(test)]
 #[path = "compaction_inline_auto_compact_flow_tests.rs"]
 mod inline_auto_compact_flow_tests;
+#[cfg(test)]
+#[path = "plan_mode_200k_compact_regrowth_gap.rs"]
+mod plan_mode_200k_compact_regrowth_gap;

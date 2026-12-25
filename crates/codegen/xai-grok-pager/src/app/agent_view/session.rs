@@ -313,7 +313,9 @@ impl AgentView {
 
     /// Write live nested implementor occupancy so `/rebuild` session load
     /// can resume the same way a TUI disconnect adopts nested work.
-    fn persist_nested_occupancy_to_disk(&self) {
+    /// A completed reserved-description row (`goal achievement skeptic` /
+    /// `goal summarizer`) is not kept, even if in-memory still looks live.
+    pub(crate) fn persist_nested_occupancy_to_disk(&self) {
         let Some(session_id) = self.session.session_id.as_ref() else {
             return;
         };
@@ -324,7 +326,13 @@ impl AgentView {
         let rows: Vec<PersistedNestedOccupancy> = self
             .subagent_sessions
             .values()
-            .filter(|info| info.is_running())
+            .filter(|info| {
+                crate::app::subagent::nested_occupancy_row_should_persist(
+                    info,
+                    &self.session.cwd,
+                    session_id.0.as_ref(),
+                )
+            })
             .map(occupancy_from_nested_info)
             .collect();
         if rows.is_empty() {
@@ -389,11 +397,27 @@ impl AgentView {
         self.retain_still_running_nested_occupancy();
     }
 
-    /// Occupied rows stay, including a host that already finished.
-    /// Dropping finished hosts here would erase a dead row that restore
-    /// must keep when the map was not cleared first.
+    /// Occupied generic rows stay, including a host that already finished.
+    /// Dropping finished generic hosts here would erase a dead row that
+    /// restore must keep when the map was not cleared first. A completed
+    /// reserved-description row (`goal achievement skeptic` /
+    /// `goal summarizer`) is dropped, including vacant restore after
+    /// meta.json already says the host exited. Occupancy JSON is rewritten
+    /// so a later persist does not keep that reserved description as live.
     fn retain_still_running_nested_occupancy(&mut self) {
-        let _keep_finished_hosts = &self.subagent_sessions;
+        let Some(session_id) = self.session.session_id.as_ref() else {
+            return;
+        };
+        let parent_sid = session_id.0.to_string();
+        let parent_cwd = self.session.cwd.clone();
+        self.subagent_sessions.retain(|_, info| {
+            !crate::app::subagent::reserved_description_occupancy_is_completed(
+                info,
+                &parent_cwd,
+                &parent_sid,
+            )
+        });
+        self.persist_nested_occupancy_to_disk();
     }
 
     /// Write the unsent composer draft, the still-unsent queue, and a
@@ -874,6 +898,7 @@ impl AgentView {
             hit_bg_close: Default::default(),
             hit_subagent_close: Default::default(),
             hit_bg_status: Default::default(),
+            hit_tasks: Default::default(),
             hit_goal_status: Default::default(),
             hit_goal_close: Default::default(),
             hit_goal_resume: Default::default(),
@@ -993,6 +1018,7 @@ impl AgentView {
             deferred_permission_mode: None,
             pending_extensions_fetch: false,
             in_dashboard_overlay: false,
+            bus_arm: crate::app::bus_arm::BusArm::default(),
             workspace_dashboard_enabled: false,
             overlay_stop_label: None,
             overlay_can_cycle: false,
@@ -1509,6 +1535,11 @@ impl AgentView {
                 .is_some_and(|wake| wake.cancel_sent)
     }
     /// Whether Send now can target a local turn or an idle-looking automatic wake.
+    ///
+    /// A queued `/compact` cannot interject while L1 waits on nested agents.
+    /// This flag stays true so a typed prompt can still send-now; the queue
+    /// path hides and refuses the compact row (`held_queue_top_sendable` /
+    /// `force_interject_queue_row`) so Send now does not cancel that wait.
     pub(crate) fn can_send_now(&self) -> bool {
         self.session.state.is_turn_running()
             || (self.wake_turn_active() && !self.wake_turn_cancelling())
@@ -2184,6 +2215,51 @@ impl AgentView {
                 acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
                     acp::ToolCallId::new(Arc::from(key)),
                     acp::ToolCallUpdateFields::new().status(Some(acp::ToolCallStatus::Completed)),
+                )),
+                &meta,
+                &mut self.scrollback,
+            );
+        }
+    }
+    /// Complete parent wait-tools when stall kill reports cancelled or blocked.
+    pub(crate) fn complete_parent_wait_tools_for_stall_finish(
+        &mut self,
+        child_session_id: &str,
+        subagent_id: &str,
+        status: &str,
+    ) {
+        if status != "cancelled" && status != "blocked" {
+            return;
+        }
+        use crate::acp::meta::NotificationMeta;
+        use agent_client_protocol::v1::schema as acp;
+        use std::sync::Arc;
+        let waits = self.session.tracker.task_output_blocking_waits();
+        let keys: Vec<String> = waits
+            .into_iter()
+            .filter(|(_, ids)| {
+                ids.is_empty()
+                    || ids
+                        .iter()
+                        .any(|id| id == child_session_id || id == subagent_id)
+            })
+            .map(|(key, _)| key)
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        let meta = NotificationMeta::default();
+        for key in keys {
+            self.session.tracker.record_wait_tool_finish(&key, status);
+            self.session.handle_update(
+                acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
+                    acp::ToolCallId::new(Arc::from(key.clone())),
+                    acp::ToolCallUpdateFields::new()
+                        .status(Some(acp::ToolCallStatus::Completed))
+                        .raw_output(Some(serde_json::json!({
+                            "status": status,
+                            "task_id": subagent_id,
+                        }))),
                 )),
                 &meta,
                 &mut self.scrollback,

@@ -14,6 +14,7 @@ mod permissions;
 mod prompt;
 mod prompt_ack;
 mod queue_release;
+mod queued_compact_drain;
 mod rewind;
 mod router;
 mod running;
@@ -120,6 +121,7 @@ fn test_app() -> AppView {
         scratch: crate::scrollback::render::ScratchBuffer::new(),
         cursor: crate::render::draw::CursorState::new(),
         pending_action: None,
+        cancel_then_quit_until: None,
         exit_session_pending: None,
         scroll_state: crate::input::mouse::MouseScrollState::default(),
         scroll_config: crate::input::mouse::ScrollConfig::default(),
@@ -410,6 +412,7 @@ fn make_test_agent_session(app: &AppView, id: AgentId, sid: &str) -> AgentSessio
         in_flight_prompt: None,
         compact_held_prompt: None,
         current_prompt_id: None,
+        last_prompt_id: None,
         created_via_new: false,
         session_notes: crate::app::agent::SessionNotes::default(),
     }
@@ -700,6 +703,7 @@ fn insert_placeholder_agent(app: &mut AppView, id: AgentId) {
             in_flight_prompt: None,
             compact_held_prompt: None,
             current_prompt_id: None,
+            last_prompt_id: None,
             created_via_new: false,
             session_notes: crate::app::agent::SessionNotes::default(),
         },
@@ -864,6 +868,7 @@ fn two_agent_app_with_bg_task() -> AppView {
             in_flight_prompt: None,
             compact_held_prompt: None,
             current_prompt_id: None,
+            last_prompt_id: None,
             created_via_new: false,
             session_notes: crate::app::agent::SessionNotes::default(),
         },

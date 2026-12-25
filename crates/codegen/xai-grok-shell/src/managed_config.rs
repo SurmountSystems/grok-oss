@@ -702,7 +702,7 @@ fn apply_fetched(
         return Ok(ApplyOutcome::Skipped);
     }
     // Confirmed switch: evict first so omitted artifacts from the prior principal don't stick.
-    // Same locked `home` as the flock + marker write (no re-resolve).
+    // Same locked `home` as the file lock + marker write (no re-resolve).
     if crate::config::managed_config_identity_changed_at(&home, new_principal, new_key_fingerprint)
     {
         evict_prior_managed_config(&home);

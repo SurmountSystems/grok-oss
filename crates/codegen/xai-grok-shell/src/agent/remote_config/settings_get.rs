@@ -8,7 +8,10 @@ use xai_grok_login::{GrokAuth, GrokComConfig};
 use crate::util::config::RemoteSettings;
 use xai_grok_cloud_config::managed_config::policy_repair_pending;
 
-#[cfg(any(test, feature = "test-support"))]
+/// Always re-exported so implicit `tests/*.rs` can reset startup prefetch
+/// state without cfg(test) of this lib. This is the real cloud-config seam,
+/// not a local stub; that crate's `test-support` is enabled on this crate's
+/// `[dependencies]` so the item exists outside unit tests too.
 pub use xai_grok_cloud_config::settings_get::reset_startup_settings_for_tests;
 
 pub use xai_grok_cloud_config::settings_get::{SettingsOutcome, SettingsQuery, SettingsWait};

@@ -28,23 +28,19 @@ const MAX_OUTPUT_DIMENSION: u32 = 16_384;
 struct FontSet {
     db: Arc<fontdb::Database>,
     family: String,
-    bundled_id: fontdb::ID,
 }
 
 fn build_font_set(with_system_fonts: bool) -> FontSet {
     let mut db = fontdb::Database::new();
     db.load_font_data(BUNDLED_FONT.to_vec());
-    let (bundled_id, family) = db
+    let family = db
         .faces()
         .next()
         .map(|face| {
-            (
-                face.id,
-                face.families
-                    .first()
-                    .map(|(name, _)| name.clone())
-                    .unwrap_or_else(|| "sans-serif".to_string()),
-            )
+            face.families
+                .first()
+                .map(|(name, _)| name.clone())
+                .unwrap_or_else(|| "sans-serif".to_string())
         })
         .expect("the bundled font must parse to at least one face");
     if with_system_fonts {
@@ -60,7 +56,6 @@ fn build_font_set(with_system_fonts: bool) -> FontSet {
     FontSet {
         db: Arc::new(db),
         family,
-        bundled_id,
     }
 }
 
@@ -83,10 +78,34 @@ fn font_set_for(svg: &str) -> &'static FontSet {
     }
 }
 
-fn pinned_resolver(bundled_id: fontdb::ID) -> usvg::FontResolver<'static> {
-    usvg::FontResolver {
-        select_font: Box::new(move |_font, _db| Some(bundled_id)),
-        select_fallback: usvg::FontResolver::default_fallback_selector(),
+/// Pins shaping to the bundled face (`FontKey(0)`: first in `db.faces()`).
+/// [`usvg::FontdbResolver`] still supplies system-font fallback for non-ASCII glyphs.
+struct PinShaping {
+    inner: usvg::FontdbResolver,
+}
+
+impl usvg::FontResolver for PinShaping {
+    fn select_font(&self, _: &usvg::Font) -> Option<usvg::FontKey> {
+        Some(usvg::FontKey(0))
+    }
+
+    fn select_fallback(
+        &self,
+        c: char,
+        font: &usvg::Font,
+        used: &[usvg::FontKey],
+    ) -> Option<usvg::FontKey> {
+        self.inner.select_fallback(c, font, used)
+    }
+
+    fn load(&self, key: usvg::FontKey) -> Option<usvg::FontData> {
+        self.inner.load(key)
+    }
+}
+
+fn pin_shaping(db: Arc<fontdb::Database>) -> PinShaping {
+    PinShaping {
+        inner: usvg::FontdbResolver::new(move || db),
     }
 }
 
@@ -106,19 +125,25 @@ fn rasterize_with_font(
     params: &RenderParams,
     font: &FontSet,
 ) -> Result<RenderedDiagram, MermaidError> {
-    let mut opt = usvg::Options {
-        fontdb: Arc::clone(&font.db),
+    let opt = usvg::Options {
         font_family: font.family.clone(),
-        font_resolver: pinned_resolver(font.bundled_id),
         ..Default::default()
     };
+    let font_resolver = pin_shaping(Arc::clone(&font.db));
     // SECURITY: usvg's default string resolver reads image hrefs off disk (`std::fs::read`)
     // Replace it with a no-op so a crafted SVG can never read local files or reach the network
     // In-memory data-URLs stay supported
-    opt.image_href_resolver.resolve_string = Box::new(|_href, _opt| None);
+    let image_href = usvg::ImageHrefResolver {
+        resolve_string: Box::new(|_href, _opt, _resolvers| None),
+        ..Default::default()
+    };
+    let resolvers = usvg::Resolvers {
+        image_href,
+        font: &font_resolver,
+    };
 
-    let tree =
-        usvg::Tree::from_str(svg, &opt).map_err(|e| MermaidError::Rasterize(e.to_string()))?;
+    let tree = usvg::Tree::from_str(svg, &opt, &resolvers)
+        .map_err(|e| MermaidError::Rasterize(e.to_string()))?;
 
     let size = tree.size();
     let (base_w, base_h) = (size.width(), size.height());
@@ -474,7 +499,7 @@ mod tests {
         let set = font_set_for(SVG_100X50);
         assert!(std::ptr::eq(set, bundled_font()));
         assert_eq!(set.db.faces().count(), 1);
-        assert_eq!(set.db.faces().next().map(|f| f.id), Some(set.bundled_id));
+        assert!(set.db.faces().next().is_some());
     }
 
     #[test]
@@ -482,7 +507,7 @@ mod tests {
         let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><text x="5" y="30" font-size="20">中</text></svg>"##;
         let set = font_set_for(svg);
         assert!(std::ptr::eq(set, font_with_system_fallback()));
-        assert_eq!(set.db.faces().next().map(|f| f.id), Some(set.bundled_id));
+        assert!(set.db.faces().next().is_some());
         assert_eq!(set.family, bundled_font().family);
     }
 

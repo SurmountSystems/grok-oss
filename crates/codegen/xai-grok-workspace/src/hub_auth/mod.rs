@@ -213,7 +213,7 @@ pub(crate) fn persist_on_refresh(
 }
 
 /// SDK `on_refresh` is invoked from the async refresh path, which has no PersistGate.
-/// Offload the same write so a contended flock cannot stall the runtime.
+/// Offload the same write so a contended file lock cannot stall the runtime.
 fn persist_on_refresh_off_thread(
     auth_path: PathBuf,
     scope_key: String,
@@ -293,7 +293,7 @@ fn build_oidc_provider(
 /// Losing one persist is recoverable (see [`write_refreshed_token`]); stalling the persist thread for a minute is not worth it.
 const AUTH_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// RAII flock on the sibling `auth.json.lock`, the same advisory lock every grok-shell `auth.json` writer takes.
+/// RAII file lock on the sibling `auth.json.lock`, the same advisory lock every grok-shell `auth.json` writer takes.
 /// Polls `try_lock` rather than a blocking `flock` to bound the wait.
 /// Never breaks a held lock: a stale holder here would be the shell mid-refresh, exactly the writer we must not race.
 struct AuthFileLockGuard {
@@ -306,7 +306,7 @@ fn lock_auth_file(auth_json_path: &Path) -> Option<AuthFileLockGuard> {
     let lock_path = auth_json_path.with_file_name("auth.json.lock");
     let deadline = std::time::Instant::now() + AUTH_LOCK_TIMEOUT;
     loop {
-        // The shell's stale-lock recovery breaks locks by unlinking and recreating the file, so only a flock on the live inode counts
+        // The shell's stale-lock recovery breaks locks by unlinking and recreating the file, so only a file lock on the live inode counts
         // The shell's own acquire path does the same inode check
         // A dead inode falls through to the same deadline and sleep as a busy lock; retrying immediately would spin while the check keeps failing
         if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -335,7 +335,7 @@ fn lock_auth_file(auth_json_path: &Path) -> Option<AuthFileLockGuard> {
     }
 }
 
-/// `fstat(fd)` vs `stat(path)`: `false` when the locked file was concurrently unlinked and recreated (our flock would be on the dead inode).
+/// `fstat(fd)` vs `stat(path)`: `false` when the locked file was concurrently unlinked and recreated (our file lock would be on the dead inode).
 #[cfg(unix)]
 fn lock_inode_is_live(file: &std::fs::File, path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;

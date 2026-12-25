@@ -4,6 +4,9 @@ name = "xai-grok-plugin-marketplace"
 version = "0.1.0"
 edition.workspace = true
 
+[lib]
+doctest = false
+
 [dependencies]
 xai-dirs = { workspace = true }
 dunce = { workspace = true }

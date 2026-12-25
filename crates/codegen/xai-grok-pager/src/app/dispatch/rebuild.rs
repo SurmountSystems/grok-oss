@@ -871,6 +871,70 @@ mod tests {
         );
     }
 
+    /// Named contract: TUI peer re-exec paints `Running grok-oss <version> [stable]`.
+    ///
+    /// TUI SIGUSR1 (`signal_handler.rs:96` then `event_loop.rs:2252`) and
+    /// leader-disconnect (`event_loop.rs:2242`) both arm
+    /// `arm_peer_rebuild_before_exit`, then `app/mod.rs:1296`
+    /// `exec_rebuild_relaunch` sets `GROK_REBUILD_RELAUNCH=1` and execs
+    /// `--resume`. The new TUI `Action::LoadSession` (`event_loop.rs:1828`)
+    /// reaches `handle_session_loaded` (`load.rs:1434`), which calls
+    /// `announce_rebuild_relaunch_identity`. Headless/agent
+    /// `exec_installed_binary_for_peer_rebuild` is not a TUI load.
+    /// Session load after 1434 may drain a queued prompt or seed prompt
+    /// history; it does not replace scrollback, so the Running line stays.
+    #[test]
+    fn peer_rebuild_reexec_announces_running_product_identity() {
+        let version = env!("CARGO_PKG_VERSION");
+        let expected = format!("Running grok-oss {version} [stable]");
+        assert_eq!(
+            rebuild_relaunch_identity_chrome(version, " [stable]"),
+            expected
+        );
+
+        let mut app = crate::app::app_view::tests::test_app_with_agent();
+        let agent = app.agents.get_mut(&crate::app::agent::AgentId(0)).unwrap();
+        announce_rebuild_relaunch_identity_with(agent, false, version, " [stable]");
+        assert!(
+            agent.toast.is_none(),
+            "is_reexec = false must not paint Running grok-oss identity chrome"
+        );
+        let system_before: Vec<String> = (0..agent.scrollback.len())
+            .filter_map(|i| {
+                let entry = agent.scrollback.entry(i)?;
+                match &entry.block {
+                    crate::scrollback::block::RenderBlock::System(s) => Some(s.text.clone()),
+                    _ => None,
+                }
+            })
+            .collect();
+        assert!(
+            !system_before.iter().any(|t| t == &expected),
+            "is_reexec = false must not push {expected:?}; got {system_before:?}"
+        );
+
+        announce_rebuild_relaunch_identity_with(agent, true, version, " [stable]");
+        let toast = agent
+            .toast
+            .as_ref()
+            .map(|(msg, _)| msg.as_str())
+            .unwrap_or("");
+        assert_eq!(toast, expected);
+        let system: Vec<String> = (0..agent.scrollback.len())
+            .filter_map(|i| {
+                let entry = agent.scrollback.entry(i)?;
+                match &entry.block {
+                    crate::scrollback::block::RenderBlock::System(s) => Some(s.text.clone()),
+                    _ => None,
+                }
+            })
+            .collect();
+        assert!(
+            system.iter().any(|t| t == &expected),
+            "peer re-exec scrollback must keep {expected:?}; got {system:?}"
+        );
+    }
+
     /// Surmount / grok-oss fork: `grok-oss --resume` after install, already
     /// on the new binary, must not opportunistic-quit (that is the
     /// attach-then-Finishing-session miss).

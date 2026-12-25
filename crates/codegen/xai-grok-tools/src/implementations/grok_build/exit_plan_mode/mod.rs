@@ -113,7 +113,7 @@ impl xai_tool_runtime::Tool for ExitPlanModeTool {
         use crate::types::tool_metadata::shared_resources;
         let resources = shared_resources(&ctx)?;
 
-        let (plan_file_path, plan_content) = {
+        let (plan_file_path, plan_content, is_placeholder) = {
             let res = resources.lock().await;
 
             let (plan_path, plan_file_path_display) = require_plan_file_path(&res)?;
@@ -139,10 +139,14 @@ impl xai_tool_runtime::Tool for ExitPlanModeTool {
                 }
             };
 
-            (plan_file_path_display, content)
+            let is_placeholder = content
+                .as_deref()
+                .is_some_and(xai_chat_state::contains_superseded_plan_placeholder);
+            let presentable = if is_placeholder { None } else { content };
+            (plan_file_path_display, presentable, is_placeholder)
         };
 
-        // Notify the gateway / client.
+        // Notify the gateway / client. Placeholder bodies are not plan content.
         {
             let res = resources.lock().await;
             if let Some(handle) = res.get::<NotificationHandle>() {
@@ -152,6 +156,16 @@ impl xai_tool_runtime::Tool for ExitPlanModeTool {
                     plan_file_path: plan_file_path.clone(),
                 });
             }
+        }
+
+        if is_placeholder {
+            tracing::info!("Refusing placeholder plan body (not Plan ready)");
+            return Ok(ExitPlanModeOutput::EmptyPlan {
+                message: format!(
+                    "The session plan file at {plan_file_path} still contains a superseded-plan placeholder, not a real plan. Write the full plan to the session plan file, then call exit_plan_mode. Do not copy the placeholder as the plan body."
+                ),
+                plan_file_path,
+            });
         }
 
         match plan_content {
@@ -540,5 +554,108 @@ mod tests {
             }
             other => panic!("Expected PlanReady, got {:?}", other),
         }
+    }
+
+    const OLD_COPYABLE_PLACEHOLDER: &str = "[superseded plan write omitted]";
+    const HTML_METADATA_PLACEHOLDER: &str = "<!-- grok-elided:superseded-plan-write -->";
+
+    fn placeholder_bodies() -> Vec<String> {
+        vec![
+            OLD_COPYABLE_PLACEHOLDER.to_string(),
+            xai_chat_state::SUPERSEDED_PLAN_WRITE_PLACEHOLDER.to_string(),
+            HTML_METADATA_PLACEHOLDER.to_string(),
+            "  [superseded plan write omitted]\n".to_string(),
+            "# leftover\n[superseded plan write omitted]\n".to_string(),
+        ]
+    }
+
+    fn assert_placeholder_is_rewrite_full_plan_empty_plan(result: ExitPlanModeOutput, body: &str) {
+        match result {
+            ExitPlanModeOutput::PlanReady {
+                plan_content,
+                message,
+                ..
+            } => panic!(
+                "placeholder body must not present Plan ready; got PlanReady message={message:?} plan_content={plan_content:?} body={body:?}"
+            ),
+            ExitPlanModeOutput::EmptyPlan { message, .. } => {
+                let lower = message.to_lowercase();
+                assert!(
+                    lower.contains("write the full plan"),
+                    "EmptyPlan-style error must tell the model to write the full plan, got {message:?} body={body:?}"
+                );
+                assert!(
+                    !message.contains("## Plan:"),
+                    "must not present a plan body, got {message:?}"
+                );
+                assert!(
+                    !lower.contains("your plan has been saved"),
+                    "must not present Plan ready, got {message:?}"
+                );
+            }
+        }
+    }
+
+    /// Placeholder body is EmptyPlan-style rewrite-full-plan. Do not present Plan ready.
+    #[tokio::test]
+    async fn exit_plan_mode_placeholder_body_is_empty_plan_not_plan_ready() {
+        for body in placeholder_bodies() {
+            let tmp = TempDir::new().unwrap();
+            let plan_dir = tmp.path().join(".grok");
+            std::fs::create_dir_all(&plan_dir).unwrap();
+            std::fs::write(plan_dir.join("plan.md"), &body).unwrap();
+
+            let resources = resources_with_cwd(tmp.path());
+            let shared = resources.into_shared();
+
+            let result = xai_tool_runtime::Tool::run(
+                &ExitPlanModeTool,
+                test_ctx_with_call_id(shared, "t1"),
+                ExitPlanModeInput {},
+            )
+            .await
+            .unwrap();
+
+            let prompt = ToolOutput::from(result.clone()).to_prompt_format();
+            assert!(
+                !prompt.contains("## Plan:"),
+                "placeholder must not present ## Plan:, got {prompt:?} body={body:?}"
+            );
+            assert!(
+                !prompt.to_lowercase().contains("your plan has been saved"),
+                "placeholder must not present Plan ready, got {prompt:?} body={body:?}"
+            );
+            assert_placeholder_is_rewrite_full_plan_empty_plan(result, &body);
+        }
+    }
+
+    /// Session `plan-<ulid>.md` via PlanFilePath with a placeholder body is
+    /// the same EmptyPlan-style refuse.
+    #[tokio::test]
+    async fn exit_plan_mode_plan_ulid_placeholder_body_is_empty_plan_not_plan_ready() {
+        let tmp = TempDir::new().unwrap();
+        let plan_file = tmp.path().join("plan-01M4EQ09QMP7BG3MK6TNEKNT9P.md");
+        std::fs::write(&plan_file, OLD_COPYABLE_PLACEHOLDER).unwrap();
+
+        let mut resources = Resources::new();
+        resources.insert(Cwd(tmp.path().to_path_buf()));
+        resources.insert(FileSystem(Arc::new(LocalFs)));
+        resources.insert(PlanFilePath(plan_file.clone()));
+        let shared = resources.into_shared();
+
+        let result = xai_tool_runtime::Tool::run(
+            &ExitPlanModeTool,
+            test_ctx_with_call_id(shared, "t1"),
+            ExitPlanModeInput {},
+        )
+        .await
+        .unwrap();
+
+        let prompt = ToolOutput::from(result.clone()).to_prompt_format();
+        assert!(
+            !prompt.contains("## Plan:"),
+            "placeholder must not present ## Plan:, got {prompt:?}"
+        );
+        assert_placeholder_is_rewrite_full_plan_empty_plan(result, OLD_COPYABLE_PLACEHOLDER);
     }
 }

@@ -29,11 +29,14 @@ use crate::events::{SamplingErrorInfo, SamplingErrorKind, SamplingEvent, StripRe
 use crate::handle::CollectedSamplingResult;
 use crate::metrics::InferenceLatencyStats;
 use crate::retry::{self as retry_mod, RetryDecision, clone_error, resolve_max_retries};
+use crate::stream::chat_completions::stream_chat_completions_with_guard;
+use crate::stream::messages::stream_messages_with_guard;
 use crate::stream::responses::stream_responses_tracked;
-use crate::stream::{stream_chat_completions, stream_messages};
 use crate::types::RequestId;
 
-use grok_rate_limit::{ProviderKey, SharedRateLimitStore, fingerprint_secret};
+use grok_rate_limit::{
+    DEFAULT_RATE_LIMIT_WAIT, ProviderKey, RateLimitMeta, SharedRateLimitStore, fingerprint_secret,
+};
 
 fn provider_key_for_config(config: &SamplerConfig) -> ProviderKey {
     match config.api_key.as_deref() {
@@ -71,14 +74,63 @@ async fn wait_shared_or_cancel(
 ///
 /// Returns `false` if cancelled during the wait.
 async fn wait_before_attempt(config: &SamplerConfig, cancel_token: &CancellationToken) -> bool {
-    let store = SharedRateLimitStore::process_default();
+    let store = crate::limits::store_for_config(config);
     wait_shared_or_cancel(&store, &provider_key_for_config(config), cancel_token).await
+}
+
+/// Write HTTP 429 onto [`SharedRateLimitStore`] for this identity, then the
+/// sampler seam (`SharedPoolLimitedWaitObserver` → SuperGrokPool::observe_limited_wait).
+/// SuperGrok is a paid product. This is not a credit memo.
+fn record_http_429_shared_limit(config: &SamplerConfig, err: &SamplingError) {
+    let wait = err
+        .retry_after()
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_RATE_LIMIT_WAIT);
+    let secret = config.api_key.as_deref().unwrap_or("");
+    let store = crate::limits::store_for_config(config);
+    let key = crate::limits::provider_key_for_secret(config, secret);
+    if let Err(e) = store.observe(
+        &key,
+        wait,
+        RateLimitMeta {
+            status: Some(429),
+            reason: Some("HTTP 429".into()),
+        },
+    ) {
+        tracing::debug!(error = %e, provider = key.as_str(), "shared rate limit observe failed");
+    }
+    let active = secret.trim();
+    let user_id = config
+        .auth_pool
+        .iter()
+        .find(|entry| entry.api_key.trim() == active)
+        .map(|entry| {
+            if entry.user_id.is_empty() {
+                entry.email.clone()
+            } else {
+                entry.user_id.clone()
+            }
+        })
+        .or_else(|| config.user_id.clone())
+        .unwrap_or_default();
+    if !user_id.is_empty()
+        && let Some(observe) = &config.pool_limited_wait_observer
+    {
+        observe(&user_id, wait);
+    }
 }
 
 /// Default per-chunk idle timeout when neither config nor caller supplies one.
 /// Matches the shell's session-level default of 5 minutes.
 /// That is long enough for cold-start reasoning and short enough to detect dead streams before the user gives up.
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
+
+/// After any streamed output, including [`crate::SamplingChannel::Reasoning`],
+/// idle retries stop at this cap. HTTP 500 uses
+/// [`crate::retry::DEFAULT_TRANSPORT_MAX_RETRIES`] even when this cap is larger.
+/// Pre-output inner budget may stay at [`crate::retry::DEFAULT_MAX_RETRIES`].
+pub const MAX_RETRIES_AFTER_STREAMED_OUTPUT: u32 = 5;
 
 /// Public result returned by `SamplerHandle::submit_and_collect`.
 pub type CompletionResult = Result<(ConversationResponse, InferenceLatencyStats), SamplingError>;
@@ -178,6 +230,7 @@ pub(crate) async fn run_request_task(
     let doom_max_retries = doom_policy.map_or(0, |p| p.max_retries);
     let mut doom_retry_count: u32 = 0;
     let output_observed = Arc::new(AtomicBool::new(false));
+    let mut repetition = crate::stream::StreamRepetitionGuard::default();
 
     // Memoized-empty primary (real HTTP 402) skips before HTTP so the next
     // request uses the next source. Fail-open printout does not mark. This
@@ -200,8 +253,10 @@ pub(crate) async fn run_request_task(
             return request_id;
         }
 
-        // Cross-process rate-limit coordination: wait until peers say the provider is open.
-        if !wait_before_attempt(&config, &cancel_token).await {
+        // Peers wait here on first attempt. Same-request HTTP 429 retries already
+        // slept Retry-After or jittered backoff in apply_retry_decision; this
+        // request's own observe of DEFAULT_RATE_LIMIT_WAIT must not sleep again.
+        if retry_count == 0 && !wait_before_attempt(&config, &cancel_token).await {
             handle_cancellation(&event_tx, &request_id, &mut completion);
             return request_id;
         }
@@ -209,6 +264,14 @@ pub(crate) async fn run_request_task(
             handle_cancellation(&event_tx, &request_id, &mut completion);
             return request_id;
         }
+        let (pool_slot, slots) = pooled_slot_trace_fields(&config);
+        tracing::debug!(
+            target: crate::sampling_log::TARGET,
+            attempt = retry_count + doom_retry_count + 1,
+            pool_slot,
+            slots,
+            "sampling attempt"
+        );
         // Once the resample budget is spent, the attempt runs with the abort disarmed so it can complete and be accepted as-is
         let doom_check = doom_policy.filter(|_| doom_retry_count < doom_max_retries);
         let outcome = run_one_attempt(
@@ -220,16 +283,16 @@ pub(crate) async fn run_request_task(
             &cancel_token,
             doom_check,
             Arc::clone(&output_observed),
+            &mut repetition,
         )
         .instrument(sampling_span.clone())
         .await;
 
-        let effective_max_retries =
-            if retry_policy.retry_only_before_output && output_observed.load(Ordering::Relaxed) {
-                0
-            } else {
-                max_retries
-            };
+        let effective_max_retries = if output_observed.load(Ordering::Relaxed) {
+            max_retries.min(MAX_RETRIES_AFTER_STREAMED_OUTPUT)
+        } else {
+            max_retries
+        };
 
         match outcome {
             AttemptOutcome::Completed {
@@ -506,6 +569,46 @@ async fn apply_retry_decision(
     completion: &mut CompletionState,
     parent: &tracing::Span,
 ) -> bool {
+    // Pooled mode: every pool slot is a peer. A 429, a credential rejection
+    // or an exhausted limit on a pool slot refreshes that slot once or moves
+    // to the next healthy pool slot, never to a console key. Single-login
+    // mode is NotPooled and falls through unchanged.
+    let pooled_slot_failed = crate::pool_failover::active_key_is_pool_slot(config);
+    if pooled_slot_failed && err.is_rate_limited() {
+        record_http_429_shared_limit(config, err);
+    }
+    match crate::pool_failover::handle_pooled_failure(config, err).await {
+        crate::pool_failover::PooledStep::NotPooled => {}
+        crate::pool_failover::PooledStep::Retry { reason } => {
+            match SamplingClient::new(config.clone()) {
+                Ok(fresh) => *client = fresh,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "failed to rebuild sampling client after pool failover"
+                    );
+                }
+            }
+            *retry_count += 1;
+            emit_retrying_with_reason(
+                event_tx,
+                request_id,
+                *retry_count,
+                max_retries,
+                err,
+                config,
+                reason,
+            );
+            return true;
+        }
+        crate::pool_failover::PooledStep::AllSlotsOut { message } => {
+            let out_err = SamplingError::auth_unknown(message);
+            let terminal_event_queued = emit_failed(event_tx, request_id, &out_err);
+            send_completion(completion, Err(out_err), terminal_event_queued);
+            return false;
+        }
+    }
+
     // Credit exhaustion is fatal for one account but not for the request when
     // another key remains. Rotate before classify. Console team prepaid while
     // SuperGrok is live stays on the session and does not mark SuperGrok used up.
@@ -547,24 +650,79 @@ async fn apply_retry_decision(
 
     // Plain HTTP 429 with another identity hops now. Same-key backoff stays
     // for a single key. RateLimited does not write the credit memo.
-    if err.is_rate_limited()
-        && let Some(hop_reason) = try_rotate_to_failover_key(
+    if err.is_rate_limited() {
+        if !pooled_slot_failed {
+            record_http_429_shared_limit(config, err);
+        }
+        if let Some(hop_reason) = try_rotate_to_failover_key(
             config,
             client,
             crate::exhausted_identity::HopCause::RateLimited,
+        ) {
+            *retry_count += 1;
+            emit_retrying_with_reason(
+                event_tx,
+                request_id,
+                *retry_count,
+                max_retries,
+                err,
+                config,
+                hop_reason,
+            );
+            return true;
+        }
+    }
+
+    // HTTP 400 invalid API key is an auth error; classify_error would
+    // EmitToSession. Rotate first so a remaining identity can finish the turn.
+    // Console 400 is not a rate limit: after a rate-limit hop, return to the
+    // session credential (the key that was live before the hop) and wait on
+    // that ProviderKey. Stop at the first non-rate-limit outcome.
+    if err.is_auth_error()
+        && matches!(
+            err,
+            SamplingError::Api {
+                status: reqwest::StatusCode::BAD_REQUEST,
+                ..
+            }
         )
     {
-        *retry_count += 1;
-        emit_retrying_with_reason(
-            event_tx,
-            request_id,
-            *retry_count,
-            max_retries,
-            err,
+        crate::prefer_live_primary::prefer_session_return_after_non_rate_limit(config);
+        if let Some(hop_reason) = try_rotate_to_failover_key(
             config,
-            hop_reason,
-        );
-        return true;
+            client,
+            crate::exhausted_identity::HopCause::CredentialRejected,
+        ) {
+            *retry_count += 1;
+            emit_retrying_with_reason(
+                event_tx,
+                request_id,
+                *retry_count,
+                max_retries,
+                err,
+                config,
+                hop_reason,
+            );
+            let hopped_to_session = crate::prefer_live_primary::is_session_identity(
+                config,
+                config.api_key.as_deref().unwrap_or(""),
+            );
+            if hopped_to_session && !wait_before_attempt(config, cancel_token).await {
+                handle_cancellation(event_tx, request_id, completion);
+                return false;
+            }
+            return true;
+        }
+        crate::prefer_live_primary::mark_active_credential_rejected(config);
+        let active = config.api_key.as_deref().unwrap_or("").trim();
+        if crate::prefer_live_primary::is_session_identity(config, active) {
+            let both_err = SamplingError::auth_unknown(
+                crate::prefer_live_primary::both_identities_rejected_user_message(),
+            );
+            let terminal_event_queued = emit_failed(event_tx, request_id, &both_err);
+            send_completion(completion, Err(both_err), terminal_event_queued);
+            return false;
+        }
     }
 
     let rate_limit_threshold = config
@@ -784,6 +942,7 @@ async fn run_one_attempt(
     cancel_token: &CancellationToken,
     doom_check: Option<xai_grok_sampling_types::DoomLoopRecoveryPolicy>,
     output_observed: Arc<AtomicBool>,
+    repetition: &mut crate::stream::StreamRepetitionGuard,
 ) -> AttemptOutcome {
     let length_policy = request.length_policy;
     match client.api_backend() {
@@ -794,7 +953,13 @@ async fn run_one_attempt(
                     Err(outcome) => return outcome,
                 };
             let (teed, captured) = tee_errors(raw);
-            let l2 = stream_chat_completions(teed, metadata, request_id.clone(), idle_timeout);
+            let l2 = stream_chat_completions_with_guard(
+                teed,
+                metadata,
+                request_id.clone(),
+                idle_timeout,
+                repetition,
+            );
             drive_l2(
                 l2,
                 request_id,
@@ -838,6 +1003,7 @@ async fn run_one_attempt(
                 doom_loop,
                 Arc::clone(&output_observed),
                 failed_response.clone(),
+                repetition,
             );
             drive_l2(
                 l2,
@@ -861,7 +1027,13 @@ async fn run_one_attempt(
                     Err(outcome) => return outcome,
                 };
             let (teed, captured) = tee_errors(raw);
-            let l2 = stream_messages(teed, metadata, request_id.clone(), idle_timeout);
+            let l2 = stream_messages_with_guard(
+                teed,
+                metadata,
+                request_id.clone(),
+                idle_timeout,
+                repetition,
+            );
             drive_l2(
                 l2,
                 request_id,
@@ -1221,6 +1393,32 @@ fn with_backoff_hint(reason: String, backoff: Option<Duration>) -> String {
     }
 }
 
+/// 1-based live slot in `auth_pool`, plus pool length. Both `None` when
+/// unpooled or when the live key is not a pool slot. Slot numbers only.
+fn pooled_slot_trace_fields(config: &SamplerConfig) -> (Option<u32>, Option<u32>) {
+    let active = config.api_key.as_deref().unwrap_or("").trim();
+    let idx = config
+        .auth_pool
+        .iter()
+        .position(|entry| !active.is_empty() && entry.api_key.trim() == active);
+    match idx {
+        Some(i) => (Some((i + 1) as u32), Some(config.auth_pool.len() as u32)),
+        None => (None, None),
+    }
+}
+
+fn log_retrying_trace(err: &SamplingError, reason: &str, attempt: u32, config: &SamplerConfig) {
+    let (pool_slot, slots) = pooled_slot_trace_fields(config);
+    tracing::debug!(
+        full_error = %err,
+        footer_reason = %reason,
+        attempt,
+        pool_slot,
+        slots,
+        "emitting Retrying status"
+    );
+}
+
 fn emit_retrying(
     event_tx: &mpsc::UnboundedSender<SamplingEvent>,
     request_id: &RequestId,
@@ -1249,12 +1447,7 @@ fn emit_retrying(
     } else {
         reason = with_backoff_hint(reason, backoff);
     }
-    tracing::debug!(
-        full_error = %err,
-        footer_reason = %reason,
-        attempt,
-        "emitting Retrying status"
-    );
+    log_retrying_trace(err, &reason, attempt, config);
     emit_retrying_reason(event_tx, request_id, attempt, max_retries, &info, reason);
 }
 
@@ -1265,10 +1458,11 @@ fn emit_retrying_with_reason(
     attempt: u32,
     max_retries: u32,
     err: &SamplingError,
-    _config: &SamplerConfig,
+    config: &SamplerConfig,
     reason: String,
 ) {
     let info = SamplingErrorInfo::from(err);
+    log_retrying_trace(err, &reason, attempt, config);
     emit_retrying_reason(event_tx, request_id, attempt, max_retries, &info, reason);
 }
 
@@ -2029,6 +2223,160 @@ mod tests {
         assert_eq!(retry_count, 1);
         retry_count += 1; // second failure
         assert_eq!(retry_count, 2);
+    }
+
+    /// Retry and attempt traces record 1-based `pool_slot` and `slots` when
+    /// pooled. Unpooled omits a slot number. Never keys, tokens, or emails.
+    #[test]
+    fn retrying_log_includes_1_based_pool_slot() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use tracing::field::{Field, Visit};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Metadata, Subscriber};
+
+        struct Fields(BTreeMap<String, String>);
+
+        impl Visit for Fields {
+            fn record_i64(&mut self, field: &Field, value: i64) {
+                self.0.insert(field.name().to_string(), value.to_string());
+            }
+            fn record_u64(&mut self, field: &Field, value: u64) {
+                self.0.insert(field.name().to_string(), value.to_string());
+            }
+            fn record_str(&mut self, field: &Field, value: &str) {
+                self.0.insert(field.name().to_string(), value.to_string());
+            }
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0
+                    .insert(field.name().to_string(), format!("{value:?}"));
+            }
+        }
+
+        struct Capture {
+            events: Mutex<Vec<BTreeMap<String, String>>>,
+            next_id: AtomicU64,
+        }
+
+        impl Capture {
+            fn new() -> Self {
+                Self {
+                    events: Mutex::new(Vec::new()),
+                    next_id: AtomicU64::new(1),
+                }
+            }
+        }
+
+        impl Subscriber for Capture {
+            fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &Attributes<'_>) -> Id {
+                Id::from_u64(self.next_id.fetch_add(1, Ordering::Relaxed))
+            }
+            fn record(&self, _span: &Id, _values: &Record<'_>) {}
+            fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut fields = Fields(BTreeMap::new());
+                event.record(&mut fields);
+                self.events.lock().unwrap().push(fields.0);
+            }
+            fn enter(&self, _span: &Id) {}
+            fn exit(&self, _span: &Id) {}
+        }
+
+        fn pool_entry(api_key: &str, user_id: &str) -> crate::auth::AuthEntry {
+            crate::auth::AuthEntry {
+                email: String::new(),
+                api_key: api_key.to_string(),
+                user_id: user_id.to_string(),
+            }
+        }
+
+        fn retrying_fields(config: &SamplerConfig) -> BTreeMap<String, String> {
+            let capture = Arc::new(Capture::new());
+            tracing::subscriber::with_default(capture.clone(), || {
+                let (event_tx, _event_rx) = mpsc::unbounded_channel();
+                let err = SamplingError::EventStreamError("retry me".into());
+                emit_retrying(
+                    &event_tx,
+                    &RequestId::from("pool-slot-log"),
+                    1,
+                    3,
+                    &err,
+                    config,
+                    None,
+                );
+            });
+            capture
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|fields| {
+                    fields.get("message").map(String::as_str) == Some("emitting Retrying status")
+                })
+                .cloned()
+                .expect("retrying log event")
+        }
+
+        fn assert_no_secrets(fields: &BTreeMap<String, String>, forbidden: &[&str]) {
+            let dump = fields
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            for needle in forbidden {
+                assert!(
+                    !dump.contains(needle),
+                    "retrying log must not contain {needle:?}: {dump}"
+                );
+            }
+            assert!(
+                !dump.contains('@'),
+                "retrying log must not contain an email: {dump}"
+            );
+        }
+
+        let mut pooled = SamplerConfig::test_defaults("http://127.0.0.1/v1");
+        pooled.api_key = Some("pool-slot-b".into());
+        pooled.auth_pool = vec![
+            pool_entry("pool-slot-a", "pool-user-a"),
+            pool_entry("pool-slot-b", "pool-user-b"),
+            pool_entry("pool-slot-c", "pool-user-c"),
+        ];
+        let pooled_fields = retrying_fields(&pooled);
+        assert_eq!(
+            pooled_fields.get("pool_slot").map(String::as_str),
+            Some("2"),
+            "pooled retrying log records 1-based pool_slot, got {pooled_fields:?}"
+        );
+        assert_eq!(
+            pooled_fields.get("slots").map(String::as_str),
+            Some("3"),
+            "pooled retrying log records slots, got {pooled_fields:?}"
+        );
+        assert_no_secrets(
+            &pooled_fields,
+            &[
+                "pool-slot-a",
+                "pool-slot-b",
+                "pool-slot-c",
+                "pool-user-a",
+                "pool-user-b",
+                "pool-user-c",
+            ],
+        );
+
+        let mut unpooled = SamplerConfig::test_defaults("http://127.0.0.1/v1");
+        unpooled.api_key = Some("solo-slot".into());
+        let unpooled_fields = retrying_fields(&unpooled);
+        assert!(
+            !unpooled_fields.contains_key("pool_slot"),
+            "unpooled omits a slot number, got {unpooled_fields:?}"
+        );
+        assert_no_secrets(&unpooled_fields, &["solo-slot"]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2824,6 +3172,77 @@ mod tests {
         });
     }
 
+    /// HTTP 400 Incorrect API key on the console key hops back to the SuperGrok
+    /// session primary before classify_error. Do not abort the turn.
+    #[test]
+    fn bad_console_key_400_rotates_to_primary_session() {
+        crate::exhausted_identity::with_memo_lock(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime");
+            rt.block_on(async {
+                let session = "bad-console-400-session-jwt";
+                let console = "bad-console-400-console-key";
+                let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+                let (completion_tx, _completion_rx) = oneshot::channel();
+                let mut completion = CompletionState::new(Some(completion_tx));
+                let mut retry_count = 0;
+                let mut request = ConversationRequest::default();
+                let mut config = SamplerConfig {
+                    api_key: Some(console.into()),
+                    failover_api_keys: vec![session.into()],
+                    base_url: "https://api.x.ai/v1".into(),
+                    model: "grok-4".into(),
+                    session_identity_key: Some(session.into()),
+                    failover_base_url: Some("https://api.x.ai/v1".into()),
+                    session_base_url: Some("https://cli-chat-proxy.grok.com/v1".into()),
+                    ..Default::default()
+                };
+                let mut client = SamplingClient::new(config.clone()).expect("client");
+                let error = SamplingError::Api {
+                    status: reqwest::StatusCode::BAD_REQUEST,
+                    message: "invalid-argument: Incorrect API key provided".into(),
+                    model_metadata: None,
+                    retry_after_secs: None,
+                    should_retry: None,
+                    error_code: Some(ApiErrorCode::Other("invalid_api_key".into())),
+                };
+
+                let should_continue = apply_retry_decision(
+                    &error,
+                    &mut retry_count,
+                    2,
+                    &RetryPolicy::default(),
+                    &event_tx,
+                    &RequestId::from("bad-console-400"),
+                    &mut request,
+                    &mut client,
+                    &mut config,
+                    &CancellationToken::new(),
+                    &mut completion,
+                    &tracing::Span::none(),
+                )
+                .await;
+
+                assert!(
+                    should_continue,
+                    "HTTP 400 Incorrect API key must rotate to the session, not abort the turn"
+                );
+                assert_eq!(config.api_key.as_deref(), Some(session));
+                assert!(
+                    config.base_url.contains("cli-chat-proxy"),
+                    "400 invalid console key must hop back to SuperGrok host: {}",
+                    config.base_url
+                );
+                assert!(matches!(
+                    event_rx.recv().await,
+                    Some(SamplingEvent::Retrying { .. })
+                ));
+            });
+        });
+    }
+
     /// Named contract: leftover SuperGrok HTTP 402 hops the next request to
     /// console. Once already on the live console key, a second hop is a no-op.
     #[test]
@@ -2970,6 +3389,14 @@ mod tests {
             .expect("rate-limit hop");
             assert_eq!(config.api_key.as_deref(), Some("backup-key"));
             assert!(
+                config
+                    .failover_api_keys
+                    .iter()
+                    .any(|k| k.trim() == "throttled-key"),
+                "rate-limit hop must keep the left credential as return-to: {:?}",
+                config.failover_api_keys
+            );
+            assert!(
                 reason.contains("rate limited"),
                 "distinct hop reason: {reason}"
             );
@@ -2992,5 +3419,911 @@ mod tests {
             );
             assert_eq!(config.api_key.as_deref(), Some("throttled-key"));
         });
+    }
+
+    fn rate_limit_429() -> SamplingError {
+        SamplingError::Api {
+            status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+            message: "Rate limit exceeded".into(),
+            model_metadata: None,
+            retry_after_secs: Some(1),
+            should_retry: None,
+            error_code: None,
+        }
+    }
+
+    fn incorrect_api_key_400() -> SamplingError {
+        SamplingError::Api {
+            status: reqwest::StatusCode::BAD_REQUEST,
+            message: "invalid-argument: Incorrect API key provided".into(),
+            model_metadata: None,
+            retry_after_secs: None,
+            should_retry: None,
+            error_code: Some(ApiErrorCode::Other("invalid_api_key".into())),
+        }
+    }
+
+    /// After a rate-limit hop, HTTP 400 on the new key is not a rate limit:
+    /// return to the session credential (skip remaining failovers). The session
+    /// credential stays in rotation and is not dropped from stores.
+    #[test]
+    fn rate_limit_hop_then_console_400_returns_to_session() {
+        crate::exhausted_identity::with_memo_lock(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime");
+            rt.block_on(async {
+                let session = "rl-400-return-session-jwt";
+                let console = "rl-400-return-console-key";
+                let extra = "rl-400-return-extra-key";
+                let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+                let (completion_tx, _completion_rx) = oneshot::channel();
+                let mut completion = CompletionState::new(Some(completion_tx));
+                let mut retry_count = 0;
+                let mut request = ConversationRequest::default();
+                let mut config = SamplerConfig {
+                    api_key: Some(session.into()),
+                    failover_api_keys: vec![console.into(), extra.into()],
+                    base_url: "https://cli-chat-proxy.grok.com/v1".into(),
+                    model: "grok-4".into(),
+                    session_identity_key: Some(session.into()),
+                    failover_base_url: Some("https://api.x.ai/v1".into()),
+                    session_base_url: Some("https://cli-chat-proxy.grok.com/v1".into()),
+                    ..Default::default()
+                };
+                let mut client = SamplingClient::new(config.clone()).expect("client");
+                let limited = rate_limit_429();
+                assert!(limited.is_rate_limited());
+                let bad_key = incorrect_api_key_400();
+                assert!(
+                    bad_key.is_auth_error(),
+                    "console 400 is credentials rejected"
+                );
+                assert!(
+                    !bad_key.is_rate_limited(),
+                    "console 400 is not a rate limit"
+                );
+
+                let after_429 = apply_retry_decision(
+                    &limited,
+                    &mut retry_count,
+                    4,
+                    &RetryPolicy::default(),
+                    &event_tx,
+                    &RequestId::from("rl-400-return"),
+                    &mut request,
+                    &mut client,
+                    &mut config,
+                    &CancellationToken::new(),
+                    &mut completion,
+                    &tracing::Span::none(),
+                )
+                .await;
+                assert!(after_429, "HTTP 429 must hop to the next failover key");
+                assert_eq!(config.api_key.as_deref(), Some(console));
+                assert!(
+                    config.failover_api_keys.iter().any(|k| k.trim() == session),
+                    "session credential must stay in rotation as return-to: {:?}",
+                    config.failover_api_keys
+                );
+                assert_eq!(
+                    config.session_identity_key.as_deref(),
+                    Some(session),
+                    "rate-limit hop must not drop the session credential"
+                );
+                assert!(
+                    !crate::exhausted_identity::is_credential_exhausted(session),
+                    "rate-limit hop must not memoize the session as used up"
+                );
+
+                let after_400 = apply_retry_decision(
+                    &bad_key,
+                    &mut retry_count,
+                    4,
+                    &RetryPolicy::default(),
+                    &event_tx,
+                    &RequestId::from("rl-400-return"),
+                    &mut request,
+                    &mut client,
+                    &mut config,
+                    &CancellationToken::new(),
+                    &mut completion,
+                    &tracing::Span::none(),
+                )
+                .await;
+                assert!(
+                    after_400,
+                    "console 400 must return to the session, not abort the turn"
+                );
+                assert_eq!(
+                    config.api_key.as_deref(),
+                    Some(session),
+                    "console 400 must return to the session credential, not remaining failovers"
+                );
+                assert_ne!(
+                    config.api_key.as_deref(),
+                    Some(extra),
+                    "first non-rate-limit outcome must skip remaining failover keys"
+                );
+                assert!(
+                    config.base_url.contains("cli-chat-proxy"),
+                    "return-to-session must restore SuperGrok host: {}",
+                    config.base_url
+                );
+                assert_eq!(
+                    config.session_identity_key.as_deref(),
+                    Some(session),
+                    "console 400 must not drop the session credential from config"
+                );
+                assert!(
+                    crate::exhausted_identity::is_credential_exhausted(console),
+                    "rejected console key may be memoized used-up"
+                );
+                assert!(
+                    !crate::exhausted_identity::is_credential_exhausted(session),
+                    "returning to session must not mark it used-up"
+                );
+                assert_eq!(retry_count, 2, "each hop increments retry_count");
+                assert!(matches!(
+                    event_rx.recv().await,
+                    Some(SamplingEvent::Retrying { .. })
+                ));
+                assert!(matches!(
+                    event_rx.recv().await,
+                    Some(SamplingEvent::Retrying { .. })
+                ));
+            });
+        });
+    }
+
+    /// After a rate-limit hop, if the console key and then the session
+    /// credential are both rejected, fail with a message that names both
+    /// labels. The session credential is not dropped from stores.
+    #[test]
+    fn rate_limit_hop_then_both_rejected_fails_with_clear_message() {
+        crate::exhausted_identity::with_memo_lock(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime");
+            rt.block_on(async {
+                let session = "rl-both-reject-session-jwt";
+                let console = "rl-both-reject-console-key";
+                let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+                let (completion_tx, completion_rx) = oneshot::channel();
+                let mut completion = CompletionState::new(Some(completion_tx));
+                let mut retry_count = 0;
+                let mut request = ConversationRequest::default();
+                let mut config = SamplerConfig {
+                    api_key: Some(session.into()),
+                    failover_api_keys: vec![console.into()],
+                    base_url: "https://cli-chat-proxy.grok.com/v1".into(),
+                    model: "grok-4".into(),
+                    session_identity_key: Some(session.into()),
+                    failover_base_url: Some("https://api.x.ai/v1".into()),
+                    session_base_url: Some("https://cli-chat-proxy.grok.com/v1".into()),
+                    ..Default::default()
+                };
+                let mut client = SamplingClient::new(config.clone()).expect("client");
+                let limited = rate_limit_429();
+                let bad_key = incorrect_api_key_400();
+                assert!(
+                    !bad_key.is_rate_limited(),
+                    "console 400 is not a rate limit"
+                );
+
+                let after_429 = apply_retry_decision(
+                    &limited,
+                    &mut retry_count,
+                    4,
+                    &RetryPolicy::default(),
+                    &event_tx,
+                    &RequestId::from("rl-both-reject"),
+                    &mut request,
+                    &mut client,
+                    &mut config,
+                    &CancellationToken::new(),
+                    &mut completion,
+                    &tracing::Span::none(),
+                )
+                .await;
+                assert!(after_429);
+                assert_eq!(config.api_key.as_deref(), Some(console));
+
+                let after_console_400 = apply_retry_decision(
+                    &bad_key,
+                    &mut retry_count,
+                    4,
+                    &RetryPolicy::default(),
+                    &event_tx,
+                    &RequestId::from("rl-both-reject"),
+                    &mut request,
+                    &mut client,
+                    &mut config,
+                    &CancellationToken::new(),
+                    &mut completion,
+                    &tracing::Span::none(),
+                )
+                .await;
+                assert!(
+                    after_console_400,
+                    "console 400 must return to the session before both-rejected"
+                );
+                assert_eq!(config.api_key.as_deref(), Some(session));
+
+                let after_session_400 = apply_retry_decision(
+                    &bad_key,
+                    &mut retry_count,
+                    4,
+                    &RetryPolicy::default(),
+                    &event_tx,
+                    &RequestId::from("rl-both-reject"),
+                    &mut request,
+                    &mut client,
+                    &mut config,
+                    &CancellationToken::new(),
+                    &mut completion,
+                    &tracing::Span::none(),
+                )
+                .await;
+                assert!(
+                    !after_session_400,
+                    "session 400 after console 400 must finish the request"
+                );
+                assert_eq!(
+                    config.session_identity_key.as_deref(),
+                    Some(session),
+                    "both-rejected must not drop the session credential from config"
+                );
+                let expected = crate::prefer_live_primary::both_identities_rejected_user_message();
+                assert!(
+                    expected.contains("SuperGrok session") && expected.contains("console key"),
+                    "clear message must name both labels: {expected}"
+                );
+                loop {
+                    match event_rx.recv().await {
+                        Some(SamplingEvent::Retrying { .. }) => {}
+                        Some(SamplingEvent::Failed { error, .. }) => {
+                            assert!(
+                                error.message.contains("SuperGrok session"),
+                                "failed chrome must name SuperGrok session: {}",
+                                error.message
+                            );
+                            assert!(
+                                error.message.contains("console key"),
+                                "failed chrome must name console key: {}",
+                                error.message
+                            );
+                            assert!(
+                                error.message.contains("rejected"),
+                                "failed chrome must say rejected: {}",
+                                error.message
+                            );
+                            assert_eq!(error.message, expected);
+                            break;
+                        }
+                        other => panic!("expected Failed after both rejected, got {other:?}"),
+                    }
+                }
+                let collected = completion_rx.await.expect("completion sent");
+                let err = collected.result.expect_err("both rejected must fail");
+                assert_eq!(err.to_string(), expected);
+                assert!(
+                    crate::exhausted_identity::is_credential_exhausted(session),
+                    "rejected session is memoized used-up in-process"
+                );
+                assert!(
+                    crate::exhausted_identity::is_credential_exhausted(console),
+                    "rejected console is memoized used-up in-process"
+                );
+            });
+        });
+    }
+
+    /// After a reasoning ChannelToken, stacked retryable HTTP 500s stop at
+    /// [`crate::retry::DEFAULT_TRANSPORT_MAX_RETRIES`] and emit Failed (not a
+    /// 16th attempt). Pre-output inner budget may stay 15.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mid_stream_http_500_after_reasoning_stops_at_transport_cap() {
+        use crate::retry::DEFAULT_TRANSPORT_MAX_RETRIES;
+        use axum::Router;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::response::sse::{Event, Sse};
+        use axum::routing::post;
+        use std::net::SocketAddr;
+        use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+        use tokio::net::TcpListener;
+        use xai_grok_sampling_types::{
+            ConversationItem, ConversationRequest, SyntheticReason, UserItem,
+        };
+
+        struct MockServer {
+            addr: SocketAddr,
+            shutdown_tx: oneshot::Sender<()>,
+        }
+        impl MockServer {
+            async fn spawn(app: Router) -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+                tokio::spawn(async move {
+                    let _ = axum::serve(listener, app)
+                        .with_graceful_shutdown(async move {
+                            let _ = shutdown_rx.await;
+                        })
+                        .await;
+                });
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Self { addr, shutdown_tx }
+            }
+            fn base_url(&self) -> String {
+                format!("http://{}/v1", self.addr)
+            }
+            fn shutdown(self) {
+                let _ = self.shutdown_tx.send(());
+            }
+        }
+
+        let counter = std::sync::Arc::new(AtomicU32::new(0));
+        let counter_handler = std::sync::Arc::clone(&counter);
+        let (flush_tx, flush_rx) = oneshot::channel::<()>();
+        let mut flush_tx = Some(flush_tx);
+        let flush_rx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(flush_rx)));
+        let flush_rx_handler = std::sync::Arc::clone(&flush_rx);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let counter = std::sync::Arc::clone(&counter_handler);
+                let flush_rx = std::sync::Arc::clone(&flush_rx_handler);
+                async move {
+                    let n = counter.fetch_add(1, AtomicOrdering::SeqCst);
+                    if n == 0 {
+                        let reasoning = Event::default().data(
+                            serde_json::json!({
+                                "id": "chatcmpl-test",
+                                "object": "chat.completion.chunk",
+                                "created": 1234567890,
+                                "model": "test-model",
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": { "role": "assistant", "reasoning_content": "planning" },
+                                    "finish_reason": serde_json::Value::Null
+                                }]
+                            })
+                            .to_string(),
+                        );
+                        Sse::new(async_stream::stream! {
+                            yield Ok::<_, std::io::Error>(reasoning);
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            if let Some(rx) = flush_rx.lock().await.take() {
+                                let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
+                            }
+                            yield Err(std::io::Error::other(
+                                "error: Internal error during token generation",
+                            ));
+                        })
+                        .into_response()
+                    } else {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            [(axum::http::header::RETRY_AFTER, "1")],
+                            "error: Internal error during token generation",
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+        let server = MockServer::spawn(app).await;
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let cfg = SamplerConfig {
+            api_key: Some("test-key".into()),
+            failover_api_keys: Vec::new(),
+            base_url: server.base_url(),
+            model: "test-model".into(),
+            max_completion_tokens: Some(1024),
+            context_window: 128_000,
+            max_retries: Some(15),
+            idle_timeout_secs: Some(30),
+            rate_limit_home: Some(std::env::temp_dir().join(format!(
+                "xai-grok-sampler-346-500-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos()
+            ))),
+            ..Default::default()
+        };
+        let policy = RetryPolicy {
+            max_retries: 15,
+            rate_limit_retry_threshold: 2,
+            retry_only_before_output: false,
+        };
+        let handle = crate::SamplerActor::spawn(cfg, policy, event_tx);
+        handle.submit(
+            crate::RequestId::from("req-346-500-cap"),
+            ConversationRequest {
+                items: vec![ConversationItem::User(UserItem {
+                    content: vec![xai_grok_sampling_types::ContentPart::Text {
+                        text: std::sync::Arc::<str>::from("hi"),
+                    }],
+                    synthetic_reason: SyntheticReason::Human,
+                    ..Default::default()
+                })],
+                ..Default::default()
+            },
+        );
+
+        let mut events = Vec::new();
+        let start = tokio::time::Instant::now();
+        let timeout = Duration::from_secs(45);
+        loop {
+            if start.elapsed() >= timeout {
+                panic!(
+                    "drain timed out after {:?}; got {} events: {events:?}",
+                    timeout,
+                    events.len()
+                );
+            }
+            let remaining = timeout - start.elapsed();
+            match tokio::time::timeout(remaining, event_rx.recv()).await {
+                Ok(Some(ev)) => {
+                    if matches!(
+                        ev,
+                        SamplingEvent::ChannelToken {
+                            channel: crate::SamplingChannel::Reasoning,
+                            ..
+                        }
+                    ) {
+                        if let Some(tx) = flush_tx.take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                    let terminal = matches!(
+                        ev,
+                        SamplingEvent::Completed { .. } | SamplingEvent::Failed { .. }
+                    );
+                    events.push(ev);
+                    if terminal {
+                        break;
+                    }
+                }
+                Ok(None) => panic!("event channel closed before terminal"),
+                Err(_) => panic!(
+                    "drain timed out after {:?}; got {} events: {events:?}",
+                    timeout,
+                    events.len()
+                ),
+            }
+        }
+        server.shutdown();
+
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                SamplingEvent::ChannelToken {
+                    channel: crate::SamplingChannel::Reasoning,
+                    ..
+                }
+            )),
+            "first attempt must emit a reasoning ChannelToken, got {events:?}"
+        );
+        match events.last() {
+            Some(SamplingEvent::Failed { .. }) => {}
+            other => panic!("stacked post-output 500s must emit Failed, got {other:?}"),
+        }
+        for ev in &events {
+            if let SamplingEvent::Retrying {
+                max_retries,
+                attempt,
+                ..
+            } = ev
+            {
+                assert_eq!(
+                    *max_retries, MAX_RETRIES_AFTER_STREAMED_OUTPUT,
+                    "Retrying.max_retries after streamed output is {MAX_RETRIES_AFTER_STREAMED_OUTPUT} (idle/non-500 post-output budget), got {max_retries} on attempt {attempt}"
+                );
+            }
+        }
+        let hits = counter.load(AtomicOrdering::SeqCst);
+        assert!(
+            hits < 16,
+            "must not run a 16th attempt; HTTP 500 after reasoning caps at DEFAULT_TRANSPORT_MAX_RETRIES ({DEFAULT_TRANSPORT_MAX_RETRIES}), pre-output inner budget may stay 15, got {hits}"
+        );
+        assert_eq!(
+            hits, DEFAULT_TRANSPORT_MAX_RETRIES,
+            "stacked retryable HTTP 500s after reasoning stop at DEFAULT_TRANSPORT_MAX_RETRIES ({DEFAULT_TRANSPORT_MAX_RETRIES}), got {hits}"
+        );
+    }
+
+    /// Repeated reasoning across two attempts of the same request trips the
+    /// same StreamRepetitionGuard. Covers Responses, Messages, and Chat Completions.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_repetition_guard_persists_across_attempts() {
+        use crate::client::ApiBackend;
+        use crate::events::SamplingErrorKind;
+        use axum::Router;
+        use axum::response::IntoResponse;
+        use axum::response::sse::{Event, Sse};
+        use axum::routing::post;
+        use std::net::SocketAddr;
+        use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+        use tokio::net::TcpListener;
+        use xai_grok_sampling_types::{
+            ConversationItem, ConversationRequest, SyntheticReason, UserItem,
+        };
+
+        struct MockServer {
+            addr: SocketAddr,
+            shutdown_tx: oneshot::Sender<()>,
+        }
+        impl MockServer {
+            async fn spawn(app: Router) -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+                tokio::spawn(async move {
+                    let _ = axum::serve(listener, app)
+                        .with_graceful_shutdown(async move {
+                            let _ = shutdown_rx.await;
+                        })
+                        .await;
+                });
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Self { addr, shutdown_tx }
+            }
+            fn base_url(&self) -> String {
+                format!("http://{}/v1", self.addr)
+            }
+            fn shutdown(self) {
+                let _ = self.shutdown_tx.send(());
+            }
+        }
+
+        let looping = format!("{} ", crate::stream::DEST_ENCODER_SKIP_LOOP);
+
+        fn chat_reasoning(text: &str) -> Event {
+            Event::default().data(
+                serde_json::json!({
+                    "id": "chatcmpl-test",
+                    "object": "chat.completion.chunk",
+                    "created": 0,
+                    "model": "test-model",
+                    "choices": [{
+                        "index": 0,
+                        "delta": { "role": "assistant", "reasoning_content": text },
+                        "finish_reason": serde_json::Value::Null
+                    }]
+                })
+                .to_string(),
+            )
+        }
+        fn chat_done(text: &str) -> Vec<Event> {
+            vec![
+                Event::default().data(
+                    serde_json::json!({
+                        "id": "chatcmpl-test",
+                        "object": "chat.completion.chunk",
+                        "created": 0,
+                        "model": "test-model",
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "content": text },
+                            "finish_reason": "stop"
+                        }]
+                    })
+                    .to_string(),
+                ),
+                Event::default().data("[DONE]"),
+            ]
+        }
+        fn responses_reasoning(text: &str, seq: u32) -> Event {
+            Event::default()
+                .event("response.reasoning_summary_text.delta")
+                .data(
+                    serde_json::json!({
+                        "type": "response.reasoning_summary_text.delta",
+                        "delta": text,
+                        "item_id": "reasoning_item_1",
+                        "output_index": 0,
+                        "sequence_number": seq,
+                        "summary_index": 0
+                    })
+                    .to_string(),
+                )
+        }
+        fn responses_completed() -> Event {
+            Event::default().event("response.completed").data(
+                serde_json::json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_test",
+                        "object": "response",
+                        "created_at": 0,
+                        "model": "test-model",
+                        "status": "completed",
+                        "output": [{
+                            "type": "message",
+                            "id": "msg_test",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "ok"}]
+                        }]
+                    }
+                })
+                .to_string(),
+            )
+        }
+        fn messages_thinking_start() -> Vec<Event> {
+            vec![
+                Event::default().event("message_start").data(
+                    serde_json::json!({
+                        "type": "message_start",
+                        "message": {
+                            "id": "msg_1",
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [],
+                            "model": "test-model",
+                            "stop_reason": serde_json::Value::Null,
+                            "stop_sequence": serde_json::Value::Null,
+                            "usage": {"input_tokens": 1, "output_tokens": 1}
+                        }
+                    })
+                    .to_string(),
+                ),
+                Event::default().event("content_block_start").data(
+                    serde_json::json!({
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": {"type": "thinking", "thinking": "", "signature": ""}
+                    })
+                    .to_string(),
+                ),
+            ]
+        }
+        fn messages_thinking_delta(text: &str) -> Event {
+            Event::default().event("content_block_delta").data(
+                serde_json::json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "thinking_delta", "thinking": text}
+                })
+                .to_string(),
+            )
+        }
+        fn messages_complete_ok() -> Vec<Event> {
+            vec![
+                Event::default().event("content_block_stop").data(
+                    serde_json::json!({"type": "content_block_stop", "index": 0}).to_string(),
+                ),
+                Event::default().event("content_block_start").data(
+                    serde_json::json!({
+                        "type": "content_block_start",
+                        "index": 1,
+                        "content_block": {"type": "text", "text": ""}
+                    })
+                    .to_string(),
+                ),
+                Event::default().event("content_block_delta").data(
+                    serde_json::json!({
+                        "type": "content_block_delta",
+                        "index": 1,
+                        "delta": {"type": "text_delta", "text": "ok"}
+                    })
+                    .to_string(),
+                ),
+                Event::default().event("content_block_stop").data(
+                    serde_json::json!({"type": "content_block_stop", "index": 1}).to_string(),
+                ),
+                Event::default().event("message_delta").data(
+                    serde_json::json!({
+                        "type": "message_delta",
+                        "delta": {"stop_reason": "end_turn", "stop_sequence": serde_json::Value::Null},
+                        "usage": {"output_tokens": 2}
+                    })
+                    .to_string(),
+                ),
+                Event::default().event("message_stop").data(
+                    serde_json::json!({"type": "message_stop"}).to_string(),
+                ),
+            ]
+        }
+
+        async fn run_backend(
+            backend: ApiBackend,
+            route: &'static str,
+            looping: &str,
+            attempt_events: impl Fn(u32) -> axum::response::Response + Send + Sync + 'static,
+        ) {
+            let counter = std::sync::Arc::new(AtomicU32::new(0));
+            let counter_handler = std::sync::Arc::clone(&counter);
+            let attempt_events = std::sync::Arc::new(attempt_events);
+            let app = Router::new().route(
+                route,
+                post(move || {
+                    let counter = std::sync::Arc::clone(&counter_handler);
+                    let attempt_events = std::sync::Arc::clone(&attempt_events);
+                    async move {
+                        let n = counter.fetch_add(1, AtomicOrdering::SeqCst);
+                        attempt_events(n)
+                    }
+                }),
+            );
+            let server = MockServer::spawn(app).await;
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+            let mut cfg = SamplerConfig {
+                api_key: Some("test-key".into()),
+                failover_api_keys: Vec::new(),
+                base_url: server.base_url(),
+                model: "test-model".into(),
+                max_completion_tokens: Some(1024),
+                context_window: 128_000,
+                max_retries: Some(3),
+                idle_timeout_secs: Some(30),
+                api_backend: backend.clone(),
+                rate_limit_home: Some(std::env::temp_dir().join(format!(
+                    "xai-grok-sampler-346-guard-{}-{}-{:?}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .expect("clock")
+                        .as_nanos(),
+                    backend
+                ))),
+                ..Default::default()
+            };
+            let _ = cfg.api_backend;
+            cfg.api_backend = backend.clone();
+            let policy = RetryPolicy {
+                max_retries: 3,
+                rate_limit_retry_threshold: 2,
+                retry_only_before_output: false,
+            };
+            let handle = crate::SamplerActor::spawn(cfg, policy, event_tx);
+            handle.submit(
+                crate::RequestId::from("req-346-guard"),
+                ConversationRequest {
+                    items: vec![ConversationItem::User(UserItem {
+                        content: vec![xai_grok_sampling_types::ContentPart::Text {
+                            text: std::sync::Arc::<str>::from("hi"),
+                        }],
+                        synthetic_reason: SyntheticReason::Human,
+                        ..Default::default()
+                    })],
+                    ..Default::default()
+                },
+            );
+            let mut events = Vec::new();
+            let start = tokio::time::Instant::now();
+            let timeout = Duration::from_secs(30);
+            loop {
+                if start.elapsed() >= timeout {
+                    panic!(
+                        "{backend:?} drain timed out; got {} events: {events:?}",
+                        events.len()
+                    );
+                }
+                let remaining = timeout - start.elapsed();
+                match tokio::time::timeout(remaining, event_rx.recv()).await {
+                    Ok(Some(ev)) => {
+                        let terminal = matches!(
+                            ev,
+                            SamplingEvent::Completed { .. } | SamplingEvent::Failed { .. }
+                        );
+                        events.push(ev);
+                        if terminal {
+                            break;
+                        }
+                    }
+                    Ok(None) => panic!("{backend:?} event channel closed before terminal"),
+                    Err(_) => panic!(
+                        "{backend:?} drain timed out; got {} events: {events:?}",
+                        events.len()
+                    ),
+                }
+            }
+            server.shutdown();
+            match events.last() {
+                Some(SamplingEvent::Failed { error, .. }) => {
+                    assert_eq!(
+                        error.kind,
+                        SamplingErrorKind::RepetitiveGeneration,
+                        "{backend:?} same StreamRepetitionGuard must trip across attempts, got {events:?}"
+                    );
+                }
+                other => panic!(
+                    "{backend:?} expected Failed(RepetitiveGeneration) from a persisted guard, got {other:?}; events={events:?}"
+                ),
+            }
+            let _ = looping;
+        }
+
+        let looping_chat = looping.clone();
+        run_backend(
+            ApiBackend::ChatCompletions,
+            "/v1/chat/completions",
+            &looping,
+            {
+                let looping = looping_chat;
+                move |n| {
+                    if n == 0 {
+                        let a = chat_reasoning(&looping);
+                        let b = chat_reasoning(&looping);
+                        Sse::new(async_stream::stream! {
+                            yield Ok::<_, std::io::Error>(a);
+                            yield Ok(b);
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            yield Err(std::io::Error::other("retry attempt"));
+                        })
+                        .into_response()
+                    } else {
+                        let mut evs = vec![chat_reasoning(&looping)];
+                        evs.extend(chat_done("ok"));
+                        Sse::new(futures_util::stream::iter(
+                            evs.into_iter().map(Ok::<_, std::convert::Infallible>),
+                        ))
+                        .into_response()
+                    }
+                }
+            },
+        )
+        .await;
+
+        let looping_resp = looping.clone();
+        run_backend(ApiBackend::Responses, "/v1/responses", &looping, {
+            let looping = looping_resp;
+            move |n| {
+                if n == 0 {
+                    let a = responses_reasoning(&looping, 1);
+                    let b = responses_reasoning(&looping, 2);
+                    Sse::new(async_stream::stream! {
+                        yield Ok::<_, std::io::Error>(a);
+                        yield Ok(b);
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        yield Err(std::io::Error::other("retry attempt"));
+                    })
+                    .into_response()
+                } else {
+                    let evs = vec![responses_reasoning(&looping, 1), responses_completed()];
+                    Sse::new(futures_util::stream::iter(
+                        evs.into_iter().map(Ok::<_, std::convert::Infallible>),
+                    ))
+                    .into_response()
+                }
+            }
+        })
+        .await;
+
+        let looping_msg = looping.clone();
+        run_backend(ApiBackend::Messages, "/v1/messages", &looping, {
+            let looping = looping_msg;
+            move |n| {
+                if n == 0 {
+                    let mut start = messages_thinking_start();
+                    start.push(messages_thinking_delta(&looping));
+                    start.push(messages_thinking_delta(&looping));
+                    Sse::new(async_stream::stream! {
+                        for ev in start {
+                            yield Ok::<_, std::io::Error>(ev);
+                        }
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        yield Err(std::io::Error::other("retry attempt"));
+                    })
+                    .into_response()
+                } else {
+                    let mut evs = messages_thinking_start();
+                    evs.push(messages_thinking_delta(&looping));
+                    evs.extend(messages_complete_ok());
+                    Sse::new(futures_util::stream::iter(
+                        evs.into_iter().map(Ok::<_, std::convert::Infallible>),
+                    ))
+                    .into_response()
+                }
+            }
+        })
+        .await;
     }
 }

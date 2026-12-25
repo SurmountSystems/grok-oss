@@ -78,6 +78,30 @@ fn recipe_body(justfile: &str, name: &str) -> String {
     out
 }
 
+fn recipe_defined(justfile: &str, name: &str) -> bool {
+    justfile
+        .lines()
+        .any(|line| recipe_starts(line, name) && looks_like_recipe_header(line))
+}
+
+fn recipe_has_attr_before(justfile: &str, name: &str, attr: &str) -> bool {
+    let mut saw = false;
+    for line in justfile.lines() {
+        let t = line.trim();
+        if t == attr {
+            saw = true;
+            continue;
+        }
+        if recipe_starts(line, name) && looks_like_recipe_header(line) {
+            return saw;
+        }
+        if looks_like_recipe_header(line) {
+            saw = false;
+        }
+    }
+    false
+}
+
 fn quality_src(root: &Path) -> String {
     let mut s = read(root, "flake.nix");
     s.push('\n');
@@ -85,6 +109,36 @@ fn quality_src(root: &Path) -> String {
     s.push('\n');
     s.push_str(&read(root, "flake/workspace-named-test.nix"));
     s
+}
+
+fn assert_jobs_helper_pins_80(src: &str, where_: &str) {
+    assert!(
+        src.contains("NIX_BUILD_CORES:-80"),
+        "{where_} must default cargoJobs from NIX_BUILD_CORES to 80:\n{src}"
+    );
+    assert!(
+        src.contains("cargoJobs=80"),
+        "{where_} must fall back and pin cargoJobs to 80:\n{src}"
+    );
+    assert!(
+        src.contains("\"$cargoJobs\" -gt 80")
+            || src.contains("cargoJobs\" -gt 80")
+            || src.contains("\"${cargoJobs}\" -gt 80"),
+        "{where_}: when NIX_BUILD_CORES is greater than 80, cargo jobs stay capped at 80:\n{src}"
+    );
+    assert!(
+        src.contains("\"$cargoJobs\" -le 80")
+            || src.contains("cargoJobs\" -le 80")
+            || src.contains("\"${cargoJobs}\" -le 80"),
+        "{where_}: when NIX_BUILD_CORES is 80 or less (including 0, 1, and 2 through 79), cargo jobs must become 80:\n{src}"
+    );
+    assert!(
+        (src.contains("\"$linkJobs\" -gt 80")
+            || src.contains("linkJobs\" -gt 80")
+            || src.contains("\"${linkJobs}\" -gt 80"))
+            && src.contains("linkJobs=80"),
+        "{where_} must cap linkJobs at 80:\n{src}"
+    );
 }
 
 fn quality_gate_build_phase(quality_nix: &str) -> &str {
@@ -131,6 +185,357 @@ fn toml_bracket_list<'a>(src: &'a str, key: &str) -> &'a str {
         .find(']')
         .unwrap_or_else(|| panic!("{key} list must close"));
     &rest[open..=open + close]
+}
+
+fn toml_table_body(src: &str, name: &str) -> Option<String> {
+    let header = format!("[{name}]");
+    let header_sp = format!("{header} ");
+    let mut taking = false;
+    let mut out = String::new();
+    for line in src.lines() {
+        let t = line.trim();
+        if taking {
+            if t.starts_with('[') {
+                break;
+            }
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if t == header || t.starts_with(&header_sp) {
+            taking = true;
+        }
+    }
+    taking.then_some(out)
+}
+
+fn toml_key_is_false(body: &str, key: &str) -> bool {
+    for line in body.lines() {
+        let t = line.trim();
+        if t.starts_with('#') {
+            continue;
+        }
+        let t = t.split('#').next().unwrap_or("").trim();
+        let Some((k, v)) = t.split_once('=') else {
+            continue;
+        };
+        if k.trim() == key && v.trim() == "false" {
+            return true;
+        }
+    }
+    false
+}
+
+fn workspace_member_dirs(root: &Path, workspace_toml: &str) -> Vec<PathBuf> {
+    let list = toml_bracket_list(workspace_toml, "members =");
+    let inner = list.trim().trim_start_matches('[').trim_end_matches(']');
+    let mut out = Vec::new();
+    for part in inner.split(',') {
+        let t = part.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let t = t.split('#').next().unwrap_or("").trim();
+        let t = t.trim_matches('"').trim();
+        if t.is_empty() {
+            continue;
+        }
+        out.push(root.join(t));
+    }
+    out
+}
+
+fn lib_src_dir(crate_dir: &Path, manifest: &str) -> PathBuf {
+    let Some(body) = toml_table_body(manifest, "lib") else {
+        return crate_dir.join("src");
+    };
+    for line in body.lines() {
+        let t = line.trim();
+        if t.starts_with('#') {
+            continue;
+        }
+        let t = t.split('#').next().unwrap_or("").trim();
+        let Some((k, v)) = t.split_once('=') else {
+            continue;
+        };
+        if k.trim() != "path" {
+            continue;
+        }
+        let path = v.trim().trim_matches('"');
+        if path.is_empty() {
+            continue;
+        }
+        let full = crate_dir.join(path);
+        if let Some(parent) = full.parent() {
+            return parent.to_path_buf();
+        }
+    }
+    crate_dir.join("src")
+}
+
+fn walk_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut ents: Vec<_> = rd.flatten().collect();
+    ents.sort_by_key(|e| e.path());
+    for ent in ents {
+        let p = ent.path();
+        let name = ent.file_name();
+        if p.is_dir() {
+            if name == "target" || name == ".git" {
+                continue;
+            }
+            walk_rs_files(&p, out);
+            continue;
+        }
+        if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(p);
+        }
+    }
+}
+
+fn strip_line_doc(trimmed: &str) -> Option<&str> {
+    if let Some(rest) = trimmed.strip_prefix("///") {
+        if rest.starts_with('/') {
+            return None;
+        }
+        return Some(rest.strip_prefix(' ').unwrap_or(rest));
+    }
+    if let Some(rest) = trimmed.strip_prefix("//!") {
+        return Some(rest.strip_prefix(' ').unwrap_or(rest));
+    }
+    None
+}
+
+fn strip_block_doc_open(trimmed: &str) -> Option<(&str, bool)> {
+    if trimmed.starts_with("/***") {
+        return None;
+    }
+    let rest = if let Some(r) = trimmed.strip_prefix("/**") {
+        r
+    } else {
+        trimmed.strip_prefix("/*!")?
+    };
+    if let Some(idx) = rest.find("*/") {
+        Some((rest[..idx].trim(), true))
+    } else {
+        Some((rest, false))
+    }
+}
+
+fn push_block_doc_line(cur: &mut String, line: &str) {
+    let t = line.trim_start();
+    let t = t
+        .strip_prefix('*')
+        .map(|r| r.strip_prefix(' ').unwrap_or(r))
+        .unwrap_or(t);
+    cur.push_str(t);
+    cur.push('\n');
+}
+
+fn rust_source_doc_markdown_blocks(src: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut cur = String::new();
+    let mut in_block_doc = false;
+    let flush = |cur: &mut String, blocks: &mut Vec<String>| {
+        if !cur.is_empty() {
+            blocks.push(std::mem::take(cur));
+        }
+    };
+    for line in src.lines() {
+        if in_block_doc {
+            if let Some(idx) = line.find("*/") {
+                push_block_doc_line(&mut cur, &line[..idx]);
+                in_block_doc = false;
+                flush(&mut cur, &mut blocks);
+            } else {
+                push_block_doc_line(&mut cur, line);
+            }
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if let Some(rest) = strip_line_doc(trimmed) {
+            cur.push_str(rest);
+            cur.push('\n');
+            continue;
+        }
+        if let Some((body, closed)) = strip_block_doc_open(trimmed) {
+            in_block_doc = !closed;
+            push_block_doc_line(&mut cur, body);
+            if closed {
+                flush(&mut cur, &mut blocks);
+            }
+            continue;
+        }
+        flush(&mut cur, &mut blocks);
+    }
+    flush(&mut cur, &mut blocks);
+    blocks
+}
+
+fn rustdoc_info_tokens(info: &str) -> Vec<String> {
+    info.split(|c: char| c == ',' || c.is_whitespace())
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+fn is_rustdoc_fence_attr(tok: &str) -> bool {
+    matches!(
+        tok,
+        "ignore"
+            | "should_panic"
+            | "no_run"
+            | "compile_fail"
+            | "test_harness"
+            | "standalone_crate"
+            | "rust"
+    ) || tok.starts_with("edition")
+        || tok.starts_with("ignore-")
+        || tok.starts_with("custom")
+}
+
+fn rustdoc_fence_is_runnable(info: &str) -> bool {
+    let tokens = rustdoc_info_tokens(info);
+    if let Some(first) = tokens.first() {
+        if !is_rustdoc_fence_attr(first) {
+            return false;
+        }
+    }
+    for t in &tokens {
+        if t == "ignore" || t.starts_with("ignore-") || t == "no_run" || t == "compile_fail" {
+            return false;
+        }
+    }
+    true
+}
+
+fn fence_marker(trimmed: &str) -> Option<(char, usize, &str)> {
+    let ch = trimmed.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let n = trimmed.chars().take_while(|c| *c == ch).count();
+    if n < 3 {
+        return None;
+    }
+    Some((ch, n, trimmed[n..].trim()))
+}
+
+fn markdown_runnable_rustdoc_fence_infos(md: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_fence: Option<(char, usize, bool, String)> = None;
+    for line in md.lines() {
+        let trimmed = line.trim_start();
+        if let Some((ch, n, runnable, info)) = in_fence.as_ref() {
+            if let Some((close_ch, close_n, rest)) = fence_marker(trimmed) {
+                if close_ch == *ch && close_n >= *n && rest.is_empty() {
+                    if *runnable {
+                        out.push(info.clone());
+                    }
+                    in_fence = None;
+                    continue;
+                }
+            }
+            continue;
+        }
+        if let Some((ch, n, info)) = fence_marker(trimmed) {
+            in_fence = Some((ch, n, rustdoc_fence_is_runnable(info), info.to_string()));
+        }
+    }
+    if let Some((_, _, true, info)) = in_fence {
+        out.push(info);
+    }
+    out
+}
+
+fn rust_source_has_runnable_rustdoc_fence(src: &str) -> bool {
+    rust_source_doc_markdown_blocks(src)
+        .iter()
+        .any(|md| !markdown_runnable_rustdoc_fence_infos(md).is_empty())
+}
+
+fn non_comment_lines(src: &str) -> Vec<&str> {
+    src.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect()
+}
+
+fn rustdocflags_mold_assignment(line: &str) -> bool {
+    line.contains(r#"RUSTDOCFLAGS="-C link-arg=-fuse-ld=mold""#)
+        || line.contains(r#"RUSTDOCFLAGS = "-C link-arg=-fuse-ld=mold""#)
+}
+
+fn rustdocflags_mold_next_to_rustflags(src: &str, where_: &str) {
+    const MOLD: &str = "-C link-arg=-fuse-ld=mold";
+    let lines: Vec<&str> = src.lines().collect();
+    let mut found = false;
+    for (i, line) in lines.iter().enumerate() {
+        if !line.contains("RUSTDOCFLAGS") || !line.contains(MOLD) {
+            continue;
+        }
+        found = true;
+        assert!(
+            rustdocflags_mold_assignment(line),
+            "{where_} must set RUSTDOCFLAGS={MOLD:?} (quoted):\n{line}"
+        );
+        let lo = i.saturating_sub(3);
+        let hi = (i + 3).min(lines.len().saturating_sub(1));
+        let window = lines[lo..=hi].join("\n");
+        assert!(
+            window.contains("RUSTFLAGS") && window.contains(MOLD),
+            "{where_} must export RUSTDOCFLAGS={MOLD:?} next to RUSTFLAGS:\n{window}"
+        );
+    }
+    assert!(
+        found,
+        "{where_} must export RUSTDOCFLAGS=\"{MOLD}\" next to RUSTFLAGS"
+    );
+}
+
+fn quality_doctest_command_line<'a>(src: &'a str, where_: &str) -> &'a str {
+    let hits: Vec<&str> = src
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            !l.starts_with('#')
+                && !l.starts_with("echo ")
+                && !l.starts_with("echo\t")
+                && l.contains("cargo test")
+                && l.contains("--doc")
+        })
+        .collect();
+    assert_eq!(
+        hits.len(),
+        1,
+        "{where_} must run one cargo test --doc command, not {n}: {hits:?}",
+        n = hits.len()
+    );
+    hits[0]
+}
+
+fn records_phase_wall(src: &str, phase: &str) -> bool {
+    let lower = src.to_ascii_lowercase();
+    let p = phase.to_ascii_lowercase();
+    if lower.contains(&format!("{p}_wall")) || lower.contains(&format!("wall_{p}")) {
+        return true;
+    }
+    src.lines().any(|line| {
+        let l = line.to_ascii_lowercase();
+        l.contains("echo")
+            && l.contains(&p)
+            && (l.contains("wall=") || l.contains("wall:") || l.contains(" wall"))
+    })
+}
+
+fn measures_wall_clock(src: &str) -> bool {
+    src.contains("date +%s")
+        || src.contains("EPOCHSECONDS")
+        || src.contains("EPOCHREALTIME")
+        || src.contains("$SECONDS")
+        || src.contains("${SECONDS}")
 }
 
 #[test]
@@ -271,7 +676,7 @@ fn check_remote_quotes_quality_attr_and_nix_retry_uses_argv() {
         .find("cargo nextest run --workspace --locked")
         .expect("check-remote nextest");
     let doc_at = remote
-        .find("cargo test --workspace --doc --locked")
+        .find("workspace_run_make_jobserver cargo test --doc --locked")
         .expect("check-remote doctests");
     assert!(
         fmt_at < clippy_at && clippy_at < nextest_at && nextest_at < doc_at,
@@ -377,6 +782,102 @@ fn check_remote_prints_quality_receipt_on_cache_hit() {
     );
 }
 
+fn assert_install_remote_path_flake_gc_root(install: &str) {
+    assert!(
+        install.contains("require_remote_builder"),
+        "just install must call require_remote_builder:\n{install}"
+    );
+    assert!(
+        install.contains("GROK_NIX_OUT_LINK"),
+        "just install must set GROK_NIX_OUT_LINK:\n{install}"
+    );
+    assert!(
+        install.contains("#grok-oss-remote"),
+        "just install must build #grok-oss-remote:\n{install}"
+    );
+    assert!(
+        install.contains("XDG_STATE_HOME") && install.contains(".local/state}/grok-oss"),
+        "just install must pin the GC root under XDG_STATE_HOME / .local/state}}/grok-oss:\n{install}"
+    );
+    assert!(
+        install.contains("grok-oss.prev"),
+        "just install must back up grok-oss.prev:\n{install}"
+    );
+    assert!(
+        install.contains(".grok-oss-wrapped"),
+        "just install must check .grok-oss-wrapped rather than stripping the wrapper:\n{install}"
+    );
+    assert!(
+        !install.contains("strip --strip-unneeded"),
+        "just install must not strip the wrapProgram wrapper:\n{install}"
+    );
+    assert!(
+        !install.contains("cargo build --release"),
+        "just install must not cargo build --release:\n{install}"
+    );
+    assert!(
+        !install.contains("?rev="),
+        "just install must not pass ?rev= (that drops dirty staged files):\n{install}"
+    );
+    assert!(
+        install.contains("/home/nixbuilder/grok-oss-src"),
+        "just install must rsync into /home/nixbuilder/grok-oss-src:\n{install}"
+    );
+    assert!(
+        install.contains("path:/home/nixbuilder/grok-oss-src#grok-oss-remote"),
+        "just install must build path:/home/nixbuilder/grok-oss-src#grok-oss-remote:\n{install}"
+    );
+    assert!(
+        install.contains(".grok-git-sha"),
+        "just install must write .grok-git-sha:\n{install}"
+    );
+    assert!(
+        install.contains("git rev-parse --short=12 HEAD"),
+        "just install must stamp .grok-git-sha from git rev-parse --short=12 HEAD:\n{install}"
+    );
+    assert!(
+        !install.contains(".git/"),
+        "just install must not copy .git/:\n{install}"
+    );
+    assert!(
+        !install.contains("grok-oss-install-src"),
+        "just install must not rsync into grok-oss-install-src:\n{install}"
+    );
+    assert!(
+        !install.contains("git+file"),
+        "just install must not use a git+file flake URI:\n{install}"
+    );
+    assert!(
+        install.contains("git ls-files -z --cached --others --exclude-standard"),
+        "just install must snapshot with git ls-files -z --cached --others --exclude-standard:\n{install}"
+    );
+    assert!(
+        install.contains("nix copy --from"),
+        "just install must nix copy --from the builder store:\n{install}"
+    );
+    assert!(
+        install.contains("--print-out-paths"),
+        "just install must pass --print-out-paths on the remote nix build:\n{install}"
+    );
+    assert!(
+        install.contains("nix-store --add-root"),
+        "just install must pin the copied path with nix-store --add-root:\n{install}"
+    );
+    let install_code: String = install
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !install_code.contains("nix_retry"),
+        "just install must not call nix_retry:\n{install}"
+    );
+    assert!(
+        !install_code.contains("GROK_NIX_FORCE_REMOTE=1"),
+        "just install must not set GROK_NIX_FORCE_REMOTE=1:\n{install}"
+    );
+}
+
 #[test]
 fn just_install_does_not_cargo_install_ripgrep() {
     let Some(root) = skip_or_root() else {
@@ -394,17 +895,379 @@ fn just_install_does_not_cargo_install_ripgrep() {
             && !install.contains("target/bundle-rg"),
         "just install must not point GROK_TOOLS_BUNDLE_RG_PATH at a sidecar rg:\n{install}"
     );
-    assert!(
-        install.contains("cargo build --release -p xai-grok-pager-bin"),
-        "just install is cargo build --release of the pager:\n{install}"
-    );
-    assert!(
-        install.contains("nice -n 19") && install.contains("cargo build --release"),
-        "just install nices the cargo build so it yields the machine:\n{install}"
-    );
+    assert_install_remote_path_flake_gc_root(&install);
     assert!(
         !install.contains("github.com/BurntSushi"),
         "just install must not curl GitHub for ripgrep:\n{install}"
+    );
+}
+
+#[test]
+fn just_install_builds_remote_path_flake_without_git_and_pins_gc_root() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let install = recipe_body(&just, "install");
+    assert_install_remote_path_flake_gc_root(&install);
+}
+
+#[test]
+fn just_install_builds_on_builder_over_ssh_and_copies_only_the_output() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let install = recipe_body(&just, "install");
+    let install_code: String = install
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let remote = recipe_body(&just, "check-remote");
+
+    assert!(
+        !install_code.contains("nix_retry"),
+        "just install must not call nix_retry:\n{install}"
+    );
+    assert!(
+        !install_code.contains("GROK_NIX_FORCE_REMOTE=1"),
+        "just install must not set GROK_NIX_FORCE_REMOTE=1:\n{install}"
+    );
+    assert!(
+        install.contains("nix copy --from"),
+        "just install must nix copy --from the builder store:\n{install}"
+    );
+    assert!(
+        install.contains("/home/nixbuilder/grok-oss-src"),
+        "just install must rsync into /home/nixbuilder/grok-oss-src:\n{install}"
+    );
+    assert_install_remote_path_flake_gc_root(&install);
+
+    assert!(
+        install.contains("just require_remote_builder"),
+        "just install must call just require_remote_builder:\n{install}"
+    );
+    assert!(
+        install.contains(
+            r#"GROK_NIX_OUT_LINK="${XDG_STATE_HOME:-$HOME/.local/state}/grok-oss/grok-oss-remote""#
+        ) && install.contains(r#"mkdir -p "$(dirname -- "${GROK_NIX_OUT_LINK}")""#),
+        "just install must set GROK_NIX_OUT_LINK under XDG_STATE_HOME / .local/state/grok-oss and mkdir -p its directory:\n{install}"
+    );
+    assert!(
+        install.contains("GROK_NIX_BUILDERS_FILE")
+            && install.contains(
+                r#"extra_ssh="-o UserKnownHostsFile=${known_hosts} -o StrictHostKeyChecking=yes""#
+            )
+            && install.contains(r#"export NIX_SSHOPTS="${NIX_SSHOPTS} ${extra_ssh}""#)
+            && install.contains(r#"export NIX_SSHOPTS="${extra_ssh}""#),
+        "just install must use the same NIX_SSHOPTS known_hosts options as check-remote:\n{install}"
+    );
+    assert!(
+        remote.contains(
+            r#"extra_ssh="-o UserKnownHostsFile=${known_hosts} -o StrictHostKeyChecking=yes""#
+        ) && remote.contains(r#"awk '$1 ~ /^ssh-ng:/ { print $1; exit }'"#),
+        "check-remote still owns the NIX_SSHOPTS and machines-file ssh destination that install must match:\n{remote}"
+    );
+    assert!(
+        install.contains(r#"awk '$1 ~ /^ssh-ng:/ { print $1; exit }'"#)
+            && install.contains("store_uri")
+            && install.contains("ssh_spec")
+            && (install.contains(r#"${builder_field#ssh-ng://}"#)
+                || install.contains(r#"${store_uri#ssh-ng://}"#)
+                || install.contains(r#"${ssh_spec#ssh-ng://}"#)),
+        "just install must take the machines-file ssh destination from the first ssh-ng:// field:\n{install}"
+    );
+    assert!(
+        !install_code.contains(r#"store_uri="${store_uri%%\?*}"#),
+        "just install must keep the ssh-ng query string on store_uri for nix copy:\n{install}"
+    );
+    assert!(
+        install.contains("git ls-files -z --cached --others --exclude-standard")
+            && install.contains("rsync -a --from0 --delete-missing-args --files-from=-")
+            && install.contains(r#"trap 'rm -rf "$snapshot"' EXIT"#),
+        "just install must snapshot tracked and untracked files like check-remote:\n{install}"
+    );
+    assert!(
+        !install.contains(".git/")
+            && !install.contains("git+file")
+            && !install.contains("grok-oss-install-src"),
+        "just install must not copy .git/, must not use git+file, and must not rsync grok-oss-install-src:\n{install}"
+    );
+    assert!(
+        install.contains(r#"find "$snapshot" -type d -name target"#) && install.contains("exit 2"),
+        "just install must exit 2 if the snapshot still contains a directory named target:\n{install}"
+    );
+    assert!(
+        install.contains(r#"${snapshot}/.grok-git-sha"#)
+            && install.contains("git rev-parse --short=12 HEAD")
+            && install.contains("unknown"),
+        "just install must write ${{snapshot}}/.grok-git-sha from git rev-parse --short=12 HEAD, or unknown if that fails:\n{install}"
+    );
+    for line in install.lines() {
+        let t = line.trim();
+        if t.starts_with('#') || !t.contains(".grok-git-sha") {
+            continue;
+        }
+        assert!(
+            t.contains(r#"${snapshot}/.grok-git-sha"#),
+            "just install must write .grok-git-sha only inside the snapshot temp dir:\n{t}"
+        );
+    }
+    let target_at = install
+        .find(r#"find "$snapshot" -type d -name target"#)
+        .expect("just install must name the snapshot target guard");
+    let sha_at = install
+        .find(r#"${snapshot}/.grok-git-sha"#)
+        .expect("just install must write ${snapshot}/.grok-git-sha");
+    let remote_rsync_at = install
+        .find(r#"${ssh_spec}:${remote_src}/"#)
+        .expect("just install must rsync the snapshot to ${ssh_spec}:${remote_src}/");
+    assert!(
+        target_at < sha_at && sha_at < remote_rsync_at,
+        "just install must write ${{snapshot}}/.grok-git-sha after the target guard and before the rsync to ${{remote_src}}:\n{install}"
+    );
+    assert!(
+        install.contains(r#"remote_src="/home/nixbuilder/grok-oss-src""#)
+            && !install.contains("grok-oss-install-src"),
+        "just install remote_src is /home/nixbuilder/grok-oss-src, not grok-oss-install-src:\n{install}"
+    );
+    assert!(
+        install.contains(r#"ssh -o BatchMode=yes ${NIX_SSHOPTS}"#)
+            && install.contains("mkdir -p")
+            && install.contains("rsync -a --delete --exclude target")
+            && install.contains(r#"-e "ssh -o BatchMode=yes ${NIX_SSHOPTS}""#),
+        "just install must ssh mkdir -p then rsync -a --delete --exclude target the snapshot to grok-oss-src:\n{install}"
+    );
+    assert!(
+        install.contains(
+            r#"nix build --cores $(just builder_cores) --no-link --print-out-paths 'path:/home/nixbuilder/grok-oss-src#grok-oss-remote'"#
+        ) && install.contains(r#"ssh -o BatchMode=yes ${NIX_SSHOPTS}"#),
+        "just install must ssh nix build with NIX_SSHOPTS, just builder_cores, --no-link --print-out-paths path:/home/nixbuilder/grok-oss-src#grok-oss-remote:\n{install}"
+    );
+    assert!(
+        install.contains("out_path")
+            && install.contains("/nix/store/")
+            && (install.contains("exactly one")
+                || install.contains("grep -c")
+                || install.contains("wc -l")),
+        "just install must fail unless the remote build prints exactly one /nix/store output path into out_path:\n{install}"
+    );
+    assert!(
+        install.contains(r#"nix copy --from "${store_uri}""#)
+            && install.contains("--no-check-sigs")
+            && install.to_ascii_lowercase().contains("signature"),
+        "just install must nix copy --from store_uri, then retry once with --no-check-sigs only on a signature-check failure:\n{install}"
+    );
+    let first_copy = install
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.starts_with('#') && line.contains("nix copy --from"));
+    assert!(
+        first_copy.is_some_and(|line| !line.contains("--no-check-sigs")),
+        "just install first nix copy must require signatures:\n{install}"
+    );
+    assert!(
+        install.contains(r#"nix-store --add-root "${GROK_NIX_OUT_LINK}" --realise "${out_path}""#),
+        "just install must nix-store --add-root GROK_NIX_OUT_LINK --realise out_path:\n{install}"
+    );
+
+    let print_at = install
+        .find("--print-out-paths")
+        .expect("just install remote nix build must pass --print-out-paths");
+    let copy_at = install
+        .find("nix copy --from")
+        .expect("just install must nix copy --from the builder");
+    let root_at = install
+        .find("nix-store --add-root")
+        .expect("just install must nix-store --add-root");
+    let prev_at = install
+        .find("grok-oss.prev")
+        .expect("just install must name grok-oss.prev");
+    let wrap_at = install
+        .find("install -Dm755")
+        .expect("just install must install -Dm755 the wrapProgram wrapper");
+    assert!(
+        print_at < copy_at && copy_at < root_at && root_at < prev_at && prev_at < wrap_at,
+        "just install order is remote build, nix copy --from, nix-store --add-root, grok-oss.prev, then wrapProgram so a remote failure leaves grok-oss.prev untouched:\n{install}"
+    );
+    assert!(
+        install.contains(r#"${GROK_NIX_OUT_LINK}/bin/grok-oss"#)
+            && install.contains("cp -p")
+            && install.contains("grok-oss.prev")
+            && install.contains("ln -sfn")
+            && install.contains(".local/bin/grok-oss")
+            && install.contains("--version")
+            && install.contains(r#"file "${wrapped}""#)
+            && install.contains(".grok-oss-wrapped"),
+        "just install must keep wrapProgram: require GROK_NIX_OUT_LINK/bin/grok-oss, cp -p grok-oss.prev, install -Dm755, ln -sfn ~/.local/bin/grok-oss, --version, file on .grok-oss-wrapped:\n{install}"
+    );
+    assert!(
+        !install_code.contains("cargo build --release")
+            && !install_code.contains("strip --strip-unneeded")
+            && !install_code.contains("?rev=")
+            && !install_code.contains("--option builders")
+            && !install_code.contains("--option max-jobs 0")
+            && !install_code.contains("--option fallback false"),
+        "just install must not contain ?rev=, cargo build --release, strip --strip-unneeded, --option builders, --option max-jobs 0, or --option fallback false:\n{install}"
+    );
+    for line in install.lines() {
+        let t = line.trim();
+        if t.starts_with('#') || !t.contains("path:") {
+            continue;
+        }
+        assert!(
+            t.contains("ssh")
+                && t.contains("nix build")
+                && t.contains("path:/home/nixbuilder/grok-oss-src#grok-oss-remote"),
+            "path: appears only inside the remote ssh nix build line:\n{t}"
+        );
+    }
+    assert!(
+        !install.contains("git+file://${abs}") && !install.contains("git+file"),
+        "just install must not build git+file://${{abs}} and must not use git+file at all:\n{install}"
+    );
+    for line in install.lines() {
+        let t = line.trim();
+        if t.starts_with('#') || !t.contains("echo") {
+            continue;
+        }
+        assert!(
+            !t.contains("${ssh_spec}")
+                && !t.contains("${store_uri}")
+                && !t.contains("${builder_field}"),
+            "just install must not print the builders destination:\n{t}"
+        );
+    }
+    let install_nix = recipe_body(&just, "install-nix");
+    assert!(
+        install_nix.contains("just install")
+            && !install_nix.contains("nix_retry")
+            && !install_nix.contains("path:"),
+        "install-nix stays just install:\n{install_nix}"
+    );
+}
+
+#[test]
+fn justfile_nix_retry_and_install_have_no_hardcoded_cores_64() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let retry = recipe_body(&just, "nix_retry");
+    let install = recipe_body(&just, "install");
+    assert!(
+        !retry.contains("--cores 64"),
+        "nix_retry recipe body must not hardcode --cores 64:\n{retry}"
+    );
+    assert!(
+        !install.contains("--cores 64"),
+        "just install recipe body must not hardcode --cores 64:\n{install}"
+    );
+    assert!(
+        retry.contains(r#"extra+=(--cores "$(just builder_cores)")"#),
+        "nix_retry GROK_NIX_FORCE_REMOTE=1 must extra+=(--cores \"$(just builder_cores)\"):\n{retry}"
+    );
+    assert!(
+        retry.contains("just builder_cores"),
+        "nix_retry must call just builder_cores, not grok-nix-helper:\n{retry}"
+    );
+    assert!(
+        install.contains("just builder_cores"),
+        "just install must call just builder_cores:\n{install}"
+    );
+    assert!(
+        recipe_defined(&just, "builder_cores"),
+        "justfile must define recipe builder_cores"
+    );
+    assert!(
+        recipe_has_attr_before(&just, "builder_cores", "[private]"),
+        "builder_cores must be a private just recipe"
+    );
+    let cores = recipe_body(&just, "builder_cores");
+    recipe_must_not_nix_build_helper("builder_cores", &cores);
+    let cores_code: String = cores
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !cores_code.contains("grok_helper")
+            && !cores_code.contains("grok_nix_helper_bin")
+            && !cores_code.contains("grok-nix-helper"),
+        "builder_cores is just, not grok-nix-helper:\n{cores}"
+    );
+    assert!(
+        cores.contains("GROK_NIX_BUILDERS_FILE") && cores.contains(".config/nix/machines"),
+        "builder_cores must read GROK_NIX_BUILDERS_FILE or $HOME/.config/nix/machines:\n{cores}"
+    );
+    assert!(
+        cores.contains("$1 ~ /^ssh-ng:") && cores.contains("print $4") && cores.contains("exit"),
+        "builder_cores must take column 4 of the first ssh-ng:// machines line:\n{cores}"
+    );
+    assert!(
+        cores.contains("^[1-9][0-9]*$"),
+        "builder_cores column 4 must match ^[1-9][0-9]*$:\n{cores}"
+    );
+    assert!(
+        cores.contains(r#"printf '%s\n'"#),
+        "builder_cores stdout is that integer and a newline:\n{cores}"
+    );
+    assert!(
+        cores.contains(
+            "builder_cores: the first ssh-ng line in the machines file has no positive integer in column 4 (max-jobs)."
+        ) && cores.contains("exit 2"),
+        "builder_cores must exit 2 with that column-4 miss message:\n{cores}"
+    );
+    assert!(
+        retry.contains(r#"if [[ -z "${GROK_NIX_OUT_LINK:-}" ]]; then"#)
+            && retry.contains(r#"extra+=(--store "${store_uri}")"#),
+        "GROK_NIX_OUT_LINK still omits --store so nix copies into the local store:\n{retry}"
+    );
+    assert!(
+        retry.contains(r#"if [[ -n "${GROK_NIX_OUT_LINK:-}" ]]; then"#)
+            && retry.contains(r#"extra+=(--out-link "${GROK_NIX_OUT_LINK}")"#)
+            && retry.contains(r#"extra+=(--no-link)"#),
+        "GROK_NIX_OUT_LINK still omits automatic --no-link and passes --out-link:\n{retry}"
+    );
+    recipe_must_not_nix_build_helper("nix_retry", &retry);
+    let retry_code: String = retry
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !retry_code.contains("grok_helper") && !retry_code.contains("grok_nix_helper_bin"),
+        "nix_retry still must not locate grok-nix-helper:\n{retry}"
+    );
+    let out_link_test = recipe_body(&just, "test-nix-retry-out-link-copies-to-local-store");
+    assert!(
+        out_link_test
+            .contains("GROK_NIX_OUT_LINK must omit --store so nix copies into the local store.")
+            && out_link_test.contains("GROK_NIX_OUT_LINK must omit automatic --no-link.")
+            && out_link_test.contains("expected --out-link on the dummy nix argv:")
+            && out_link_test.contains("--out-link value must be GROK_NIX_OUT_LINK."),
+        "test-nix-retry-out-link-copies-to-local-store stays: omit --store, omit automatic --no-link, pass --out-link:\n{out_link_test}"
+    );
+}
+
+#[test]
+fn grok_oss_nix_reads_grok_git_sha_file_when_present() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let grok = read(&root, "flake/grok-oss.nix");
+    assert!(
+        grok.contains(".grok-git-sha"),
+        "flake/grok-oss.nix must read .grok-git-sha when that file is present:\n{grok}"
+    );
+    assert!(
+        grok.contains("builtins.readFile") || grok.contains("lib.strings.trim"),
+        "flake/grok-oss.nix must use builtins.readFile or lib.strings.trim for .grok-git-sha:\n{grok}"
+    );
+    assert!(
+        grok.contains(r#"self.shortRev or self.dirtyShortRev or "unknown""#),
+        "flake/grok-oss.nix must keep the contiguous fallback self.shortRev or self.dirtyShortRev or \"unknown\":\n{grok}"
     );
 }
 
@@ -531,12 +1394,12 @@ fn nix_retry_flake_meta_and_check_remote_do_not_require_helper_binary() {
     assert!(
         retry.contains("\"$@\"")
             && retry.contains("--cores")
-            && retry.contains("64")
+            && retry.contains("just builder_cores")
             && retry.contains("max-jobs")
             && retry.contains("Diff in ")
             && retry.contains("failed to start SSH connection")
             && retry.contains("ld returned 137"),
-        "nix_retry live body must keep argv exec, force-remote cores, fail-fast on quality/SSH, and retry linker SIGKILL:\n{retry}"
+        "nix_retry live body must keep argv exec, force-remote cores from just builder_cores, fail-fast on quality/SSH, and retry linker SIGKILL:\n{retry}"
     );
     let ld_pos = retry.find("ld returned 137").unwrap_or(usize::MAX);
     let compile_pos = retry.find("error: could not compile").unwrap_or(0);
@@ -647,8 +1510,12 @@ fn just_check_local_is_cargo_only_and_does_not_nix() {
         "just check-local must run cargo nextest run --workspace --locked:\n{local}"
     );
     assert!(
-        local.contains("cargo test --doc --workspace --locked"),
-        "just check-local must run cargo test --doc --workspace --locked:\n{local}"
+        local.contains("cargo test --doc --locked --jobs")
+            && local.contains("grok_helper doctest-crates")
+            && local.contains("unset MAKEFLAGS")
+            && !local.contains("cargo test --workspace --doc")
+            && !local.contains("cargo test --doc --workspace"),
+        "just check-local must run cargo test --doc --locked -p from grok_helper doctest-crates after unset MAKEFLAGS:\n{local}"
     );
     let fmt_at = local
         .find("cargo fmt --all -- --check")
@@ -660,7 +1527,7 @@ fn just_check_local_is_cargo_only_and_does_not_nix() {
         .find("cargo nextest run --workspace --locked")
         .expect("nextest command");
     let doc_at = local
-        .find("cargo test --doc --workspace --locked")
+        .find("cargo test --doc --locked --jobs")
         .expect("doctest command");
     assert!(
         fmt_at < clippy_at && clippy_at < nextest_at && nextest_at < doc_at,
@@ -709,6 +1576,19 @@ fn workspace_quality_source_matches_just_test() {
         return;
     };
     let quality = quality_src(&root);
+    let quality_nix = read(&root, "flake/workspace-quality.nix");
+    let named_nix = read(&root, "flake/workspace-named-test.nix");
+    let just = read(&root, "justfile");
+    let check_remote = recipe_body(&just, "check-remote");
+    let test_remote = recipe_body(&just, "test-remote");
+    let artifacts_block = quality_nix
+        .split("workspaceCargoArtifacts = craneLib.buildDepsOnly")
+        .nth(1)
+        .unwrap_or("");
+    let quality_block = quality_nix
+        .split("workspace-cargo-quality = craneLib.mkCargoDerivation")
+        .nth(1)
+        .unwrap_or("");
     assert!(
         quality.contains("clippy-driver"),
         "workspace-cargo-quality must lint with clippy-driver"
@@ -757,20 +1637,50 @@ fn workspace_quality_source_matches_just_test() {
     );
     assert!(
         quality.contains("--build-jobs \"$CARGO_LINK_JOBS\""),
-        "quality nextest compile/link must pass --build-jobs \"$CARGO_LINK_JOBS\" (not 32 parallel mold links)"
+        "quality nextest compile/link must pass --build-jobs \"$CARGO_LINK_JOBS\" (cap 80 parallel mold links)"
     );
-    // link jobs are 32 because the nix-daemon MemoryMax on surmount-1 is 192G.
     assert!(
-        quality.contains("CARGO_LINK_JOBS") && quality.contains("\"$linkJobs\" -gt 32"),
-        "quality must cap CARGO_LINK_JOBS at 32 (nix-daemon MemoryMax on surmount-1 is 192G):\n{quality}"
+        quality_nix.contains("CARGO_BUILD_JOBS = \"80\""),
+        "flake/workspace-quality.nix must set CARGO_BUILD_JOBS = \"80\""
+    );
+    assert!(
+        quality_block.contains("CARGO_BUILD_JOBS = \"80\""),
+        "workspace-cargo-quality must set CARGO_BUILD_JOBS = \"80\""
+    );
+    assert!(
+        artifacts_block.contains("CARGO_BUILD_JOBS = \"80\""),
+        "workspaceCargoArtifacts (quality-deps) must set CARGO_BUILD_JOBS = \"80\""
+    );
+    assert!(
+        named_nix.contains("CARGO_BUILD_JOBS = \"80\""),
+        "flake/workspace-named-test.nix must set CARGO_BUILD_JOBS = \"80\""
+    );
+    assert!(
+        !quality_nix.contains("CARGO_BUILD_JOBS = \"64\""),
+        "flake/workspace-quality.nix must not keep CARGO_BUILD_JOBS = \"64\""
+    );
+    assert!(
+        !named_nix.contains("CARGO_BUILD_JOBS = \"64\""),
+        "flake/workspace-named-test.nix must not keep CARGO_BUILD_JOBS = \"64\""
+    );
+    assert!(
+        !quality.contains("CARGO_BUILD_JOBS = \"32\""),
+        "quality / artifacts / named-test owned by this helper must not keep CARGO_BUILD_JOBS = \"32\""
+    );
+    // link jobs are 80 because the nix-daemon MemoryMax on surmount-1 is 192G.
+    assert!(
+        quality.contains("CARGO_LINK_JOBS") && quality.contains("\"$linkJobs\" -gt 80"),
+        "quality must cap CARGO_LINK_JOBS at 80 (nix-daemon MemoryMax on surmount-1 is 192G):\n{quality}"
     );
     assert!(
         !quality.contains("--no-run"),
         "workspace-cargo-quality must not be compile-only"
     );
     assert!(
-        quality.contains("test --workspace --doc"),
-        "quality must run cargo test --workspace --doc"
+        quality.contains("workspace_run_make_jobserver cargo test --doc")
+            && quality.contains("grok-nix-helper doctest-crates")
+            && !quality.contains("cargo test --workspace --doc"),
+        "quality must run cargo test --doc -p from grok-nix-helper doctest-crates (not --workspace --doc)"
     );
     assert!(
         !quality.contains("crates/codegen/cargo-mem-guard/Cargo.toml")
@@ -788,14 +1698,6 @@ fn workspace_quality_source_matches_just_test() {
     assert!(
         quality.contains("surmount-remote"),
         "workspace rustc must require surmount-remote"
-    );
-    assert!(
-        quality.contains("CARGO_BUILD_JOBS = \"64\""),
-        "workspace-cargo-quality must set CARGO_BUILD_JOBS = \"64\""
-    );
-    assert!(
-        !quality.contains("CARGO_BUILD_JOBS = \"32\""),
-        "quality / artifacts / named-test owned by this helper must not keep CARGO_BUILD_JOBS = \"32\""
     );
     assert!(
         quality.contains("CARGO_PROFILE = \"dev\""),
@@ -839,7 +1741,7 @@ fn workspace_quality_source_matches_just_test() {
     );
     assert!(
         !quality.contains("\"$cargoJobs\" -lt 2") && !quality.contains("cargoJobs\" -lt 2"),
-        "old promotion-only-for-0-or-1 must go; 2 through 63 must not remain cargo jobs"
+        "old promotion-only-for-0-or-1 must go; 2 through 79 must not remain cargo jobs"
     );
     assert!(
         !quality.contains("\"$cargoJobs\" -le 32")
@@ -849,13 +1751,16 @@ fn workspace_quality_source_matches_just_test() {
         "do not leave a 32 cargo-jobs floor or cap in this helper"
     );
     assert!(
-        quality.contains("\"$cargoJobs\" -le 64") || quality.contains("cargoJobs\" -le 64"),
-        "when NIX_BUILD_CORES is 64 or less (including 0, 1, and 2 through 63), cargo jobs must become 64"
+        quality.contains("\"$cargoJobs\" -le 80") || quality.contains("cargoJobs\" -le 80"),
+        "when NIX_BUILD_CORES is 80 or less (including 0, 1, and 2 through 79), cargo jobs must become 80"
     );
     assert!(
-        quality.contains("\"$cargoJobs\" -gt 64") || quality.contains("cargoJobs\" -gt 64"),
-        "when NIX_BUILD_CORES is greater than 64, cargo jobs stay capped at 64"
+        quality.contains("\"$cargoJobs\" -gt 80") || quality.contains("cargoJobs\" -gt 80"),
+        "when NIX_BUILD_CORES is greater than 80, cargo jobs stay capped at 80"
     );
+    assert_jobs_helper_pins_80(&quality_nix, "workspaceCargoJobsFromCores");
+    assert_jobs_helper_pins_80(&check_remote, "check-remote builder script");
+    assert_jobs_helper_pins_80(&test_remote, "test-remote builder script");
     assert!(
         !quality.contains("-j1") && !quality.contains("--jobs 1"),
         "quality clippy/jobserver must not pass -j1 / --jobs 1"
@@ -919,7 +1824,7 @@ fn workspace_quality_fmt_then_clippy_then_nextest_and_helper_tests() {
     );
     let doctest = must_contain_at(
         phase,
-        "cargo test --workspace --doc",
+        "workspace_run_make_jobserver cargo test --doc",
         "doctests after nextest",
     );
     assert!(
@@ -1126,7 +2031,7 @@ fn workspace_lockfile_has_no_yanked_aes_chacha20_spin() {
             && !manifest.contains("RustCrypto/stream-ciphers")
             && !manifest.contains("git = \"https://github.com/rustls/rustls\"")
             && !manifest.contains("git = \"https://github.com/yfedoseev/office_oxide\""),
-        "chacha20 0.10.2 and rustls 0.23.47 come from the 7-day index. office_oxide 0.1.17 is the crates.io release named on 2026-11-15, ahead of that delay. None of them is a git pin or a path copy:\n{manifest}"
+        "chacha20 0.10.2 and rustls 0.23.49 come from the crates.io index. office_oxide 0.1.17 is the crates.io release named on 2026-11-15, ahead of that delay. None of them is a git pin or a path copy:\n{manifest}"
     );
     let lock = read(&root, "Cargo.lock");
     for (name, version) in [
@@ -1148,7 +2053,7 @@ fn workspace_lockfile_has_no_yanked_aes_chacha20_spin() {
     let registry = "source = \"registry+https://github.com/rust-lang/crates.io-index\"";
     for (name, version) in [
         ("chacha20", "0.10.2"),
-        ("rustls", "0.23.47"),
+        ("rustls", "0.23.49"),
         ("office_oxide", "0.1.17"),
     ] {
         let pkg = lock.split("[[package]]").find(|pkg| {
@@ -1242,6 +2147,174 @@ fn workspace_artifacts_drop_git_sha_quality_keeps_it() {
     );
 }
 
+/// One `name =` let-binding. A later sibling is not part of this block.
+fn split_named_block<'a>(src: &'a str, start: &str) -> &'a str {
+    let Some(after) = src.split(start).nth(1) else {
+        return "";
+    };
+    let mut offset = 0;
+    for (i, line) in after.lines().enumerate() {
+        if i > 0 {
+            if let Some(rest) = line.strip_prefix("  ") {
+                if !rest.starts_with(' ') {
+                    if let Some((name, _)) = rest.split_once(" = ") {
+                        if !name.is_empty()
+                            && name
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                        {
+                            return &after[..offset];
+                        }
+                    }
+                }
+            }
+        }
+        offset += line.len();
+        if offset < after.len() {
+            offset += 1;
+        }
+    }
+    after
+}
+
+#[test]
+fn cargo_artifacts_and_remote_drop_git_sha_packages_keep_it() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let grok = read(&root, "flake/grok-oss.nix");
+    let drop_sha = "lib.removeAttrs commonArgs [ \"GROK_GIT_SHA\" ]";
+    let artifacts = split_named_block(&grok, "cargoArtifacts = craneLib.buildDepsOnly");
+    let artifacts_remote =
+        split_named_block(&grok, "cargoArtifactsRemote = craneLib.buildDepsOnly");
+    let pkg = split_named_block(&grok, "grok-oss = craneLib.buildPackage");
+    let pkg_remote = split_named_block(&grok, "grok-oss-remote = craneLib.buildPackage");
+    assert!(
+        artifacts.contains(drop_sha) && artifacts_remote.contains(drop_sha),
+        "cargoArtifacts and cargoArtifactsRemote must drop GROK_GIT_SHA via lib.removeAttrs commonArgs [ \"GROK_GIT_SHA\" ]:\nartifacts:{artifacts}\nremote:{artifacts_remote}"
+    );
+    assert!(
+        !pkg.contains("removeAttrs commonArgs") && !pkg_remote.contains("removeAttrs commonArgs"),
+        "grok-oss and grok-oss-remote keep GROK_GIT_SHA and must not removeAttrs commonArgs:\npkg:{pkg}\nremote:{pkg_remote}"
+    );
+}
+
+#[test]
+fn grok_oss_remote_skips_check_and_uses_full_remote_codegen() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let grok = read(&root, "flake/grok-oss.nix");
+    let pkg_remote = split_named_block(&grok, "grok-oss-remote = craneLib.buildPackage");
+    let artifacts_remote =
+        split_named_block(&grok, "cargoArtifactsRemote = craneLib.buildDepsOnly");
+    let pkg = split_named_block(&grok, "grok-oss = craneLib.buildPackage");
+    let artifacts = split_named_block(&grok, "cargoArtifacts = craneLib.buildDepsOnly");
+    assert!(
+        pkg_remote.contains("doCheck = false")
+            && pkg_remote.contains("CARGO_INCREMENTAL = \"0\"")
+            && pkg_remote.contains("CARGO_PROFILE_RELEASE_CODEGEN_UNITS = \"80\"")
+            && pkg_remote.contains("CARGO_PROFILE_RELEASE_STRIP = \"symbols\""),
+        "grok-oss-remote must set doCheck = false, CARGO_INCREMENTAL = \"0\", CARGO_PROFILE_RELEASE_CODEGEN_UNITS = \"80\", and CARGO_PROFILE_RELEASE_STRIP = \"symbols\":\n{pkg_remote}"
+    );
+    assert!(
+        artifacts_remote.contains("CARGO_INCREMENTAL = \"0\"")
+            && artifacts_remote.contains("CARGO_PROFILE_RELEASE_CODEGEN_UNITS = \"80\""),
+        "cargoArtifactsRemote must set CARGO_INCREMENTAL = \"0\" and CARGO_PROFILE_RELEASE_CODEGEN_UNITS = \"80\":\n{artifacts_remote}"
+    );
+    assert!(
+        pkg_remote.contains("CARGO_BUILD_JOBS = \"80\"")
+            && pkg_remote.contains("CARGO_PROFILE_RELEASE_LTO = \"off\"")
+            && pkg_remote.contains("CARGO_PROFILE_RELEASE_OPT_LEVEL = \"3\"")
+            && pkg_remote.contains("CARGO_PROFILE_RELEASE_TRIM_PATHS = \"all\"")
+            && pkg_remote.contains("MOLD_JOBS = \"80\"")
+            && pkg_remote.contains("RUSTFLAGS = remoteSpeedRustflags")
+            && artifacts_remote.contains("CARGO_BUILD_JOBS = \"80\"")
+            && artifacts_remote.contains("CARGO_PROFILE_RELEASE_LTO = \"off\"")
+            && artifacts_remote.contains("CARGO_PROFILE_RELEASE_OPT_LEVEL = \"3\"")
+            && artifacts_remote.contains("CARGO_PROFILE_RELEASE_TRIM_PATHS = \"all\"")
+            && artifacts_remote.contains("MOLD_JOBS = \"80\"")
+            && artifacts_remote.contains("RUSTFLAGS = remoteSpeedRustflags"),
+        "remote drvs must set CARGO_BUILD_JOBS=80, LTO off, opt-level 3, trim-paths all, MOLD_JOBS 80, remoteSpeedRustflags:\npkg_remote:{pkg_remote}\nartifacts_remote:{artifacts_remote}"
+    );
+    assert!(
+        grok.contains("remoteSpeedRustflags")
+            && grok.contains("-C link-arg=-fuse-ld=mold")
+            && grok.contains("-C link-arg=-Wl,--threads=80")
+            && !grok.contains("embed-metadata"),
+        "grok-oss.nix must define remoteSpeedRustflags with mold --threads=80 and must not contain embed-metadata"
+    );
+    assert!(
+        !pkg.contains("doCheck = false"),
+        "local grok-oss must not set doCheck = false:\n{pkg}"
+    );
+    assert!(
+        grok.contains("CARGO_BUILD_JOBS = \"2\""),
+        "commonArgs / grok-oss must keep CARGO_BUILD_JOBS = \"2\" for the local/GHA package sandbox"
+    );
+    assert!(
+        !pkg.contains("CARGO_BUILD_JOBS = \"80\"")
+            && !artifacts.contains("CARGO_BUILD_JOBS = \"80\""),
+        "local grok-oss and local cargoArtifacts must not set CARGO_BUILD_JOBS = \"80\":\npkg:{pkg}\nartifacts:{artifacts}"
+    );
+    assert!(
+        !artifacts_remote.contains("CARGO_PROFILE_RELEASE_STRIP"),
+        "CARGO_PROFILE_RELEASE_STRIP = \"symbols\" is grok-oss-remote only:\n{artifacts_remote}"
+    );
+    assert!(
+        !pkg.contains("CARGO_INCREMENTAL = \"0\"")
+            && !pkg.contains("CARGO_PROFILE_RELEASE_CODEGEN_UNITS = \"80\"")
+            && !pkg.contains("CARGO_PROFILE_RELEASE_STRIP = \"symbols\"")
+            && !pkg.contains("RUSTFLAGS = remoteSpeedRustflags")
+            && !artifacts.contains("CARGO_INCREMENTAL = \"0\"")
+            && !artifacts.contains("CARGO_PROFILE_RELEASE_CODEGEN_UNITS = \"80\"")
+            && !artifacts.contains("CARGO_PROFILE_RELEASE_STRIP = \"symbols\"")
+            && !artifacts.contains("RUSTFLAGS = remoteSpeedRustflags"),
+        "remote codegen, strip, and remoteSpeedRustflags stay off local grok-oss and local cargoArtifacts:\npkg:{pkg}\nartifacts:{artifacts}"
+    );
+}
+
+#[test]
+fn just_install_does_not_enable_ssh_compression() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let install = recipe_body(&just, "install");
+    let remote = recipe_body(&just, "check-remote");
+    let extra_ssh_known_hosts =
+        r#"extra_ssh="-o UserKnownHostsFile=${known_hosts} -o StrictHostKeyChecking=yes""#;
+    let install_code: String = install
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !install_code.lines().any(|line| {
+            let t = line.trim();
+            t.contains("-o Compression=yes")
+                && (t.contains("extra_ssh") || t.contains("NIX_SSHOPTS"))
+        }),
+        "just install extra_ssh / NIX_SSHOPTS must not contain -o Compression=yes:\n{install}"
+    );
+    assert!(
+        install.contains(extra_ssh_known_hosts),
+        "just install must keep extra_ssh=\"-o UserKnownHostsFile=${{known_hosts}} -o StrictHostKeyChecking=yes\":\n{install}"
+    );
+    assert!(
+        install.contains("nix copy --from")
+            && install.contains("--no-check-sigs")
+            && install.contains("nix-store --add-root")
+            && install.contains("grok-oss.prev")
+            && install.contains("wrapProgram"),
+        "just install must keep nix copy --from, --no-check-sigs, nix-store --add-root, grok-oss.prev, and wrapProgram:\n{install}"
+    );
+    assert!(
+        remote.contains(extra_ssh_known_hosts) && !remote.contains("Compression=yes"),
+        "check-remote extra_ssh stays known_hosts and StrictHostKeyChecking only:\n{remote}"
+    );
+}
+
 #[test]
 fn named_remote_cargo_source_contracts() {
     let Some(root) = skip_or_root() else {
@@ -1263,9 +2336,35 @@ fn named_remote_cargo_source_contracts() {
         "test-remote must not call grok_helper, grok_nix_helper_bin, or remote-named-cargo:\n{test_body}"
     );
     assert!(
-        test_code.contains("cargo nextest run --workspace --locked")
-            && test_code.contains("\"${remote_args[@]}\""),
-        "test-remote must pass the filter to the check-remote nextest command:\n{test_body}"
+        test_code.contains("\"${remote_args[@]}\""),
+        "test-remote must pass the filter to nextest:\n{test_body}"
+    );
+    assert!(
+        test_code.contains("-p|--package|--package=*"),
+        "test-remote must detect -p, --package, or --package=:\n{test_body}"
+    );
+    assert!(
+        test_code.contains("workspace_args=()")
+            && test_code.contains("workspace_args=(--workspace)"),
+        "test-remote must drop --workspace for a package filter and keep it otherwise:\n{test_body}"
+    );
+    assert!(
+        test_code.contains("cargo nextest run \"${workspace_args[@]}\" --locked --build-jobs"),
+        "test-remote nextest must take --workspace only from workspace_args:\n{test_body}"
+    );
+    let nextest_lines: Vec<&str> = test_code
+        .lines()
+        .filter(|line| line.contains("cargo nextest run"))
+        .collect();
+    assert_eq!(
+        nextest_lines.len(),
+        1,
+        "test-remote runs one nextest job, not several copies: {nextest_lines:?}"
+    );
+    assert!(
+        !nextest_lines[0].contains("--workspace"),
+        "test-remote must not glue --workspace onto the nextest line: {}",
+        nextest_lines[0]
     );
     assert!(
         !test_code.contains("cargo fmt") && !test_code.contains("cargo test --workspace --doc"),
@@ -1388,6 +2487,18 @@ fn recipe_must_not_nix_build_helper(name: &str, body: &str) {
     }
 }
 
+fn recipe_exports_preflight_label_before_require(body: &str, label: &str, recipe: &str) {
+    let export = format!(r#"export GROK_REMOTE_PREFLIGHT_LABEL="{label}""#);
+    let export_pos = body.find(&export).unwrap_or(usize::MAX);
+    let req_pos = body
+        .find("just require_remote_builder")
+        .unwrap_or(usize::MAX);
+    assert!(
+        export_pos < req_pos,
+        "{recipe} must export GROK_REMOTE_PREFLIGHT_LABEL=\"{label}\" before just require_remote_builder:\n{body}"
+    );
+}
+
 #[test]
 fn require_remote_builder_is_justfile_preflight_without_helper() {
     let Some(root) = skip_or_root() else {
@@ -1458,6 +2569,170 @@ fn require_remote_builder_is_justfile_preflight_without_helper() {
     assert!(
         !helper_prod.contains("StrictHostKeyChecking=no"),
         "require-remote-builder must not set StrictHostKeyChecking=no:\n{helper_prod}"
+    );
+}
+
+#[test]
+fn require_remote_builder_success_banners_use_recipe_label() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let body = recipe_body(&just, "require_remote_builder");
+    assert!(
+        body.contains("GROK_REMOTE_PREFLIGHT_LABEL"),
+        "require_remote_builder must read GROK_REMOTE_PREFLIGHT_LABEL:\n{body}"
+    );
+    assert!(
+        body.contains(r#"echo "==> ${label}: using builders file ${file}""#),
+        "success banner for the builders file must use the recipe label prefix:\n{body}"
+    );
+    assert!(
+        body.contains(
+            r#"echo "==> ${label}: NIX_SSHOPTS uses this account's known_hosts (host-key checks stay on)""#
+        ),
+        "success banner for NIX_SSHOPTS must use the recipe label prefix:\n{body}"
+    );
+    assert!(
+        body.contains(
+            r#"echo "==> ${label}: rustc, clippy, and nextest run on the builder. This laptop does not run them. The builder must list surmount-remote.""#
+        ),
+        "success banner for rustc/clippy/nextest must use the recipe label prefix:\n{body}"
+    );
+    for line in body.lines() {
+        let t = line.trim();
+        if t.contains("echo ")
+            && t.contains(">&2")
+            && t.contains("just check-remote")
+            && !t.contains("${label}")
+        {
+            panic!(
+                "failure text must not hardcode just check-remote (install and test-remote must not be branded as check-remote):\n{t}\n{body}"
+            );
+        }
+    }
+    let helper = read(
+        &root,
+        "crates/codegen/grok-nix-helper/src/require_remote_builder.rs",
+    );
+    let helper_prod = rust_production_src(&helper);
+    assert!(
+        helper_prod.contains("GROK_REMOTE_PREFLIGHT_LABEL") && helper_prod.contains("{label}"),
+        "helper require-remote-builder must read GROK_REMOTE_PREFLIGHT_LABEL and print the recipe label:\n{helper_prod}"
+    );
+}
+
+#[test]
+fn just_install_exports_install_preflight_label() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let install = recipe_body(&just, "install");
+    recipe_exports_preflight_label_before_require(&install, "just install", "just install");
+}
+
+#[test]
+fn just_check_remote_exports_check_remote_preflight_label() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let remote = recipe_body(&just, "check-remote");
+    recipe_exports_preflight_label_before_require(
+        &remote,
+        "just check-remote",
+        "just check-remote",
+    );
+}
+
+#[test]
+fn just_test_remote_exports_test_remote_preflight_label() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let remote = recipe_body(&just, "test-remote");
+    recipe_exports_preflight_label_before_require(&remote, "just test-remote", "just test-remote");
+}
+
+#[test]
+fn require_remote_builder_emits_grok_oss_target_only_for_check_remote() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let body = recipe_body(&just, "require_remote_builder");
+    let gate = r#"[[ "${label}" == "just check-remote" ]]"#;
+    let gate_pos = body.find(gate).unwrap_or(usize::MAX);
+    let src_pos = body.find("grok-oss-src").unwrap_or(usize::MAX);
+    let target_pos = body.find("grok-oss-target").unwrap_or(usize::MAX);
+    let quality_pos = body.find("quality derivation").unwrap_or(usize::MAX);
+    assert!(
+        gate_pos < src_pos && gate_pos < target_pos && gate_pos < quality_pos,
+        "grok-oss-src / grok-oss-target / quality-derivation success lines must emit only when the label is just check-remote:\n{body}"
+    );
+    assert!(
+        body.contains("source is rsynced to /home/nixbuilder/grok-oss-src")
+            && body.contains("Incremental cargo output stays at /home/nixbuilder/grok-oss-target")
+            && body.contains("does not realize the quality derivation"),
+        "check-remote-only success lines must still name grok-oss-src, grok-oss-target, and the quality derivation:\n{body}"
+    );
+    let after_gate = &body[gate_pos..];
+    assert!(
+        after_gate.contains("grok-oss-src")
+            && after_gate.contains("grok-oss-target")
+            && after_gate.contains("quality derivation"),
+        "gated block must contain the grok-oss-src / grok-oss-target / quality-derivation success lines:\n{after_gate}"
+    );
+}
+
+#[test]
+fn require_remote_builder_unset_label_defaults_to_check_remote() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let body = recipe_body(&just, "require_remote_builder");
+    assert!(
+        body.contains("${GROK_REMOTE_PREFLIGHT_LABEL:-just check-remote}"),
+        "unset GROK_REMOTE_PREFLIGHT_LABEL must default to just check-remote so direct just require_remote_builder calls keep current success banners:\n{body}"
+    );
+    let same_path = recipe_body(&just, "test-check-remote-preflight-same-path-as-nix-ssh");
+    let daemon = recipe_body(&just, "test-check-remote-preflight-remote-daemon-features");
+    let dest = recipe_body(
+        &just,
+        "test-require-remote-builder-ssh-destination-from-machines-file",
+    );
+    for (name, probe) in [
+        (
+            "test-check-remote-preflight-same-path-as-nix-ssh",
+            same_path.as_str(),
+        ),
+        (
+            "test-check-remote-preflight-remote-daemon-features",
+            daemon.as_str(),
+        ),
+        (
+            "test-require-remote-builder-ssh-destination-from-machines-file",
+            dest.as_str(),
+        ),
+    ] {
+        assert!(
+            !probe.contains("GROK_REMOTE_PREFLIGHT_LABEL"),
+            "{name} must call just require_remote_builder without GROK_REMOTE_PREFLIGHT_LABEL so the unset default stays just check-remote:\n{probe}"
+        );
+    }
+    let helper = read(
+        &root,
+        "crates/codegen/grok-nix-helper/src/require_remote_builder.rs",
+    );
+    let helper_prod = rust_production_src(&helper);
+    assert!(
+        helper_prod.contains("GROK_REMOTE_PREFLIGHT_LABEL")
+            && helper_prod.contains("{label}")
+            && helper_prod.contains(r#""just check-remote""#),
+        "helper require-remote-builder must default an unset GROK_REMOTE_PREFLIGHT_LABEL to just check-remote:\n{helper_prod}"
     );
 }
 
@@ -1817,4 +3092,224 @@ fn ci_tools_keeps_rsync_on_hermetic_path() {
         quality.contains("pkgs.rsync"),
         "workspace-cargo-quality must include rsync so remote nextest can spawn the files-from sender"
     );
+}
+
+#[test]
+fn rustdoc_fence_runnable_means_not_ignore_no_run_compile_fail() {
+    assert!(
+        rustdoc_fence_is_runnable(""),
+        "unlabeled rustdoc fences are rust and runnable"
+    );
+    assert!(rustdoc_fence_is_runnable("rust"), "```rust is runnable");
+    assert!(
+        rustdoc_fence_is_runnable("should_panic"),
+        "should_panic still executes"
+    );
+    assert!(
+        rustdoc_fence_is_runnable("edition2024"),
+        "edition tags still execute"
+    );
+    assert!(
+        !rustdoc_fence_is_runnable("ignore"),
+        "```ignore is not runnable"
+    );
+    assert!(
+        !rustdoc_fence_is_runnable("rust,ignore"),
+        "```rust,ignore is not runnable"
+    );
+    assert!(
+        !rustdoc_fence_is_runnable("no_run"),
+        "```no_run is not runnable"
+    );
+    assert!(
+        !rustdoc_fence_is_runnable("compile_fail"),
+        "```compile_fail is not runnable"
+    );
+    assert!(
+        !rustdoc_fence_is_runnable("text"),
+        "non-rust fences are not rustdoc tests"
+    );
+    assert!(
+        !rustdoc_fence_is_runnable("python"),
+        "non-rust fences are not rustdoc tests"
+    );
+    let hidden = "```rust\n# use std::collections::HashMap;\nlet m = HashMap::new();\n```\n";
+    assert!(
+        !markdown_runnable_rustdoc_fence_infos(hidden).is_empty(),
+        "hidden # setup still counts as a runnable rustdoc fence"
+    );
+    let src = "/// ```\n/// let x = 1;\n/// ```\nfn f() {}\n";
+    assert!(
+        rust_source_has_runnable_rustdoc_fence(src),
+        "line doc unlabeled fences are runnable"
+    );
+    let ignored = "//! ```rust,ignore\n//! let x = 1;\n//! ```\n";
+    assert!(
+        !rust_source_has_runnable_rustdoc_fence(ignored),
+        "ignore fences in rustdoc must not count"
+    );
+}
+
+#[test]
+fn doctest_false_library_crates_must_not_contain_runnable_rustdoc_fences() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let workspace = read(&root, "Cargo.toml");
+    let members = workspace_member_dirs(&root, &workspace);
+    assert!(
+        !members.is_empty(),
+        "workspace Cargo.toml members list must not be empty"
+    );
+    let mut hits = Vec::new();
+    for dir in members {
+        let manifest_path = dir.join("Cargo.toml");
+        let manifest = fs::read_to_string(&manifest_path).unwrap_or_else(|e| {
+            panic!(
+                "workspace member must have Cargo.toml at {}: {e}",
+                manifest_path.display()
+            )
+        });
+        let Some(lib) = toml_table_body(&manifest, "lib") else {
+            continue;
+        };
+        if !toml_key_is_false(&lib, "doctest") {
+            continue;
+        }
+        let src_dir = lib_src_dir(&dir, &manifest);
+        let mut files = Vec::new();
+        walk_rs_files(&src_dir, &mut files);
+        for file in files {
+            let src = fs::read_to_string(&file)
+                .unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+            if rust_source_has_runnable_rustdoc_fence(&src) {
+                hits.push(format!(
+                    "{} (doctest = false) has a runnable rustdoc fence in {}",
+                    dir.strip_prefix(&root).unwrap_or(&dir).display(),
+                    file.strip_prefix(&root).unwrap_or(&file).display()
+                ));
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "library crates with doctest = false must not contain a runnable rustdoc fence (cargo test --doc would execute unlabeled/rust fences; ignore / no_run / compile_fail do not count; hidden # setup still counts):\n{}",
+        hits.join("\n")
+    );
+}
+
+#[test]
+fn check_remote_and_workspace_quality_export_rustdocflags_mold_next_to_rustflags() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let remote = recipe_body(&just, "check-remote");
+    rustdocflags_mold_next_to_rustflags(&remote, "just check-remote");
+    let quality = read(&root, "flake/workspace-quality.nix");
+    rustdocflags_mold_next_to_rustflags(&quality, "flake/workspace-quality.nix");
+}
+
+#[test]
+fn check_local_adds_mold_to_rustdocflags_only_when_rustflags_already_uses_mold() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let local = recipe_body(&just, "check-local");
+    let code = non_comment_lines(&local);
+    let mold = "-C link-arg=-fuse-ld=mold";
+    let doc_i = code
+        .iter()
+        .position(|l| l.contains("RUSTDOCFLAGS") && l.contains(mold));
+    let doc_i = doc_i.unwrap_or_else(|| {
+        panic!(
+            "just check-local must add {mold:?} to RUSTDOCFLAGS when RUSTFLAGS already uses mold:\n{local}"
+        )
+    });
+    let before = code[..doc_i].join("\n");
+    assert!(
+        before.contains("RUSTFLAGS")
+            && before.contains("mold")
+            && (before.contains("if ")
+                || before.contains("case ")
+                || before.contains("[[")
+                || before.contains("[ ")),
+        "just check-local must add mold to RUSTDOCFLAGS only when RUSTFLAGS already uses mold:\n{local}"
+    );
+    let lower = local.to_ascii_lowercase();
+    assert!(
+        !lower.contains("nix"),
+        "just check-local must not mention nix:\n{local}"
+    );
+}
+
+#[test]
+fn quality_summary_records_wall_times_for_fmt_clippy_nextest_and_doctests() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let remote = recipe_body(&just, "check-remote");
+    let quality = read(&root, "flake/workspace-quality.nix");
+    let phase = quality_gate_build_phase(&quality);
+    for (src, where_) in [
+        (remote.as_str(), "just check-remote quality body"),
+        (phase, "flake/workspace-quality.nix quality body"),
+    ] {
+        assert!(
+            src.contains("quality-summary.txt"),
+            "{where_} must write quality-summary.txt"
+        );
+        assert!(
+            measures_wall_clock(src),
+            "{where_} must measure wall time (date +%s, EPOCHSECONDS, or SECONDS)"
+        );
+        for phase_name in ["fmt", "clippy", "nextest", "doctest"] {
+            assert!(
+                records_phase_wall(src, phase_name),
+                "{where_} must record a wall time for {phase_name} in the quality-summary.txt writer"
+            );
+        }
+    }
+}
+
+#[test]
+fn check_remote_and_workspace_quality_doctests_use_cargo_build_jobs_not_link_jobs() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let remote = recipe_body(&just, "check-remote");
+    let quality = read(&root, "flake/workspace-quality.nix");
+    let phase = quality_gate_build_phase(&quality);
+    for (src, where_) in [
+        (remote.as_str(), "just check-remote"),
+        (phase, "flake/workspace-quality.nix"),
+    ] {
+        let line = quality_doctest_command_line(src, where_);
+        assert!(
+            line.contains("--jobs \"$CARGO_BUILD_JOBS\""),
+            "{where_} doctests must pass --jobs \"$CARGO_BUILD_JOBS\": {line}"
+        );
+        assert!(
+            !line.contains("CARGO_LINK_JOBS"),
+            "{where_} doctests must not pass CARGO_LINK_JOBS: {line}"
+        );
+    }
+}
+
+#[test]
+fn committed_doctest_crate_list_equals_crates_with_doctests() {
+    let Some(root) = repo_root() else {
+        return;
+    };
+    let scanned = match crate::doctest_crates::crates_with_doctests(&root) {
+        Ok(v) => v,
+        Err(e) => panic!("crates_with_doctests: {e}"),
+    };
+    let list = root.join(crate::doctest_crates::COMMITTED_LIST_REL);
+    if let Err(e) = crate::doctest_crates::compare_scan_to_list_file(&scanned, &list) {
+        panic!("{e}");
+    }
 }

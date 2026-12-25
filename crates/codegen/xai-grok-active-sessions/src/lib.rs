@@ -348,7 +348,8 @@ pub const PRODUCT_CLI_NAME: &str = "grok-oss";
 
 /// Stock process named `grok` is not grok-oss. Rebuild `SIGUSR1` must not target it.
 ///
-/// When `exe` is present it is authoritative: the basename must be [`PRODUCT_CLI_NAME`].
+/// When `exe` is present it is authoritative: the basename must be
+/// [`PRODUCT_CLI_NAME`] or Nix wrapProgram `.{PRODUCT_CLI_NAME}-wrapped`.
 /// Linux appends ` (deleted)` after unlink; that suffix is not part of the name.
 /// A cargo binary whose name only contains `grok` is not this CLI. With no exe,
 /// the first cmdline (`NUL`-separated) or comm token is classified the same way.
@@ -366,7 +367,7 @@ fn is_product_cli_token(path_or_name: &str) -> bool {
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(without_deleted);
-    basename == PRODUCT_CLI_NAME
+    basename == PRODUCT_CLI_NAME || basename == ".grok-oss-wrapped"
 }
 
 fn first_identity_token(cmdline_or_comm: &str) -> Option<&str> {
@@ -418,6 +419,34 @@ mod tests {
         ));
         assert_eq!(PRODUCT_CLI_NAME, "grok-oss");
         assert_ne!(PRODUCT_CLI_NAME, "grok");
+    }
+
+    /// Contract: Nix wrapProgram puts the real ELF at `.grok-oss-wrapped`.
+    /// `/proc/pid/exe` is that path, and Linux may append ` (deleted)`.
+    /// Stock `grok` and a cargo-test binary whose name only contains grok
+    /// stay rejected. A normal cargo-bin `grok-oss` exe stays accepted.
+    #[test]
+    fn grok_oss_cli_identity_accepts_nix_wrapped_exe() {
+        assert!(is_grok_oss_cli_identity(
+            "/home/hunter/.cargo/bin/grok-oss",
+            Some("/nix/store/xxx-grok-oss-1.0.45/bin/.grok-oss-wrapped")
+        ));
+        assert!(is_grok_oss_cli_identity(
+            "/home/hunter/.cargo/bin/grok-oss",
+            Some("/nix/store/xxx-grok-oss-1.0.45/bin/.grok-oss-wrapped (deleted)")
+        ));
+        assert!(
+            !is_grok_oss_cli_identity("grok", Some("/usr/bin/grok")),
+            "stock grok must stay rejected"
+        );
+        assert!(
+            !is_grok_oss_cli_identity("xai-grok-update-abc123", None),
+            "a cargo test binary whose name contains grok is not grok-oss"
+        );
+        assert!(is_grok_oss_cli_identity(
+            "/home/me/.cargo/bin/grok-oss",
+            Some("/home/me/.cargo/bin/grok-oss")
+        ));
     }
 
     #[test]

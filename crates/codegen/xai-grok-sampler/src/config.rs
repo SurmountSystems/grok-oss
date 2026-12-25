@@ -154,6 +154,33 @@ pub struct SamplerConfig {
     /// Per-request header injector (e.g. OTel traceparent). Called in `post()`.
     #[serde(skip)]
     pub header_injector: Option<SharedHeaderInjector>,
+
+    /// Pooled SuperGrok accounts walked on HTTP 429. SuperGrok is a paid product.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth_pool: Vec<crate::auth::AuthEntry>,
+    /// Console API key tried after the pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console_api_key: Option<String>,
+    /// `$GROK_HOME` for [`grok_rate_limit::SharedRateLimitStore`] (tests pin a temp dir).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_home: Option<PathBuf>,
+    /// Shell wires this to `SuperGrokPool::observe_limited_wait`. Sampler does not depend on login.
+    #[serde(skip)]
+    pub pool_limited_wait_observer: Option<crate::auth::SharedPoolLimitedWaitObserver>,
+    /// Pooled mode: refresh one pool slot by user id after a credential
+    /// rejection (once per slot per window). Shell wires this to the slot's
+    /// own sign-in details. None: no refresh, straight to failover.
+    #[serde(skip)]
+    pub pool_token_refresher: Option<crate::pool_failover::SharedPoolTokenRefresher>,
+    /// Pooled mode: receives each failover step (slot order and reason only).
+    #[serde(skip)]
+    pub pool_event_observer: Option<crate::pool_failover::SharedPoolEventObserver>,
+    /// Shared-store health of a pool slot by user id (other sessions' cooldowns).
+    #[serde(skip)]
+    pub pool_health_probe: Option<crate::pool_failover::SharedPoolHealthProbe>,
+    /// Pool user ids, best headroom first, for choosing the next slot.
+    #[serde(skip)]
+    pub pool_headroom_order: Option<crate::pool_failover::SharedPoolHeadroomOrder>,
 }
 
 /// Debug helper: show map keys, redact values (auth headers / query secrets).
@@ -295,6 +322,28 @@ impl Default for SamplerConfig {
             compaction_at_tokens: None,
             doom_loop_recovery: None,
             header_injector: None,
+            auth_pool: Vec::new(),
+            console_api_key: None,
+            rate_limit_home: None,
+            pool_limited_wait_observer: None,
+            pool_token_refresher: None,
+            pool_event_observer: None,
+            pool_health_probe: None,
+            pool_headroom_order: None,
+        }
+    }
+}
+
+impl SamplerConfig {
+    /// Minimal config for pooled-failover integration tests.
+    pub fn test_defaults(base_url: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into(),
+            model: "grok-3".to_string(),
+            max_retries: Some(16),
+            rate_limit_retry_threshold: Some(16),
+            idle_timeout_secs: Some(30),
+            ..Default::default()
         }
     }
 }

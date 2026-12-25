@@ -5,6 +5,9 @@ version = "0.1.220-alpha.4"
 edition.workspace = true
 description = "Protobuf API definitions for Grok tools"
 
+[lib]
+doctest = false
+
 [dependencies]
 tonic-prost = { workspace = true }
 # Protobuf runtime

@@ -912,6 +912,9 @@ pub struct MvpAgent {
     /// Idempotency guard: the periodic announcements refresh task is spawned at most once (on the first `initialize`).
     /// See `spawn_announcements_refresh`.
     announcements_refresh_started: std::cell::Cell<bool>,
+    /// Idempotency guard: the coordinator-refresh restamp watcher is spawned at most once.
+    /// See `start_coordinator_refresh_restamp_watcher`.
+    coordinator_refresh_restamp_started: std::cell::Cell<bool>,
     /// Threshold jemalloc heap-profile monitor (agent process only).
     heap_profile_monitor: RefCell<crate::heap_profile::HeapProfileMonitor>,
     /// Idempotency guard for the heap-profile poll / kill-switch loop.
@@ -1865,10 +1868,10 @@ impl MvpAgent {
         AuthenticateResponse::new().meta(meta)
     }
 
-    /// After a real login, restamp resident samplers with the login JWT so
-    /// AuthComplete recoveredBearer / parent POST uses that JWT immediately.
+    /// Restamp resident samplers with this bearer via [`xai_grok_sampler::SamplerHandle::set_api_key`].
+    /// Interactive login and coordinator/silent token refresh both use this path.
     /// Does not wait on the sampler mailbox.
-    pub(crate) fn restamp_resident_samplers_after_login(&self, jwt: &str) {
+    pub(crate) fn restamp_resident_samplers(&self, jwt: &str) {
         let jwt = jwt.trim();
         if jwt.is_empty() {
             return;
@@ -1881,6 +1884,43 @@ impl MvpAgent {
                 .sampler_handle
                 .set_api_key(Some(jwt.to_string()));
         }
+    }
+
+    /// After a real login, restamp resident samplers with the login JWT so
+    /// AuthComplete recoveredBearer / parent POST uses that JWT immediately.
+    pub(crate) fn restamp_resident_samplers_after_login(&self, jwt: &str) {
+        self.restamp_resident_samplers(jwt);
+    }
+
+    /// When AuthManager publishes a new served login (silent/coordinator refresh,
+    /// sibling adopt, hot_swap), restamp running nested/resident samplers.
+    /// Interactive login already restamps in the authenticate handlers. This
+    /// watcher covers the silent path those handlers never see.
+    /// Idempotent. Must run on the agent's LocalSet (`spawn_local`).
+    pub(crate) fn start_coordinator_refresh_restamp_watcher(&self) {
+        if self.coordinator_refresh_restamp_started.replace(true) {
+            return;
+        }
+        let mut changes = self.auth_manager.login_changes();
+        let _ = changes.snapshot();
+        let agent = LocalRef::new(self);
+        tokio::task::spawn_local(async move {
+            loop {
+                if changes.changed().await.is_err() {
+                    break;
+                }
+                let _ = changes.snapshot();
+                let agent = agent.get();
+                let Some(auth) = agent
+                    .auth_manager
+                    .current()
+                    .or_else(|| agent.auth_manager.current_or_expired())
+                else {
+                    continue;
+                };
+                agent.restamp_resident_samplers(&auth.key);
+            }
+        });
     }
     /// Fetch remote settings after authentication when early prefetch had none.
     /// Notifies the pager so soft-default permission_mode applies post-login.

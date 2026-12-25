@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "Local, ACP, and PTY terminal runners extracted from xai-grok-shell so they compile in parallel."
 
+[lib]
+doctest = false
+
 [dependencies]
 agent-client-protocol = { workspace = true }
 async-trait = { workspace = true }

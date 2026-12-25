@@ -13,7 +13,7 @@
 //!   or stat'ed.
 //! - Slot dir and file are owned by the effective uid and are never symlinks; anything else is
 //!   skipped, never used. Slot files are never unlinked. There is no slot on Windows.
-//! - Exclusion comes from the target flock only; an unusable slot dir degrades to an unguarded
+//! - Exclusion comes from the target file lock only; an unusable slot dir degrades to an unguarded
 //!   attempt.
 //! - Contention is `TryLockError::WouldBlock` only, so old and new binaries keep excluding each
 //!   other. Every attempt re-opens the target path.

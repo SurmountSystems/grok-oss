@@ -393,7 +393,7 @@ impl SessionActor {
                         requires_restart: false,
                     };
                 }
-                // Shared gated pipeline (parse → registry flock → gate → save → auto-enable): this arm can't
+                // Shared gated pipeline (parse → registry file lock → gate → save → auto-enable): this arm can't
                 // bypass the lockdown; blocking work runs off the LocalSet (invariant: plugin/acquire.rs).
                 let cwd = self.session_info.cwd.clone();
                 let cloned_source = source.clone();

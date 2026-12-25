@@ -343,9 +343,32 @@ fn restore_session_secrets(auth_file: &Path, map: &mut AuthStore) {
         return;
     }
     let store = session_credential_store(auth_file);
+    restore_session_secrets_with(&store, map, false);
+}
+
+/// Like [read_auth_json], but session secrets are read past this process's keyring cache, so
+/// a login another process wrote to the keyring is seen. For change detection: the config
+/// reloader compares what it reads here with what it saw last.
+pub fn read_auth_json_fresh(auth_file: &Path) -> std::io::Result<AuthStore> {
+    let mut map = read_auth_json(auth_file)?;
+    let store = session_credential_store(auth_file);
+    restore_session_secrets_with(&store, &mut map, true);
+    Ok(map)
+}
+
+/// Fill session secrets into map from store. fresh drops this process's cached copies first.
+fn restore_session_secrets_with(
+    store: &crate::credentials_store::CredentialsStore,
+    map: &mut AuthStore,
+    fresh: bool,
+) {
     for (account, auth) in map.iter_mut() {
         if !is_supergrok_session(auth) {
             continue;
+        }
+        if fresh {
+            store.invalidate_cached_secret(&session_key_url(account));
+            store.invalidate_cached_secret(&session_refresh_url(account));
         }
         if auth.key.is_empty() {
             if let Ok(Some((username, secret))) = store.read(&session_key_url(account)) {
@@ -1052,5 +1075,82 @@ mod write_fallback_tests {
 
     fn both_from_seed() -> AuthStore {
         session_store(PLACEHOLDER_SESSION_KEY, Some(PLACEHOLDER_REFRESH))
+    }
+}
+
+/// Whether this account's session key and refresh token are both in the credential store,
+/// read past the process cache (#325): a keyring item deleted under a running session must
+/// read as missing. None when the store cannot answer (circuit open, I/O error).
+pub(crate) fn session_secrets_stored(auth_file: &Path, account: &str) -> Option<bool> {
+    if account.is_empty() {
+        return None;
+    }
+    let store = session_credential_store(auth_file);
+    for url in [session_key_url(account), session_refresh_url(account)] {
+        if store.uses_file_backend() {
+            match store.read(&url) {
+                Ok(Some(_)) => {}
+                Ok(None) => return Some(false),
+                Err(_) => return None,
+            }
+        } else {
+            match store.reread_keyring_before_refresh(&url) {
+                Ok(crate::credentials_store::KeyringRefreshLook::Missing) => return Some(false),
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+    Some(true)
+}
+
+/// Contract (Dec 17, 2026): change detection reads session secrets past the process keyring
+/// cache. auth.json keeps session keys empty (they live in the keyring), so a reader that
+/// trusts its cache sees the login it cached, not the one another process just wrote, and
+/// the config reloader never noticed a sibling's new login.
+#[cfg(test)]
+mod fresh_read_contract_tests {
+    use super::*;
+    use crate::credentials_store::{CredentialsStore, test_hooks};
+    use crate::model::AuthMode;
+
+    #[test]
+    #[serial_test::serial]
+    fn fresh_read_sees_a_login_another_process_wrote_to_the_keyring() {
+        let _hooks = test_hooks::simulate_in_memory_keyring();
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            CredentialsStore::at_path_prefer_keyring(dir.path().join("provider_credentials.json"));
+        let account = "https://auth.example.com::fresh-read-user";
+        store
+            .write(&session_key_url(account), "key", "old-key")
+            .unwrap();
+        let entry = GrokAuth {
+            key: String::new(),
+            auth_mode: AuthMode::Oidc,
+            refresh_token: Some("fresh-read-rt".into()),
+            ..GrokAuth::test_default()
+        };
+        let read = |fresh: bool| {
+            let mut map = AuthStore::new();
+            map.insert(account.to_owned(), entry.clone());
+            restore_session_secrets_with(&store, &mut map, fresh);
+            map.get(account)
+                .map(|auth| auth.key.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(read(false), "old-key");
+        // Another process writes a new login to the keyring; this process's cache still has the old one.
+        test_hooks::mock_seed(&session_key_url(account), "new-key");
+        assert_eq!(
+            read(false),
+            "old-key",
+            "a cached read is what the reloader saw"
+        );
+        assert_eq!(
+            read(true),
+            "new-key",
+            "a fresh read sees the other process's login"
+        );
     }
 }

@@ -421,8 +421,68 @@ mod tests {
             "just install does not cargo-install ripgrep"
         );
         assert!(
-            install.contains("cargo build --release -p xai-grok-pager-bin"),
-            "just install is cargo build --release of the pager"
+            !install.contains("GROK_TOOLS_BUNDLE_RG_PATH")
+                && !install.contains("GROK_SHELL_BUNDLE_RG_PATH")
+                && !install.contains("target/bundle-rg"),
+            "just install must not point GROK_TOOLS_BUNDLE_RG_PATH at a sidecar rg:\n{install}"
+        );
+        assert!(
+            !install.contains("github.com/BurntSushi")
+                && !install.contains("ripgrep/releases/download"),
+            "just install must not curl GitHub for ripgrep:\n{install}"
+        );
+        assert!(
+            !install.contains("github.com/sharkdp")
+                && !install.contains("fd/releases/download")
+                && !install.contains("fd-v"),
+            "just install must not download a GitHub musl fd tarball:\n{install}"
+        );
+        assert!(
+            install.contains("require_remote_builder"),
+            "just install must call require_remote_builder:\n{install}"
+        );
+        assert!(
+            install.contains("GROK_NIX_OUT_LINK")
+                && install.contains("XDG_STATE_HOME")
+                && install.contains(".local/state}/grok-oss"),
+            "just install must set GROK_NIX_OUT_LINK under XDG_STATE_HOME / .local/state/grok-oss:\n{install}"
+        );
+        assert!(
+            install.contains("grok-oss-src")
+                && install.contains("path:/home/nixbuilder/grok-oss-src#grok-oss-remote")
+                && install.contains(".grok-git-sha")
+                && install.contains("git rev-parse --short=12 HEAD"),
+            "just install must reuse grok-oss-src, build path:/home/nixbuilder/grok-oss-src#grok-oss-remote, and stamp .grok-git-sha from git rev-parse --short=12 HEAD:\n{install}"
+        );
+        assert!(
+            install.contains("git ls-files -z --cached --others --exclude-standard")
+                && install.contains("nix copy --from")
+                && install.contains("--print-out-paths")
+                && install.contains("nix-store --add-root"),
+            "just install must snapshot with git ls-files, nix copy --from the builder, --print-out-paths, and nix-store --add-root:\n{install}"
+        );
+        assert!(
+            !install.contains(".git/")
+                && !install.contains("git+file")
+                && !install.contains("grok-oss-install-src"),
+            "just install must not copy .git/, must not use git+file, and must not rsync grok-oss-install-src:\n{install}"
+        );
+        assert!(
+            install.contains(".grok-oss-wrapped"),
+            "just install must check .grok-oss-wrapped rather than stripping the wrapper:\n{install}"
+        );
+        assert!(
+            !install.contains("cargo build --release"),
+            "just install must not cargo build --release:\n{install}"
+        );
+        assert!(
+            !install.contains("strip --strip-unneeded"),
+            "just install must not strip the wrapProgram wrapper:\n{install}"
+        );
+        assert!(
+            !install.contains("--option max-jobs 0")
+                && !install.contains("--option fallback false"),
+            "just install must not itself pass --option max-jobs 0 or --option fallback false:\n{install}"
         );
 
         let tools_build = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/build.rs"));

@@ -9,6 +9,14 @@ use crate::test_util::test_terminal;
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+
+/// Inner text of a painted `/limits` card row. Outer left and right
+/// frame glyphs stay on every row, so `line.trim()` still sees them.
+fn inner_card_line(line: &str) -> &str {
+    line.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '─' | '│' | '┌' | '┐' | '└' | '┘' | '├' | '┤')
+    })
+}
 #[test]
 fn welcome_show_toast_scrubs_control_chars() {
     let mut app = test_app();
@@ -104,6 +112,7 @@ pub(crate) fn test_app() -> AppView {
         scratch: crate::scrollback::render::ScratchBuffer::new(),
         cursor: CursorState::new(),
         pending_action: None,
+        cancel_then_quit_until: None,
         exit_session_pending: None,
         scroll_state: MouseScrollState::default(),
         scroll_config: ScrollConfig::default(),
@@ -390,6 +399,7 @@ pub(crate) fn test_app_with_agent() -> AppView {
             in_flight_prompt: None,
             compact_held_prompt: None,
             current_prompt_id: None,
+            last_prompt_id: None,
             created_via_new: false,
             session_notes: crate::app::agent::SessionNotes::default(),
         },
@@ -437,6 +447,7 @@ fn dashboard_x11_primary_provenance_bypasses_unrelated_clipboard_image() {
         &Event::Paste(PRIMARY.to_owned()),
         Instant::now(),
         PasteProvenance::X11Primary,
+        crate::app::bus_origin::InputOrigin::Terminal,
     );
     let probe_calls = crate::clipboard::clipboard_probe_call_count();
     crate::clipboard::clear_clipboard_probe_hook();
@@ -598,6 +609,7 @@ fn idle_child_view(app: &AppView, id_n: usize, sid: &str) -> Box<AgentView> {
         in_flight_prompt: None,
         compact_held_prompt: None,
         current_prompt_id: None,
+        last_prompt_id: None,
         created_via_new: false,
         session_notes: crate::app::agent::SessionNotes::default(),
     };
@@ -628,6 +640,32 @@ fn ctrl_q() -> Event {
 }
 fn ctrl_c() -> Event {
     key_event(KeyCode::Char('c'), KeyModifiers::CONTROL)
+}
+fn ctrl_shift_c_upper() -> Event {
+    key_event(
+        KeyCode::Char('C'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    )
+}
+fn ctrl_shift_c_lower() -> Event {
+    key_event(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    )
+}
+fn insert_live_nested_children(app: &mut AppView) {
+    let id = super::super::agent::AgentId(0);
+    let agent = app.agents.get_mut(&id).unwrap();
+    agent.session.state = AgentState::TurnRunning;
+    let mut l2 = crate::app::agent_view::test_fixtures::running_subagent_info("l2-child");
+    l2.attempt.depth = Some(1);
+    l2.attempt.activity_label = Some("Thinking".into());
+    agent.subagent_sessions.insert("l2-child".into(), l2);
+    let mut l3 = crate::app::agent_view::test_fixtures::running_subagent_info("l3-child");
+    l3.attempt.depth = Some(2);
+    l3.attempt.parent_session_id = Some(std::sync::Arc::from("l2-child"));
+    l3.attempt.activity_label = Some("Thinking".into());
+    agent.subagent_sessions.insert("l3-child".into(), l3);
 }
 fn left_mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
     Event::Mouse(MouseEvent {
@@ -3183,6 +3221,7 @@ fn welcome_consent_ignores_everything_from_before_the_paint() {
         &key_event(KeyCode::Char('a'), KeyModifiers::NONE),
         painted - std::time::Duration::from_millis(1),
         crate::app::app_view::PasteProvenance::Terminal,
+        crate::app::bus_origin::InputOrigin::Terminal,
     );
     assert!(
         matches!(outcome, InputOutcome::Unchanged),
@@ -3966,6 +4005,119 @@ fn ctrl_c_consumed_by_cancel_does_not_set_pending() {
     let outcome = app.handle_input(&ctrl_c());
     assert!(matches!(outcome, InputOutcome::Action(Action::CancelTurn)));
     assert!(app.pending_action.is_none());
+}
+#[test]
+fn ctrl_c_double_press_quits_while_children_are_running() {
+    let mut app = test_app_with_agent();
+    insert_live_nested_children(&mut app);
+    let first = app.handle_input(&ctrl_c());
+    assert!(matches!(first, InputOutcome::Action(Action::CancelTurn)));
+    assert!(
+        app.pending_action.is_none(),
+        "first Ctrl+C while children run is CancelTurn, not idle pending quit"
+    );
+    let id = super::super::agent::AgentId(0);
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.state = AgentState::TurnRunning;
+        assert!(
+            agent.subagent_sessions.values().any(|s| s.is_running()),
+            "nested L2/L3 children stay live after the first CancelTurn"
+        );
+    }
+    let second = app.handle_input(&ctrl_c());
+    assert!(
+        matches!(second, InputOutcome::Action(Action::Quit)),
+        "second Ctrl+C while children keep the turn running must Quit, got {second:?}"
+    );
+}
+#[test]
+fn ctrl_c_double_press_quits_while_a_watchdog_nudge_restarts_the_turn() {
+    crate::app::subagent::reasoning_stall::with_app_stall_map(|map| {
+        map.forget("sa-l2-child");
+        map.forget("sa-l3-child");
+    });
+    let mut app = test_app_with_agent();
+    insert_live_nested_children(&mut app);
+    let id = super::super::agent::AgentId(0);
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.insert_test_child(
+            "l2-child".into(),
+            Box::new(crate::app::agent_view::test_fixtures::make_agent()),
+        );
+        crate::app::agent_view::test_fixtures::simulate_task_output_wait(agent, "sa-l2-child");
+    }
+    let t0 = Instant::now();
+    let _ = app.apply_reasoning_stall(t0);
+    let first = app.handle_input(&ctrl_c());
+    assert!(matches!(first, InputOutcome::Action(Action::CancelTurn)));
+    assert!(app.pending_action.is_none());
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.state = AgentState::TurnCancelling;
+    }
+    let _nudge = app.apply_reasoning_stall(t0 + crate::app::subagent::reasoning_stall::NUDGE_AFTER);
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.state = AgentState::TurnRunning;
+        assert!(
+            agent.subagent_sessions.values().any(|s| s.is_running()),
+            "nested children stay live after the stall nudge restarts TurnRunning"
+        );
+    }
+    let second = app.handle_input(&ctrl_c());
+    assert!(
+        matches!(second, InputOutcome::Action(Action::Quit)),
+        "second Ctrl+C after a watchdog nudge restart must Quit, got {second:?}"
+    );
+}
+#[test]
+fn ctrl_shift_c_is_treated_as_ctrl_c_for_quit() {
+    for event in [ctrl_shift_c_upper(), ctrl_shift_c_lower()] {
+        let mut app = test_app_with_agent();
+        let id = super::super::agent::AgentId(0);
+        app.agents.get_mut(&id).unwrap().session.state = AgentState::TurnRunning;
+        let first = app.handle_input(&event);
+        assert!(
+            matches!(first, InputOutcome::Action(Action::CancelTurn)),
+            "first Ctrl+Shift+C must CancelTurn like Ctrl+C, got {first:?} for {event:?}"
+        );
+        assert!(app.pending_action.is_none());
+        app.agents.get_mut(&id).unwrap().session.state = AgentState::TurnRunning;
+        let second = app.handle_input(&event);
+        assert!(
+            matches!(second, InputOutcome::Action(Action::Quit)),
+            "second Ctrl+Shift+C must Quit like Ctrl+C, got {second:?} for {event:?}"
+        );
+    }
+}
+#[test]
+fn ctrl_shift_c_double_press_quits_while_children_are_running() {
+    for event in [ctrl_shift_c_upper(), ctrl_shift_c_lower()] {
+        let mut app = test_app_with_agent();
+        insert_live_nested_children(&mut app);
+        let first = app.handle_input(&event);
+        assert!(
+            matches!(first, InputOutcome::Action(Action::CancelTurn)),
+            "first Ctrl+Shift+C while children run is CancelTurn, got {first:?} for {event:?}"
+        );
+        assert!(app.pending_action.is_none());
+        let id = super::super::agent::AgentId(0);
+        {
+            let agent = app.agents.get_mut(&id).unwrap();
+            agent.session.state = AgentState::TurnRunning;
+            assert!(
+                agent.subagent_sessions.values().any(|s| s.is_running()),
+                "nested L2/L3 children stay live after the first Ctrl+Shift+C CancelTurn"
+            );
+        }
+        let second = app.handle_input(&event);
+        assert!(
+            matches!(second, InputOutcome::Action(Action::Quit)),
+            "second Ctrl+Shift+C while children keep the turn running must Quit, got {second:?} for {event:?}"
+        );
+    }
 }
 #[test]
 fn ctrl_c_consumed_by_text_clear_does_not_set_pending() {
@@ -8939,8 +9091,12 @@ fn closed_plan_header_opens_limits_and_credits_without_a_false_percent() {
             personal_at < business_at,
             "opening the card through dispatch_show_limits shows Personal before Business:\n{card}"
         );
-        let limits_section = card.lines().position(|line| line.trim() == "Limits");
-        let credits_section = card.lines().position(|line| line.trim() == "Credits");
+        let limits_section = card
+            .lines()
+            .position(|line| inner_card_line(line) == "Limits");
+        let credits_section = card
+            .lines()
+            .position(|line| inner_card_line(line) == "Credits");
         assert!(
             matches!(
                 (limits_section, credits_section),
@@ -9713,8 +9869,12 @@ fn clicking_the_header_credits_chip_switches_the_next_request_to_included_period
         personal_at < business_at,
         "the card still opens with Personal before Business:\n{card}"
     );
-    let limits_section = card.lines().position(|line| line.trim() == "Limits");
-    let credits_section = card.lines().position(|line| line.trim() == "Credits");
+    let limits_section = card
+        .lines()
+        .position(|line| inner_card_line(line) == "Limits");
+    let credits_section = card
+        .lines()
+        .position(|line| inner_card_line(line) == "Credits");
     assert!(
         matches!(
             (limits_section, credits_section),
@@ -10312,5 +10472,201 @@ fn header_shows_console_credits_remaining_when_use_console_is_set() {
         &screen,
         HEADER_CONSOLE_LABEL,
         "use_console with a known console remaining",
+    );
+}
+
+fn park_idle_agent_ticks(app: &mut AppView) {
+    for _ in 0..16 {
+        if !app.tick() {
+            return;
+        }
+    }
+    assert!(
+        !app.tick(),
+        "idle agent with no bus pulse must stop requesting redraws"
+    );
+}
+
+fn arm_focused_bus(app: &mut AppView, session: &str, client: &str) {
+    let id = super::super::agent::AgentId(0);
+    let agent = app.agents.get_mut(&id).expect("agent 0");
+    agent
+        .bus_arm
+        .connect(session, client, true)
+        .expect("connect with allow_act must succeed");
+}
+
+#[test]
+fn tick_demand_is_slow_during_bus_chip_pulse_and_settle_even_without_bound_listener() {
+    let mut app = test_app_with_agent();
+    let id = super::super::agent::AgentId(0);
+    assert_eq!(
+        app.tick_demand(),
+        TickDemand::None,
+        "idle agent with Scrollback pane and no bound listener parks"
+    );
+    arm_focused_bus(&mut app, "sess-pulse-demand", "e2e");
+    app.agents
+        .get_mut(&id)
+        .expect("agent 0")
+        .bus_arm
+        .clear_last_activity();
+    assert_eq!(
+        app.tick_demand(),
+        TickDemand::None,
+        "armed idle with no activity and no bound listener must stay idle"
+    );
+    app.agents
+        .get_mut(&id)
+        .expect("agent 0")
+        .bus_arm
+        .note_activity();
+    assert_eq!(
+        app.tick_demand(),
+        TickDemand::Slow,
+        "tick_demand must add TickDemand::Slow while the 500 ms bus chip pulse is open, even with no bound listener"
+    );
+    let at = app
+        .agents
+        .get(&id)
+        .expect("agent 0")
+        .bus_arm
+        .last_activity_at
+        .expect("note_activity stamps last_activity_at");
+    app.agents
+        .get_mut(&id)
+        .expect("agent 0")
+        .bus_arm
+        .last_activity_at = Some(at - crate::app::bus_arm::BUS_CHIP_PULSE);
+    assert_eq!(
+        app.tick_demand(),
+        TickDemand::Slow,
+        "tick_demand must stay Slow while awaiting the single settle frame, even with no bound listener"
+    );
+    let now = std::time::Instant::now();
+    assert!(
+        app.agents
+            .get_mut(&id)
+            .expect("agent 0")
+            .bus_arm
+            .tick_pulse(now),
+        "the first post-expiry tick_pulse is the settle frame"
+    );
+    assert_eq!(
+        app.tick_demand(),
+        TickDemand::None,
+        "tick_demand must be idle once the pulse has settled"
+    );
+}
+
+#[test]
+fn tick_returns_true_during_bus_chip_pulse_window_and_once_on_settle() {
+    let mut app = test_app_with_agent();
+    let id = super::super::agent::AgentId(0);
+    arm_focused_bus(&mut app, "sess-pulse-tick", "e2e");
+    app.agents
+        .get_mut(&id)
+        .expect("agent 0")
+        .bus_arm
+        .clear_last_activity();
+    park_idle_agent_ticks(&mut app);
+    assert!(
+        !app.tick(),
+        "armed idle with no activity must not request a redraw from tick"
+    );
+    app.agents
+        .get_mut(&id)
+        .expect("agent 0")
+        .bus_arm
+        .note_activity();
+    assert!(
+        app.tick(),
+        "AppView::tick must call bus_arm.tick_pulse and return true while the 500 ms window is open"
+    );
+    assert!(
+        app.tick(),
+        "AppView::tick must keep returning true throughout the 500 ms window"
+    );
+    let at = app
+        .agents
+        .get(&id)
+        .expect("agent 0")
+        .bus_arm
+        .last_activity_at
+        .expect("note_activity stamps last_activity_at");
+    app.agents
+        .get_mut(&id)
+        .expect("agent 0")
+        .bus_arm
+        .last_activity_at = Some(at - crate::app::bus_arm::BUS_CHIP_PULSE);
+    assert!(
+        app.tick(),
+        "AppView::tick must return true on the single settle frame after expiry"
+    );
+    assert!(
+        !app.tick(),
+        "AppView::tick must return false after settle with zero further idle redraws"
+    );
+}
+
+#[test]
+fn tick_returns_true_for_pulse_on_unfocused_armed_agent() {
+    let mut app = test_app_with_agent();
+    let focused = super::super::agent::AgentId(0);
+    let background = super::super::agent::AgentId(1);
+    let mut agent = crate::test_util::make_agent_view(Some("bg-pulse"), "/tmp");
+    agent.session.id = background;
+    agent.active_pane = crate::views::agent::ActivePane::Scrollback;
+    agent
+        .bus_arm
+        .connect("bg-pulse", "bg", true)
+        .expect("connect with allow_act must succeed");
+    agent.bus_arm.clear_last_activity();
+    app.agents.insert(background, agent);
+    app.next_agent_id = 2;
+    assert_eq!(app.active_view, ActiveView::Agent(focused));
+    park_idle_agent_ticks(&mut app);
+    app.agents
+        .get_mut(&background)
+        .expect("background agent")
+        .bus_arm
+        .note_activity();
+    assert!(
+        app.tick(),
+        "AppView::tick must call tick_pulse across armed agents, including an unfocused agent, and return true while that pulse window is open"
+    );
+}
+
+#[test]
+fn armed_session_with_no_activity_does_not_request_tick_redraws() {
+    let mut app = test_app_with_agent();
+    let id = super::super::agent::AgentId(0);
+    arm_focused_bus(&mut app, "sess-idle-chip", "e2e");
+    app.agents
+        .get_mut(&id)
+        .expect("agent 0")
+        .bus_arm
+        .clear_last_activity();
+    park_idle_agent_ticks(&mut app);
+    let now = std::time::Instant::now();
+    let chip = app
+        .agents
+        .get(&id)
+        .expect("agent 0")
+        .bus_arm
+        .painted_status_chip(1, now);
+    assert_eq!(
+        chip.as_deref(),
+        Some("◉ e2e"),
+        "an armed session with no activity must paint solid filled ◉ <client>"
+    );
+    assert_eq!(
+        app.tick_demand(),
+        TickDemand::None,
+        "armed idle with no activity and no bound listener must not demand Slow ticks"
+    );
+    assert!(
+        !app.tick(),
+        "armed idle with no activity must not request redraws from tick"
     );
 }

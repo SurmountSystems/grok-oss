@@ -153,6 +153,34 @@ impl Default for AutoCompactThreshold {
     }
 }
 
+/// Minimum character count for a cleaned summary seed.
+///
+/// grok-build retries when the cleaned summary is shorter than this — the
+/// smallest healthy prod summary observed was ~3,242 chars; anything under
+/// 500 is treated as degenerate and retried like a transient failure.
+pub const MIN_SUMMARY_SEED_CHARS: usize = 500;
+
+/// Tunables for the full-replace pass.
+#[derive(Debug, Clone)]
+pub struct FullReplaceConfig {
+    /// Total LLM attempts (first try + retries) on transient failures.
+    pub max_attempts: u32,
+    /// Delay between transient retries.
+    pub retry_delay_secs: u64,
+    /// End-to-end timeout for each compaction LLM call.
+    pub sampling_timeout_secs: u64,
+}
+
+impl Default for FullReplaceConfig {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            retry_delay_secs: 3,
+            sampling_timeout_secs: 120,
+        }
+    }
+}
+
 #[cfg(test)]
 mod auto_compact_threshold_tests {
     use super::*;
@@ -353,33 +381,5 @@ mod auto_compact_threshold_tests {
             AutoCompactThreshold::Percent(95).absolute_tokens(nested),
             190_000
         );
-    }
-}
-
-/// Minimum character count for a cleaned summary seed.
-///
-/// grok-build retries when the cleaned summary is shorter than this — the
-/// smallest healthy prod summary observed was ~3,242 chars; anything under
-/// 500 is treated as degenerate and retried like a transient failure.
-pub const MIN_SUMMARY_SEED_CHARS: usize = 500;
-
-/// Tunables for the full-replace pass.
-#[derive(Debug, Clone)]
-pub struct FullReplaceConfig {
-    /// Total LLM attempts (first try + retries) on transient failures.
-    pub max_attempts: u32,
-    /// Delay between transient retries.
-    pub retry_delay_secs: u64,
-    /// End-to-end timeout for each compaction LLM call.
-    pub sampling_timeout_secs: u64,
-}
-
-impl Default for FullReplaceConfig {
-    fn default() -> Self {
-        Self {
-            max_attempts: 3,
-            retry_delay_secs: 3,
-            sampling_timeout_secs: 120,
-        }
     }
 }

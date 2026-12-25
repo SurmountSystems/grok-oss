@@ -40,8 +40,14 @@ account = "other@example.com"
 }
 
 #[tokio::test]
-#[serial_test::serial(GROK_HOME)]
+#[serial_test::serial]
 async fn set_consent_answer_is_monotonic_per_account() {
+    // About 115 other tests in this crate swap GROK_HOME under the unkeyed #[serial] lock. A keyed lock does not
+    // exclude them, so they could swap GROK_HOME in the middle of this test (issue #309).
+    assert!(
+        serial_test::is_locked_serially(None),
+        "GROK_HOME tests must hold the unkeyed #[serial] lock every other GROK_HOME test in this crate holds (issue #309)"
+    );
     let home = tempfile::tempdir().expect("home");
     let _guard = xai_grok_test_support::env::EnvGuard::set("GROK_HOME", home.path());
 

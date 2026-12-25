@@ -6,6 +6,9 @@ edition.workspace = true
 description = "Telemetry engine: product events + Mixpanel emission + Sentry error reporting for Grok Build sessions"
 authors = ["xAI"]
 
+[lib]
+doctest = false
+
 [features]
 default = []
 default-bazel = []

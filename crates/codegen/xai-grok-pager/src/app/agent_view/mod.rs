@@ -1179,6 +1179,8 @@ pub struct AgentView {
     pub hit_bg_close: HitArea,
     pub hit_subagent_close: HitArea,
     pub hit_bg_status: HitArea,
+    /// Header `tasks N/N` chip. Click opens the Subagents / tasks list.
+    pub hit_tasks: HitArea,
     pub hit_goal_status: HitArea,
     pub hit_goal_close: HitArea,
     pub hit_goal_resume: HitArea,
@@ -1195,7 +1197,7 @@ pub struct AgentView {
     /// ▲ jump-to-response-top indicator in the sticky header's gap row
     /// (click snaps the answer's first line to the top, same as `K`).
     pub hit_response_top_indicator: HitArea,
-    /// CWD / worktree path in the status bar (click to copy).
+    /// CWD / worktree path in the status bar (click opens the session folder).
     pub hit_cwd: HitArea,
     /// `[Dashboard]` on the header row: opens the dashboard, or returns to it when this view is the dashboard's session overlay.
     pub hit_dashboard: HitArea,
@@ -1483,6 +1485,8 @@ pub struct AgentView {
     /// Whether this view was last rendered inside the dashboard's session overlay. Updated every frame by `draw`; read when building the shortcuts cheatsheet so the overlay-scoped shortcuts
     /// (`When::DashboardOverlay`) are lit in the overlay and dimmed elsewhere.
     pub(crate) in_dashboard_overlay: bool,
+    /// Per-session bus arm. Empty until L2-S-arm records a connected client.
+    pub(crate) bus_arm: crate::app::bus_arm::BusArm,
     /// Whether the last rendered dashboard overlay used workspace semantics.
     /// Kept beside `in_dashboard_overlay` so the shortcuts bar and cheatsheet
     /// derive Ctrl+X copy from the same readiness state.
@@ -2678,6 +2682,7 @@ pub(crate) mod test_fixtures {
             in_flight_prompt: None,
             compact_held_prompt: None,
             current_prompt_id: None,
+            last_prompt_id: None,
             created_via_new: false,
             session_notes: crate::app::agent::SessionNotes::default(),
         };
@@ -2744,6 +2749,7 @@ pub(crate) mod test_fixtures {
                 in_flight_prompt: None,
                 compact_held_prompt: None,
                 current_prompt_id: None,
+                last_prompt_id: None,
                 created_via_new: false,
                 session_notes: crate::app::agent::SessionNotes::default(),
             },
@@ -3580,6 +3586,7 @@ pub(crate) fn test_agent_view(session_id: Option<&str>, cwd: std::path::PathBuf)
             in_flight_prompt: None,
             compact_held_prompt: None,
             current_prompt_id: None,
+            last_prompt_id: None,
             created_via_new: false,
             session_notes: crate::app::agent::SessionNotes::default(),
         },

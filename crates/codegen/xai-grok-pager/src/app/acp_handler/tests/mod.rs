@@ -71,6 +71,7 @@ pub(super) fn make_session(session_id: Option<&str>) -> AgentSession {
         in_flight_prompt: None,
         compact_held_prompt: None,
         current_prompt_id: None,
+        last_prompt_id: None,
         created_via_new: false,
         session_notes: crate::app::agent::SessionNotes::default(),
     }
@@ -2348,6 +2349,7 @@ mod plugins;
 mod subagents;
 mod subagent_attempt_lifecycle;
 mod goals;
+mod goal_skeptic_accumulates_tests;
 mod interactions;
 mod background_tasks;
 mod models;

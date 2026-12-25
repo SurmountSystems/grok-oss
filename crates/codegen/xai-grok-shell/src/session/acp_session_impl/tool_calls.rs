@@ -108,6 +108,9 @@ pub(super) enum PlanFileRead {
 }
 pub(super) fn classify_plan_file_read(result: Result<String, std::io::Error>) -> PlanFileRead {
     match result {
+        Ok(text) if xai_chat_state::contains_superseded_plan_placeholder(&text) => {
+            PlanFileRead::Absent
+        }
         Ok(text) if !text.trim().is_empty() => PlanFileRead::Present(text),
         Ok(_) => PlanFileRead::Absent,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => PlanFileRead::Absent,
@@ -170,6 +173,9 @@ pub(super) enum PlanEditGate {
     RejectNonPlanFile,
     /// Nested explore or implement spawn while plan mode is writing or presenting.
     RejectExploreOrImplementUntilApprove,
+    /// Session plan write whose content, or search_replace whose old_string
+    /// or new_string, is the superseded-plan placeholder, not a real plan.
+    RejectSupersededPlanPlaceholder,
 }
 /// Compat-toolset `Delete` is not on the markdown carve-out: it maps to `AccessKind::Edit` and is plan-file-only (same as grok edits).
 /// `apply_patch` is `AccessKind::Tool` (its files are named inside the patch text) and is always rejected: it could touch anything.
@@ -233,6 +239,9 @@ pub(super) fn plan_mode_edit_gate(
     if matches!(tool_input, ToolInput::ApplyPatch(_)) {
         return PlanEditGate::RejectNonPlanFile;
     }
+    if session_plan_edit_is_placeholder(tool_input) {
+        return PlanEditGate::RejectSupersededPlanPlaceholder;
+    }
     match access_kind {
         AccessKind::Edit(path) if !tracker.should_auto_approve_edit(Path::new(path)) => {
             PlanEditGate::RejectNonPlanFile
@@ -240,6 +249,25 @@ pub(super) fn plan_mode_edit_gate(
         _ => PlanEditGate::Allow,
     }
 }
+
+/// Write / search_replace targeting a session plan file whose body equals
+/// or contains the superseded-plan placeholder. search_replace inspects
+/// both old_string and new_string.
+fn session_plan_edit_is_placeholder(tool_input: &ToolInput) -> bool {
+    match tool_input {
+        ToolInput::Write(write) => {
+            xai_chat_state::is_session_plan_file(&write.file_path)
+                && xai_chat_state::contains_superseded_plan_placeholder(&write.content)
+        }
+        ToolInput::SearchReplace(replace) => {
+            xai_chat_state::is_session_plan_file(&replace.file_path)
+                && (xai_chat_state::contains_superseded_plan_placeholder(&replace.old_string)
+                    || xai_chat_state::contains_superseded_plan_placeholder(&replace.new_string))
+        }
+        _ => false,
+    }
+}
+
 /// Explore, general-purpose (the default implement type), and implement.
 fn is_explore_or_implement_subagent_type(subagent_type: &str) -> bool {
     matches!(
@@ -262,6 +290,29 @@ fn task_starts_nested_explore_or_implement(task: &xai_tool_types::TaskToolInput)
 pub(super) fn plan_mode_explore_implement_spawn_rejected_message() -> String {
     "Rejected: while plan_mode_active is writing or presenting, nested explore and implement jobs are not started. Nested research and implement start after Approve. Write plan.md from Operator evidence, present, and wait for Approve. Hierarchical fast path: one already-named command, one already-named file read, the asked-for report, and one already-named one-line edit stay allowed.".to_string()
 }
+
+/// Tool error when a session plan write is the superseded placeholder.
+/// Tells the model to write the full plan. EmptyPlan-style.
+pub(super) fn plan_mode_placeholder_plan_write_rejected_message() -> String {
+    "The session plan file still contains a superseded-plan placeholder, not a real plan. Write the full plan to the session plan file, then call exit_plan_mode. Do not copy the placeholder as the plan body.".to_string()
+}
+
+/// Tool error when search_replace arguments carry the elided-history marker
+/// in old_string or new_string. Names the field.
+pub(super) fn plan_mode_placeholder_search_replace_rejected_message(field: &str) -> String {
+    format!("tool arguments contained the elided-history marker in {field}.")
+}
+
+fn search_replace_elided_history_marker_field(
+    replace: &xai_grok_tools::implementations::grok_build::search_replace::SearchReplaceInput,
+) -> &'static str {
+    if xai_chat_state::contains_superseded_plan_placeholder(&replace.old_string) {
+        "old_string"
+    } else {
+        "new_string"
+    }
+}
+
 /// Typed view of an `exit_plan_mode` approval decision.
 /// The wire type (`ExitPlanModeExtResponse`) carries `outcome` as a string.
 /// Unknown / unrecognized outcomes map to [`Cancelled`](Self::Cancelled) so the session fails CLOSED (stays in plan mode) rather than auto-approving.
@@ -285,14 +336,26 @@ impl PlanApprovalOutcome {
     }
 }
 /// Classify an `ext_method` failure.
-/// Returns `false` when it was delivered but the client went away before answering (quit / disconnect / leader restart).
-/// Any other error (including a non-`acp_send` error) defaults to `false` so the approval is kept pending and never auto-approved.
+/// `true` only when the request was never enqueued (headless / no client wired).
+/// RecvFailed is not this: the peer received the request, then dropped the
+/// response channel. That is still a connected client until a later SendFailed.
+/// Any other error defaults to `false` so the approval is kept pending and never auto-approved.
 fn ext_method_no_client(err: &Error) -> bool {
     matches!(
         xai_acp_lib::acp_channel_failure(err),
         Some(xai_acp_lib::AcpChannelFailure::SendFailed)
     )
 }
+
+/// RecvFailed: send succeeded, then `response_tx` was dropped without a reply.
+/// The ACP gateway is still open. Re-issue the reverse-request; do not treat this as disconnect.
+fn ext_method_recv_failed(err: &Error) -> bool {
+    matches!(
+        xai_acp_lib::acp_channel_failure(err),
+        Some(xai_acp_lib::AcpChannelFailure::RecvFailed)
+    )
+}
+
 /// CONTENT-gated tool bodies for the external stream. Capture-time cap so
 /// multi-MB bodies are not retained; emit still drops them when CONTENT is off.
 fn external_tool_bodies(
@@ -1919,6 +1982,16 @@ impl SessionActor {
                 (PlanEditGate::RejectExploreOrImplementUntilApprove, _, _) => {
                     plan_mode_explore_implement_spawn_rejected_message()
                 }
+                (
+                    PlanEditGate::RejectSupersededPlanPlaceholder,
+                    ToolInput::SearchReplace(replace),
+                    _,
+                ) => plan_mode_placeholder_search_replace_rejected_message(
+                    search_replace_elided_history_marker_field(replace),
+                ),
+                (PlanEditGate::RejectSupersededPlanPlaceholder, _, _) => {
+                    plan_mode_placeholder_plan_write_rejected_message()
+                }
                 (_, ToolInput::ApplyPatch(_), _) => self.plan_mode_edit_rejected_message(None),
                 (_, _, AccessKind::Edit(path)) => {
                     self.plan_mode_edit_rejected_message(Some(Path::new(path)))
@@ -2315,6 +2388,8 @@ impl SessionActor {
                     return Ok(Err(ToolLoop::Continue));
                 }
                 Err(err) => {
+                    // RecvFailed while connected remounts inside request_plan_approval.
+                    // This branch is SendFailed/quit, or RecvFailed followed by SendFailed.
                     if ext_method_no_client(&Error::from(err.clone())) {
                         tracing::debug!(
                             %err,
@@ -2453,32 +2528,52 @@ impl SessionActor {
             !ext_req.session_id.is_empty(),
             "exit_plan_mode reverse-request must carry a non-empty sessionId (design §5.4)"
         );
-        let ext_request = acp::ExtRequest::new(
-            "x.ai/exit_plan_mode",
+        let ext_params: std::sync::Arc<serde_json::value::RawValue> =
             serde_json::value::to_raw_value(&ext_req)
                 .expect("ExitPlanModeExtRequest serialization should not fail")
-                .into(),
-        );
+                .into();
         self.dispatch_permission_prompt_notification("Plan approval requested")
             .await;
         self.plan_mode.lock().set_awaiting_plan_approval(true);
         self.persist_plan_mode_state();
         let clear_awaiting = AwaitingApprovalGuard(self);
-        let resp = {
-            let _pending_guard = crate::session::pending_interaction::PendingInteractionGuard::new(
-                self.pending_interactions.clone(),
-                self.notifications.gateway.clone(),
-                self.session_info.id.clone(),
-                tool_call_id.to_string(),
-                crate::session::pending_interaction::PendingKind::PlanApproval,
-            );
-            self.notifications.gateway.ext_method(ext_request).await
-        };
-        let raw = match resp {
-            Ok(raw) => raw,
-            Err(err) => {
-                clear_awaiting.disarm();
-                return Err(err.into());
+        // RecvFailed means the request was delivered and the response channel
+        // dropped. The gateway is still open: remount a live waiter. SendFailed
+        // after that RecvFailed is the client leaving; keep the last RecvFailed
+        // so prepare_tool_call does not take the headless auto-leave path.
+        let mut last_recv_failed: Option<Error> = None;
+        let raw = loop {
+            let ext_request = acp::ExtRequest::new("x.ai/exit_plan_mode", ext_params.clone());
+            let resp = {
+                let _pending_guard =
+                    crate::session::pending_interaction::PendingInteractionGuard::new(
+                        self.pending_interactions.clone(),
+                        self.notifications.gateway.clone(),
+                        self.session_info.id.clone(),
+                        tool_call_id.to_string(),
+                        crate::session::pending_interaction::PendingKind::PlanApproval,
+                    );
+                self.notifications.gateway.ext_method(ext_request).await
+            };
+            match resp {
+                Ok(raw) => break raw,
+                Err(err) if ext_method_recv_failed(&err) => {
+                    tracing::info!(
+                        %err,
+                        "exit_plan_mode: RecvFailed while the client is still connected; re-issuing live waiter"
+                    );
+                    last_recv_failed = Some(err);
+                    tokio::task::yield_now().await;
+                }
+                Err(err) => {
+                    clear_awaiting.disarm();
+                    if ext_method_no_client(&err)
+                        && let Some(recv_err) = last_recv_failed.take()
+                    {
+                        return Err(recv_err.into());
+                    }
+                    return Err(err.into());
+                }
             }
         };
         Ok(
@@ -4056,6 +4151,37 @@ mod exit_plan_intercept_tests {
             PlanFileRead::Unreadable
         );
     }
+
+    /// Placeholder body is an empty-plan class. Do not present Plan ready.
+    #[test]
+    fn classify_plan_file_read_placeholder_body_is_empty_plan_class() {
+        let bodies = [
+            "[superseded plan write omitted]".to_string(),
+            xai_chat_state::SUPERSEDED_PLAN_WRITE_PLACEHOLDER.to_string(),
+            "<!-- grok-elided:superseded-plan-write -->".to_string(),
+            "  [superseded plan write omitted]\n".to_string(),
+            "# leftover\n[superseded plan write omitted]\n".to_string(),
+        ];
+        for body in bodies {
+            assert_eq!(
+                classify_plan_file_read(Ok(body.clone())),
+                PlanFileRead::Absent,
+                "placeholder body must be empty-plan class, not Present (Plan ready), body={body:?}"
+            );
+            assert!(
+                !matches!(
+                    classify_plan_file_read(Ok(body.clone())),
+                    PlanFileRead::Present(_)
+                ),
+                "must not classify a placeholder as a presentable plan, body={body:?}"
+            );
+        }
+        assert_eq!(
+            classify_plan_file_read(Ok("# real plan\n1. Do the work\n".into())),
+            PlanFileRead::Present("# real plan\n1. Do the work\n".into()),
+            "a real plan body must stay Present"
+        );
+    }
 }
 #[cfg(test)]
 mod plan_mode_edit_gate_tests {
@@ -4074,19 +4200,32 @@ mod plan_mode_edit_gate_tests {
         plan_mode_edit_gate(tracker, input, &AccessKind::from(input))
     }
     fn search_replace(path: &str) -> ToolInput {
+        search_replace_with_new(path, "b")
+    }
+    fn search_replace_with_new(path: &str, new_string: &str) -> ToolInput {
+        search_replace_with_old_and_new(path, "a", new_string)
+    }
+    fn search_replace_with_old_and_new(
+        path: &str,
+        old_string: &str,
+        new_string: &str,
+    ) -> ToolInput {
         use xai_grok_tools::implementations::grok_build::search_replace::SearchReplaceInput;
         ToolInput::SearchReplace(SearchReplaceInput {
             file_path: path.into(),
-            old_string: "a".into(),
-            new_string: "b".into(),
+            old_string: old_string.into(),
+            new_string: new_string.into(),
             replace_all: false,
         })
     }
     fn write(path: &str) -> ToolInput {
+        write_with_content(path, "x")
+    }
+    fn write_with_content(path: &str, content: &str) -> ToolInput {
         use xai_grok_tools::implementations::opencode::write::WriteInput;
         ToolInput::Write(WriteInput {
             file_path: path.into(),
-            content: "x".into(),
+            content: content.into(),
         })
     }
     /// Grok edit tools are plan-file-only while plan mode is active: the enforcement that makes plan mode read-only even under always-approve.
@@ -4284,6 +4423,33 @@ mod plan_mode_edit_gate_tests {
         );
     }
 
+    /// Extra 0016 Clause 4.8 coverage: presenting is not a hole for a fresh
+    /// explore start, and follow-up to a still-running L2 is not a start.
+    /// Keep `nested_explore_and_implement_are_not_started_while_plan_mode_active_is_writing_or_presenting`.
+    #[test]
+    fn follow_up_to_a_running_l2_is_not_refused_while_plan_mode_is_presenting() {
+        let mut presenting_only =
+            PlanModeTracker::new(std::path::PathBuf::from("/tmp/gate-session"));
+        presenting_only.set_awaiting_plan_approval(true);
+        assert_eq!(
+            gate(&presenting_only, &task("explore", None)),
+            PlanEditGate::RejectExploreOrImplementUntilApprove,
+            "fresh explore must not start while plan mode is presenting"
+        );
+        assert_eq!(
+            gate(&presenting_only, &task("general-purpose", None)),
+            PlanEditGate::RejectExploreOrImplementUntilApprove,
+            "fresh general-purpose must not start while plan mode is presenting"
+        );
+        for kind in ["explore", "general-purpose", "implement"] {
+            assert_eq!(
+                gate(&presenting_only, &task(kind, Some("running-l2-id"))),
+                PlanEditGate::Allow,
+                "{kind} follow-up to a still-running L2 is not starting a job while presenting"
+            );
+        }
+    }
+
     /// GitHub #224 / FORK.md agent-depth: Hierarchical fast path on L1 is not
     /// spawn. Default accomplishment is still L1 spawn of an L2 coordinator.
     /// The exceptions stay listed in the refuse text.
@@ -4344,12 +4510,231 @@ mod plan_mode_edit_gate_tests {
             "Pending means the model has no plan-mode instructions yet — don't gate"
         );
     }
+
+    const OLD_COPYABLE_PLACEHOLDER: &str = "[superseded plan write omitted]";
+    const HTML_METADATA_PLACEHOLDER: &str = "<!-- grok-elided:superseded-plan-write -->";
+    const SESSION_PLAN_ULID_PATH: &str = "/tmp/gate-session/plan-01M4EQ09QMP7BG3MK6TNEKNT9P.md";
+
+    fn placeholder_bodies() -> [&'static str; 5] {
+        [
+            OLD_COPYABLE_PLACEHOLDER,
+            xai_chat_state::SUPERSEDED_PLAN_WRITE_PLACEHOLDER,
+            HTML_METADATA_PLACEHOLDER,
+            "  [superseded plan write omitted]\n",
+            "# leftover\n[superseded plan write omitted]\n",
+        ]
+    }
+
+    /// Rewrite-full-plan error. Do not present Plan ready.
+    #[test]
+    fn plan_mode_placeholder_plan_write_rejected_message_tells_model_to_write_the_full_plan() {
+        let msg = super::plan_mode_placeholder_plan_write_rejected_message();
+        let lower = msg.to_lowercase();
+        assert!(
+            lower.contains("write the full plan"),
+            "tool error must tell the model to write the full plan, got {msg:?}"
+        );
+        assert!(
+            lower.contains("placeholder"),
+            "tool error must name the placeholder, got {msg:?}"
+        );
+        assert!(
+            !msg.contains("## Plan:"),
+            "tool error must not present a plan body, got {msg:?}"
+        );
+        assert!(
+            !lower.contains("your plan has been saved"),
+            "tool error must not present Plan ready, got {msg:?}"
+        );
+    }
+
+    /// Plan-file write whose new content equals or contains the placeholder is refused.
+    #[test]
+    fn plan_mode_edit_gate_refuses_plan_file_write_containing_superseded_placeholder() {
+        let t = active_tracker();
+        for body in placeholder_bodies() {
+            assert_eq!(
+                gate(&t, &write_with_content("/tmp/gate-session/plan.md", body)),
+                PlanEditGate::RejectSupersededPlanPlaceholder,
+                "write of plan.md with placeholder body must be refused, body={body:?}"
+            );
+        }
+        assert_eq!(
+            gate(
+                &t,
+                &write_with_content("/tmp/gate-session/plan.md", "# real plan\n1. Do the work\n")
+            ),
+            PlanEditGate::Allow,
+            "a real plan.md write must still pass the gate"
+        );
+    }
+
+    /// Plan-file search_replace whose new_string equals or contains the placeholder is refused.
+    #[test]
+    fn plan_mode_edit_gate_refuses_plan_file_search_replace_containing_superseded_placeholder() {
+        let t = active_tracker();
+        for body in placeholder_bodies() {
+            assert_eq!(
+                gate(
+                    &t,
+                    &search_replace_with_new("/tmp/gate-session/plan.md", body)
+                ),
+                PlanEditGate::RejectSupersededPlanPlaceholder,
+                "search_replace of plan.md with placeholder new_string must be refused, body={body:?}"
+            );
+        }
+        assert_eq!(
+            gate(
+                &t,
+                &search_replace_with_new("/tmp/gate-session/plan.md", "real plan step")
+            ),
+            PlanEditGate::Allow,
+            "a real plan.md search_replace must still pass the gate"
+        );
+    }
+
+    /// `plan-<ulid>.md` is a session plan file. Placeholder writes are refused
+    /// with the rewrite-full-plan error, not a non-plan-file reject.
+    #[test]
+    fn plan_mode_edit_gate_refuses_plan_ulid_file_write_containing_superseded_placeholder() {
+        let t = active_tracker();
+        assert!(
+            xai_chat_state::is_session_plan_file(SESSION_PLAN_ULID_PATH),
+            "plan-<ulid>.md is a session plan file"
+        );
+        assert_eq!(
+            gate(
+                &t,
+                &write_with_content(SESSION_PLAN_ULID_PATH, OLD_COPYABLE_PLACEHOLDER)
+            ),
+            PlanEditGate::RejectSupersededPlanPlaceholder,
+            "write of plan-<ulid>.md with placeholder body must be refused"
+        );
+        assert_eq!(
+            gate(
+                &t,
+                &search_replace_with_new(SESSION_PLAN_ULID_PATH, HTML_METADATA_PLACEHOLDER)
+            ),
+            PlanEditGate::RejectSupersededPlanPlaceholder,
+            "search_replace of plan-<ulid>.md with placeholder new_string must be refused"
+        );
+    }
+
+    /// Issue 287: `session_plan_edit_is_placeholder` must inspect both
+    /// `old_string` and `new_string`. Marker in one field and not the other
+    /// is still a placeholder edit.
+    #[test]
+    fn session_plan_edit_is_placeholder_inspects_old_string_and_new_string() {
+        let marker = xai_chat_state::SUPERSEDED_PLAN_WRITE_PLACEHOLDER;
+        let path = "/tmp/gate-session/plan.md";
+        let real_old = "# Plan\n1. Do the work\n";
+        let real_new = "# Plan\n1. Do the work, revised\n";
+        assert!(
+            super::session_plan_edit_is_placeholder(&search_replace_with_old_and_new(
+                path, marker, real_new
+            )),
+            "old_string sentinel must count as placeholder even when new_string is real"
+        );
+        assert!(
+            super::session_plan_edit_is_placeholder(&search_replace_with_old_and_new(
+                path, real_old, marker
+            )),
+            "new_string sentinel must count as placeholder even when old_string is real"
+        );
+        assert!(
+            super::session_plan_edit_is_placeholder(&search_replace_with_old_and_new(
+                path, marker, marker
+            )),
+            "sentinel in both old_string and new_string must count as placeholder"
+        );
+        assert!(
+            !super::session_plan_edit_is_placeholder(&search_replace_with_old_and_new(
+                path, real_old, real_new
+            )),
+            "real old_string and new_string must not count as placeholder"
+        );
+        assert!(
+            !super::session_plan_edit_is_placeholder(&search_replace_with_old_and_new(
+                "/tmp/src/main.rs",
+                marker,
+                real_new
+            )),
+            "non-plan search_replace must not count as a session-plan placeholder edit"
+        );
+    }
+
+    /// Search_replace that carries SUPERSEDED_PLAN_WRITE_PLACEHOLDER in
+    /// old_string or new_string is refused. Mismatched fields (marker in one
+    /// field, real text in the other) are refused. Refuse copy names the field.
+    /// Write keeps the current "write the full plan" / "placeholder" wording.
+    #[test]
+    fn plan_mode_search_replace_placeholder_in_old_or_new_string_is_refused() {
+        let t = active_tracker();
+        let marker = xai_chat_state::SUPERSEDED_PLAN_WRITE_PLACEHOLDER;
+        let path = "/tmp/gate-session/plan.md";
+        let real_old = "# Plan\n1. Do the work\n";
+        let real_new = "# Plan\n1. Do the work, revised\n";
+
+        assert_eq!(
+            gate(&t, &search_replace_with_old_and_new(path, marker, real_new)),
+            PlanEditGate::RejectSupersededPlanPlaceholder,
+            "old_string sentinel must be refused even when new_string is real"
+        );
+        assert_eq!(
+            gate(&t, &search_replace_with_old_and_new(path, real_old, marker)),
+            PlanEditGate::RejectSupersededPlanPlaceholder,
+            "new_string sentinel must be refused even when old_string is real"
+        );
+        assert_eq!(
+            gate(&t, &search_replace_with_old_and_new(path, marker, marker)),
+            PlanEditGate::RejectSupersededPlanPlaceholder,
+            "sentinel in both old_string and new_string must be refused"
+        );
+        assert_eq!(
+            gate(
+                &t,
+                &search_replace_with_old_and_new(SESSION_PLAN_ULID_PATH, marker, real_new)
+            ),
+            PlanEditGate::RejectSupersededPlanPlaceholder,
+            "plan-<ulid>.md old_string sentinel must be refused"
+        );
+        assert_eq!(
+            gate(
+                &t,
+                &search_replace_with_old_and_new(path, real_old, real_new)
+            ),
+            PlanEditGate::Allow,
+            "a real plan.md search_replace must still pass the gate"
+        );
+
+        let write_msg = super::plan_mode_placeholder_plan_write_rejected_message();
+        let write_lower = write_msg.to_lowercase();
+        assert!(
+            write_lower.contains("write the full plan"),
+            "write refuse copy must tell the model to write the full plan, got {write_msg:?}"
+        );
+        assert!(
+            write_lower.contains("placeholder"),
+            "write refuse copy must name the placeholder, got {write_msg:?}"
+        );
+        const SEARCH_REPLACE_REFUSE_OLD: &str =
+            "tool arguments contained the elided-history marker in old_string.";
+        const SEARCH_REPLACE_REFUSE_NEW: &str =
+            "tool arguments contained the elided-history marker in new_string.";
+        assert!(
+            !write_msg.contains(SEARCH_REPLACE_REFUSE_OLD)
+                && !write_msg.contains(SEARCH_REPLACE_REFUSE_NEW)
+                && !write_msg.contains("elided-history marker"),
+            "write refuse copy must stay the full-plan wording, not the search_replace field copy, got {write_msg:?}"
+        );
+    }
 }
 #[cfg(test)]
 mod plan_approval_helper_tests {
     use super::{
-        PlanApprovalOutcome, ResumeAction, ext_method_no_client, mid_turn_approved_tool_result,
-        mid_turn_decision, questions_plan_message, resume_action_for, revise_plan_message,
+        PlanApprovalOutcome, ResumeAction, ext_method_no_client, ext_method_recv_failed,
+        mid_turn_approved_tool_result, mid_turn_decision, questions_plan_message,
+        resume_action_for, revise_plan_message,
     };
     use xai_grok_tools::implementations::grok_build::exit_plan_mode::ExitPlanModeExtResponse;
     fn resp(outcome: &str) -> ExitPlanModeExtResponse {
@@ -4390,6 +4775,23 @@ mod plan_approval_helper_tests {
         assert!(!ext_method_no_client(&xai_acp_lib::acp_internal_error(
             "unrelated internal error"
         )));
+    }
+    #[test]
+    fn ext_method_recv_failed_matches_tagged_recv_and_is_not_no_client() {
+        let err = xai_acp_lib::acp_internal_error(
+            "unable to receive 'ext_method' response, channel closed",
+        )
+        .data(serde_json::json!({"xaiAcpChannelFailure": "recv_failed"}));
+        assert!(ext_method_recv_failed(&err));
+        assert!(!ext_method_no_client(&err));
+    }
+    #[test]
+    fn ext_method_no_client_matches_tagged_send_and_is_not_recv() {
+        let err =
+            xai_acp_lib::acp_internal_error("unable to send 'ext_method' request, channel closed")
+                .data(serde_json::json!({"xaiAcpChannelFailure": "send_failed"}));
+        assert!(ext_method_no_client(&err));
+        assert!(!ext_method_recv_failed(&err));
     }
     #[test]
     fn revise_plan_message_includes_feedback_when_present() {

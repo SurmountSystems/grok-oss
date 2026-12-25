@@ -1344,6 +1344,7 @@ mod tests {
                 started_at_epoch_ms: 0,
                 duration_ms: 0,
                 persona: None,
+                retry_state: None,
             })
         }
 

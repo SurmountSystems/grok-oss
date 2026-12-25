@@ -171,7 +171,15 @@ pub fn classify_error(
 
     if err.is_retryable() {
         let next_attempt = retry_count.saturating_add(1);
-        let cap = transport_retry_cap(max_retries);
+        // HTTP 500 uses the transport default even when the caller budget is a larger finite value.
+        let cap = if matches!(
+            err,
+            SamplingError::Api { status, .. } if status.as_u16() == 500
+        ) {
+            max_retries.min(DEFAULT_TRANSPORT_MAX_RETRIES)
+        } else {
+            transport_retry_cap(max_retries)
+        };
         if next_attempt >= cap {
             return RetryDecision::Fatal(clone_error(err));
         }
@@ -1576,6 +1584,41 @@ mod tests {
         } = classify_error(&err, 0, u32::MAX, RATE_LIMIT_RETRY_THRESHOLD)
         {
             panic!("token-generation 500 must not take the unlimited 429 path");
+        }
+    }
+
+    /// HTTP 500 retries cap with `max_retries.min(DEFAULT_TRANSPORT_MAX_RETRIES)`.
+    /// Finite 15 is not the 500 cap. 502, 429, auth, image-strip, and doom-loop
+    /// keep their own finite-15 contracts.
+    #[test]
+    fn http_500_finite_max_retries_caps_at_transport_default() {
+        let err = api_err(StatusCode::INTERNAL_SERVER_ERROR, "boom");
+        assert!(err.is_retryable());
+        assert!(!err.is_context_length_error());
+        let max_retries = 15;
+        assert!(
+            max_retries > DEFAULT_TRANSPORT_MAX_RETRIES,
+            "this contract is a finite budget larger than the transport cap"
+        );
+        assert!(!is_unlimited_retries(max_retries));
+
+        match classify_error(&err, 0, max_retries, RATE_LIMIT_RETRY_THRESHOLD) {
+            RetryDecision::RetryWithClientRebuild { .. } => {}
+            other => panic!("first HTTP 500 still retries, got {other:?}"),
+        }
+
+        match classify_error(
+            &err,
+            DEFAULT_TRANSPORT_MAX_RETRIES.saturating_sub(1),
+            max_retries,
+            RATE_LIMIT_RETRY_THRESHOLD,
+        ) {
+            RetryDecision::Fatal(SamplingError::Api { status, .. }) => {
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            }
+            other => panic!(
+                "HTTP 500 with finite max_retries={max_retries} must cap at DEFAULT_TRANSPORT_MAX_RETRIES ({DEFAULT_TRANSPORT_MAX_RETRIES}), got {other:?}"
+            ),
         }
     }
 }

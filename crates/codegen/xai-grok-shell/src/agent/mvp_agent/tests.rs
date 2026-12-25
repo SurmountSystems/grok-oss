@@ -3192,15 +3192,13 @@ impl ReloadHarness {
             EnvGuard::unset("GROK_FOLDER_TRUST"),
             EnvGuard::set(xai_grok_version::TEST_VERSION_ENV, "0.0.0-sim"),
         ];
-        let previous_cwd = std::env::current_dir().unwrap();
-        std::env::set_current_dir(repo).unwrap();
         let auth_home = tempfile::tempdir().unwrap();
         let auth_manager =
             std::sync::Arc::new(AuthManager::new(auth_home.path(), GrokComConfig::default()));
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let agent = MvpAgent::new(GatewaySender::new(tx), cfg, auth_manager, None, None)
+        let mut agent = MvpAgent::new(GatewaySender::new(tx), cfg, auth_manager, None, None)
             .expect("valid test config");
-        std::env::set_current_dir(previous_cwd).unwrap();
+        agent.launch_cwd = repo.to_path_buf();
         assert_eq!(
             dunce::canonicalize(&agent.launch_cwd).unwrap(),
             dunce::canonicalize(repo).unwrap(),
@@ -3367,6 +3365,7 @@ mod interject_live_session_tests;
 mod list_running_heal_tests;
 #[cfg(unix)]
 mod process_scope_reclaim;
+mod restamp_tests;
 mod session_rename_tests;
 mod session_resume_close_tests;
 mod subagent_spawn_context_tests;

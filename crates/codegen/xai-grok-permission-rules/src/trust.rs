@@ -481,7 +481,7 @@ impl ExclusiveLock {
 
 impl Drop for ExclusiveLock {
     fn drop(&mut self) {
-        // Best-effort unlock; the OS also releases the flock when `file` closes.
+        // Best-effort unlock; the OS also releases the file lock when `file` closes.
         let _ = fs2::FileExt::unlock(&self.file);
     }
 }

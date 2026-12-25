@@ -7,6 +7,9 @@ authors = ["xAI"]
 description = "Shared PTY harness + scenario library for xai-grok-pager e2e tests and benchmarks."
 publish = false
 
+[lib]
+doctest = false
+
 # Not imported into the production pager binary. Spawn-only pager tests live
 # here so `cargo test -p xai-grok-pager` / `cargo test -p xai-grok-pager-bin`
 # never compile this crate, and the spawn tests never link the pager library.
@@ -116,6 +119,11 @@ path = "tests/scripted_scenarios.rs"
 [[test]]
 name = "pty_auto_mode"
 path = "tests/pty_auto_mode.rs"
+
+[[test]]
+name = "bus_e2e"
+path = "tests/bus_e2e.rs"
+
 [[bin]]
 name = "pty-scenario"
 path = "src/bin/pty_scenario.rs"

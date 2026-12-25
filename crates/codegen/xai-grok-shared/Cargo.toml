@@ -3,6 +3,9 @@ license = "Apache-2.0"
 name = "xai-grok-shared"
 edition.workspace = true
 
+[lib]
+doctest = false
+
 [dependencies]
 agent-client-protocol = { workspace = true }
 anyhow = { workspace = true }

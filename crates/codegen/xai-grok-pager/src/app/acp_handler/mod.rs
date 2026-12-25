@@ -31,6 +31,7 @@ mod background;
 mod follow_ups;
 mod interactions;
 pub(crate) use interactions::flush_pending_exit_plan_mode;
+mod goal_role_stop;
 mod mcp;
 mod permissions;
 mod prompt_origin;
@@ -152,6 +153,7 @@ pub(crate) fn handle(msg: AcpClientMessage, app: &mut AppView) -> bool {
     let auto_bg = crate::app::dispatch::maybe_auto_background_l1_blocking_execute(app);
     app.pending_effects.extend(auto_bg);
     let flushed = app.flush_image_notices_if_root();
+    crate::app::dispatch::sync_sleep_inhibitor(app);
     state_changed || flushed
 }
 fn handle_inner(msg: AcpClientMessage, app: &mut AppView) -> bool {

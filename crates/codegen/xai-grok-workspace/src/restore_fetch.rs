@@ -8,6 +8,7 @@
 //! Head is capped so at least [`RESTORE_FETCH_BASE_RESERVE`] remains for a distinct missing public base.
 //! The cap allows for head's wait timeout and TERM/KILL/stderr teardown.
 //! The child process group gets SIGTERM, then SIGKILL, then a bounded wait, so a detached `setsid` fetch cannot outlive the restore attempt.
+//! Descendants that left that group (job-control background jobs) are snapshotted while the leader is alive and get the same SIGTERM then SIGKILL.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use wait_timeout::ChildExt;
 use xai_tty_utils::{ProcessGroup, git_command, git_command_locking, global_process_scope};
+
+#[cfg(unix)]
+#[path = "restore_fetch_descendants.rs"]
+mod restore_fetch_descendants;
 
 /// Shared wall-clock budget for head and base targeted fetches.
 pub(crate) const RESTORE_FETCH_BUDGET: Duration = Duration::from_secs(60);
@@ -441,9 +446,13 @@ struct EscalateResult {
 
 fn escalate_and_reap(child: &mut Child, group: &ProcessGroup) -> EscalateResult {
     let mut errors = Vec::new();
+    #[cfg(unix)]
+    let mut descendants = restore_fetch_descendants::DescendantKillSet::snapshot(child.id());
     if let Err(err) = group.terminate() {
         errors.push(format!("SIGTERM failed: {err}"));
     }
+    #[cfg(unix)]
+    descendants.signal(libc::SIGTERM);
     let mut leader_reaped = match child.wait_timeout(FETCH_TERM_GRACE) {
         Ok(Some(_)) => true,
         Ok(None) => false,
@@ -452,11 +461,19 @@ fn escalate_and_reap(child: &mut Child, group: &ProcessGroup) -> EscalateResult 
             false
         }
     };
+    #[cfg(unix)]
+    if !leader_reaped {
+        descendants.merge(restore_fetch_descendants::DescendantKillSet::snapshot(
+            child.id(),
+        ));
+    }
     if group.has_live_members() != Some(false)
         && let Err(err) = group.kill()
     {
         errors.push(format!("SIGKILL failed: {err}"));
     }
+    #[cfg(unix)]
+    descendants.signal(libc::SIGKILL);
     if !leader_reaped {
         match child.wait_timeout(FETCH_KILL_WAIT) {
             Ok(Some(_)) => leader_reaped = true,
@@ -465,7 +482,7 @@ fn escalate_and_reap(child: &mut Child, group: &ProcessGroup) -> EscalateResult 
         }
     }
     #[cfg(unix)]
-    if group.has_live_members() != Some(false) {
+    if descendants.any_live() || group.has_live_members() != Some(false) {
         errors.push("fetch process group still has live members after teardown".to_owned());
     }
     EscalateResult {
@@ -497,26 +514,35 @@ fn format_stderr_suffix(stderr: &str) -> String {
 fn spawn_abandon_reaper(mut child: Child, group: Arc<ProcessGroup>) {
     std::thread::spawn(move || {
         let pid = child.id();
+        #[cfg(unix)]
+        let mut descendants = restore_fetch_descendants::DescendantKillSet::snapshot(pid);
         let leader_reaped = matches!(child.wait_timeout(FETCH_ABANDON_REAP_WAIT), Ok(Some(_)));
         // killpg after a successful reap of an empty group can hit a recycled pgid.
         if !leader_reaped || group.has_live_members() != Some(false) {
             let _ = group.kill();
+        }
+        #[cfg(unix)]
+        {
             if !leader_reaped {
-                match child.wait_timeout(FETCH_ABANDON_REAP_WAIT) {
-                    Ok(Some(_)) => {}
-                    Ok(None) => {
-                        tracing::warn!(
-                            pid,
-                            "restore_fetch: abandoned fetch still alive after SIGKILL wait"
-                        );
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            pid,
-                            error = %err,
-                            "restore_fetch: wait after abandon SIGKILL failed"
-                        );
-                    }
+                descendants.merge(restore_fetch_descendants::DescendantKillSet::snapshot(pid));
+            }
+            descendants.signal(libc::SIGKILL);
+        }
+        if !leader_reaped {
+            match child.wait_timeout(FETCH_ABANDON_REAP_WAIT) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    tracing::warn!(
+                        pid,
+                        "restore_fetch: abandoned fetch still alive after SIGKILL wait"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        pid,
+                        error = %err,
+                        "restore_fetch: wait after abandon SIGKILL failed"
+                    );
                 }
             }
         }

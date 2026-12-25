@@ -23,6 +23,7 @@ pub mod import_claude_modal;
 pub mod jump;
 pub mod limits_honesty;
 pub mod limits_modal;
+pub(crate) mod limits_pool_heading;
 pub mod limits_snapshot;
 pub mod list_pane;
 pub(crate) mod location;

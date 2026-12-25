@@ -134,7 +134,8 @@ impl MarkdownContent {
 
     /// Append a chunk without rendering immediately.
     ///
-    /// Used for historical replay during `session/load` so the pager can batch markdown work and render once after replay completes.
+    /// Live ACP drain and `session/load` replay both use this so markdown renders
+    /// once on the next `ensure_wrapped` or `finish`, not once per token.
     pub fn push_chunk_deferred(&mut self, chunk: &str) {
         let expanded = xai_grok_pager_render::appearance::expand_tabs(chunk);
         self.state.get_mut().renderer.push(&expanded);

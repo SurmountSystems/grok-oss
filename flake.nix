@@ -61,6 +61,7 @@
           quality = import ./flake/workspace-quality.nix {
             inherit pkgs lib craneLib;
             inherit (grokOss) commonArgs nativeBuildInputs buildInputs;
+            inherit (nixHelper) grok-nix-helper;
           };
 
           namedTest = import ./flake/workspace-named-test.nix {
@@ -78,6 +79,7 @@
         {
           inherit (grokOss)
             grok-oss
+            grok-oss-remote
             cargoCheck
             openrouter-credentials
             ;
@@ -114,6 +116,7 @@
           just = p.justPkg;
           inherit (p)
             grok-oss
+            grok-oss-remote
             cargo-mem-guard
             grok-nix-helper
             grok-nix-helper-unwrapped

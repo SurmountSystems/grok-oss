@@ -75,6 +75,20 @@ fn plan_file_path_for(session_dir: &Path) -> PathBuf {
     }
     path
 }
+
+/// Named snapshot path when that file exists, else [`plan_file_path_for`].
+fn restore_plan_file_path(session_dir: &Path, plan_file: Option<&str>) -> PathBuf {
+    if let Some(name) = plan_file {
+        if crate::session::plan_file::is_session_plan_basename(name) {
+            let path = session_dir.join(name);
+            if path.is_file() {
+                return path;
+            }
+        }
+    }
+    plan_file_path_for(session_dir)
+}
+
 /// A buffered mid-turn activation reminder plus the state needed to roll the activation back if it is withdrawn before delivery.
 struct PendingActivation {
     /// Pre-wrapped `<system-reminder>` text, ready to push verbatim.
@@ -83,10 +97,9 @@ struct PendingActivation {
     prior_was_previously_active: bool,
 }
 /// Persisted to `plan_mode.json` in the session directory and restored on session reload/resume so plan mode survives process restarts.
-/// The `plan_file_path` is NOT persisted; it is recomputed from the session
-/// directory. An existing `plan.md` is kept so an in-progress session can
-/// load. Otherwise a new plan gets `plan-<ulid>.md` when that directory is
-/// already on disk.
+/// Optional `plan_file` is the basename of the session plan file (`plan.md` or
+/// `plan-<ulid>.md`). `from_snapshot` uses that path when the file exists,
+/// otherwise `plan_file_path_for`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PlanModeSnapshot {
     pub state: PlanModeState,
@@ -101,6 +114,9 @@ pub struct PlanModeSnapshot {
     /// plan.md does not re-present Plan ready.
     #[serde(default)]
     pub plan_decision_resolved: bool,
+    /// Basename of the session plan file. Missing on legacy snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_file: Option<String>,
 }
 impl PlanModeTracker {
     /// Create a new tracker. `session_dir` is the session's storage
@@ -140,7 +156,7 @@ impl PlanModeTracker {
             awaiting_plan_approval: snapshot.awaiting_plan_approval,
             plan_decision_resolved: snapshot.plan_decision_resolved,
             pending_activation: None,
-            plan_file_path: plan_file_path_for(&session_dir),
+            plan_file_path: restore_plan_file_path(&session_dir, snapshot.plan_file.as_deref()),
             workspace_root: None,
         }
     }
@@ -174,6 +190,11 @@ impl PlanModeTracker {
             plan_decision_resolved: self.plan_decision_resolved,
             reminder_count: self.reminder_count,
             pending_exit_reminder: self.pending_exit_reminder,
+            plan_file: self
+                .plan_file_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned),
         }
     }
     pub fn state(&self) -> PlanModeState {
@@ -894,7 +915,7 @@ mod tests {
         let older_path = older.plan_file_path().to_path_buf();
         std::fs::write(&older_path, "# Older plan\nheader credits click\n").expect("write older");
 
-        let newer = PlanModeTracker::from_snapshot(session_dir, older.snapshot());
+        let newer = PlanModeTracker::new(session_dir);
         let newer_path = newer.plan_file_path().to_path_buf();
         std::fs::write(&newer_path, "# Newer plan\nnamed plan files\n").expect("write newer");
 
@@ -1965,5 +1986,33 @@ mod tests {
         assert!(!snapshot.plan_decision_resolved);
         let restored = PlanModeTracker::from_snapshot(PathBuf::from("/tmp/test-session"), snapshot);
         assert!(!restored.is_awaiting_plan_approval());
+    }
+
+    /// `plan_file_path_for` names must be session plan files (`plan.md` or
+    /// `plan-<ulid>.md`).
+    #[test]
+    fn plan_file_path_for_names_are_session_plan_files() {
+        let missing = PathBuf::from("/tmp/grok-plan-placeholder-red-missing-session");
+        let legacy = plan_file_path_for(&missing);
+        assert_eq!(legacy.file_name().and_then(|n| n.to_str()), Some("plan.md"));
+        assert!(
+            xai_chat_state::is_session_plan_file(legacy.to_str().expect("utf8 plan.md path")),
+            "legacy plan.md must be a session plan file"
+        );
+
+        let dir = tempfile::TempDir::new().expect("temp session dir");
+        let minted = plan_file_path_for(dir.path());
+        let name = minted
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("utf8 minted name");
+        assert!(
+            name.starts_with("plan-") && name.ends_with(".md"),
+            "empty session dir mints plan-<ulid>.md, got {name}"
+        );
+        assert!(
+            xai_chat_state::is_session_plan_file(minted.to_str().expect("utf8 minted path")),
+            "minted {name} must be a session plan file"
+        );
     }
 }

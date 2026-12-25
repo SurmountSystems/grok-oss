@@ -291,8 +291,23 @@ async fn assert_wake_setup_failure_preserves_prior_durable_state(
     assert!(gateway_rx.try_recv().is_err());
 }
 
+/// Wake tests that run child turns use their own grok home on this thread. The tests use a
+/// current-thread runtime and a LocalSet, so their spawned tasks see it too. Before, they
+/// ran under the process GROK_HOME, which #[serial] tests repoint to their own temp homes:
+/// a wake turn then read that home and cleared the serial test's exhausted memo through
+/// load_supergrok_session_candidates (seen Dec 17, 2026 in a full shell run, failing
+/// apply_billing_100_pct_marks_session_when_dual_auth_ready and two wake tests). The three
+/// wake-start tests that write their prior session files from other threads still use the
+/// process home.
+fn own_grok_home() -> (xai_dirs::ThreadGrokHomeGuard, tempfile::TempDir) {
+    let home = tempfile::TempDir::new().expect("own grok home");
+    let guard = xai_dirs::set_thread_grok_home_for_tests(home.path());
+    (guard, home)
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn wake_setup_failures_preserve_prior_durable_state_and_lifecycle() {
+    let (_own_home_guard, _own_home) = own_grok_home();
     tokio::task::LocalSet::new()
         .run_until(async {
             within_wake_bound(
@@ -471,6 +486,7 @@ fn drive_parent_usage_ack(
 
 #[tokio::test(flavor = "current_thread")]
 async fn unpublished_wake_completion_preserves_prior_durable_state_and_worktree() {
+    let (_own_home_guard, _own_home) = own_grok_home();
     xai_test_utils::require_git!();
     use crate::session::storage::StorageAdapter;
     use xai_grok_tools::implementations::grok_build::task::backend::{
@@ -650,6 +666,7 @@ async fn unpublished_wake_completion_preserves_prior_durable_state_and_worktree(
 
 #[tokio::test(flavor = "current_thread")]
 async fn ordinary_spawn_with_failed_metadata_write_persists_output_and_disposes_worktree() {
+    let (_own_home_guard, _own_home) = own_grok_home();
     xai_test_utils::require_git!();
     use xai_grok_tools::implementations::grok_build::task::backend::{
         ChannelBackend, SubagentBackend,
@@ -721,6 +738,10 @@ async fn ordinary_spawn_with_failed_metadata_write_persists_output_and_disposes_
             .expect("metadata");
             assert_eq!(persisted.status, "completed");
             let worktree = persisted.worktree_path.as_deref().expect("worktree path");
+            assert!(
+                std::path::Path::new(worktree).starts_with(_own_home.path()),
+                "the child worker thread must create its worktree under this test's own grok home, got {worktree}"
+            );
             assert!(!std::path::Path::new(worktree).exists());
             assert!(persisted.snapshot_ref.is_some());
 
@@ -735,6 +756,7 @@ async fn ordinary_spawn_with_failed_metadata_write_persists_output_and_disposes_
 
 #[tokio::test(flavor = "current_thread")]
 async fn ordinary_spawn_disposes_worktree_when_only_remote_settings_enable_snapshot() {
+    let (_own_home_guard, _own_home) = own_grok_home();
     xai_test_utils::require_git!();
     use xai_grok_tools::implementations::grok_build::task::backend::{
         ChannelBackend, SubagentBackend,
@@ -799,6 +821,10 @@ async fn ordinary_spawn_disposes_worktree_when_only_remote_settings_enable_snaps
             assert_eq!(persisted.status, "completed");
             let worktree = persisted.worktree_path.as_deref().expect("worktree path");
             assert!(
+                std::path::Path::new(worktree).starts_with(_own_home.path()),
+                "the child worker thread must create its worktree under this test's own grok home, got {worktree}"
+            );
+            assert!(
                 !std::path::Path::new(worktree).exists(),
                 "remote subagent_worktree_snapshot_enabled must reach the post-spawn dispose gate"
             );
@@ -817,6 +843,7 @@ async fn ordinary_spawn_disposes_worktree_when_only_remote_settings_enable_snaps
 /// ahead of the first turn, and teardown releases it.
 #[tokio::test(flavor = "current_thread")]
 async fn ordinary_spawn_binds_the_child_workspace_session_before_its_first_turn() {
+    let (_own_home_guard, _own_home) = own_grok_home();
     use xai_grok_tools::implementations::grok_build::task::backend::{
         ChannelBackend, SubagentBackend,
     };
@@ -1301,6 +1328,119 @@ async fn started_wake_with_failed_metadata_write_preserves_prior_durable_artifac
                     .as_deref()
                     .and_then(xai_message_delivery_core::AttemptId::parse)
                     .is_some()
+            );
+
+            drop(backend);
+            within_wake_bound("coordinator", coordinator)
+                .await
+                .expect("coordinator");
+            usage_ack.finish();
+        })
+        .await;
+}
+
+/// GitHub issue 308. An L2's child is an L3 under Structured Hierarchical
+/// Subagents (spec 0016). The SubagentSpawned update must name the L2 that
+/// spawned it as parent_session_id, so `bus subagents` can list it as
+/// L3 under that L2. The envelope still goes to the root session, and the
+/// root still owns the meta.json.
+#[tokio::test(flavor = "current_thread")]
+async fn an_l2_child_is_announced_as_l3_with_the_l2_as_parent() {
+    let (_own_home_guard, _own_home) = own_grok_home();
+    use xai_grok_tools::implementations::grok_build::task::backend::{
+        ChannelBackend, SubagentBackend,
+    };
+    use xai_grok_tools::implementations::grok_build::task::coordinator::{
+        CoordinatorConfig, SubagentCoordinator,
+    };
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let temp = tempfile::TempDir::new().expect("tempdir");
+            let meta_dir = temp.path().join("meta");
+            let server = within_wake_bound(
+                "mock inference server",
+                xai_grok_test_support::MockInferenceServer::start(),
+            )
+            .await
+            .expect("mock server");
+            server.set_response("l3 output");
+            let id = uuid::Uuid::now_v7().to_string();
+            let mut ctx = ctx_with_toggle(HashMap::new());
+            configure_completion_harness(
+                &mut ctx,
+                &server,
+                RunShellChildHarnessConfig::new(meta_dir.clone(), InitialAttemptBehavior::Normal),
+            );
+            ctx.parent_cwd = temp.path().to_path_buf();
+            let l1 = ctx.parent_session_id.clone();
+            let l2 = "l2-coordinator-session";
+            let (parent_cmd_tx, parent_cmd_rx) = mpsc::unbounded_channel();
+            ctx.parent_cmd_tx = Some(parent_cmd_tx);
+            let usage_ack = spawn_parent_usage_ack(parent_cmd_rx);
+            let (gateway, mut gateway_rx) = test_gateway_with_receiver();
+            let (command_tx, command_rx) =
+                SubagentCoordinator::<RunShellChildTestRunner>::channel();
+            let coordinator = tokio::task::spawn_local(
+                SubagentCoordinator::from_channel(
+                    command_rx,
+                    RunShellChildTestRunner::new([ctx], false, gateway),
+                    CoordinatorConfig::default(),
+                )
+                .run(),
+            );
+            let backend = ChannelBackend::for_coordinator_session(command_tx, l2);
+            let mut request = auto_wake_test_request(&id);
+            request.description = "L3 example contract tests".into();
+            request.runtime_overrides.spawn_depth = Some(2);
+            request.runtime_overrides.immediate_parent_session_id = Some(l2.to_owned());
+            let result = within_wake_bound("l3 spawn", backend.spawn(request, None))
+                .await
+                .expect("l3 spawn");
+            assert!(result.success, "the L3 test child must finish: {result:?}");
+
+            let spawned: Vec<serde_json::Value> = std::iter::from_fn(|| gateway_rx.try_recv().ok())
+                .filter_map(|message| match message {
+                    xai_acp_lib::AcpClientMessage::ExtNotification(args) => {
+                        serde_json::from_str::<serde_json::Value>(args.request.params.get()).ok()
+                    }
+                    _ => None,
+                })
+                .filter(|params| {
+                    params
+                        .get("update")
+                        .and_then(|u| u.get("sessionUpdate"))
+                        .and_then(|v| v.as_str())
+                        == Some("subagent_spawned")
+                })
+                .collect();
+            assert_eq!(
+                spawned.len(),
+                1,
+                "exactly one subagent_spawned broadcast, got {spawned:?}"
+            );
+            let params = &spawned[0];
+            assert_eq!(
+                params
+                    .get("update")
+                    .and_then(|u| u.get("parent_session_id"))
+                    .and_then(|v| v.as_str()),
+                Some(l2),
+                "an L2's child must be announced with the L2 as its parent, got {params}"
+            );
+            assert_eq!(
+                params.get("sessionId").and_then(|v| v.as_str()),
+                Some(l1.as_str()),
+                "the notification is still sent on the root session's channel, got {params}"
+            );
+            let meta: SubagentMeta = serde_json::from_str(
+                &std::fs::read_to_string(meta_dir.join("meta.json")).expect("meta"),
+            )
+            .expect("metadata");
+            assert_eq!(
+                meta.parent_session_id, l1,
+                "the root session still owns the child's meta.json"
             );
 
             drop(backend);

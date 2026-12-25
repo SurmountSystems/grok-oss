@@ -63,6 +63,28 @@ pub fn stream_messages<'a>(
     idle_timeout: Duration,
 ) -> impl Stream<Item = SamplingEvent> + Send + 'a {
     async_stream::stream! {
+        let mut repetition = super::StreamRepetitionGuard::default();
+        let mut inner = std::pin::pin!(stream_messages_with_guard(
+            raw_stream,
+            model_metadata,
+            request_id,
+            idle_timeout,
+            &mut repetition,
+        ));
+        while let Some(ev) = futures_util::StreamExt::next(&mut inner).await {
+            yield ev;
+        }
+    }
+}
+
+pub(crate) fn stream_messages_with_guard<'a>(
+    raw_stream: BoxStream<'a, Result<MessageStreamEvent, SamplingError>>,
+    model_metadata: Option<ResponseModelMetadata>,
+    request_id: RequestId,
+    idle_timeout: Duration,
+    repetition: &'a mut super::StreamRepetitionGuard,
+) -> impl Stream<Item = SamplingEvent> + Send + 'a {
+    async_stream::stream! {
         use messages::{ContentBlock, StreamDelta};
 
         let decode_region = crate::span_timing::Region::from_span(tracing::info_span!(
@@ -117,7 +139,6 @@ pub fn stream_messages<'a>(
         let mut chunk_index: u64 = 0;
         let mut message_chunk_count: u64 = 0;
         let mut first_token_emitted = false;
-        let mut repetition = super::StreamRepetitionGuard::default();
         let mut last_content_chunk_at = Instant::now();
         let first_token_budget = super::first_token_wait(idle_timeout);
         let first_token_deadline = Instant::now() + first_token_budget;

@@ -398,12 +398,25 @@ pub(crate) fn present_child_completion(
         result,
         snapshot,
         completion_data,
-        disposition: _,
+        disposition,
     } = completion;
     if completion_data.has_emitted_spawned_notification() || request.run_in_background {
-        emit_subagent_notification(
-            gateway,
-            &request.parent_session_id,
+        let update = if disposition.parked {
+            SessionUpdate::SubagentProgress {
+                subagent_id: request.id.clone(),
+                attempt_id: completion_data.attempt_id.as_ref().map(ToString::to_string),
+                parent_session_id: request.parent_session_id.clone(),
+                child_session_id: result.child_session_id.clone(),
+                duration_ms: result.duration_ms,
+                turn_count: result.turns,
+                tool_call_count: result.tool_calls,
+                tokens_used: completion_data.telemetry_tokens(),
+                context_window_tokens: 0,
+                context_usage_pct: 0,
+                tools_used: Vec::new(),
+                error_count: 0,
+            }
+        } else {
             SessionUpdate::SubagentFinished {
                 subagent_id: request.id.clone(),
                 attempt_id: completion_data.attempt_id.as_ref().map(ToString::to_string),
@@ -416,7 +429,12 @@ pub(crate) fn present_child_completion(
                 tokens_used: completion_data.telemetry_tokens(),
                 output: result.success.then(|| result.output.to_string()),
                 will_wake,
-            },
+            }
+        };
+        emit_subagent_notification(
+            gateway,
+            &request.parent_session_id,
+            update,
             completion_data.parent_cmd_tx.as_ref(),
         );
     }

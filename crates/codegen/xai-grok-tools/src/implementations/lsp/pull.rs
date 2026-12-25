@@ -41,10 +41,22 @@ const _: () = assert!(CONFIRM_DELAY.as_millis() > super::DIAGNOSTICS_DRAIN_TIMEO
 /// skips the pull when that push lands (`notified`), so this is only the
 /// pull-only fallback. It must not be [`CONFIRM_DELAY`]: waiting that long
 /// before the first ask means a server that then announces it is ready is
-/// never pulled in time for a drain that has already spent its patience.
+/// never pulled in time for a drain that has already spent its patience. It
+/// must also stay under the drain budget so a pull-only server is still asked
+/// in time.
+///
+/// [`super::pending::PendingEdits`] starts `asking_since` when the file is
+/// marked pending, so this delay is counted as silence. It must stay under
+/// an 80ms patience: that is the ready-wait contract, where the first ask
+/// is refused, the server announces it is ready, and the drain after 200ms
+/// must still wait. A publisher whose first `publishDiagnostics` lands after
+/// this grace is still owed that push; an empty pull must not hide a later
+/// nonempty report (see [`DiagnosticsStore`]).
 const DISCOVERY_GRACE: std::time::Duration = std::time::Duration::from_millis(50);
 
 const _: () = assert!(DISCOVERY_GRACE.as_millis() < CONFIRM_DELAY.as_millis());
+const _: () = assert!(DISCOVERY_GRACE.as_millis() < super::DIAGNOSTICS_DRAIN_TIMEOUT.as_millis());
+const _: () = assert!(DISCOVERY_GRACE.as_millis() < 80);
 
 /// Whether a server answers `textDocument/diagnostic`. The advertised capability is not enough on its own: Roslyn
 /// implements the handler but, depending on the build, advertises no diagnostic provider at all. So a server that did
@@ -184,7 +196,7 @@ impl PullDiagnostics {
         if !self.worth_asking() {
             return false;
         }
-        let key = uri.to_string();
+        let key = uri.as_str().to_string();
         if !self.begin(&key) {
             // Already running, and now queued to run again — the caller's
             // question will be answered, just not by a task of its own.

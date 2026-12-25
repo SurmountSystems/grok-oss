@@ -774,6 +774,7 @@ impl MaterializeCtx {
     pub const fn default_allow_remote_restore() -> bool {
         false
     }
+    #[inline(never)]
     pub fn from_pager_args(args: &PagerArgs) -> Self {
         Self {
             has_worktree: args.worktree.is_some(),
@@ -906,7 +907,15 @@ pub async fn materialize_startup(
     materialize_startup_for_cwd(ctx, intent, &cwd).await
 }
 /// Same as [`materialize_startup`] but with an explicit process cwd (tests, headless).
+/// Heap-pin: the inner match future is too large to sit on a `#[tokio::test]` stack next to `PagerArgs`.
 pub async fn materialize_startup_for_cwd(
+    ctx: MaterializeCtx,
+    intent: SessionStartupIntent,
+    cwd: &str,
+) -> anyhow::Result<MaterializedStartup> {
+    Box::pin(materialize_startup_for_cwd_inner(ctx, intent, cwd)).await
+}
+async fn materialize_startup_for_cwd_inner(
     ctx: MaterializeCtx,
     intent: SessionStartupIntent,
     cwd: &str,
@@ -1046,6 +1055,13 @@ struct ResolvedExisting {
 }
 /// Resolve an existing session for strict resume (local, any-cwd, remote, or worktree defer).
 async fn resolve_existing_session(
+    ctx: MaterializeCtx,
+    session_id: &str,
+    cwd: &str,
+) -> anyhow::Result<ResolvedExisting> {
+    Box::pin(resolve_existing_session_inner(ctx, session_id, cwd)).await
+}
+async fn resolve_existing_session_inner(
     ctx: MaterializeCtx,
     session_id: &str,
     cwd: &str,
@@ -1202,6 +1218,18 @@ async fn restore_session_from_remote(
     cwd: &str,
     progress_on_stdout: bool,
 ) -> anyhow::Result<ResolvedExisting> {
+    Box::pin(restore_session_from_remote_inner(
+        session_id,
+        cwd,
+        progress_on_stdout,
+    ))
+    .await
+}
+async fn restore_session_from_remote_inner(
+    session_id: &str,
+    cwd: &str,
+    progress_on_stdout: bool,
+) -> anyhow::Result<ResolvedExisting> {
     let raw_config = xai_grok_shell::config::load_effective_config()
         .map_err(|e| anyhow::anyhow!("Failed to load config: {}", e))?;
     if let Some((false, source)) =
@@ -1226,17 +1254,20 @@ async fn restore_session_from_remote(
     use xai_grok_shell::session::restore::{RestoreSessionOpts, restore_session_with_storage};
     use xai_grok_shell::util::grok_home::grok_home;
     let deployment_key = agent_config.endpoints.deployment_key.clone();
+    let grok_home = grok_home();
+    let refused = crate::app::cli::refused_sign_in_emails_from_bus(&grok_home);
     ensure_authenticated_or_noninteractive(
         &agent_config.grok_com_config,
         agent_config.login_device_flow,
         agent_config.endpoints.proxy_url(),
         deployment_key.is_some(),
         None,
+        &refused,
     )
     .await
     .map_err(|e| anyhow::anyhow!("Failed to authenticate for session restore: {}", e))?;
     let auth_manager = std::sync::Arc::new(AuthManager::new_with_proxy_base_url(
-        &grok_home(),
+        &grok_home,
         agent_config.grok_com_config.clone(),
         agent_config.endpoints.proxy_url(),
     ));

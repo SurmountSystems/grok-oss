@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "The status-line contract: the `[ui.status_line]` config a user writes and the payload the agent sends clients."
 
+[lib]
+doctest = false
+
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 strum = { workspace = true }

@@ -4,6 +4,9 @@ name = "xai-grok-update"
 version = "0.1.220-alpha.4"
 edition.workspace = true
 
+[lib]
+doctest = false
+
 [dependencies]
 dunce = { workspace = true }
 anyhow = { workspace = true }

@@ -109,7 +109,7 @@ fn load_image_handlers_sync(dir: &Path) -> Vec<ImageHandler> {
         else {
             continue;
         };
-        match HandlerName::try_from(stem) {
+        match stem.parse::<HandlerName>() {
             Ok(name) => {
                 candidates.insert(name, path);
                 if candidates.len() > MAX_IMAGE_CANDIDATES {

@@ -3,7 +3,12 @@
 fn ensure_is_idempotent_and_bare_client_config_builder_does_not_panic() {
     xai_grok_extra_ca::ensure_default_crypto_provider();
     xai_grok_extra_ca::ensure_default_crypto_provider();
-    let _ = rustls::ClientConfig::builder()
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .expect("ensure installed a process default");
+    let _ = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("safe protocol versions")
         .with_root_certificates(rustls::RootCertStore::empty())
         .with_no_client_auth();
 }

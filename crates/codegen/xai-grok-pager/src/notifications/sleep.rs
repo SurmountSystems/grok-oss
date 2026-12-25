@@ -45,6 +45,12 @@ impl SleepInhibitor {
         }
     }
 
+    /// Whether the sleep inhibitor is currently holding an assertion / child process.
+    #[cfg(test)]
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.get()
+    }
+
     /// Allow idle sleep again. No-op if not currently inhibiting.
     pub fn release(&self) {
         if !self.active.get() {

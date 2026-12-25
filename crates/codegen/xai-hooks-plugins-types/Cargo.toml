@@ -5,6 +5,9 @@ name = "xai-hooks-plugins-types"
 version = "0.1.0"
 description = "Shared DTO types for hooks/plugins ACP extensions (wire format only)"
 
+[lib]
+doctest = false
+
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 

@@ -344,21 +344,25 @@ grok-oss sessions search "rate limit"
 
 ## grok-oss eyes
 
-`grok-oss eyes` is a short text view of one grok-oss session. It is not a screenshot, and it does not dump every terminal cell.
+`grok-oss eyes` is a short text view of one grok-oss session. `grok-oss eyes look` is not a screenshot, and it does not dump every terminal cell.
 
-The first verb starts a pseudoterminal and writes `eyes/session.json` in the grok home (usually `~/.grok/eyes/session.json`). Later verbs load that same file. They do not attach to a grok-oss window that is already open, and they do not call the model. SuperGrok is a paid product. A look does not spend included SuperGrok period limits.
+Live look and act verbs go over the Session Bus when `[bus] allow_act` is enabled. They do not go over `$GROK_HOME/leader.sock` plus `$GROK_HOME/eyes/live.json`. `grok-oss eyes look` prints a short TOON look of the live session. SuperGrok is a paid product. A look does not spend included SuperGrok period limits. `grok-oss eyes screen` is a Session Bus client when a socket exists. When no socket exists it prints a TOON error. It does not start a PTY simulation.
 
-The seven verbs are look, type, key, touch, scroll, expect, and score. Each one prints a short result and exits nonzero on failure.
+When no Session Bus socket exists, look and the act verbs use a PTY simulation stored at `$GROK_HOME/eyes/session.json`. That path is a simulation. It is not the Operator's already-open TUI. `grok-oss eyes screen` does not use that simulation.
+
+When `[bus] allow_act` is false, type, key, touch, and scroll fail closed. In the PTY simulation, type and key do not reach the TUI except composer text. The first Operator keystroke in the live TUI ends eyes control and focuses the Operator box. Screen does not need `[bus] allow_act`.
+
+The verbs are look, screen, type, key, touch, scroll, expect, and score. Each one prints a short result and exits nonzero on failure.
 
 ```bash
 grok-oss eyes look
+grok-oss eyes screen
 grok-oss eyes type TEXT
 grok-oss eyes type enter
 grok-oss eyes key Enter
 grok-oss eyes key Escape
 grok-oss eyes key Tab
 grok-oss eyes key a
-grok-oss eyes touch approve
 grok-oss eyes touch comment
 grok-oss eyes touch revise
 grok-oss eyes touch exit
@@ -367,13 +371,15 @@ grok-oss eyes expect TEXT
 grok-oss eyes score
 ```
 
-`grok-oss eyes look` prints at most ten lines from that session: status, composer text, whether the composer is focused, whether the focused composer has a caret, each queued prompt, the last few transcript lines, and one plan line when the plan has text. A queued prompt appears. An empty queue stays empty because it is empty.
+`grok-oss eyes look` prints at most ten lines from that session: status, composer text, whether the composer is focused, whether the focused composer has a caret, each queued prompt, the last few transcript lines, and one plan line when the plan has text. A queued prompt appears. An empty queue stays empty because it is empty. Look stays semantic.
+
+`grok-oss eyes screen` is a Session Bus client when a socket exists. It prints a TOON error if not. It does not start a PTY simulation. The reply is the read-only cell grid of the last presented ratatui Buffer (Isolated Preview, overlays, dock, `[↗]`). `--ansi` is SGR. `--png PATH` must be absolute and outside the git working tree. Screen does not need `[bus] allow_act`.
 
 `grok-oss eyes type TEXT` inserts that text and does not press Enter. `grok-oss eyes type enter` inserts the five letters e-n-t-e-r and does not submit. type fails when the composer is not focused or the next look lacks the text. type never activates a binding.
 
 `grok-oss eyes key KEY` is one key. Enter submits the composer. Escape goes back. Tab moves focus. `grok-oss eyes key a` inserts one letter a when the composer is focused.
 
-`grok-oss eyes touch LABEL` activates the control with that visible label. approve, comment, revise, and exit are the plan targets. Two controls with the same label fail and the result names both.
+`grok-oss eyes touch LABEL` activates the control with that visible label. Remaining labels are revise, comment, and exit. There is no `touch approve`. Eyes never answers Approve. Two controls with the same label fail and the result names both.
 
 `grok-oss eyes scroll LINES` moves the plan body when the plan is focused, and otherwise moves the transcript. Positive moves toward the end. scroll fails when the view can scroll and the next look is unchanged.
 
@@ -381,7 +387,7 @@ grok-oss eyes score
 
 `grok-oss eyes score` judges the latest look and changes nothing. It exits 0 only when the focused composer has a caret, every queued row shows its prompt text, and the session is not still "Starting session..." after a prompt was queued. It does not check pixels.
 
-The session does not attach to the window the Operator already has open. Attaching can steal keys.
+Live look and act verbs go over the Session Bus when `[bus] allow_act` is enabled. They do not go over `leader.sock` plus `live.json`. In the PTY simulation, type and key do not reach the TUI except composer text.
 
 The steps for one open GitHub issue are in `/home/hunter/.agents/skills/enki-eyes/SKILL.md` under grok-oss eyes. This page is not a second copy of that protocol.
 

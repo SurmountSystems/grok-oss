@@ -6,6 +6,9 @@ edition.workspace = true
 description = "OpenTelemetry foundation for Grok Build: W3C trace-context propagation, the OTLP HTTP client, and the tracing->OTLP span layer/provider"
 authors = ["xAI"]
 
+[lib]
+doctest = false
+
 [features]
 default-bazel = []
 

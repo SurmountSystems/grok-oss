@@ -81,6 +81,9 @@ pub struct LimitsPins {
 }
 
 fn grok_home_path() -> PathBuf {
+    if let Some(home) = xai_dirs::thread_grok_home_for_tests() {
+        return home;
+    }
     if let Ok(v) = std::env::var("GROK_HOME") {
         return PathBuf::from(v);
     }
@@ -144,6 +147,9 @@ pub enum StaySupergrokApply {
 /// Does not write `[auth] preferred_method`. Stock `preferred_method = "api_key"`
 /// still pins console. Clears `use-console` so reconstruct stays on SuperGrok.
 pub fn apply_use_personal() -> Result<IdentityPinApply, std::io::Error> {
+    if pooled_mode_is_on() {
+        return Ok(IdentityPinApply::PooledHasNoMainAccount);
+    }
     if disk_preferred_is_console_primary() {
         return Ok(IdentityPinApply::BlockedByPreferredApiKey);
     }
@@ -162,6 +168,9 @@ pub fn apply_use_personal() -> Result<IdentityPinApply, std::io::Error> {
 /// console. Business is switchable even when the included period-limits
 /// payload is missing.
 pub fn apply_use_business() -> Result<IdentityPinApply, std::io::Error> {
+    if pooled_mode_is_on() {
+        return Ok(IdentityPinApply::PooledHasNoMainAccount);
+    }
     if disk_preferred_is_console_primary() {
         return Ok(IdentityPinApply::BlockedByPreferredApiKey);
     }
@@ -325,6 +334,18 @@ pub enum IdentityPinApply {
     /// Stock `[auth] preferred_method = "api_key"` pins console. Command does
     /// not override that key.
     BlockedByPreferredApiKey,
+    /// Pooled mode has no main SuperGrok account. The command prints that
+    /// and changes nothing.
+    PooledHasNoMainAccount,
+}
+
+/// Printed by use-personal / use-business when SuperGrok pooled mode is on.
+pub const POOLED_MODE_HAS_NO_MAIN_ACCOUNT: &str = "pooled mode has no main account";
+
+fn pooled_mode_is_on() -> bool {
+    let home = grok_home_path();
+    let refused = crate::session_bus::config::load_bus_config(&home).refused_sign_in_emails;
+    xai_grok_login::pooled_mode(&home, &refused).is_some()
 }
 
 /// Persist that the operator wants the console key (sidecar, not `[auth]`).
@@ -451,6 +472,20 @@ pub fn apply_limits_pins_to_sampler_config(config: &mut xai_grok_sampler::Sample
     if xai_grok_sampler::withhold_model_request_when_both_refused(config) {
         return;
     }
+    let home = grok_home_path();
+    let refused = crate::session_bus::config::load_bus_config(&home).refused_sign_in_emails;
+    if xai_grok_login::pooled_mode(&home, &refused).is_some()
+        && !load_limits_pins().use_console
+        && !disk_preferred_is_console_primary()
+    {
+        apply_pooled_live_and_failover(config);
+        return;
+    }
+    apply_limits_pins_body(config);
+    inject_pool_then_console_into_failover(config);
+}
+
+fn apply_limits_pins_body(config: &mut xai_grok_sampler::SamplerConfig) {
     let pins = load_limits_pins();
     // Stock `preferred_method = "api_key"` must not block this switch.
     // An explicit `use_console` pin stays as it is.
@@ -1188,11 +1223,17 @@ pub fn included_period_and_console_api_credits_both_refused() -> bool {
 
 fn stored_included_period_session_key(home: &Path) -> Option<String> {
     let map = super::read_auth_json(&home.join("auth.json")).ok()?;
+    let refused = crate::session_bus::config::load_bus_config(home).refused_sign_in_emails;
     map.iter().find_map(|(scope, auth)| {
         if scope.as_str() == super::model::API_KEY_SCOPE {
             return None;
         }
         if !super::model::is_supergrok_session_mode(auth.auth_mode) {
+            return None;
+        }
+        if let Some(email) = super::model::stored_account_email(auth)
+            && super::email_is_refused(&email, &refused)
+        {
             return None;
         }
         let key = auth.key.trim();
@@ -1258,6 +1299,405 @@ fn failover_has_console_candidate(config: &xai_grok_sampler::SamplerConfig) -> b
     })
 }
 
+/// Failover keys: usable SuperGrok pool accounts, then console. Skip listed
+/// emails and currently limited accounts. Does not delete store items.
+fn pool_key_rate_limit_remaining(
+    config: &xai_grok_sampler::SamplerConfig,
+    key: &str,
+) -> std::time::Duration {
+    let token = key.trim();
+    if token.is_empty() {
+        return std::time::Duration::ZERO;
+    }
+    let rate_key = grok_rate_limit::ProviderKey::from_base_url_and_key_fingerprint(
+        &config.base_url,
+        &grok_rate_limit::fingerprint_secret(token),
+    );
+    crate::shared_http_rate_limit::shared_store().remaining(&rate_key)
+}
+
+/// First not-limited pool account is the live `api_key`. Remaining pool
+/// accounts stay in order as failover. Console keys are last. Pooled mode
+/// has no primary: this does not overwrite `session_identity_key`. SuperGrok
+/// is paid.
+///
+/// Live failover between pool slots runs in the sampler
+/// ([xai_grok_sampler::pool_failover]): this fills auth_pool with every
+/// usable pool slot, ordered by headroom from the leader's limits snapshot,
+/// and wires the slot refresher, the limited-wait observer and the failover
+/// log. console_api_key stays None, so a 429, credential rejection or used-up
+/// limit on a pool slot moves only to another pool slot and never to a
+/// stored console key; with every slot out the request fails with a clear
+/// message.
+fn apply_pooled_live_and_failover(config: &mut xai_grok_sampler::SamplerConfig) {
+    let home = grok_home_path();
+    let refused = crate::session_bus::config::load_bus_config(&home).refused_sign_in_emails;
+    let pool = super::SuperGrokPool::open(&home);
+    let mut accounts = pool.load_for_use(&refused).unwrap_or_default();
+    // #322: start on the slot this turn begins on (begin_pool_turn moves it
+    // once per turn), so turns rotate across the pool instead of always
+    // starting on slot 1, and rebuilds inside one turn keep its slot. The
+    // headroom sort below is stable, so slots with no reading keep this order.
+    pool.rotate_to_turn_start(&mut accounts);
+    let headroom = pool_used_pct_from_snapshot(&home);
+    let ordered = order_pool_slots_by_headroom(accounts, |a| a.slot.user_id.as_str(), &headroom);
+    let now = jiff::Timestamp::now();
+    let live = ordered
+        .iter()
+        .find(|account| {
+            !xai_grok_login::pool::slot_is_dead(&account.slot)
+                && !pool_account_is_limited(account, config, now)
+        })
+        .map(|account| account.key.clone())
+        .or_else(|| first_not_limited_pool_key(config));
+    if let Some(live) = live {
+        config.api_key = Some(live);
+        if let Some(url) = config.session_base_url.clone() {
+            config.base_url = url;
+        }
+    }
+    // Rebuild failover: remaining pool accounts in file order, console last.
+    // In pooled mode the sampler's pool failover handles every pool-key
+    // failure first and never walks into the console key.
+    config.failover_api_keys.clear();
+    inject_pool_into_failover(config, false);
+    install_pooled_live_failover(config, &home, &ordered);
+}
+
+/// Begin a new pooled turn (#322): the turn starts on the slot after the one
+/// the last turn started on. Called once per turn from prepare_sampler_for_turn,
+/// before the turn's config is built; does nothing outside pooled mode.
+pub fn begin_pool_turn() {
+    let home = grok_home_path();
+    let refused = crate::session_bus::config::load_bus_config(&home).refused_sign_in_emails;
+    if xai_grok_login::pooled_mode(&home, &refused).is_none() {
+        return;
+    }
+    let _ = super::SuperGrokPool::open(&home).begin_turn();
+}
+
+/// Fill auth_pool in headroom order and wire the pooled failover hooks.
+fn install_pooled_live_failover(
+    config: &mut xai_grok_sampler::SamplerConfig,
+    home: &std::path::Path,
+    ordered: &[super::LoadedPoolAccount],
+) {
+    config.auth_pool = ordered
+        .iter()
+        .filter(|account| !account.key.trim().is_empty())
+        .map(|account| xai_grok_sampler::auth::AuthEntry {
+            email: String::new(),
+            api_key: account.key.clone(),
+            user_id: account.slot.user_id.clone(),
+        })
+        .collect();
+    // Never a stale auth.json console key in pooled mode.
+    config.console_api_key = None;
+    let observe_home = home.to_path_buf();
+    config.pool_limited_wait_observer = Some(std::sync::Arc::new(
+        move |user_id: &str, wait: std::time::Duration| {
+            let _ = super::SuperGrokPool::open(&observe_home).observe_limited_wait(user_id, wait);
+        },
+    ));
+    let refresh_home = home.to_path_buf();
+    config.pool_token_refresher = Some(std::sync::Arc::new(move |user_id: String| {
+        let home = refresh_home.clone();
+        Box::pin(async move { refresh_pool_slot_for_live_request(&home, &user_id).await })
+            as std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>
+    }));
+    // Other sessions' cooldowns: a slot whose reset time is still ahead in the
+    // shared pool store is out for every session.
+    let health_home = home.to_path_buf();
+    config.pool_health_probe = Some(std::sync::Arc::new(Box::new(move |user_id: &str| {
+        let now = jiff::Timestamp::now();
+        super::SuperGrokPool::open(&health_home)
+            .load_slots()
+            .ok()
+            .is_some_and(|slots| {
+                slots.iter().any(|slot| {
+                    slot.user_id == user_id && slot.reset_time.is_some_and(|reset| reset > now)
+                })
+            })
+    })));
+    // Mid-turn failover order: most headroom first, read when it is needed.
+    let headroom_home = home.to_path_buf();
+    config.pool_headroom_order = Some(std::sync::Arc::new(Box::new(move || {
+        let used = pool_used_pct_from_snapshot(&headroom_home);
+        let slots = super::SuperGrokPool::open(&headroom_home)
+            .load_slots()
+            .unwrap_or_default();
+        order_pool_slots_by_headroom(slots, |slot| slot.user_id.as_str(), &used)
+            .into_iter()
+            .map(|slot| slot.user_id)
+            .collect()
+    })));
+    config.pool_event_observer = Some(std::sync::Arc::new(
+        |event: &xai_grok_sampler::pool_failover::PoolFailoverEvent| {
+            xai_grok_telemetry::unified_log::info(
+                "limits pool: failover",
+                None,
+                Some(pool_failover_log_fields(event)),
+            );
+        },
+    ));
+}
+
+/// unified.jsonl fields for one pooled failover step: slot order and reason
+/// only, never a key, token or email.
+pub(crate) fn pool_failover_log_fields(
+    event: &xai_grok_sampler::pool_failover::PoolFailoverEvent,
+) -> serde_json::Value {
+    serde_json::json!({
+        "action": event.action,
+        "from_slot": event.from_slot,
+        "to_slot": event.to_slot,
+        "reason": event.reason,
+        "slots": event.slots,
+    })
+}
+
+/// Refresh one pool slot for a live request with that slot's own sign-in
+/// details, save the new tokens for that slot, and return the new key.
+async fn refresh_pool_slot_for_live_request(
+    home: &std::path::Path,
+    user_id: &str,
+) -> Option<String> {
+    let refused = crate::session_bus::config::load_bus_config(home).refused_sign_in_emails;
+    let pool = super::SuperGrokPool::open(home);
+    let account = pool
+        .load_for_use(&refused)
+        .ok()?
+        .into_iter()
+        .find(|account| account.slot.user_id == user_id)?;
+    let outcome = crate::extensions::billing::refresh_pool_slot_with_backoff(
+        &pool,
+        &account.slot,
+        &account.key,
+        account.refresh_token.as_deref(),
+        jiff::Timestamp::now(),
+    )
+    .await;
+    xai_grok_telemetry::unified_log::info(
+        "limits pool: slot refreshed for live request",
+        None,
+        Some(serde_json::json!({
+            "order": account.slot.order,
+            "refresh": outcome.log_name(),
+        })),
+    );
+    match outcome {
+        crate::extensions::billing::PoolSlotRefresh::Refreshed { key, refresh_token } => {
+            pool.refresh_account(user_id, &key, refresh_token.as_deref())
+                .ok()?;
+            Some(key)
+        }
+        _ => None,
+    }
+}
+
+/// used_pct per pool user id from the leader's limits snapshot (no network).
+fn pool_used_pct_from_snapshot(home: &std::path::Path) -> std::collections::HashMap<String, f64> {
+    let mut out = std::collections::HashMap::new();
+    let Some(doc) = super::limits_snapshot_hub::read_limits_snapshot_file(home) else {
+        return out;
+    };
+    for id in &doc.identities {
+        if let Some(pct) = id.usage_pct {
+            out.insert(id.identity_id.clone(), pct);
+        }
+    }
+    for row in &doc.pool_accounts {
+        if let Some(pct) = row.used_pct {
+            out.insert(row.user_id.clone(), pct);
+        }
+    }
+    out
+}
+
+/// Order pool slots so ones with headroom come first: known usage under 100%
+/// (least used first), then unknown usage (file order), then used up. Stable,
+/// so ties keep file order.
+pub(crate) fn order_pool_slots_by_headroom<T>(
+    mut slots: Vec<T>,
+    user_id: impl Fn(&T) -> &str,
+    used_pct: &std::collections::HashMap<String, f64>,
+) -> Vec<T> {
+    let rank = |slot: &T| -> (u8, f64) {
+        match used_pct.get(user_id(slot)).copied() {
+            Some(pct) if pct < 100.0 => (0, pct),
+            Some(pct) => (2, pct),
+            None => (1, 0.0),
+        }
+    };
+    slots.sort_by(|a, b| {
+        let (ra, pa) = rank(a);
+        let (rb, pb) = rank(b);
+        ra.cmp(&rb)
+            .then(pa.partial_cmp(&pb).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    slots
+}
+
+fn first_not_limited_pool_key(config: &xai_grok_sampler::SamplerConfig) -> Option<String> {
+    not_limited_pool_keys(config).into_iter().next()
+}
+
+fn pool_account_is_limited(
+    account: &super::LoadedPoolAccount,
+    config: &xai_grok_sampler::SamplerConfig,
+    now: jiff::Timestamp,
+) -> bool {
+    if account.key.trim().is_empty() {
+        return true;
+    }
+    let exhausted = xai_grok_sampler::is_credential_exhausted(account.key.trim());
+    let until_reset = account.slot.reset_time.is_some_and(|reset| reset > now);
+    let wait = pool_key_rate_limit_remaining(config, &account.key);
+    exhausted || until_reset || !wait.is_zero()
+}
+
+fn not_limited_pool_keys(config: &xai_grok_sampler::SamplerConfig) -> Vec<String> {
+    let home = grok_home_path();
+    let refused = crate::session_bus::config::load_bus_config(&home).refused_sign_in_emails;
+    let pool = super::SuperGrokPool::open(&home);
+    let now = jiff::Timestamp::now();
+    let mut pool_keys = Vec::new();
+    let mut earliest_reset: Option<jiff::Timestamp> = None;
+    let mut considered = 0usize;
+    let mut limited = 0usize;
+    if let Ok(accounts) = pool.load_for_use(&refused) {
+        for account in accounts {
+            considered += 1;
+            if pool_account_is_limited(&account, config, now) {
+                limited += 1;
+                if let Some(reset) = account.slot.reset_time {
+                    earliest_reset = Some(match earliest_reset {
+                        Some(current) if current <= reset => current,
+                        _ => reset,
+                    });
+                }
+                continue;
+            }
+            pool_keys.push(account.key);
+        }
+    }
+    if considered > 0 && limited == considered {
+        tracing::warn!(
+            considered,
+            earliest_reset = earliest_reset.map(|t| t.to_string()),
+            "every SuperGrok pool account is limited; sampler keeps the live key and injects console failover"
+        );
+    }
+    pool_keys
+}
+
+/// Put not-limited pool keys, then (single-login mode only, `include_console`)
+/// stored console keys, onto the failover list. Pooled mode passes false: the
+/// stored console key is never part of pooled failover.
+fn inject_pool_into_failover(config: &mut xai_grok_sampler::SamplerConfig, include_console: bool) {
+    let home = grok_home_path();
+    let refused = crate::session_bus::config::load_bus_config(&home).refused_sign_in_emails;
+    let pool = super::SuperGrokPool::open(&home);
+    let now = jiff::Timestamp::now();
+    let mut pool_keys = Vec::new();
+    let mut earliest_reset: Option<jiff::Timestamp> = None;
+    let mut considered = 0usize;
+    let mut limited = 0usize;
+    if let Ok(accounts) = pool.load_for_use(&refused) {
+        for account in accounts {
+            considered += 1;
+            let exhausted = xai_grok_sampler::is_credential_exhausted(account.key.trim());
+            let until_reset = account.slot.reset_time.is_some_and(|reset| reset > now);
+            let wait = pool_key_rate_limit_remaining(config, &account.key);
+            if exhausted && !until_reset {
+                let _ = pool.observe_limited_wait(&account.slot.user_id, super::DEFAULT_LIMIT_WAIT);
+            } else if !wait.is_zero() {
+                let _ = pool.observe_limited_wait(&account.slot.user_id, wait);
+            }
+            if exhausted || until_reset || !wait.is_zero() {
+                limited += 1;
+                if let Some(reset) = account.slot.reset_time.filter(|reset| *reset > now) {
+                    earliest_reset = Some(match earliest_reset {
+                        Some(current) if current <= reset => current,
+                        _ => reset,
+                    });
+                } else {
+                    let secs = i64::try_from(super::DEFAULT_LIMIT_WAIT.as_secs()).unwrap_or(60);
+                    let implied = now + jiff::SignedDuration::from_secs(secs);
+                    earliest_reset = Some(match earliest_reset {
+                        Some(current) if current <= implied => current,
+                        _ => implied,
+                    });
+                }
+                continue;
+            }
+            if !account.key.trim().is_empty() {
+                pool_keys.push(account.key);
+            }
+        }
+    }
+    if considered > 0 && limited == considered {
+        if let Some(reset) = earliest_reset {
+            tracing::warn!(
+                earliest_reset = %reset,
+                "every pool account is rate-limited. Earliest reset: {reset}"
+            );
+        }
+    }
+
+    let active = config.api_key.as_deref().unwrap_or("").trim().to_owned();
+    let sess = config
+        .session_identity_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_owned();
+    let mut ordered: Vec<String> = Vec::new();
+    let mut push_unique = |key: String| -> bool {
+        let t = key.trim();
+        if t.is_empty() || t == active || (!sess.is_empty() && t == sess) {
+            return false;
+        }
+        if ordered.iter().any(|existing| existing.trim() == t) {
+            return false;
+        }
+        ordered.push(key);
+        true
+    };
+    for key in pool_keys {
+        push_unique(key);
+    }
+    let console_keys = if include_console {
+        stored_console_keys_for_use_console()
+    } else {
+        Vec::new()
+    };
+    let mut added_console = false;
+    for key in &console_keys {
+        if xai_grok_sampler::is_credential_exhausted(key.trim()) {
+            continue;
+        }
+        if push_unique(key.clone()) {
+            added_console = true;
+        }
+    }
+    let existing = std::mem::take(&mut config.failover_api_keys);
+    for key in existing {
+        push_unique(key);
+    }
+    config.failover_api_keys = ordered;
+    if added_console && config.failover_base_url.is_none() {
+        config.failover_base_url = Some(super::xai_console::XAI_CONSOLE_API_URL.to_owned());
+    }
+}
+
+/// Put not-limited pool keys, then stored console keys, onto the failover list.
+/// Pooled apply keeps [`inject_pool_into_failover`] with `include_console: false`.
+pub fn inject_pool_then_console_into_failover(config: &mut xai_grok_sampler::SamplerConfig) {
+    inject_pool_into_failover(config, true);
+}
+
 /// Put stored console keys onto the sampler failover list when live failover
 /// has no console candidate, so use-console does not require a prior dual-auth
 /// failover entry.
@@ -1281,6 +1721,9 @@ fn inject_stored_console_keys_into_failover(config: &mut xai_grok_sampler::Sampl
     for key in keys {
         let t = key.trim();
         if t.is_empty() || t == active || (!sess.is_empty() && t == sess) {
+            continue;
+        }
+        if xai_grok_sampler::is_credential_exhausted(t) {
             continue;
         }
         if config.failover_api_keys.iter().any(|k| k.trim() == t) {
@@ -1695,6 +2138,21 @@ preferred_method = "api_key"
         }
     }
 
+    fn seed_pool_account(home: &std::path::Path, user_id: &str, email: &str, key: &str) {
+        let pool = crate::auth::SuperGrokPool::open(home);
+        pool.add_account(
+            &crate::auth::GrokAuth {
+                key: key.into(),
+                user_id: user_id.into(),
+                email: Some(email.into()),
+                refresh_token: Some(format!("{key}-refresh")),
+                ..Default::default()
+            },
+            &[],
+        )
+        .expect("add pool account");
+    }
+
     /// Named contract: sidecar `use_console` switches live identity to the
     /// console key without writing stock `[auth] preferred_method = "api_key"`.
     #[test]
@@ -1925,6 +2383,365 @@ preferred_method = "api_key"
         assert!(
             !home.path().join("config.toml").exists(),
             "use-console must not write [auth] preferred_method"
+        );
+    }
+
+    /// Pooled mode has no main SuperGrok account. use-personal and
+    /// use-business print that and do not write `limits_pins.json`.
+    #[test]
+    #[serial_test::serial]
+    fn use_personal_in_pooled_mode_changes_nothing() {
+        let home = TempDir::new().expect("temp grok home");
+        let _env = EnvGuard::set("GROK_HOME", home.path());
+        let _force = EnvGuard::set(crate::auth::credentials_store::FORCE_FILE_ENV, "1");
+        seed_pool_account(home.path(), "pool-user-a", "pool-a@example.com", "tok-a");
+        let pins_path = home.path().join(LIMITS_PINS_FILE);
+        assert!(!pins_path.exists(), "precondition: no pins sidecar");
+
+        assert_eq!(
+            apply_use_personal().expect("use-personal"),
+            IdentityPinApply::PooledHasNoMainAccount
+        );
+        assert!(
+            !pins_path.exists(),
+            "use-personal in pooled mode must not create limits_pins.json"
+        );
+        assert_eq!(
+            apply_use_business().expect("use-business"),
+            IdentityPinApply::PooledHasNoMainAccount
+        );
+        assert!(
+            !pins_path.exists(),
+            "use-business in pooled mode must not create limits_pins.json"
+        );
+
+        let existing = LimitsPins {
+            stay_supergrok: true,
+            use_console: false,
+            meter_source: Some(MeterSource::Included),
+            supergrok_identity: Some(SupergrokIdentityPin::Personal),
+        };
+        save_limits_pins(&existing).expect("seed pins");
+        let before = fs::read(&pins_path).expect("read pins");
+        assert_eq!(
+            apply_use_personal().expect("use-personal with existing pins"),
+            IdentityPinApply::PooledHasNoMainAccount
+        );
+        assert_eq!(
+            fs::read(&pins_path).expect("read pins after use-personal"),
+            before,
+            "use-personal in pooled mode must not rewrite limits_pins.json"
+        );
+        assert_eq!(
+            apply_use_business().expect("use-business with existing pins"),
+            IdentityPinApply::PooledHasNoMainAccount
+        );
+        assert_eq!(
+            fs::read(&pins_path).expect("read pins after use-business"),
+            before,
+            "use-business in pooled mode must not rewrite limits_pins.json"
+        );
+    }
+
+    /// Grok OSS: pooled live failover. The shell hands the sampler every
+    /// pool slot as a peer, wires the refresher and failover log, and never
+    /// hands it the stored console key as a pooled fallback.
+    #[test]
+    #[serial_test::serial]
+    fn pooled_apply_installs_pool_slots_for_live_failover_without_console_key() {
+        let home = TempDir::new().expect("temp grok home");
+        let _env = EnvGuard::set("GROK_HOME", home.path());
+        let _force = EnvGuard::set(crate::auth::credentials_store::FORCE_FILE_ENV, "1");
+        let _xai = EnvGuard::unset("XAI_API_KEY");
+        let _legacy = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
+        seed_pool_account(home.path(), "pool-a", "a@example.com", "tok-a");
+        seed_pool_account(home.path(), "pool-b", "b@example.com", "tok-b");
+        let store = crate::auth::credentials_store::CredentialsStore::at_grok_home(home.path());
+        crate::auth::store_console_api_key(&store, "console-key").expect("store console");
+
+        let mut config = dual_auth_sampler("session-jwt-not-pool", "console-key");
+        config.console_api_key = Some("console-key".into());
+        apply_limits_pins_to_sampler_config(&mut config);
+        let pool: Vec<(&str, &str)> = config
+            .auth_pool
+            .iter()
+            .map(|e| (e.user_id.as_str(), e.api_key.as_str()))
+            .collect();
+        assert_eq!(pool, vec![("pool-a", "tok-a"), ("pool-b", "tok-b")]);
+        assert!(
+            config.auth_pool.iter().all(|e| e.email.is_empty()),
+            "no email on the sampler config"
+        );
+        assert_eq!(
+            config.console_api_key, None,
+            "no console key in pooled mode"
+        );
+        assert!(config.pool_token_refresher.is_some());
+        assert!(config.pool_event_observer.is_some());
+        assert!(config.pool_limited_wait_observer.is_some());
+    }
+
+    /// Grok OSS: pooled mode wires the shared-store health probe and the
+    /// headroom order, so mid-turn failover agrees with other sessions and
+    /// prefers slots with headroom.
+    #[test]
+    #[serial_test::serial]
+    fn pooled_apply_installs_health_and_headroom_probes_from_the_shared_store() {
+        let home = TempDir::new().expect("temp grok home");
+        let _env = EnvGuard::set("GROK_HOME", home.path());
+        let _force = EnvGuard::set(crate::auth::credentials_store::FORCE_FILE_ENV, "1");
+        let _xai = EnvGuard::unset("XAI_API_KEY");
+        let _legacy = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
+        seed_pool_account(home.path(), "pool-a", "a@example.com", "tok-a");
+        seed_pool_account(home.path(), "pool-b", "b@example.com", "tok-b");
+        let mut config = dual_auth_sampler("session-jwt-not-pool", "console-key");
+        apply_limits_pins_to_sampler_config(&mut config);
+
+        let health = config.pool_health_probe.clone().expect("health probe");
+        let headroom = config.pool_headroom_order.clone().expect("headroom order");
+        assert!(
+            !health("pool-a") && !health("pool-b"),
+            "both healthy at first"
+        );
+        crate::auth::SuperGrokPool::open(home.path())
+            .observe_limited_wait("pool-b", std::time::Duration::from_secs(3600))
+            .expect("another session marks pool-b out");
+        assert!(health("pool-b"), "the shared store says pool-b is out");
+        assert!(!health("pool-a"));
+
+        let mut doc = crate::auth::LimitsSnapshotDocument::empty(
+            crate::auth::limits_snapshot_hub::now_unix_ms(),
+        );
+        doc.pool_accounts = [("pool-a", 90.0), ("pool-b", 10.0)]
+            .into_iter()
+            .map(
+                |(user, pct)| crate::auth::limits_snapshot_hub::PoolSnapshotAccount {
+                    user_id: user.to_owned(),
+                    used_pct: Some(pct),
+                    period: "weekly".into(),
+                    next_reset: None,
+                    poll_outcome: crate::auth::POLL_OUTCOME_OK.into(),
+                    fetched_at: None,
+                },
+            )
+            .collect();
+        crate::auth::write_limits_snapshot_file(home.path(), &doc).expect("snapshot");
+        assert_eq!(headroom(), vec!["pool-b".to_string(), "pool-a".to_string()]);
+    }
+
+    /// Grok OSS: pooled live failover prefers slots with headroom from the
+    /// leader's snapshot: least used first, unknown next, used up last.
+    #[test]
+    fn order_pool_slots_by_headroom_prefers_slots_with_headroom() {
+        let used: std::collections::HashMap<String, f64> = [
+            ("slot-1".to_string(), 100.0),
+            ("slot-2".to_string(), 80.0),
+            ("slot-4".to_string(), 10.0),
+        ]
+        .into_iter()
+        .collect();
+        let ordered = order_pool_slots_by_headroom(
+            vec!["slot-1", "slot-2", "slot-3", "slot-4"],
+            |s| s,
+            &used,
+        );
+        assert_eq!(ordered, vec!["slot-4", "slot-2", "slot-3", "slot-1"]);
+        let none = order_pool_slots_by_headroom(
+            vec!["slot-1", "slot-2"],
+            |s| s,
+            &std::collections::HashMap::new(),
+        );
+        assert_eq!(
+            none,
+            vec!["slot-1", "slot-2"],
+            "no snapshot keeps file order"
+        );
+    }
+
+    /// Grok OSS: each failover line in unified.jsonl has slot order and
+    /// reason only.
+    #[test]
+    fn pool_failover_log_fields_have_order_and_reason_only() {
+        let fields =
+            pool_failover_log_fields(&xai_grok_sampler::pool_failover::PoolFailoverEvent {
+                action: "failed_over",
+                from_slot: 1,
+                to_slot: Some(2),
+                reason: "rate_limited",
+                slots: 4,
+            });
+        assert_eq!(
+            fields,
+            serde_json::json!({
+                "action": "failed_over",
+                "from_slot": 1,
+                "to_slot": 2,
+                "reason": "rate_limited",
+                "slots": 4,
+            })
+        );
+    }
+
+    /// Pooled apply: first not-limited pool account is live. Remaining pool
+    /// accounts stay in order as failover. Console keys are last.
+    #[test]
+    #[serial_test::serial]
+    fn pooled_apply_first_not_limited_is_live_rest_failover_console_last() {
+        let home = TempDir::new().expect("temp grok home");
+        let _env = EnvGuard::set("GROK_HOME", home.path());
+        let _force = EnvGuard::set(crate::auth::credentials_store::FORCE_FILE_ENV, "1");
+        let _xai = EnvGuard::unset("XAI_API_KEY");
+        let _legacy = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
+        seed_pool_account(home.path(), "pool-a", "a@example.com", "tok-a");
+        seed_pool_account(home.path(), "pool-b", "b@example.com", "tok-b");
+        let store = crate::auth::credentials_store::CredentialsStore::at_grok_home(home.path());
+        crate::auth::store_console_api_key(&store, "console-key").expect("store console");
+
+        let mut config = dual_auth_sampler("session-jwt-not-pool", "console-key");
+        apply_limits_pins_to_sampler_config(&mut config);
+        assert_eq!(
+            config.api_key.as_deref(),
+            Some("tok-a"),
+            "first not-limited pool account must be the live key"
+        );
+        assert_eq!(
+            config.session_identity_key.as_deref(),
+            Some("session-jwt-not-pool"),
+            "pooled mode has no primary; unused auth.json JWT stays session identity"
+        );
+        assert_eq!(
+            config.failover_api_keys,
+            vec!["tok-b".to_string()],
+            "remaining pool accounts stay in order; the stored console key is not in pooled failover"
+        );
+    }
+
+    /// A limited first pool account is skipped. The next not-limited account
+    /// is live. Console stays last.
+    #[test]
+    #[serial_test::serial]
+    fn pooled_apply_skips_limited_first_account_for_live_key() {
+        let home = TempDir::new().expect("temp grok home");
+        let _env = EnvGuard::set("GROK_HOME", home.path());
+        let _force = EnvGuard::set(crate::auth::credentials_store::FORCE_FILE_ENV, "1");
+        let _xai = EnvGuard::unset("XAI_API_KEY");
+        let _legacy = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
+        seed_pool_account(home.path(), "pool-a", "a@example.com", "tok-a");
+        seed_pool_account(home.path(), "pool-b", "b@example.com", "tok-b");
+        let pool = crate::auth::SuperGrokPool::open(home.path());
+        pool.observe_limited_wait("pool-a", std::time::Duration::from_secs(3600))
+            .expect("mark first pool account limited");
+        let store = crate::auth::credentials_store::CredentialsStore::at_grok_home(home.path());
+        crate::auth::store_console_api_key(&store, "console-key").expect("store console");
+
+        let mut config = dual_auth_sampler("session-jwt-not-pool", "console-key");
+        apply_limits_pins_to_sampler_config(&mut config);
+        assert_eq!(
+            config.api_key.as_deref(),
+            Some("tok-b"),
+            "first not-limited pool account must skip the limited first slot"
+        );
+        assert_eq!(
+            config.session_identity_key.as_deref(),
+            Some("session-jwt-not-pool"),
+            "pooled mode has no primary; unused auth.json JWT stays session identity"
+        );
+        assert!(
+            !config.failover_api_keys.iter().any(|k| k == "tok-a"),
+            "limited pool account must not be failover"
+        );
+        assert!(
+            !config.failover_api_keys.iter().any(|k| k == "console-key"),
+            "the stored console key is not in pooled failover"
+        );
+    }
+
+    /// Named contract: inject_stored_console_keys_into_failover skips keys
+    /// already memoized exhausted. A live stored key is still injected.
+    #[test]
+    #[serial_test::serial]
+    fn inject_stored_console_keys_skips_memoized_dead_keys() {
+        use grok_rate_limit::fingerprint_secret;
+
+        let home = TempDir::new().expect("temp grok home");
+        let _env = EnvGuard::set("GROK_HOME", home.path());
+        let _force = EnvGuard::set(crate::auth::credentials_store::FORCE_FILE_ENV, "1");
+        let _xai = EnvGuard::unset("XAI_API_KEY");
+        let _legacy = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
+        xai_grok_sampler::clear_all_including_durable();
+
+        let session = "inject-skip-session-jwt";
+        let dead = "inject-skip-dead-console-key";
+        let live = "inject-skip-live-console-key";
+        let store = crate::auth::credentials_store::CredentialsStore::at_grok_home(home.path());
+        crate::auth::store_console_api_key(&store, dead).expect("store dead console key");
+        assert!(
+            crate::auth::add_console_api_key(&store, live).expect("store live console key"),
+            "live console key must be newly stored"
+        );
+
+        xai_grok_sampler::mark_exhausted(&fingerprint_secret(dead));
+        assert!(
+            xai_grok_sampler::is_credential_exhausted(dead),
+            "precondition: dead console key is memoized exhausted"
+        );
+        assert!(
+            !xai_grok_sampler::is_credential_exhausted(live),
+            "precondition: live console key is not exhausted"
+        );
+
+        let mut config = dual_auth_sampler(session, "not-a-stored-key");
+        config.failover_api_keys.clear();
+        assert!(
+            config.failover_api_keys.is_empty(),
+            "precondition: no console candidate in failover"
+        );
+        inject_stored_console_keys_into_failover(&mut config);
+
+        assert!(
+            !config.failover_api_keys.iter().any(|k| k == dead),
+            "inject must skip a memoized-exhausted stored console key"
+        );
+        assert!(
+            config.failover_api_keys.iter().any(|k| k == live),
+            "inject must still add a live stored console key"
+        );
+
+        xai_grok_sampler::clear_all_including_durable();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn inject_pool_then_console_into_failover_orders_pool_keys_then_console() {
+        let home = TempDir::new().expect("temp grok home");
+        let _env = EnvGuard::set("GROK_HOME", home.path());
+        let _force = EnvGuard::set(crate::auth::credentials_store::FORCE_FILE_ENV, "1");
+        let _xai = EnvGuard::unset("XAI_API_KEY");
+        let _legacy = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
+        seed_pool_account(home.path(), "pool-a", "a@example.com", "tok-a");
+        seed_pool_account(home.path(), "pool-b", "b@example.com", "tok-b");
+        let store = crate::auth::credentials_store::CredentialsStore::at_grok_home(home.path());
+        crate::auth::store_console_api_key(&store, "console-key").expect("store console");
+
+        let mut config = dual_auth_sampler("session-jwt-not-pool", "console-key");
+        config.failover_api_keys.clear();
+        inject_pool_then_console_into_failover(&mut config);
+        let keys = &config.failover_api_keys;
+        let pool_a = keys
+            .iter()
+            .position(|k| k == "tok-a")
+            .expect("pool key a is on the failover list");
+        let pool_b = keys
+            .iter()
+            .position(|k| k == "tok-b")
+            .expect("pool key b is on the failover list");
+        let console = keys
+            .iter()
+            .position(|k| k == "console-key")
+            .expect("stored console key is on the failover list");
+        assert!(
+            pool_a < console && pool_b < console,
+            "pool keys come before stored console keys"
         );
     }
 

@@ -341,12 +341,12 @@ impl AgentView {
     }
     /// Non-workflow rows in dock display order: `(child_session_id, subagent_id, row)`.
     ///
-    /// An L2 row stays. A running host task is also a row, so a depth-2
-    /// implementer stays visible while a depth-1 coordinator is already
-    /// listed. A completed host task is not a running row. A live count is
-    /// still appended to the L2 row (`1 specialist`, `N specialists`).
-    /// Running rows are not collapsed when descriptions match. Each row
-    /// keeps its own stop target and its own share of a revealed dock.
+    /// L1 lists L2 coordinators only. A running host task is not a Subagents
+    /// dock row. An L2 overlay (`overlay_l2_session_id`) lists that L2's L3
+    /// specialists. A live count is still appended to the L2 row
+    /// (`1 specialist`, `N specialists`). Running rows are not collapsed when
+    /// descriptions match. Each row keeps its own stop target and its own
+    /// share of a revealed dock.
     pub(crate) fn dock_subagent_rows(&self) -> Vec<(String, String, crate::views::dock::DockRow)> {
         let show_done = self.tasks.show_done();
         let child_ids: std::collections::HashSet<&str> = self
@@ -354,6 +354,7 @@ impl AgentView {
             .values()
             .map(|info| info.child_session_id.as_ref())
             .collect();
+        let overlay_l2 = self.tasks.overlay_l2_session_id();
         let mut infos: Vec<&crate::app::subagent::SubagentInfo> = self
             .subagent_sessions
             .values()
@@ -369,10 +370,15 @@ impl AgentView {
                 show_done || info.is_running()
             })
             .filter(|info| {
-                crate::app::subagent::is_l2_list_row(info, &child_ids)
-                    || self
-                        .tasks
-                        .is_running_host_task(info.child_session_id.as_ref())
+                if let Some(l2_sid) = overlay_l2 {
+                    crate::app::subagent::l3_belongs_under_l2(
+                        info,
+                        l2_sid,
+                        self.subagent_sessions.values(),
+                    )
+                } else {
+                    crate::app::subagent::is_l2_list_row(info, &child_ids)
+                }
             })
             .filter(|info| {
                 !(self.is_plan_viewer()
@@ -399,16 +405,20 @@ impl AgentView {
                 // Paint it as finished so dock `[clear]` is offered, then hide
                 // it when the Operator uses that control.
                 let running = info.is_running() && !info.should_hide_on_dock_clear();
-                let l2_row = crate::app::subagent::is_l2_list_row(info, &child_ids);
-                let (kind, description) = crate::app::subagent::format_subagent_label(info);
-                // The L2 label does not include the session id. A depth-2
-                // host-task row stays on the list by id. The specialist
-                // description is not the L1 row label.
-                let description = if l2_row {
-                    description
-                } else {
-                    info.child_session_id.to_string()
-                };
+                let (kind, mut description) =
+                    crate::app::subagent::format_subagent_hierarchy_label(info);
+                // Keep the child session id on the left of the description so
+                // dock truncation for `[↗]` cannot clip it (#295 L2 dock).
+                let id = info.child_session_id.as_ref();
+                if description.contains(id) {
+                    let rest = description.replace(id, "");
+                    let rest = rest.split_whitespace().collect::<Vec<_>>().join(" ");
+                    description = if rest.is_empty() {
+                        id.to_string()
+                    } else {
+                        format!("{id} {rest}")
+                    };
+                }
                 let mut meta = String::new();
                 if let Some(model) = info.attempt.model.as_deref().filter(|s| !s.is_empty()) {
                     meta.push_str(model);
@@ -450,6 +460,22 @@ impl AgentView {
                 )
             })
             .collect()
+    }
+
+    /// Painted dock type (`L2 ...` / `L3 ...`). Same string as [`crate::views::dock::DockRow::kind`].
+    #[cfg(test)]
+    pub(crate) fn dock_type_label(&self, child_session_id: &str) -> Option<String> {
+        self.dock_subagent_rows()
+            .into_iter()
+            .find_map(|(sid, _, row)| (sid == child_session_id).then_some(row.kind))
+    }
+
+    /// Painted overlay title type (`L2 ...` / `L3 ...`). Same string as `draw_subagent_fullscreen`.
+    #[cfg(test)]
+    pub(crate) fn overlay_type_label(&self, child_session_id: &str) -> Option<String> {
+        self.subagent_sessions
+            .get(child_session_id)
+            .map(|info| crate::app::subagent::format_subagent_hierarchy_label(info).0)
     }
 
     /// Session `/clear` (the slash the Operator types). Hide leftover/ghost

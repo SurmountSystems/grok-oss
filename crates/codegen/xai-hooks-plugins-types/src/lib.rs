@@ -648,6 +648,131 @@ pub struct ActionOutcome {
 }
 
 // ---------------------------------------------------------------------------
+// Marketplace types (wire format for x.ai/marketplace/* ACP endpoints)
+// ---------------------------------------------------------------------------
+
+/// Response for `x.ai/marketplace/list`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketplaceListResponse {
+    pub sources: Vec<MarketplaceScanResult>,
+}
+
+impl MarketplaceListResponse {
+    /// Sanitize all catalog-derived components in the response. Every
+    /// consumer that renders this data to a terminal must call this at its
+    /// ingestion point (deserialization bypasses [`ComponentItem::new`]).
+    pub fn sanitize(&mut self) {
+        for source in &mut self.sources {
+            for plugin in &mut source.plugins {
+                if let Some(components) = plugin.components.as_mut() {
+                    components.sanitize();
+                }
+            }
+        }
+    }
+}
+
+/// Result of scanning a single marketplace source.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketplaceScanResult {
+    pub source_name: String,
+    pub source_kind: String,
+    pub source_url_or_path: String,
+    pub plugins: Vec<MarketplacePluginEntry>,
+    pub error: Option<String>,
+}
+
+/// A marketplace plugin with install status.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketplacePluginEntry {
+    pub name: String,
+    pub version: Option<String>,
+    pub description: Option<String>,
+    pub category: Option<String>,
+    pub author: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub domains: Vec<String>,
+    #[serde(default)]
+    pub homepage: Option<String>,
+    pub relative_path: String,
+    pub skill_count: usize,
+    pub has_hooks: bool,
+    pub has_agents: bool,
+    pub has_mcp: bool,
+    pub install_status: String,
+    pub installed_version: Option<String>,
+    /// Structured inventory from the marketplace catalog. None = no catalog
+    /// data for this plugin (or the sender predates this field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub components: Option<PluginComponents>,
+    /// Remote git URL for URL-sourced plugins (not present for local plugins).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
+    /// Git ref (branch/tag) for remote URL sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_subdir: Option<String>,
+}
+
+/// Request wrapper for `x.ai/marketplace/action`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketplaceActionRequest {
+    pub session_id: String,
+    pub action: MarketplaceAction,
+}
+
+/// Marketplace management actions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MarketplaceAction {
+    /// Re-scan all sources (git: pull, local: re-read).
+    Refresh {
+        /// If set, only refresh this source (by canonical URL/path).
+        #[serde(default)]
+        source_url_or_path: Option<String>,
+    },
+    /// Install a plugin from a marketplace source.
+    Install {
+        /// Canonical source identity (git URL or local path).
+        source_url_or_path: String,
+        plugin_relative_path: String,
+    },
+    /// Update an installed marketplace plugin to the latest version.
+    Update {
+        /// Canonical source identity (git URL or local path).
+        source_url_or_path: String,
+        plugin_relative_path: String,
+    },
+    /// Uninstall a marketplace-installed plugin.
+    Uninstall {
+        /// Canonical source identity.
+        source_url_or_path: String,
+        plugin_relative_path: String,
+    },
+    /// Add a new marketplace source (git URL).
+    AddSource {
+        /// Git URL of the marketplace repo.
+        url: String,
+    },
+    /// Remove a marketplace source.
+    RemoveSource {
+        /// Canonical source identity (git URL or local path).
+        source_url_or_path: String,
+    },
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -1081,129 +1206,4 @@ mod tests {
         let reserialized = serde_json::to_string(&parsed).unwrap();
         assert!(reserialized.contains("code-review"), "{reserialized}");
     }
-}
-
-// ---------------------------------------------------------------------------
-// Marketplace types (wire format for x.ai/marketplace/* ACP endpoints)
-// ---------------------------------------------------------------------------
-
-/// Response for `x.ai/marketplace/list`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MarketplaceListResponse {
-    pub sources: Vec<MarketplaceScanResult>,
-}
-
-impl MarketplaceListResponse {
-    /// Sanitize all catalog-derived components in the response. Every
-    /// consumer that renders this data to a terminal must call this at its
-    /// ingestion point (deserialization bypasses [`ComponentItem::new`]).
-    pub fn sanitize(&mut self) {
-        for source in &mut self.sources {
-            for plugin in &mut source.plugins {
-                if let Some(components) = plugin.components.as_mut() {
-                    components.sanitize();
-                }
-            }
-        }
-    }
-}
-
-/// Result of scanning a single marketplace source.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MarketplaceScanResult {
-    pub source_name: String,
-    pub source_kind: String,
-    pub source_url_or_path: String,
-    pub plugins: Vec<MarketplacePluginEntry>,
-    pub error: Option<String>,
-}
-
-/// A marketplace plugin with install status.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MarketplacePluginEntry {
-    pub name: String,
-    pub version: Option<String>,
-    pub description: Option<String>,
-    pub category: Option<String>,
-    pub author: Option<String>,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    #[serde(default)]
-    pub keywords: Vec<String>,
-    #[serde(default)]
-    pub domains: Vec<String>,
-    #[serde(default)]
-    pub homepage: Option<String>,
-    pub relative_path: String,
-    pub skill_count: usize,
-    pub has_hooks: bool,
-    pub has_agents: bool,
-    pub has_mcp: bool,
-    pub install_status: String,
-    pub installed_version: Option<String>,
-    /// Structured inventory from the marketplace catalog. None = no catalog
-    /// data for this plugin (or the sender predates this field).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub components: Option<PluginComponents>,
-    /// Remote git URL for URL-sourced plugins (not present for local plugins).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote_url: Option<String>,
-    /// Git ref (branch/tag) for remote URL sources.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote_ref: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote_sha: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote_subdir: Option<String>,
-}
-
-/// Request wrapper for `x.ai/marketplace/action`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MarketplaceActionRequest {
-    pub session_id: String,
-    pub action: MarketplaceAction,
-}
-
-/// Marketplace management actions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum MarketplaceAction {
-    /// Re-scan all sources (git: pull, local: re-read).
-    Refresh {
-        /// If set, only refresh this source (by canonical URL/path).
-        #[serde(default)]
-        source_url_or_path: Option<String>,
-    },
-    /// Install a plugin from a marketplace source.
-    Install {
-        /// Canonical source identity (git URL or local path).
-        source_url_or_path: String,
-        plugin_relative_path: String,
-    },
-    /// Update an installed marketplace plugin to the latest version.
-    Update {
-        /// Canonical source identity (git URL or local path).
-        source_url_or_path: String,
-        plugin_relative_path: String,
-    },
-    /// Uninstall a marketplace-installed plugin.
-    Uninstall {
-        /// Canonical source identity.
-        source_url_or_path: String,
-        plugin_relative_path: String,
-    },
-    /// Add a new marketplace source (git URL).
-    AddSource {
-        /// Git URL of the marketplace repo.
-        url: String,
-    },
-    /// Remove a marketplace source.
-    RemoveSource {
-        /// Canonical source identity (git URL or local path).
-        source_url_or_path: String,
-    },
 }

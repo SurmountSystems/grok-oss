@@ -965,6 +965,12 @@ mod tests {
         assert!(status.success(), "git {} exited {status}", args.join(" "));
     }
     fn init_git_repo(path: &std::path::Path) {
+        // These tests make worktrees under the process GROK_HOME, which the #[serial] tests of this
+        // crate swap and delete. Run beside them, a test's worktree vanishes mid-test (issue #318).
+        assert!(
+            serial_test::is_locked_serially(None),
+            "worktree tests must hold the unkeyed #[serial] lock the GROK_HOME-swapping tests hold"
+        );
         if std::env::var_os("GROK_HOME").is_none() {
             let home = std::env::temp_dir().join(format!("grok-home-{}", std::process::id()));
             let _ = std::fs::create_dir_all(&home);
@@ -982,6 +988,7 @@ mod tests {
         run_git(path, &["commit", "-m", message]);
     }
     #[tokio::test]
+    #[serial]
     async fn create_worktree_for_resume_produces_independent_worktree() {
         let tmp = tempfile::TempDir::new().unwrap();
         let repo_path = tmp.path().join("repo");
@@ -1011,6 +1018,7 @@ mod tests {
         assert!(repo_path.join("file.txt").exists());
     }
     #[tokio::test]
+    #[serial]
     async fn create_worktree_for_resume_honors_git_ref() {
         let tmp = tempfile::TempDir::new().unwrap();
         let repo_path = tmp.path().join("repo");
@@ -1046,6 +1054,7 @@ mod tests {
         );
     }
     #[tokio::test]
+    #[serial]
     async fn cleanup_worktree_on_failure_removes_created_worktree() {
         let tmp = tempfile::TempDir::new().unwrap();
         let repo_path = tmp.path().join("repo");
@@ -1098,6 +1107,7 @@ mod tests {
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     }
     #[tokio::test]
+    #[serial]
     async fn checkout_persisted_head_checks_out_older_commit() {
         let tmp = tempfile::TempDir::new().unwrap();
         let repo_path = tmp.path().join("repo");
@@ -1139,6 +1149,7 @@ mod tests {
     }
     /// Mirrors `copy_mode: dirty` worktree creation where the worktree inherits the source's uncommitted changes.
     #[tokio::test]
+    #[serial]
     async fn checkout_persisted_head_stashes_dirty_worktree_state() {
         let tmp = tempfile::TempDir::new().unwrap();
         let repo_path = tmp.path().join("repo");

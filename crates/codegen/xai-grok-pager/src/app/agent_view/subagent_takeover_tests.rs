@@ -2003,3 +2003,235 @@ fn overlay_wait_chrome_does_not_say_2_subagents_after_over_copy() {
         "{OWED} L2-A overlay must not show Prove B:\n{painted}"
     );
 }
+
+const OWED_DOCK_ARROW: &str = "The L2 overlay bottom dock paints `[↗]` on the parent-registry L3 row. A left click on that arrow opens that L3 and remembers the L2. Phrase-scan must not stamp `[↗]` on the overlay title or on Retrying.";
+
+/// Parent-registry L3 on the L2 bottom dock. The painted `[↗]` on that dock
+/// row opens that L3. Overlay title and `Retrying` stay whole.
+#[test]
+fn l2_dock_l3_open_arrow_click_opens_that_l3() {
+    use agent_client_protocol::v1::schema as acp;
+    const L2: &str = "l2-coord";
+    const L3: &str = "l3-dock";
+    const DEST: &str = "Dest Round 2 gates tight";
+    const RETRYING: &str = "Retrying (8/15)";
+    crate::views::dock::set_enabled_for_test(true);
+    let registry = ActionRegistry::defaults();
+    let mut l1 = make_agent();
+    l1.session.session_id = Some(acp::SessionId::new("l1-session"));
+    let mut l2 = make_agent();
+    l2.session.session_id = Some(acp::SessionId::new(L2));
+    l2.session.state = crate::app::agent::AgentState::TurnRunning;
+    let mut l2_info = running_subagent_info(L2);
+    l2_info.description = Arc::from("Coordinate the overlay");
+    l2_info.attempt.depth = Some(1);
+    l2_info.attempt.parent_session_id = Some(Arc::from("l1-session"));
+    l2_info.attempt.model = Some(Arc::from("grok-4.7"));
+    l1.subagent_sessions.insert(L2.to_owned(), l2_info);
+    l1.insert_subagent_view(
+        L2.to_owned(),
+        Box::new(l2),
+        crate::app::agent_view::ChildLink::l2_coordinator(acp::SessionId::new("l1-session")),
+    );
+    let mut specialist = running_subagent_info(L3);
+    specialist.description = Arc::from(DEST);
+    specialist.attempt.is_background = true;
+    specialist.attempt.depth = Some(2);
+    specialist.attempt.parent_session_id = Some(Arc::from(L2));
+    specialist.attempt.activity_label = Some(RETRYING.to_owned());
+    specialist.attempt.model = Some(Arc::from("grok-4.7"));
+    l1.subagent_sessions.insert(L3.to_owned(), specialist);
+    l1.insert_test_child(L3.to_owned(), Box::new(make_agent()));
+    {
+        let child = l1.subagent_view_mut(L2).expect("l2");
+        let _ = child.set_active_pane(AgentPane::Dock, true);
+        child.dock_cursor = 1;
+    }
+    l1.active_subagent = Some(L2.to_owned());
+
+    let area = Rect::new(0, 0, 120, 40);
+    let mut buf = Buffer::empty(area);
+    let mut scratch = ScratchBuffer::new();
+    let _ = l1.draw(
+        area,
+        &mut buf,
+        &registry,
+        &mut scratch,
+        None,
+        false,
+        crate::app::agent_view::BannerSlotParams::none(),
+        true,
+        false,
+        &mut Vec::new(),
+        crate::app::agent_view::AppRenderParams::default(),
+    );
+    let painted = buffer_text(&buf, area);
+    let open_arrow = crate::glyphs::enlarge_button();
+    let dock = l1.subagent_view(L2).expect("l2").pane_areas.dock;
+    assert!(
+        dock.height > 0,
+        "{OWED_DOCK_ARROW} The L2 overlay must paint a bottom dock:\n{painted}"
+    );
+    assert!(
+        painted.contains(DEST),
+        "{OWED_DOCK_ARROW} The L2 dock must paint `{DEST}`:\n{painted}"
+    );
+    assert!(
+        painted.contains(RETRYING),
+        "{OWED_DOCK_ARROW} The L2 dock must paint `{RETRYING}`:\n{painted}"
+    );
+    assert!(
+        !painted.contains(&format!("grok-{open_arrow}Dest")),
+        "{OWED_DOCK_ARROW} `[↗]` must not overwrite the overlay title (`grok-{open_arrow}Dest`):\n{painted}"
+    );
+    assert!(
+        !painted.contains(&format!("{open_arrow}etrying")),
+        "{OWED_DOCK_ARROW} `[↗]` must not overwrite `{RETRYING}` (`{open_arrow}etrying`):\n{painted}"
+    );
+    let dest = specialist_status_cell(&buf, dock, DEST).unwrap_or_else(|| {
+        panic!("{OWED_DOCK_ARROW} `{DEST}` must paint on the L2 dock {dock:?}:\n{painted}")
+    });
+    let dest_row = Rect {
+        x: dock.x,
+        y: dest.1,
+        width: dock.width,
+        height: 1,
+    };
+    assert!(
+        specialist_status_cell(&buf, dest_row, RETRYING).is_some(),
+        "{OWED_DOCK_ARROW} `{RETRYING}` must stay on the `{DEST}` dock row:\n{painted}"
+    );
+    let arrow = specialist_status_cell(&buf, dest_row, open_arrow).unwrap_or_else(|| {
+        panic!(
+            "{OWED_DOCK_ARROW} The L3 dock row at y {} must paint `{open_arrow}`.\n{painted}",
+            dest.1
+        )
+    });
+    assert_eq!(
+        arrow.1, dest.1,
+        "{OWED_DOCK_ARROW} The open arrow must sit on the L3 dock row, not the overlay title."
+    );
+    let click = Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: arrow.0,
+        row: arrow.1,
+        modifiers: KeyModifiers::NONE,
+    });
+    let _ = l1.handle_input(&click, &registry);
+    assert_eq!(
+        l1.active_subagent.as_deref(),
+        Some(L3),
+        "{OWED_DOCK_ARROW} A left click on the dock `{open_arrow}` at ({}, {}) must set active_subagent to that L3.",
+        arrow.0,
+        arrow.1
+    );
+    assert_eq!(
+        l1.overlay_return_sid.as_deref(),
+        Some(L2),
+        "{OWED_DOCK_ARROW} Opening the L3 from the L2 overlay must remember the L2."
+    );
+}
+
+const OWED_DOCK_ENTER: &str = "Empty Enter on the selected L2 dock Subagents row opens that L3, not the unique-running fallback.";
+
+/// Two parent-registry L3s. The selected second dock row wins over unique-running.
+#[test]
+fn enter_on_selected_l2_dock_l3_row_opens_that_l3() {
+    use agent_client_protocol::v1::schema as acp;
+    const L2: &str = "l2-coord";
+    const L3_A: &str = "l3-first";
+    const L3_B: &str = "l3-second";
+    const SPECIALIST_A: &str = "Review the first specialist";
+    const SPECIALIST_B: &str = "Implement the second specialist";
+    crate::views::dock::set_enabled_for_test(true);
+    let registry = ActionRegistry::defaults();
+    let mut l1 = make_agent();
+    l1.session.session_id = Some(acp::SessionId::new("l1-session"));
+    let mut l2 = make_agent();
+    l2.session.session_id = Some(acp::SessionId::new(L2));
+    l2.session.state = crate::app::agent::AgentState::TurnRunning;
+    let mut l2_info = running_subagent_info(L2);
+    l2_info.description = Arc::from("Coordinate the overlay");
+    l2_info.attempt.depth = Some(1);
+    l2_info.attempt.parent_session_id = Some(Arc::from("l1-session"));
+    l1.subagent_sessions.insert(L2.to_owned(), l2_info);
+    l1.insert_subagent_view(
+        L2.to_owned(),
+        Box::new(l2),
+        crate::app::agent_view::ChildLink::l2_coordinator(acp::SessionId::new("l1-session")),
+    );
+    let start_a = Instant::now();
+    let start_b = start_a + Duration::from_secs(1);
+    let mut first = running_subagent_info(L3_A);
+    first.description = Arc::from(SPECIALIST_A);
+    first.attempt.is_background = true;
+    first.attempt.depth = Some(2);
+    first.attempt.parent_session_id = Some(Arc::from(L2));
+    first.attempt.started_at = start_a;
+    l1.subagent_sessions.insert(L3_A.to_owned(), first);
+    l1.insert_test_child(L3_A.to_owned(), Box::new(make_agent()));
+    let mut second = running_subagent_info(L3_B);
+    second.description = Arc::from(SPECIALIST_B);
+    second.attempt.is_background = true;
+    second.attempt.depth = Some(2);
+    second.attempt.parent_session_id = Some(Arc::from(L2));
+    second.attempt.started_at = start_b;
+    l1.subagent_sessions.insert(L3_B.to_owned(), second);
+    l1.insert_test_child(L3_B.to_owned(), Box::new(make_agent()));
+    l1.active_subagent = Some(L2.to_owned());
+
+    let area = Rect::new(0, 0, 120, 40);
+    let mut buf = Buffer::empty(area);
+    let mut scratch = ScratchBuffer::new();
+    let _ = l1.draw(
+        area,
+        &mut buf,
+        &registry,
+        &mut scratch,
+        None,
+        false,
+        crate::app::agent_view::BannerSlotParams::none(),
+        true,
+        false,
+        &mut Vec::new(),
+        crate::app::agent_view::AppRenderParams::default(),
+    );
+    let painted = buffer_text(&buf, area);
+    let dock = l1.subagent_view(L2).expect("l2").pane_areas.dock;
+    assert!(
+        dock.height > 0,
+        "{OWED_DOCK_ENTER} The L2 overlay must paint a bottom dock:\n{painted}"
+    );
+    let second_cell = specialist_status_cell(&buf, dock, SPECIALIST_B).unwrap_or_else(|| {
+        panic!(
+            "{OWED_DOCK_ENTER} The L2 dock must paint the second L3 `{SPECIALIST_B}`:\n{painted}"
+        )
+    });
+    {
+        let child = l1.subagent_view_mut(L2).expect("l2");
+        child.prompt.set_text("");
+        let _ = child.set_active_pane(AgentPane::Dock, true);
+        let from_items = child.dock_items().iter().position(|item| {
+            matches!(
+                item,
+                crate::views::dock::DockItem::Row(crate::views::dock::Section::Subagents, 1)
+            )
+        });
+        child.dock_cursor = from_items.unwrap_or((second_cell.1 - dock.y) as usize);
+    }
+    let outcome = l1.handle_input(&key(KeyCode::Enter), &registry);
+    assert!(
+        matches!(outcome, InputOutcome::Changed),
+        "{OWED_DOCK_ENTER} Enter on the selected L2 dock L3 row must be handled, got {outcome:?}"
+    );
+    assert_eq!(
+        l1.active_subagent.as_deref(),
+        Some(L3_B),
+        "{OWED_DOCK_ENTER} Empty Enter must open the second L3, not the unique-running fallback. First is `{L3_A}`."
+    );
+    assert_eq!(
+        l1.overlay_return_sid.as_deref(),
+        Some(L2),
+        "{OWED_DOCK_ENTER} Opening the L3 from the L2 overlay must remember the L2."
+    );
+}

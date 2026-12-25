@@ -3817,3 +3817,69 @@ fn a_skills_listing_replaces_the_scan_errors() {
         "a retry that scans cleanly clears the errors"
     );
 }
+
+/// StoppedLive leaves the row pending SubagentFinished. If that finish never
+/// arrives, the overdue-kill sweep must finalize the row. Current HEAD only
+/// clears `pending_kill`.
+#[test]
+fn stopped_live_without_subagent_finished_finalizes_row_after_timeout() {
+    use crate::app::agent::PENDING_KILL_TIMEOUT_SECS;
+    use std::time::{Duration, Instant};
+
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    let sid = acp::SessionId::new("test-session".to_owned());
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.state = AgentState::TurnRunning;
+        agent
+            .subagent_sessions
+            .insert("child-1".into(), make_test_subagent("child-1", "sa-1"));
+    }
+
+    let effects = dispatch(Action::KillSubagent("sa-1".into()), &mut app);
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [Effect::KillSubagent { subagent_id, .. }] if subagent_id == "sa-1"
+        ),
+        "chrome kill of a live nested agent must send cancel, got {effects:?}"
+    );
+    dispatch_task_result(
+        TaskResult::KillSubagentComplete {
+            session_id: sid,
+            subagent_id: "sa-1".into(),
+            attempt_id: None,
+            outcome: SubagentKillOutcome::StoppedLive,
+        },
+        &mut app,
+    );
+    assert!(
+        expect_agent(&app, id)
+            .subagent_sessions
+            .get("child-1")
+            .is_some_and(|info| !info.is_finished() && info.attempt.pending_kill),
+        "StoppedLive must not finalize immediately; SubagentFinished is still expected"
+    );
+
+    {
+        let info = app
+            .agents
+            .get_mut(&id)
+            .expect("agent")
+            .subagent_sessions
+            .get_mut("child-1")
+            .expect("row");
+        info.attempt.kill_requested_at =
+            Some(Instant::now() - Duration::from_secs(PENDING_KILL_TIMEOUT_SECS + 1));
+    }
+    reconcile_overdue_subagent_kills(&mut app);
+
+    assert!(
+        expect_agent(&app, id)
+            .subagent_sessions
+            .get("child-1")
+            .is_some_and(|info| info.is_finished()),
+        "StoppedLive without SubagentFinished must finalize the row after the kill timeout"
+    );
+}

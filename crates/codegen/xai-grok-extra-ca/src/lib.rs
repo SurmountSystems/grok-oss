@@ -28,7 +28,7 @@ pub fn ensure_default_crypto_provider() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let provider = if IS_RING_TARGET {
-            rustls::crypto::ring::default_provider()
+            ring_crypto_provider()
         } else {
             rustls::crypto::aws_lc_rs::default_provider()
         };
@@ -149,10 +149,21 @@ fn client_config_with_shared_roots() -> rustls::ClientConfig {
     roots.add_parsable_certificates(cached_native_der().iter().cloned());
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     roots.add_parsable_certificates(extra_root_ders().iter().cloned().map(CertificateDer::from));
-    // Must stay on builder(): naming a provider here would bypass the per-target choice in ensure_default_crypto_provider.
-    rustls::ClientConfig::builder()
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .expect("ensure_default_crypto_provider installed a process default");
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("rustls safe protocol versions")
         .with_root_certificates(roots)
         .with_no_client_auth()
+}
+
+fn ring_crypto_provider() -> rustls::crypto::CryptoProvider {
+    // rustls 0.23.48 deprecates ring::default_provider (no post-quantum groups).
+    // Windows ARM64 still needs ring: aws-lc-rs jitterentropy overflows the stack there.
+    #[allow(deprecated)]
+    rustls::crypto::ring::default_provider()
 }
 
 /// Shared rustls config for TLS outside reqwest (WebSocket, HTTP/1.1 upgrade), using the process default provider.

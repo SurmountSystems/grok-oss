@@ -106,7 +106,7 @@ async fn register(
     Path(name): Path<String>,
     body: Body,
 ) -> Response {
-    let Ok(name) = HandlerName::try_from(name.as_str()) else {
+    let Ok(name) = name.as_str().parse::<HandlerName>() else {
         return error_response(StatusCode::BAD_REQUEST, ErrorClass::InvalidName);
     };
     let parsed = read_body(body, MAX_REGISTRATION_BODY_BYTES, BODY_READ_TIMEOUT)
@@ -147,7 +147,7 @@ async fn register(
 }
 
 async fn unregister(State(broker): State<LifecycleBroker>, Path(name): Path<String>) -> Response {
-    let Ok(name) = HandlerName::try_from(name.as_str()) else {
+    let Ok(name) = name.as_str().parse::<HandlerName>() else {
         return error_response(StatusCode::BAD_REQUEST, ErrorClass::InvalidName);
     };
     if is_reserved(&broker, &name).await {

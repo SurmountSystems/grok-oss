@@ -166,6 +166,11 @@ pub(crate) fn execute(
         }
         Effect::UnregisterActiveSession { session_id } => {
             crate::app::signal_handler::clear_current_session_id_if(&session_id);
+            #[cfg(unix)]
+            {
+                crate::app::bus_listen::emit_ingest_session_end(&session_id.to_string());
+                crate::app::bus_listen::unbind_live_session(&session_id.to_string());
+            }
             unregister_active_session_best_effort(&session_id);
         }
         Effect::Quit => {

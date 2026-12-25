@@ -2127,6 +2127,7 @@ mod tests {
             started_at_epoch_ms: 0,
             duration_ms: 100,
             persona: None,
+            retry_state: None,
         }
     }
 
@@ -2440,6 +2441,7 @@ mod tests {
                 started_at_epoch_ms: 0,
                 duration_ms: 100,
                 persona: None,
+                retry_state: None,
             },
         ));
 
@@ -2462,6 +2464,7 @@ mod tests {
                 started_at_epoch_ms: 0,
                 duration_ms: 100,
                 persona: None,
+                retry_state: None,
             },
         ));
         answer_loop_unit_active(&mut subagent_rx, false).await;

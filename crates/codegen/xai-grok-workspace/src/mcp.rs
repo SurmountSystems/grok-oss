@@ -1655,7 +1655,7 @@ pub(crate) mod tests {
         if legacy.is_file() {
             return legacy;
         }
-        // Cargo 1.100 leaves the package bin in the profile directory and places the
+        // Cargo 1.101.0 leaves the package bin in the profile directory and places the
         // unit-test executable under `build/<package>/<hash>/out/`. The profile directory
         // is an ancestor of that executable. A split build directory is not, so the
         // `CARGO_TARGET_DIR` check below covers the check-remote export.
@@ -1857,6 +1857,104 @@ pub(crate) mod tests {
         assert_eq!(
             cancelled, slow_ids,
             "one notifications/cancelled per dropped request, no more"
+        );
+    }
+
+    fn repo_root_for_toolchain_pins() -> std::path::PathBuf {
+        let mut p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for _ in 0..8 {
+            if p.join("rust-toolchain.toml").is_file()
+                && p.join("flake/rust-toolchain.nix").is_file()
+            {
+                return p;
+            }
+            if !p.pop() {
+                break;
+            }
+        }
+        panic!(
+            "repo root with rust-toolchain.toml and flake/rust-toolchain.nix not found from {}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+    }
+
+    #[test]
+    fn stable_rust_1_101_0_toolchain_nix_fod_sha256() {
+        let text = std::fs::read_to_string(
+            repo_root_for_toolchain_pins().join("flake/rust-toolchain.nix"),
+        )
+        .expect("read flake/rust-toolchain.nix");
+        assert!(
+            text.contains("sha256-t1CsQqHaN+T3yycrJ5JtzP14MqXFAuxXBqS7nG4fRB8="),
+            "flake/rust-toolchain.nix sha256 must pin channel-rust-stable.toml 1.101.0"
+        );
+        assert!(
+            text.contains("1.101.0"),
+            "flake/rust-toolchain.nix comments must name 1.101.0"
+        );
+        assert!(
+            text.contains("4fe83d837"),
+            "flake/rust-toolchain.nix comments must name rustc commit 4fe83d837"
+        );
+        assert!(
+            text.contains("2026-12-22"),
+            "flake/rust-toolchain.nix comments must name rustc date 2026-12-22"
+        );
+        assert!(
+            text.contains("released 2026-12-24"),
+            "flake/rust-toolchain.nix comments must name release 2026-12-24"
+        );
+    }
+
+    #[test]
+    fn stable_rust_1_101_0_toolchain_nix_rustup_stable_channel_link() {
+        let text = std::fs::read_to_string(
+            repo_root_for_toolchain_pins().join("flake/rust-toolchain.nix"),
+        )
+        .expect("read flake/rust-toolchain.nix");
+        assert!(
+            text.contains("[channel-rust-stable.toml](https://static.rust-lang.org/dist/channel-rust-stable.toml)"),
+            "flake/rust-toolchain.nix must markdown-link the public rustup/stable channel page"
+        );
+        assert!(
+            text.contains("accessed: 2026-12-24"),
+            "flake/rust-toolchain.nix must record accessed date for the rustup/stable channel page"
+        );
+    }
+
+    #[test]
+    fn stable_rust_1_101_0_toolchain_toml_current_pin() {
+        let text =
+            std::fs::read_to_string(repo_root_for_toolchain_pins().join("rust-toolchain.toml"))
+                .expect("read rust-toolchain.toml");
+        let line2 = text.lines().nth(1).expect("rust-toolchain.toml line 2");
+        assert!(
+            line2.contains("1.101.0"),
+            "rust-toolchain.toml line 2 current pin must be 1.101.0, got {line2}"
+        );
+        assert!(
+            !line2.contains("1.99.0"),
+            "rust-toolchain.toml line 2 must not keep 1.99.0, got {line2}"
+        );
+    }
+
+    #[test]
+    fn stable_rust_1_101_0_recording_mcp_server_bin_cargo_comment() {
+        let mcp = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/mcp.rs");
+        let text = std::fs::read_to_string(&mcp).expect("read src/mcp.rs");
+        let marker = "leaves the package bin in the profile directory";
+        let idx = text
+            .find(marker)
+            .expect("recording_server_bin cargo layout comment");
+        let start = idx.saturating_sub(40);
+        let window = &text[start..idx];
+        assert!(
+            window.contains("1.101.0"),
+            "recording_server_bin comment must name Cargo 1.101.0, got {window:?}"
+        );
+        assert!(
+            !window.contains("1.100"),
+            "recording_server_bin comment must not keep Cargo 1.100, got {window:?}"
         );
     }
 }

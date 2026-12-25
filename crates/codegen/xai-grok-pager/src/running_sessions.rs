@@ -40,12 +40,12 @@ impl From<&ActiveSession> for RunningSessionRow {
     }
 }
 
-/// Flock-safe live grok-oss rows under the default grok home.
+/// File-lock-safe live grok-oss rows under the default grok home.
 pub fn list_running_sessions() -> io::Result<Vec<RunningSessionRow>> {
     list_running_sessions_in(&xai_grok_config::grok_home())
 }
 
-/// Flock-safe live grok-oss rows under `root`.
+/// File-lock-safe live grok-oss rows under `root`.
 ///
 /// Filter is [`xai_grok_shell::util::is_grok_process`] (Linux `/proc` cmdline
 /// contains `grok`). That is not
@@ -260,12 +260,12 @@ mod tests {
         let plain = PagerArgs::try_parse_from(["grok-oss", "running"]).unwrap();
         assert!(matches!(
             plain.command,
-            Some(Command::Running { json: false })
+            Some(Command::Running(args)) if !args.json
         ));
         let json = PagerArgs::try_parse_from(["grok-oss", "running", "--json"]).unwrap();
         assert!(matches!(
             json.command,
-            Some(Command::Running { json: true })
+            Some(Command::Running(args)) if args.json
         ));
         let sessions = PagerArgs::try_parse_from(["grok-oss", "sessions", "list"]).unwrap();
         assert!(
@@ -292,25 +292,21 @@ mod tests {
         let plain = PagerArgs::try_parse_from(["grok-oss", "gui"]).unwrap();
         assert!(matches!(
             plain.command,
-            Some(Command::Gui {
-                host: None,
-                ssh: None,
-                session: None,
-            })
+            Some(Command::Gui(gui))
+                if gui.host.is_none() && gui.ssh.is_none() && gui.session.is_none()
         ));
         let remote =
             PagerArgs::try_parse_from(["grok-oss", "gui", "--host", "surmount-1"]).unwrap();
         assert!(matches!(
             remote.command,
-            Some(Command::Gui {
-                host: Some(h),
-                ssh: None,
-                session: None,
-            }) if h == "surmount-1"
+            Some(Command::Gui(gui))
+                if gui.host.as_deref() == Some("surmount-1")
+                    && gui.ssh.is_none()
+                    && gui.session.is_none()
         ));
         let running = PagerArgs::try_parse_from(["grok-oss", "running"]).unwrap();
         assert!(
-            matches!(running.command, Some(Command::Running { json: false })),
+            matches!(running.command, Some(Command::Running(args)) if !args.json),
             "gui must not overload running"
         );
     }

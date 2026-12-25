@@ -5,6 +5,7 @@ mod auth_provider;
 mod config;
 pub mod credential_provider;
 pub mod credentials_store;
+pub mod detected_plan;
 #[path = "devbox_login_stub.rs"]
 pub(crate) mod devbox_login;
 pub(crate) mod device_code;
@@ -16,8 +17,14 @@ pub mod free_period_debit_unproven_guard;
 pub mod harness_secrets;
 pub mod included_poll_history;
 mod jwt;
+mod limits_leader;
 pub mod limits_pins;
 pub mod limits_snapshot_hub;
+mod pool_live_identity;
+mod pool_usage;
+mod unified_included_percent;
+pub use unified_included_percent::copy_matching_unified_included_percent;
+pub use detected_plan::detect_plan;
 pub(crate) mod manager;
 // The login crate owns this model. Do not add a second copy under shell.
 use xai_grok_login::model;
@@ -107,15 +114,17 @@ pub use included_poll_history::{
     included_debit_unproven, included_poll_history_for, record_included_poll_now,
     record_included_poll_sample,
 };
+pub use limits_leader::ensure_limits_leader;
+pub use limits_leader::limits_leader_report;
 pub use limits_snapshot_hub::{
     LimitsSnapshotDocument, LimitsSnapshotIdentity, LimitsSnapshotManagement, LimitsSnapshotMode,
     LimitsSnapshotRole, POLL_OUTCOME_AUTH, POLL_OUTCOME_NETWORK, POLL_OUTCOME_NEVER,
-    POLL_OUTCOME_OK, POLL_OUTCOME_OTHER, SNAPSHOT_FILE_NAME, SNAPSHOT_LOCK_FILE_NAME, SNAPSHOT_TTL,
-    SNAPSHOT_TTL_SECS, apply_limits_snapshot, coordinate_limits_snapshot,
-    coordinate_limits_snapshot_immediate, fetch_management_into_snapshot,
-    read_limits_snapshot_file, select_team_prepaid_meter, shared_limits_snapshot_disabled,
-    should_also_call_management_prepaid_balance, snapshot_is_stale, snapshot_json_contains_secrets,
-    write_limits_snapshot_file,
+    POLL_OUTCOME_OK, POLL_OUTCOME_OTHER, PoolSnapshotAccount, SNAPSHOT_FILE_NAME,
+    SNAPSHOT_LOCK_FILE_NAME, SNAPSHOT_TTL, SNAPSHOT_TTL_SECS, apply_limits_snapshot,
+    coordinate_limits_snapshot, coordinate_limits_snapshot_immediate,
+    fetch_management_into_snapshot, read_limits_snapshot_file, select_team_prepaid_meter,
+    shared_limits_snapshot_disabled, should_also_call_management_prepaid_balance,
+    snapshot_is_stale, snapshot_json_contains_secrets, write_limits_snapshot_file,
 };
 pub use manager::{AuthManager, shared_api_key_provider};
 pub(crate) use manager::{AuthRemedy, SilentRefresh};
@@ -134,6 +143,10 @@ pub use openrouter::{
     is_openrouter_catalog_id, load_openrouter_api_key, load_openrouter_api_key_default,
     openrouter_balance_usd_from_credits, run_openrouter_login, run_openrouter_logout,
     store_openrouter_api_key, usd_to_cents,
+};
+pub use pool_usage::{
+    PoolAccountUsage, PoolTotalUsage, PoolUsageLeader, PoolUsageReport, build_pool_usage_report,
+    pool_usage_look_line, refresh_pool_usage,
 };
 pub(crate) use refresh::DiagnosticUploader;
 pub use secret_entry::{

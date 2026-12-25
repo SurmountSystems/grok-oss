@@ -18,8 +18,20 @@ const ENTRY_BIN: &str = "grok-oss-xlsx";
 const MAX_FORMULA_CHARS: usize = 8192;
 
 /// Host skill trees. A missing directory is not created.
-pub const HOST_XLSX_SKILL_DIR: &str = "/home/hunter/.agents/skills/xlsx";
-pub const BUNDLED_XLSX_SKILL_DIR: &str = "/home/hunter/.grok/bundled/skills/xlsx";
+#[cfg(test)]
+fn host_xlsx_skill_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".agents/skills/xlsx")
+}
+
+#[cfg(test)]
+fn bundled_xlsx_skill_dir() -> PathBuf {
+    let grok_home = std::env::var_os("GROK_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".grok")
+        });
+    grok_home.join("bundled/skills/xlsx")
+}
 
 /// What `recalc.py` used to launch, before this entry existed.
 pub const OLD_XLSX_PYTHON_SPAWN: &str = "python \"${SKILL_DIR}/scripts/recalc.py\" output.xlsx";
@@ -1287,14 +1299,14 @@ pub fn skill_tree_spawns_python3(root: &Path) -> bool {
 }
 
 fn prose_spawns_python3(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("python3")
-        || lower.contains("python ")
-        || lower.contains("python\"")
-        || lower.contains("openpyxl")
-        || lower.contains("pandas")
-        || lower.contains("xlsxwriter")
-        || lower.contains("xlrd")
+    // Whole tokens, case-sensitive: the Rust type `XlsxWriter` is not the Python library `xlsxwriter`.
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|token| {
+            matches!(
+                token,
+                "python" | "python3" | "openpyxl" | "pandas" | "xlsxwriter" | "xlrd"
+            )
+        })
 }
 
 #[cfg(test)]
@@ -1316,8 +1328,8 @@ mod tests {
             hit.uses_rust_path() && !hit.spawns_python3(),
             "the XLSX entry point does not spawn python3 and the work goes through the Rust path"
         );
-        for root in [HOST_XLSX_SKILL_DIR, BUNDLED_XLSX_SKILL_DIR] {
-            let path = Path::new(root);
+        for root in [host_xlsx_skill_dir(), bundled_xlsx_skill_dir()] {
+            let path = root.as_path();
             if !path.is_dir() {
                 continue;
             }
@@ -1330,6 +1342,20 @@ mod tests {
         assert!(
             trip.is_ok(),
             "the XLSX entry point does not spawn python3 and the work goes through the Rust path ({trip:?})"
+        );
+    }
+
+    #[test]
+    fn prose_check_treats_rust_xlsxwriter_type_as_not_python() {
+        assert!(
+            !prose_spawns_python3(
+                "uses the Rust crate `office_oxide` (`XlsxDocument`, `XlsxWriter`)"
+            ),
+            "the Rust type XlsxWriter is not the Python library xlsxwriter"
+        );
+        assert!(
+            prose_spawns_python3("import xlsxwriter") && prose_spawns_python3("python3 recalc.py"),
+            "a real Python library or interpreter mention is still detected"
         );
     }
 

@@ -3,8 +3,10 @@
 //! Positive `timeout_ms` waits (multi-id = wait-all). Also provides helpers used
 //! by the legacy `wait_tasks` tool.
 
+mod retry_state;
 pub mod terminal_command;
 pub mod wait_tasks;
+use retry_state::append_retry_state_body;
 use std::time::Duration;
 pub use terminal_command::GetTerminalCommandOutputTool;
 pub use wait_tasks::WaitTasksTool;
@@ -22,7 +24,7 @@ use crate::types::resources::{SharedResources, Terminal, TruncationCfg};
 use crate::types::template_renderer::TemplateRenderer;
 use crate::types::tool::{ToolKind, ToolNamespace};
 use xai_tool_types::{
-    MultiTaskOutputResult, TaskOutputOutput, TaskOutputResult, TaskOutputToolInput,
+    ChildRetryState, MultiTaskOutputResult, TaskOutputOutput, TaskOutputResult, TaskOutputToolInput,
 };
 
 /// Default wait budget when a caller is already in wait mode but omitted `timeout_ms` (legacy
@@ -245,11 +247,11 @@ impl TaskOutputTool {
                 let res = resources.lock().await;
                 resolved_max_output_bytes(&res, "get_command_or_subagent_output", output_byte_limit)
             };
-            return Ok(TaskOutputOutput::Result(apply_running_wait_hint(
+            return Ok(TaskOutputOutput::Result(Box::new(apply_running_wait_hint(
                 snapshot_to_result(snapshot, &read_file_name, max_output_bytes),
                 wait_hint,
                 WaitSubject::Task,
-            )));
+            ))));
         }
 
         let backend = {
@@ -272,7 +274,16 @@ impl TaskOutputTool {
                 .query(task_id, waits, query_timeout_ms)
                 .await
         {
-            return Ok(format_subagent_snapshot(&snapshot, wait_hint));
+            let retry = backend
+                .backend()
+                .child_retry_state(task_id)
+                .await
+                .or_else(|| snapshot.retry_state.clone());
+            return Ok(format_subagent_snapshot_with_retry(
+                &snapshot,
+                wait_hint,
+                retry.as_ref(),
+            ));
         }
 
         // Neither found
@@ -409,6 +420,7 @@ pub(crate) fn not_found_result(task_id: &str) -> TaskOutputResult {
         truncated: false,
         truncation_hint: String::new(),
         raw_output_bytes: 0,
+        ..Default::default()
     }
 }
 
@@ -449,11 +461,18 @@ pub(crate) async fn resolve_tasks(
             && let Some(snap) = be.backend().query(id, false, None).await
         {
             let is_terminal = snap.status.is_terminal();
-            if let TaskOutputOutput::Result(r) = format_subagent_snapshot(&snap, wait_hint) {
+            let retry = be
+                .backend()
+                .child_retry_state(id)
+                .await
+                .or_else(|| snap.retry_state.clone());
+            if let TaskOutputOutput::Result(r) =
+                format_subagent_snapshot_with_retry(&snap, wait_hint, retry.as_ref())
+            {
                 if !is_terminal {
                     pending_subagent_ids.push(id.clone());
                 }
-                results.push(r);
+                results.push(*r);
                 continue;
             }
         }
@@ -632,6 +651,15 @@ pub(crate) fn format_subagent_snapshot(
     snap: &SubagentSnapshot,
     wait_hint: WaitHint,
 ) -> TaskOutputOutput {
+    format_subagent_snapshot_with_retry(snap, wait_hint, snap.retry_state.as_ref())
+}
+
+pub(crate) fn format_subagent_snapshot_with_retry(
+    snap: &SubagentSnapshot,
+    wait_hint: WaitHint,
+    retry_state: Option<&ChildRetryState>,
+) -> TaskOutputOutput {
+    let retry_state = retry_state.or(snap.retry_state.as_ref());
     match &snap.status {
         SubagentSnapshotStatus::Initializing => {
             let started = format_epoch_ms_as_rfc3339(snap.started_at_epoch_ms);
@@ -645,9 +673,10 @@ pub(crate) fn format_subagent_snapshot(
                  Elapsed: {duration_secs:.1}s",
                 snap.subagent_type, snap.description,
             );
+            let (body, stalled) = append_retry_state_body(body, retry_state, wait_hint, true);
             let raw_output_bytes = body.len();
             let output = with_still_running_wait_hint(body, wait_hint, WaitSubject::Subagent);
-            TaskOutputOutput::Result(TaskOutputResult {
+            TaskOutputOutput::Result(Box::new(TaskOutputResult {
                 task_id: snap.subagent_id.clone(),
                 command: format!("[subagent:{}] {}", snap.subagent_type, snap.description),
                 status: "initializing".to_string(),
@@ -660,7 +689,9 @@ pub(crate) fn format_subagent_snapshot(
                 truncated: false,
                 truncation_hint: String::new(),
                 raw_output_bytes,
-            })
+                retry_state: retry_state.cloned(),
+                stalled,
+            }))
         }
         SubagentSnapshotStatus::Running {
             turn_count,
@@ -693,9 +724,10 @@ pub(crate) fn format_subagent_snapshot(
                  Errors: {error_count}",
                 snap.subagent_type, snap.description,
             );
+            let (body, stalled) = append_retry_state_body(body, retry_state, wait_hint, true);
             let raw_output_bytes = body.len();
             let output = with_still_running_wait_hint(body, wait_hint, WaitSubject::Subagent);
-            TaskOutputOutput::Result(TaskOutputResult {
+            TaskOutputOutput::Result(Box::new(TaskOutputResult {
                 task_id: snap.subagent_id.clone(),
                 command: format!("[subagent:{}] {}", snap.subagent_type, snap.description),
                 status: "running".to_string(),
@@ -708,12 +740,16 @@ pub(crate) fn format_subagent_snapshot(
                 truncated: false,
                 truncation_hint: String::new(),
                 raw_output_bytes,
-            })
+                retry_state: retry_state.cloned(),
+                stalled,
+            }))
         }
         SubagentSnapshotStatus::Completed { .. }
         | SubagentSnapshotStatus::Failed { .. }
         | SubagentSnapshotStatus::Cancelled { .. } => {
-            TaskOutputOutput::Result(terminal_subagent_result(snap))
+            let mut result = terminal_subagent_result(snap);
+            result.retry_state = retry_state.cloned();
+            TaskOutputOutput::Result(Box::new(result))
         }
     }
 }
@@ -728,7 +764,7 @@ pub(crate) fn format_subagent_snapshot_uncapped(
         SubagentSnapshotStatus::Completed { .. }
         | SubagentSnapshotStatus::Failed { .. }
         | SubagentSnapshotStatus::Cancelled { .. } => {
-            TaskOutputOutput::Result(terminal_subagent_result_capped(snap, false))
+            TaskOutputOutput::Result(Box::new(terminal_subagent_result_capped(snap, false)))
         }
         _ => format_subagent_snapshot(snap, wait_hint),
     }
@@ -821,6 +857,7 @@ fn terminal_subagent_result_capped(snap: &SubagentSnapshot, cap: bool) -> TaskOu
         output_file: String::new(),
         truncated,
         truncation_hint,
+        ..Default::default()
     }
 }
 
@@ -2227,6 +2264,7 @@ mod tests {
             description: "Check PR status".to_string(),
             subagent_type: "general-purpose".to_string(),
             persona: None,
+            retry_state: None,
             status: SubagentSnapshotStatus::Initializing,
             started_at_epoch_ms: 1_700_000_000_000,
             duration_ms: 8_500,
@@ -2267,6 +2305,7 @@ mod tests {
             description: "Find all API endpoints".to_string(),
             subagent_type: "explore".to_string(),
             persona: None,
+            retry_state: None,
             status: SubagentSnapshotStatus::Running {
                 turn_count: 3,
                 tool_call_count: 12,
@@ -2288,6 +2327,7 @@ mod tests {
             TaskOutputOutput::Result(r) => {
                 assert_eq!(r.task_id, "sub-abc");
                 assert_eq!(r.status, "running");
+                assert!(!r.stalled, "ordinary running snapshot is not a stall");
                 assert!(r.exit_code.is_none());
                 assert!(r.ended.is_none());
                 // Progress line
@@ -2336,6 +2376,7 @@ mod tests {
             description: "stable body".to_string(),
             subagent_type: "explore".to_string(),
             persona: None,
+            retry_state: None,
             status: SubagentSnapshotStatus::Running {
                 turn_count: 1,
                 tool_call_count: 2,
@@ -2394,6 +2435,7 @@ mod tests {
             description: "compiled from src/systems".to_string(),
             subagent_type: "explore".to_string(),
             persona: None,
+            retry_state: None,
             status: SubagentSnapshotStatus::Running {
                 turn_count: 1,
                 tool_call_count: 1,
@@ -2431,6 +2473,7 @@ mod tests {
             description: "stable body".to_string(),
             subagent_type: "explore".to_string(),
             persona: None,
+            retry_state: None,
             status: SubagentSnapshotStatus::Running {
                 turn_count: 1,
                 tool_call_count: 2,
@@ -2489,6 +2532,7 @@ mod tests {
             description: "find files".to_string(),
             subagent_type: "explore".to_string(),
             persona: None,
+            retry_state: None,
             status: SubagentSnapshotStatus::Completed {
                 output: "Found 3 files".to_string(),
                 tool_calls: 5,
@@ -2526,6 +2570,7 @@ mod tests {
             description: "just started".to_string(),
             subagent_type: "general-purpose".to_string(),
             persona: None,
+            retry_state: None,
             status: SubagentSnapshotStatus::Running {
                 turn_count: 0,
                 tool_call_count: 0,
@@ -2563,6 +2608,7 @@ mod tests {
             description: "compiled from src/systems".to_string(),
             subagent_type: "explore".to_string(),
             persona: None,
+            retry_state: None,
             status: SubagentSnapshotStatus::Running {
                 turn_count: 4,
                 tool_call_count: 9,
@@ -2624,6 +2670,7 @@ mod tests {
             description: "write report".to_string(),
             subagent_type: "general-purpose".to_string(),
             persona: None,
+            retry_state: None,
             status: SubagentSnapshotStatus::Completed {
                 output: last_answer.clone(),
                 tool_calls: 20,
@@ -2797,6 +2844,7 @@ mod tests {
                     started_at_epoch_ms: 1_700_000_000_000,
                     duration_ms: 1500,
                     persona: None,
+                    retry_state: None,
                 }))
                 .unwrap();
         });
@@ -2848,6 +2896,7 @@ mod tests {
                     started_at_epoch_ms: 1_700_000_000_000,
                     duration_ms: 3000,
                     persona: None,
+                    retry_state: None,
                 }))
                 .unwrap();
         });
@@ -2920,6 +2969,7 @@ mod tests {
             started_at_epoch_ms: 1_700_000_000_000,
             duration_ms: 1500,
             persona: None,
+            retry_state: None,
         }
     }
 
@@ -2989,6 +3039,7 @@ mod tests {
                     started_at_epoch_ms: 1_700_000_000_000,
                     duration_ms: 3000,
                     persona: None,
+                    retry_state: None,
                 }))
                 .unwrap();
         });
@@ -3057,6 +3108,7 @@ mod tests {
                     started_at_epoch_ms: 1_700_000_000_000,
                     duration_ms: 10,
                     persona: None,
+                    retry_state: None,
                 },
                 "cancelled",
             ),
@@ -3072,6 +3124,7 @@ mod tests {
                     started_at_epoch_ms: 1_700_000_000_000,
                     duration_ms: 10,
                     persona: None,
+                    retry_state: None,
                 },
                 "failed",
             ),

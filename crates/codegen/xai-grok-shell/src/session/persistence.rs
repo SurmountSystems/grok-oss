@@ -1626,6 +1626,17 @@ struct SessionPersistence {
     last_incoming_turn: Option<u32>,
 }
 
+/// Retrying is a persistence boundary: pending thought must be flushed before this record is written.
+fn is_retrying_session_update(update: &SessionUpdate) -> bool {
+    matches!(
+        update,
+        SessionUpdate::Xai(n) if matches!(
+            n.update,
+            XaiSessionUpdate::RetryState(RetryState::Retrying { .. })
+        )
+    )
+}
+
 impl SessionPersistence {
     fn try_merge_text(prev: &mut acp::ContentBlock, new: &acp::ContentBlock) -> bool {
         match (prev, new) {
@@ -2107,6 +2118,14 @@ impl SessionPersistence {
                     let _ = respond_to.send(result);
                 }
                 PersistenceMsg::Update(update) => {
+                    if is_retrying_session_update(&update)
+                        && let Err(error) = self.drain_pending().await
+                    {
+                        tracing::warn!(
+                            %error,
+                            "failed to flush pending thought before Retrying"
+                        );
+                    }
                     match update {
                         SessionUpdate::Acp(notification) => {
                             // ACP notifications use merging to coalesce consecutive text chunks
@@ -2125,9 +2144,8 @@ impl SessionPersistence {
                                 }
                             }
                         }
-                        SessionUpdate::Xai(_) => {
-                            // xAI notifications are written directly without merging
-                            if let Err(error) = self.write_update(&update).await {
+                        xai @ SessionUpdate::Xai(_) => {
+                            if let Err(error) = self.write_update(&xai).await {
                                 tracing::warn!(%error, "failed to write update");
                             }
                         }

@@ -2139,6 +2139,145 @@ async fn nested_401_after_auth_recovery_resumes_with_the_live_sampler_jwt() {
         .await;
 }
 
+/// Nested 401 must not resume forever with the same live sampler JWT.
+/// `set_chat_api_key` must not re-stamp that stale string as a fresh resume.
+/// After a restamp to a different JWT, one resume may proceed. The next 401
+/// with that same string must not resume again.
+#[tokio::test(flavor = "current_thread")]
+async fn nested_401_resume_with_unchanged_jwt_is_not_repeated() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (event_tx, _event_rx) = mpsc::unbounded_channel();
+            let spawn = xai_grok_sampler::SamplerConfig {
+                api_key: Some("spawn-jwt".into()),
+                base_url: "https://cli-chat-proxy.x.ai/v1".into(),
+                model: "test".into(),
+                context_window: 256_000,
+                ..Default::default()
+            };
+            let handle = xai_grok_sampler::SamplerActor::spawn(
+                spawn,
+                xai_grok_sampler::RetryPolicy::default(),
+                event_tx,
+            );
+            let (dir, am) = auth_manager_with_valid_token("recovered-am-token");
+            let _dir = dir;
+            let (mut actor, _rx) = make_actor_parts_with_method_and_credentials(
+                Some(am),
+                "cached_token",
+                xai_chat_state::AuthType::SessionToken,
+                "spawn-jwt".into(),
+            )
+            .await;
+            let mut hints = actor.startup_hints.clone();
+            hints.is_subagent = true;
+            actor.startup_hints = hints;
+            actor.sampler_handle = handle;
+            let actor = Arc::new(actor);
+            assert_eq!(
+                actor.sampler_handle.live_api_key().as_deref(),
+                Some("spawn-jwt"),
+                "fixture live sampler JWT is spawn-jwt"
+            );
+
+            let unchanged = actor
+                .handle_sampling_failure(
+                    auth_error_with_credential(xai_grok_sampling_types::SentCredential::Sent),
+                    0,
+                    transient_state(0, true),
+                    false,
+                    TurnParkState::Fresh,
+                )
+                .await;
+            assert!(
+                !matches!(
+                    unchanged,
+                    Ok(SamplerFailureRecovery::RefreshAuthAndResubmit { .. })
+                ),
+                "nested 401 must not resume with unchanged spawn-jwt"
+            );
+            assert_eq!(
+                actor
+                    .chat_state_handle
+                    .get_credentials()
+                    .await
+                    .api_key
+                    .as_deref(),
+                Some("spawn-jwt"),
+                "unchanged spawn-jwt must not be re-stamped as a fresh resume"
+            );
+
+            actor
+                .sampler_handle
+                .set_api_key(Some("restamped-jwt".into()));
+            assert_eq!(
+                actor.sampler_handle.live_api_key().as_deref(),
+                Some("restamped-jwt"),
+                "fixture live sampler JWT after restamp is restamped-jwt"
+            );
+
+            let restamped = actor
+                .handle_sampling_failure(
+                    auth_error_with_credential(xai_grok_sampling_types::SentCredential::Sent),
+                    0,
+                    transient_state(0, true),
+                    false,
+                    TurnParkState::Fresh,
+                )
+                .await;
+            assert!(
+                matches!(
+                    restamped,
+                    Ok(SamplerFailureRecovery::RefreshAuthAndResubmit {
+                        store: RecoveredStore::SessionToken,
+                        credential: xai_grok_sampling_types::SentCredential::Sent,
+                        ..
+                    })
+                ),
+                "a restamped different JWT may resume once"
+            );
+            assert_eq!(
+                actor
+                    .chat_state_handle
+                    .get_credentials()
+                    .await
+                    .api_key
+                    .as_deref(),
+                Some("restamped-jwt"),
+                "one restamp resume must stamp restamped-jwt, not spawn-jwt"
+            );
+
+            let repeated = actor
+                .handle_sampling_failure(
+                    auth_error_with_credential(xai_grok_sampling_types::SentCredential::Sent),
+                    0,
+                    transient_state(0, true),
+                    false,
+                    TurnParkState::Fresh,
+                )
+                .await;
+            assert!(
+                !matches!(
+                    repeated,
+                    Ok(SamplerFailureRecovery::RefreshAuthAndResubmit { .. })
+                ),
+                "nested 401 must not resume again with unchanged restamped-jwt"
+            );
+            assert_eq!(
+                actor
+                    .chat_state_handle
+                    .get_credentials()
+                    .await
+                    .api_key
+                    .as_deref(),
+                Some("restamped-jwt"),
+                "repeated restamped-jwt must not be re-stamped as a fresh resume"
+            );
+        })
+        .await;
+}
+
 /// Operator 2026-10-21 after grok-oss 1.0.45: "Logging in still fails to resume the conversation"
 /// "This is still a problem also: Request failed: Invalid or expired credentials (auth_kind=bearer, x_xai_token_auth=xai-grok-cli, upstream=PermissionDenied, reason=no auth context)"
 ///

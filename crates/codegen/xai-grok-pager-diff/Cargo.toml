@@ -6,6 +6,9 @@ license = "Apache-2.0"
 authors = ["xAI"]
 description = "Diff hunk construction for the Grok Build TUI"
 
+[lib]
+doctest = false
+
 [dependencies]
 # Line-level diffing (`TextDiff`) and the `ChangeTag` carried by every hunk line.
 similar = { workspace = true }

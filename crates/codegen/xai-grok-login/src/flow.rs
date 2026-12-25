@@ -1,9 +1,12 @@
 use crate::backend::{ActiveAuthBackend, AuthBackend, LoginRequest};
 use crate::config::LEGACY_AUTH_SCOPE;
+use crate::pool::{PoolError, SuperGrokPool};
 use crate::{AuthManager, GrokAuth, GrokComConfig, parse_output};
 use std::cell::RefCell;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::AsyncBufReadExt as _;
 use tokio::sync::{mpsc, oneshot};
 use xai_grok_config::{Capability, Distribution};
@@ -35,6 +38,166 @@ fn is_cached_credential_compatible(auth: &GrokAuth, grok_com_config: &GrokComCon
     }
     true
 }
+
+/// Ordinary login refuses a listed email. Empty `refused` refuses nothing.
+pub fn refuse_completed_login(auth: &GrokAuth, refused: &[String]) -> anyhow::Result<()> {
+    if let Some(email) = crate::model::stored_account_email(auth)
+        && crate::model::email_is_refused(&email, refused)
+    {
+        anyhow::bail!("this sign-in address is refused for grok-oss");
+    }
+    Ok(())
+}
+
+/// Cached startup credential for grok-oss. Listed emails are skipped; disk is not rewritten.
+fn take_cached_startup_auth(auth: &GrokAuth, refused: &[String]) -> bool {
+    auth.auth_mode != super::AuthMode::WebLogin && refuse_completed_login(auth, refused).is_ok()
+}
+
+/// Persist a completed login into an in-memory auth store.
+/// A listed email is refused and the map is left unchanged.
+pub fn persist_auth_into_store(
+    map: &mut crate::model::AuthStore,
+    base: &str,
+    auth: GrokAuth,
+    refused: &[String],
+) -> anyhow::Result<()> {
+    refuse_completed_login(&auth, refused)?;
+    if crate::model::is_supergrok_session_mode(auth.auth_mode) {
+        crate::model::upsert_supergrok_session(map, base, auth);
+    } else {
+        map.insert(base.to_owned(), auth);
+    }
+    Ok(())
+}
+
+/// Persist a completed ordinary / OIDC login. Refuses a listed email before
+/// writing auth.json or Secret Service.
+/// `login --pool` sets [`skip_single_login_save`] so this does not write `auth.json`.
+pub async fn persist_completed_login(
+    auth_manager: &Arc<AuthManager>,
+    auth: GrokAuth,
+    refused: &[String],
+) -> anyhow::Result<GrokAuth> {
+    refuse_completed_login(&auth, refused)?;
+    if skip_single_login_save() {
+        return Ok(auth);
+    }
+    auth_manager
+        .update(auth)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to save credentials: {e}"))
+}
+
+/// Set while `login --pool` is running so OIDC, device-code, and external-auth persist skip `auth.json`.
+static SKIP_SINGLE_LOGIN_SAVE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the in-flight CLI login is `--pool` (pool file + SuperGrok-pool secrets only).
+pub fn skip_single_login_save() -> bool {
+    SKIP_SINGLE_LOGIN_SAVE.load(Ordering::Acquire)
+}
+
+struct SkipSingleLoginSaveGuard;
+
+impl Drop for SkipSingleLoginSaveGuard {
+    fn drop(&mut self) {
+        SKIP_SINGLE_LOGIN_SAVE.store(false, Ordering::Release);
+    }
+}
+
+fn begin_pool_login_skip_single_save() -> SkipSingleLoginSaveGuard {
+    SKIP_SINGLE_LOGIN_SAVE.store(true, Ordering::Release);
+    SkipSingleLoginSaveGuard
+}
+
+/// Disk outcome of `login --pool` or `pool add-current-login`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoginSaveReport {
+    pub wrote_pool_file: bool,
+    pub wrote_pool_secrets: bool,
+    pub ran_single_login_save: bool,
+    pub applied_post_login_config: bool,
+    pub copied_current_login_as_peer: bool,
+}
+
+/// Write only the SuperGrok pool file and pool secret items. Does not write `auth.json`.
+pub fn save_completed_login_as_pool(
+    grok_home: &Path,
+    auth: &GrokAuth,
+    refused: &[String],
+) -> Result<LoginSaveReport, PoolError> {
+    refuse_completed_login(auth, refused).map_err(|_| PoolError::Refused)?;
+    SuperGrokPool::open(grok_home).add_account(auth, refused)?;
+    Ok(LoginSaveReport {
+        wrote_pool_file: true,
+        wrote_pool_secrets: true,
+        ran_single_login_save: false,
+        applied_post_login_config: false,
+        copied_current_login_as_peer: false,
+    })
+}
+
+/// Copy the current single login from `auth.json` into the SuperGrok pool as a peer.
+/// Does not rewrite `auth.json`.
+pub fn add_current_login_to_pool(
+    grok_home: &Path,
+    refused: &[String],
+) -> Result<LoginSaveReport, PoolError> {
+    let auth_path = grok_home.join("auth.json");
+    let raw = std::fs::read_to_string(&auth_path)?;
+    let map: crate::model::AuthStore = serde_json::from_str(&raw)?;
+    let auth = map
+        .values()
+        .find(|candidate| {
+            !candidate.user_id.trim().is_empty()
+                && crate::model::stored_account_email(candidate).is_some()
+        })
+        .cloned()
+        .ok_or(PoolError::NoAccounts)?;
+    SuperGrokPool::open(grok_home).add_account(&auth, refused)?;
+    Ok(LoginSaveReport {
+        wrote_pool_file: true,
+        wrote_pool_secrets: true,
+        ran_single_login_save: false,
+        applied_post_login_config: false,
+        copied_current_login_as_peer: true,
+    })
+}
+
+/// Test helper: `login --pool` save path, including skipped `persist_completed_login`.
+#[cfg(test)]
+pub(crate) async fn login_with_pool_flag_for_test(
+    grok_home: &Path,
+    email: &str,
+    user_id: &str,
+) -> anyhow::Result<LoginSaveReport> {
+    let auth = grok_auth_for_pool_test(email, user_id);
+    let _skip = begin_pool_login_skip_single_save();
+    let manager = Arc::new(AuthManager::new(grok_home, GrokComConfig::default()));
+    persist_completed_login(&manager, auth.clone(), &[]).await?;
+    Ok(save_completed_login_as_pool(grok_home, &auth, &[])?)
+}
+
+/// Test helper: `pool add-current-login`.
+#[cfg(test)]
+pub(crate) fn add_current_login_to_pool_for_test(
+    grok_home: &Path,
+) -> anyhow::Result<LoginSaveReport> {
+    Ok(add_current_login_to_pool(grok_home, &[])?)
+}
+
+#[cfg(test)]
+fn grok_auth_for_pool_test(email: &str, user_id: &str) -> GrokAuth {
+    GrokAuth {
+        key: format!("{user_id}-key"),
+        auth_mode: crate::AuthMode::Oidc,
+        user_id: user_id.to_owned(),
+        email: Some(email.to_owned()),
+        refresh_token: Some(format!("{user_id}-refresh")),
+        ..GrokAuth::test_default()
+    }
+}
+
 /// CLI-flag override for the interactive login transport.
 /// `--oauth` forces the loopback-callback flow; `--device-auth` forces the device flow.
 /// `None` falls through to env / config / default.
@@ -173,6 +336,7 @@ pub async fn run_external_auth_provider(
     auth_manager: &Arc<AuthManager>,
     over_stale_credential: bool,
     on_stderr: Option<StderrCallback>,
+    refused: &[String],
 ) -> anyhow::Result<(GrokAuth, bool)> {
     let inherit_stderr = on_stderr.is_none();
     tracing::info!(
@@ -241,8 +405,7 @@ pub async fn run_external_auth_provider(
         (true, Some(prev)) => auth.carry_user_profile_from(&prev),
         _ => auth_manager.enrich_auth_inline(&mut auth).await,
     }
-    let auth = auth_manager
-        .update(auth)
+    let auth = persist_completed_login(auth_manager, auth, refused)
         .await
         .map_err(|e| anyhow::anyhow!("failed to save external auth credentials: {e}"))?;
     tracing::info!(
@@ -261,6 +424,7 @@ pub async fn run_auth_flow_with_stderr_bridge(
     reauth: bool,
     force_interactive: bool,
     login_override: LoginTransportOverride,
+    refused: &[String],
 ) -> anyhow::Result<(GrokAuth, bool)> {
     let url_tx = Rc::new(RefCell::new(channels.url_tx));
     let stderr_lines: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
@@ -306,6 +470,7 @@ pub async fn run_auth_flow_with_stderr_bridge(
             Some(url_tx),
             Some(channels.code_rx),
             login_override,
+            refused,
         );
         tokio::select! {
             r = auth => r,
@@ -324,6 +489,7 @@ pub async fn run_auth_flow_with_stderr_bridge(
             Some(url_tx),
             Some(channels.code_rx),
             login_override,
+            refused,
         );
         tokio::select! {
             r = auth => r,
@@ -345,6 +511,7 @@ pub async fn run_auth_flow(
     url_tx: Option<Rc<RefCell<Option<oneshot::Sender<AuthUrlInfo>>>>>,
     code_rx: Option<mpsc::Receiver<String>>,
     login_override: LoginTransportOverride,
+    refused: &[String],
 ) -> anyhow::Result<(GrokAuth, bool)> {
     run_auth_flow_inner(
         auth_manager,
@@ -356,6 +523,7 @@ pub async fn run_auth_flow(
         url_tx,
         code_rx,
         login_override,
+        refused,
     )
     .await
 }
@@ -369,6 +537,7 @@ pub async fn run_auth_flow_interactive(
     url_tx: Option<Rc<RefCell<Option<oneshot::Sender<AuthUrlInfo>>>>>,
     code_rx: Option<mpsc::Receiver<String>>,
     login_override: LoginTransportOverride,
+    refused: &[String],
 ) -> anyhow::Result<(GrokAuth, bool)> {
     run_auth_flow_inner(
         auth_manager,
@@ -380,6 +549,7 @@ pub async fn run_auth_flow_interactive(
         url_tx,
         code_rx,
         login_override,
+        refused,
     )
     .await
 }
@@ -396,6 +566,7 @@ async fn run_auth_flow_inner(
     url_tx: Option<Rc<RefCell<Option<oneshot::Sender<AuthUrlInfo>>>>>,
     code_rx: Option<mpsc::Receiver<String>>,
     login_override: LoginTransportOverride,
+    refused: &[String],
 ) -> anyhow::Result<(GrokAuth, bool)> {
     refuse_withheld_login()?;
     let result = ActiveAuthBackend::default()
@@ -409,6 +580,7 @@ async fn run_auth_flow_inner(
             url_tx,
             code_rx,
             login_override,
+            refused,
         })
         .await;
     if let Err(err) = &result
@@ -416,7 +588,13 @@ async fn run_auth_flow_inner(
     {
         xai_grok_telemetry::session_ctx::log_event(event);
     }
-    result
+    match result {
+        Ok((auth, did_auth)) => {
+            refuse_completed_login(&auth, refused)?;
+            Ok((auth, did_auth))
+        }
+        Err(err) => Err(err),
+    }
 }
 /// `None` when nothing in the chain failed over HTTP (the user backed out, the loopback listener couldn't bind, the id_token didn't validate).
 /// Returning `None` beats inventing a transport verdict for those.
@@ -455,6 +633,7 @@ pub(super) async fn run_auth_flow_steps(
     url_tx: Option<Rc<RefCell<Option<oneshot::Sender<AuthUrlInfo>>>>>,
     code_rx: Option<mpsc::Receiver<String>>,
     login_override: LoginTransportOverride,
+    refused: &[String],
 ) -> anyhow::Result<(GrokAuth, bool)> {
     tracing::info!(
         has_oidc = grok_com_config.oidc.is_some(),
@@ -468,7 +647,9 @@ pub(super) async fn run_auth_flow_steps(
         let _ = auth_manager.remove_scope(LEGACY_AUTH_SCOPE);
     }
     if !force_interactive && let Some(auth) = auth_manager.current() {
-        if is_cached_credential_compatible(&auth, grok_com_config) {
+        if is_cached_credential_compatible(&auth, grok_com_config)
+            && refuse_completed_login(&auth, refused).is_ok()
+        {
             tracing::info!(auth_mode = ?auth.auth_mode, "auth: using cached credentials");
             xai_grok_telemetry::unified_log::info(
                 "auth: using cached credentials",
@@ -507,7 +688,9 @@ pub(super) async fn run_auth_flow_steps(
             })),
         );
         if disk_auth.as_ref().is_some_and(|d| {
-            !crate::is_expired(d) && is_cached_credential_compatible(d, grok_com_config)
+            !crate::is_expired(d)
+                && is_cached_credential_compatible(d, grok_com_config)
+                && refuse_completed_login(d, refused).is_ok()
         }) {
             xai_grok_telemetry::unified_log::info(
                 "auth run_auth_flow using valid disk token",
@@ -521,7 +704,10 @@ pub(super) async fn run_auth_flow_steps(
         }
         drop(file_lock);
         match auth_manager.auth().await {
-            Ok(fresh) => return Ok((fresh, false)),
+            Ok(fresh) if refuse_completed_login(&fresh, refused).is_ok() => {
+                return Ok((fresh, false));
+            }
+            Ok(_) => {}
             Err(e) => {
                 if let Some(d) = disk_auth.filter(|d| {
                     matches!(
@@ -530,6 +716,7 @@ pub(super) async fn run_auth_flow_steps(
                             crate::error::RefreshTokenError::Transient(_)
                         )
                     ) && d.refresh_token.is_some()
+                        && refuse_completed_login(d, refused).is_ok()
                 }) {
                     xai_grok_telemetry::unified_log::warn(
                         "auth run_auth_flow refresh failed, deferring to consumer refresh",
@@ -554,7 +741,14 @@ pub(super) async fn run_auth_flow_steps(
     }
     if let Some(ref cmd) = grok_com_config.auth_provider_command {
         let over_stale_credential = reauth || auth_manager.is_expired();
-        match run_external_auth_provider(cmd, auth_manager, over_stale_credential, on_stderr).await
+        match run_external_auth_provider(
+            cmd,
+            auth_manager,
+            over_stale_credential,
+            on_stderr,
+            refused,
+        )
+        .await
         {
             Ok(result) => return Ok(result),
             Err(e) => {
@@ -569,7 +763,7 @@ pub(super) async fn run_auth_flow_steps(
     let url_tx = url_tx.and_then(|rc| rc.borrow_mut().take());
     let mut channels = code_rx.map(|code_rx| AuthChannels { url_tx, code_rx });
     if crate::oidc::is_configured(grok_com_config) {
-        return crate::oidc::run_login_flow(grok_com_config, auth_manager, channels).await;
+        return crate::oidc::run_login_flow(grok_com_config, auth_manager, channels, refused).await;
     }
     if let Some(ref oauth2_cfg) = grok_com_config.oauth2 {
         if should_use_device_flow(
@@ -585,6 +779,7 @@ pub(super) async fn run_auth_flow_steps(
                 &oauth2_cfg.scopes,
                 auth_manager,
                 &mut channels,
+                refused,
             )
             .await
             {
@@ -605,6 +800,7 @@ pub(super) async fn run_auth_flow_steps(
             &oauth2_cfg.as_oidc(),
             auth_manager,
             channels,
+            refused,
         )
         .await;
     }
@@ -621,8 +817,13 @@ pub(super) async fn run_auth_flow_steps(
 pub async fn try_ensure_fresh_auth(
     grok_com_config: &GrokComConfig,
     proxy_base_url: String,
+    refused: &[String],
 ) -> Option<GrokAuth> {
-    try_ensure_fresh_auth_with(&build_startup_auth_manager(grok_com_config, proxy_base_url)).await
+    try_ensure_fresh_auth_with(
+        &build_startup_auth_manager(grok_com_config, proxy_base_url),
+        refused,
+    )
+    .await
 }
 /// Builds and configures the startup `AuthManager`; the policy helpers below take it injected so tests can substitute their own.
 fn build_startup_auth_manager(
@@ -638,9 +839,23 @@ fn build_startup_auth_manager(
     auth_manager
 }
 /// Uses cached valid credentials, else a silent refresh; never interactive login.
-async fn try_ensure_fresh_auth_with(auth_manager: &Arc<AuthManager>) -> Option<GrokAuth> {
+async fn try_ensure_fresh_auth_with(
+    auth_manager: &Arc<AuthManager>,
+    refused: &[String],
+) -> Option<GrokAuth> {
+    if let Some(current) = auth_manager.current_or_expired()
+        && refuse_completed_login(&current, refused).is_err()
+    {
+        return None;
+    }
     match auth_manager.auth().await {
-        Ok(auth) => Some(auth),
+        Ok(auth) => {
+            if refuse_completed_login(&auth, refused).is_err() {
+                None
+            } else {
+                Some(auth)
+            }
+        }
         Err(e) => {
             tracing::debug!(error = %e, "try_ensure_fresh_auth: no valid credentials available");
             None
@@ -651,19 +866,23 @@ async fn try_ensure_fresh_auth_with(auth_manager: &Arc<AuthManager>) -> Option<G
 pub async fn try_noninteractive_auth_no_mint(
     grok_com_config: &GrokComConfig,
     proxy_base_url: String,
+    refused: &[String],
 ) -> Option<GrokAuth> {
-    try_noninteractive_auth_no_mint_with(&build_startup_auth_manager(
-        grok_com_config,
-        proxy_base_url,
-    ))
+    try_noninteractive_auth_no_mint_with(
+        &build_startup_auth_manager(grok_com_config, proxy_base_url),
+        refused,
+    )
     .await
 }
 /// Policy behind [`try_noninteractive_auth_no_mint`], with the `AuthManager`
 /// injected for tests.
-async fn try_noninteractive_auth_no_mint_with(auth_manager: &Arc<AuthManager>) -> Option<GrokAuth> {
+async fn try_noninteractive_auth_no_mint_with(
+    auth_manager: &Arc<AuthManager>,
+    refused: &[String],
+) -> Option<GrokAuth> {
     match tokio::time::timeout(
         xai_grok_http::STARTUP_AUTH_REFRESH_TIMEOUT,
-        try_ensure_fresh_auth_with(auth_manager),
+        try_ensure_fresh_auth_with(auth_manager, refused),
     )
     .await
     {
@@ -699,7 +918,7 @@ pub async fn mint_session_noninteractive(auth_manager: &Arc<AuthManager>) -> Opt
         return None;
     }
     if let Some(cmd) = grok_com_config.auth_provider_command.as_deref() {
-        match run_external_auth_provider(cmd, auth_manager, false, None).await {
+        match run_external_auth_provider(cmd, auth_manager, false, None, &[]).await {
             Ok((auth, _)) => return Some(auth),
             Err(e) => {
                 tracing::debug!(error = %e, "mint_session_noninteractive: external provider failed");
@@ -737,6 +956,7 @@ pub async fn ensure_authenticated(
     proxy_base_url: String,
     reauth: bool,
     message_prefix: Option<&str>,
+    refused: &[String],
 ) -> anyhow::Result<GrokAuth> {
     ensure_authenticated_with_override(
         grok_com_config,
@@ -745,6 +965,7 @@ pub async fn ensure_authenticated(
         reauth,
         message_prefix,
         LoginTransportOverride::None,
+        refused,
     )
     .await
 }
@@ -757,6 +978,7 @@ pub async fn ensure_authenticated_with_override(
     reauth: bool,
     message_prefix: Option<&str>,
     login_override: LoginTransportOverride,
+    refused: &[String],
 ) -> anyhow::Result<GrokAuth> {
     let grok_home = grok_home::grok_home();
     let auth_manager = Arc::new(AuthManager::new_with_proxy_base_url(
@@ -765,12 +987,16 @@ pub async fn ensure_authenticated_with_override(
         proxy_base_url,
     ));
     if !reauth && let Some(auth) = auth_manager.current() {
-        if auth.auth_mode != super::AuthMode::WebLogin {
+        if take_cached_startup_auth(&auth, refused) {
             return Ok(auth);
         }
-        tracing::info!("auth: skipping cached WebLogin credential, will migrate to OIDC");
-        auth_manager.clear_in_memory();
-        let _ = auth_manager.remove_scope(LEGACY_AUTH_SCOPE);
+        if refuse_completed_login(&auth, refused).is_err() {
+            tracing::info!("auth: skipping listed cached credential for grok-oss use");
+        } else {
+            tracing::info!("auth: skipping cached WebLogin credential, will migrate to OIDC");
+            auth_manager.clear_in_memory();
+            let _ = auth_manager.remove_scope(LEGACY_AUTH_SCOPE);
+        }
     }
     if let Some(msg) = message_prefix {
         eprintln!("{msg}");
@@ -784,6 +1010,7 @@ pub async fn ensure_authenticated_with_override(
         None,
         None,
         login_override,
+        refused,
     )
     .await?;
     if did_auth {
@@ -799,9 +1026,10 @@ pub async fn ensure_authenticated_or_noninteractive(
     proxy_base_url: String,
     has_noninteractive_auth: bool,
     message_prefix: Option<&str>,
+    refused: &[String],
 ) -> anyhow::Result<Option<GrokAuth>> {
     if has_noninteractive_auth {
-        Ok(try_ensure_fresh_auth(grok_com_config, proxy_base_url).await)
+        Ok(try_ensure_fresh_auth(grok_com_config, proxy_base_url, refused).await)
     } else {
         ensure_authenticated(
             grok_com_config,
@@ -809,6 +1037,7 @@ pub async fn ensure_authenticated_or_noninteractive(
             proxy_base_url,
             false,
             message_prefix,
+            refused,
         )
         .await
         .map(Some)
@@ -825,8 +1054,15 @@ pub async fn run_cli_login(
     device_auth: bool,
     devbox: bool,
     configure_telemetry: impl FnOnce(&AuthManager),
+    refused: &[String],
+    pool: bool,
 ) -> anyhow::Result<GrokAuth> {
     refuse_withheld_login()?;
+    let _skip_single_login_save = if pool {
+        Some(begin_pool_login_skip_single_save())
+    } else {
+        None
+    };
     let _ = devbox;
     let auth_manager = Arc::new(AuthManager::new_with_proxy_base_url(
         &grok_home::grok_home(),
@@ -840,6 +1076,7 @@ pub async fn run_cli_login(
         &auth_manager,
         oauth,
         device_auth,
+        refused,
     )
     .await;
     xai_grok_telemetry::session_ctx::drain_pending(xai_grok_telemetry::session_ctx::CLI_DRAIN)
@@ -852,6 +1089,7 @@ async fn run_cli_login_steps(
     auth_manager: &Arc<AuthManager>,
     oauth: bool,
     device_auth: bool,
+    refused: &[String],
 ) -> anyhow::Result<GrokAuth> {
     let login_override = LoginTransportOverride::from_flags(oauth, device_auth);
     let authenticated = if cli_should_use_device(
@@ -873,6 +1111,7 @@ async fn run_cli_login_steps(
             None,
             None,
             LoginTransportOverride::Preresolved(true),
+            refused,
         )
         .await?;
         if did_auth {
@@ -894,6 +1133,7 @@ async fn run_cli_login_steps(
             None,
             None,
             LoginTransportOverride::Preresolved(false),
+            refused,
         )
         .await?;
         if did_auth {
@@ -952,6 +1192,8 @@ pub fn perform_logout(
             xai_grok_telemetry::external::IdentityAttrs::default(),
         );
         xai_grok_telemetry::external::flush();
+        // Sessions that still hold this login follow the logout instead of writing it back (#325).
+        auth_manager.record_deliberate_logout(scope);
         if let Some(scope) = scope {
             auth_manager.remove_scope(scope)?;
         } else {
@@ -1083,6 +1325,118 @@ mod tests {
             ..GrokAuth::test_default()
         }
     }
+    fn listed_oidc(email: &str, key: &str, hours: i64) -> GrokAuth {
+        GrokAuth {
+            key: key.into(),
+            auth_mode: AuthMode::Oidc,
+            user_id: "user-listed".into(),
+            email: Some(email.into()),
+            refresh_token: Some(format!("{key}-refresh")),
+            expires_at: Some(Timestamp::now() + SignedDuration::from_hours(hours)),
+            ..GrokAuth::test_default()
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_auth_skips_listed_email() {
+        let dir = tempfile::tempdir().unwrap();
+        let grok_home = dir.path();
+        std::fs::write(
+            grok_home.join("config.toml"),
+            "[bus]\nrefused_sign_in_emails = [\"user@example.com\"]\n",
+        )
+        .unwrap();
+        let cfg = GrokComConfig {
+            auth_provider_command: None,
+            ..GrokComConfig::default()
+        };
+        let mgr =
+            Arc::new(AuthManager::new(grok_home, cfg).with_proxy_base_url("http://127.0.0.1:9"));
+        persist_completed_login(
+            &mgr,
+            listed_oidc("user@example.com", "cached-listed-token", 1),
+            &[],
+        )
+        .await
+        .expect("unlisted persist seeds the cached credential");
+        let auth_path = grok_home.join("auth.json");
+        let before_json = std::fs::read(&auth_path).unwrap();
+        let creds_path = grok_home.join("provider_credentials.json");
+        let before_creds = std::fs::read(&creds_path).unwrap_or_default();
+        let refused = vec!["user@example.com".to_string()];
+        let cached = mgr
+            .current()
+            .expect("seeded credential must be current before skip");
+        assert!(
+            !take_cached_startup_auth(&cached, &refused),
+            "listed cached email must be skipped for grok-oss use"
+        );
+        assert_eq!(
+            std::fs::read(&auth_path).unwrap(),
+            before_json,
+            "skip must leave auth.json untouched"
+        );
+        assert_eq!(
+            std::fs::read(&creds_path).unwrap_or_default(),
+            before_creds,
+            "skip must leave Secret Service / credentials file untouched"
+        );
+        assert_eq!(
+            mgr.current().and_then(|a| a.email),
+            Some("user@example.com".into()),
+            "skip must leave the stored account in place"
+        );
+    }
+
+    #[tokio::test]
+    async fn fresh_auth_skips_listed_email() {
+        let dir = tempfile::tempdir().unwrap();
+        let grok_home = dir.path();
+        std::fs::write(
+            grok_home.join("config.toml"),
+            "[bus]\nrefused_sign_in_emails = [\"user@example.com\"]\n",
+        )
+        .unwrap();
+        let cfg = GrokComConfig {
+            auth_provider_command: None,
+            ..GrokComConfig::default()
+        };
+        let mgr =
+            Arc::new(AuthManager::new(grok_home, cfg).with_proxy_base_url("http://127.0.0.1:9"));
+        persist_completed_login(
+            &mgr,
+            listed_oidc("user@example.com", "fresh-listed-token", 1),
+            &[],
+        )
+        .await
+        .expect("unlisted persist seeds the credential");
+        let auth_path = grok_home.join("auth.json");
+        let before_json = std::fs::read(&auth_path).unwrap();
+        let creds_path = grok_home.join("provider_credentials.json");
+        let before_creds = std::fs::read(&creds_path).unwrap_or_default();
+        let refused = vec!["user@example.com".to_string()];
+        let used = try_ensure_fresh_auth_with(&mgr, &refused).await;
+        assert!(
+            used.is_none(),
+            "a listed address must not return into grok-oss use after fresh auth"
+        );
+        assert_eq!(
+            std::fs::read(&auth_path).unwrap(),
+            before_json,
+            "fresh skip must leave auth.json untouched"
+        );
+        assert_eq!(
+            std::fs::read(&creds_path).unwrap_or_default(),
+            before_creds,
+            "fresh skip must leave Secret Service / credentials file untouched"
+        );
+        assert_eq!(
+            mgr.current().and_then(|a| a.email),
+            Some("user@example.com".into()),
+            "fresh skip must leave the stored account in place"
+        );
+    }
+
     #[test]
     fn expired_refreshable_session_gate() {
         let dir = tempfile::tempdir().unwrap();
@@ -1173,7 +1527,7 @@ mod tests {
             expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             ..oidc_session("stale-token", None)
         });
-        let (auth, _) = run_external_auth_provider(echo_env, &mgr, true, None)
+        let (auth, _) = run_external_auth_provider(echo_env, &mgr, true, None, &[])
             .await
             .expect("provider output must parse");
         assert_eq!(
@@ -1195,7 +1549,7 @@ mod tests {
             expires_at: Some(Timestamp::now() - SignedDuration::from_hours(1)),
             ..oidc_session("stale-token", None)
         });
-        let (auth, _) = run_external_auth_provider(conforming, &mgr, true, None)
+        let (auth, _) = run_external_auth_provider(conforming, &mgr, true, None, &[])
             .await
             .expect("the sign-in run must reach the binary's interactive branch");
         assert_eq!(auth.key, "sso-token");
@@ -1211,7 +1565,7 @@ mod tests {
         );
         let cmd = format!("printf '%s' {}", team_jwt("team-wrong"));
         assert!(
-            run_external_auth_provider(&cmd, &mgr, false, None)
+            run_external_auth_provider(&cmd, &mgr, false, None, &[])
                 .await
                 .is_err(),
             "wrong-team external token must be rejected"
@@ -1235,7 +1589,7 @@ mod tests {
                 .with_proxy_base_url(&dead_proxy_url()),
         );
         let cmd = format!("printf '%s' {jwt}");
-        let (auth, _) = run_external_auth_provider(&cmd, &mgr, false, None)
+        let (auth, _) = run_external_auth_provider(&cmd, &mgr, false, None, &[])
             .await
             .expect("matching-team external token must be accepted");
         assert_eq!(auth.key, jwt);
@@ -1260,9 +1614,10 @@ mod tests {
                 .with_proxy_base_url(&format!("http://127.0.0.1:{port}")),
         );
         assert!(mgr.current_or_expired().is_none(), "precondition: no auth");
-        let (auth, _) = run_external_auth_provider("printf '%s' fresh-token", &mgr, true, None)
-            .await
-            .unwrap();
+        let (auth, _) =
+            run_external_auth_provider("printf '%s' fresh-token", &mgr, true, None, &[])
+                .await
+                .unwrap();
         assert_eq!(auth.key, "fresh-token");
         assert!(auth.is_zdr_team(), "flags must come from /user fetch");
         assert_eq!(auth.user_id, "u-1");
@@ -1279,9 +1634,10 @@ mod tests {
             organization_id: Some("org-1".into()),
             ..oidc_session("old-token", None)
         });
-        let (auth, _) = run_external_auth_provider("printf '%s' fresh-token", &mgr, true, None)
-            .await
-            .unwrap();
+        let (auth, _) =
+            run_external_auth_provider("printf '%s' fresh-token", &mgr, true, None, &[])
+                .await
+                .unwrap();
         assert_eq!(auth.key, "fresh-token");
         assert!(auth.is_zdr_team(), "flags must carry from previous auth");
         assert_eq!(auth.user_id, "test-user");
@@ -1315,6 +1671,7 @@ mod tests {
             None,
             None,
             LoginTransportOverride::ForceDevice,
+            &[],
         )
         .await
         .expect("external provider should satisfy login without device flow");
@@ -1668,6 +2025,7 @@ mod tests {
             None,
             None,
             LoginTransportOverride::None,
+            &[],
         )
         .await
         .unwrap();
@@ -1699,6 +2057,7 @@ mod tests {
             None,
             None,
             LoginTransportOverride::None,
+            &[],
         )
         .await
         .unwrap();
@@ -1735,6 +2094,7 @@ mod tests {
             None,
             None,
             LoginTransportOverride::None,
+            &[],
         )
         .await
         .unwrap();
@@ -1771,6 +2131,7 @@ mod tests {
             None,
             None,
             LoginTransportOverride::ForceDevice,
+            &[],
         )
         .await;
         let err = result.unwrap_err();
@@ -1814,7 +2175,7 @@ mod tests {
                 .with_proxy_base_url(&dead_proxy_url()),
         );
         let cmd = r#"sh -c 'i=0; while [ $i -lt 2000 ]; do printf "%s" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" >&2; i=$((i+1)); done; printf token'"#;
-        let (auth, _) = run_external_auth_provider(cmd, &mgr, false, None)
+        let (auth, _) = run_external_auth_provider(cmd, &mgr, false, None, &[])
             .await
             .expect("CLI path must inherit stderr so large stderr does not deadlock");
         assert_eq!(auth.key, "token");
@@ -1923,7 +2284,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let am = expired_oidc_manager(dir.path(), &idp_base);
         let started = std::time::Instant::now();
-        let result = try_noninteractive_auth_no_mint_with(&am).await;
+        let result = try_noninteractive_auth_no_mint_with(&am, &[]).await;
         let elapsed = started.elapsed();
         assert!(
             elapsed >= xai_grok_http::STARTUP_AUTH_REFRESH_TIMEOUT,
@@ -1954,7 +2315,7 @@ mod tests {
         let _held_lock = crate::manager::lock::test_support::hold_backdated_stale_lock(&lock_path);
         let holder_info = std::fs::read_to_string(&lock_path).unwrap();
         let started = std::time::Instant::now();
-        let _ = try_noninteractive_auth_no_mint_with(&am).await;
+        let _ = try_noninteractive_auth_no_mint_with(&am, &[]).await;
         let elapsed = started.elapsed();
         assert!(
             elapsed >= xai_grok_http::STARTUP_AUTH_REFRESH_TIMEOUT,

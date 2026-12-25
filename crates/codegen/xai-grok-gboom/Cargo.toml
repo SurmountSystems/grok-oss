@@ -5,6 +5,9 @@ edition.workspace = true
 license = "Apache-2.0"
 description = "The /gboom easter-egg raycaster game for the grok CLI pager"
 
+[lib]
+doctest = false
+
 [dependencies]
 crossterm = { workspace = true }
 image = { workspace = true, features = ["png"] }

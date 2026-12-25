@@ -408,6 +408,7 @@ async fn create_test_actor_inner(
             prefire: crate::session::compaction_config::PrefireState::default(),
             prefix_released: std::sync::atomic::AtomicBool::new(false),
             cancel: Default::default(),
+            regrowth_gap: Default::default(),
         },
         long_reasoning_reminder: crate::session::long_reasoning_reminder::LongReasoningReminder {
             enabled: false,
@@ -527,6 +528,7 @@ async fn create_test_actor_inner(
         user_input_generation: std::sync::atomic::AtomicU64::new(0),
         laziness_debug_log: None,
         last_live_orphan_reconcile: std::cell::Cell::new(None),
+        inherit_pool_snapshot: Default::default(),
         deferred_prefix: DeferredPrefix::new(),
         mcp_startup_waits: Default::default(),
         mcp_init_tasks: Default::default(),
@@ -1062,6 +1064,7 @@ pub(crate) fn subagent_summary(id: &str) -> SubagentCompletionSummary {
             started_at_epoch_ms: 0,
             duration_ms: 1000,
             persona: None,
+            retry_state: None,
         },
         loop_task_id: None,
         tool_calls: 3,
@@ -1209,6 +1212,7 @@ pub(crate) fn transient_state(step_attempts: u32, enabled: bool) -> TransientRet
         prompt_attempts: 0,
         episode_start: None,
         enabled,
+        ..Default::default()
     }
 }
 pub(crate) fn ms(n: u64) -> std::time::Duration {
@@ -1334,5 +1338,6 @@ pub(crate) fn test_compaction_config(
         prefire: crate::session::compaction_config::PrefireState::default(),
         prefix_released: std::sync::atomic::AtomicBool::new(false),
         cancel: Default::default(),
+        regrowth_gap: Default::default(),
     }
 }

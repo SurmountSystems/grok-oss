@@ -4337,7 +4337,7 @@ fn optional_bwrap_routes_can_degrade() {
         BwrapStartup::Continue
     );
 }
-/// Concurrent `[plugins]` writers must not lose updates: each whole read-modify-write runs under the config-init flock.
+/// Concurrent `[plugins]` writers must not lose updates: each whole read-modify-write runs under the config-init file lock.
 #[test]
 fn concurrent_plugin_list_writers_lose_no_updates() {
     let home = tempfile::tempdir().unwrap();
@@ -4412,7 +4412,7 @@ fn update_config_toml_locked_refuses_retarget_between_read_and_write() {
     );
     assert_eq!(b, std::fs::read_link(&link).unwrap());
 }
-/// Pins the blocking-pool hop behind the session `[plugins]` writers: LocalSet tasks keep running during a flock poll.
+/// Pins the blocking-pool hop behind the session `[plugins]` writers: LocalSet tasks keep running during a file lock poll.
 #[test]
 fn plugin_config_writes_keep_the_caller_local_set_live() {
     use std::cell::Cell;

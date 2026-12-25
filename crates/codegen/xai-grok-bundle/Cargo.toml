@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 description = "Checksum-tracked on-disk cache for the published subagent bundle (personas, roles, agents, skills)"
 
+[lib]
+doctest = false
+
 [features]
 # Exposes the archive/manifest fixtures (`test_helpers`) to downstream crates'
 # test targets. Inside xai-grok-shell these were plain `#[cfg(test)]` helpers

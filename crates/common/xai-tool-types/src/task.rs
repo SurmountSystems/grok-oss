@@ -638,8 +638,8 @@ impl BackgroundNoticeNaming<'static> {
 }
 
 /// Shared retrieval line for background notices: names this id and the
-/// host-facing get-output tool/params. Fire-and-return is the default:
-/// keep working, completion is a notification, snapshot is optional.
+/// host-facing get-output tool/params. Keep working if other parent work
+/// remains; waiting on this child is one blocking call that returns once.
 fn background_result_line(subagent_id: &str, naming: &BackgroundNoticeNaming) -> String {
     let BackgroundNoticeNaming {
         task_output_tool,
@@ -647,7 +647,7 @@ fn background_result_line(subagent_id: &str, naming: &BackgroundNoticeNaming) ->
         timeout_ms_param,
     } = *naming;
     format!(
-        "Keep working. Completion is a notification. Optional snapshot: {task_output_tool} with {task_ids_param}=[\"{subagent_id}\"] (omit {timeout_ms_param} or pass 0). Use a positive {timeout_ms_param} only when you must join this result before continuing."
+        "Keep working. Completion is a notification. Waiting on this child is one blocking call that returns once, when the child finishes or reports. Do not poll. Snapshots do not add progress turns or progress narration to the parent. Optional snapshot: {task_output_tool} with {task_ids_param}=[\"{subagent_id}\"] (omit {timeout_ms_param} or pass 0). Use a positive {timeout_ms_param} only when you must join this result before continuing."
     )
 }
 
@@ -872,7 +872,7 @@ pub struct TaskOutputToolInput {
     /// with "Provide a non-empty task_ids list", after which they abandoned
     /// the background-task workflow for shell polling.
     #[schemars(
-        description = "Task IDs to get output from. Pass one or more; for a single task use a one-element array. Omit timeout_ms or pass 0 for a non-blocking snapshot (the default for a long-running builder). With a positive timeout_ms, multiple ids wait until all complete; use that only when you must join."
+        description = "Task IDs to get output from. Pass one or more; for a single task use a one-element array. Waiting is one blocking call that returns once, when the child finishes or reports. Do not poll. Snapshots do not add progress turns or progress narration to the parent. With a positive timeout_ms, multiple ids wait until all complete."
     )]
     #[serde(
         default,
@@ -881,13 +881,14 @@ pub struct TaskOutputToolInput {
     )]
     pub task_ids: Vec<String>,
 
-    /// When set and positive, wait up to this many milliseconds; omit or `0` polls.
+    /// When set and positive, wait up to this many milliseconds; omit or `0`
+    /// is a non-blocking snapshot.
     ///
     /// `{max_wait_ms}` is resolved at finalize from the session's wait ceiling,
     /// which also pins it as the schema `maximum` — the tool description cannot
     /// carry the bound alone, since randomization may replace it wholesale.
     #[schemars(
-        description = "Max wait time in milliseconds, up to {max_wait_ms}. Omit or pass 0 for a non-blocking snapshot. A positive value waits for completion only when you must join; do not use a blocking wait as the default for a long-running builder."
+        description = "Max wait time in milliseconds, up to {max_wait_ms}. Waiting is one blocking call that returns once, when the child finishes or reports. Do not poll. Snapshots do not add progress turns or progress narration to the parent. A positive value waits for completion. Omit or pass 0 only for a non-blocking snapshot when you are not waiting."
     )]
     #[serde(default)]
     pub timeout_ms: Option<u64>,
@@ -978,11 +979,65 @@ pub fn task_output_waits_from_json(args: &serde_json::Value) -> bool {
 }
 
 /// Output from the `get_task_output` tool.
+///
+/// `Result` is boxed so `clippy::large_enum_variant` stays quiet after R5
+/// `retry_state` / `stalled` grew [`TaskOutputResult`].
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub enum TaskOutputOutput {
-    Result(TaskOutputResult),
+    Result(Box<TaskOutputResult>),
     TaskNotFound(String),
     MultiResult(MultiTaskOutputResult),
+}
+
+/// Nested child `retry_state` as seen by `get_command_or_subagent_output`.
+///
+/// Fake auth / fake child retry_state in tests only. Never carries tokens.
+/// Never a `/login` instruction. SuperGrok is a paid product.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct ChildRetryState {
+    /// 1-indexed attempt when the child retry loop reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    /// Advertised retry cap when the child retry loop reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<u32>,
+    /// `auth`, `model-retry`, or another typed loop name. Not a login CTA.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Child retry reason. Must not tell anyone to `/login`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// `retrying`, `exhausted`, `failed`, or `stream_resumed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+}
+
+impl ChildRetryState {
+    /// Build a coordinator-visible retry_state. Strips `/login` from `reason`.
+    /// Never tokens. SuperGrok is a paid product.
+    pub fn from_parts(
+        phase: impl Into<Option<String>>,
+        kind: impl Into<Option<String>>,
+        attempt: Option<u32>,
+        max_retries: Option<u32>,
+        reason: impl Into<Option<String>>,
+    ) -> Self {
+        let reason = reason.into().map(|raw| {
+            let mut out = raw.replace("/login", "").replace("/Login", "");
+            while out.contains("  ") {
+                out = out.replace("  ", " ");
+            }
+            out.trim().to_string()
+        });
+        let reason = reason.filter(|s| !s.is_empty());
+        Self {
+            attempt,
+            max_retries,
+            kind: kind.into().filter(|s| !s.is_empty()),
+            reason,
+            phase: phase.into().filter(|s| !s.is_empty()),
+        }
+    }
 }
 
 /// Successful result from the `get_task_output` tool.
@@ -1015,6 +1070,15 @@ pub struct TaskOutputResult {
     /// stagnation.
     #[serde(default)]
     pub raw_output_bytes: usize,
+    /// Child model-retry / auth retry loop, when the nested agent has one.
+    /// Absent on bash tasks and on healthy subagents with no retry loop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_state: Option<ChildRetryState>,
+    /// True after a wait deadline when that child is stalled in model-retry
+    /// or auth retry. False for a healthy still-running wait, including a
+    /// healthy `just check-remote` wait.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stalled: bool,
 }
 
 impl TaskOutputOutput {
@@ -1050,14 +1114,15 @@ impl TaskOutputResult {
     /// state has not changed between polls.  Used by the doom-loop detector to
     /// distinguish legitimate waiting (progress) from a true polling stall.
     ///
-    /// Included fields: `status`, `exit_code`, `ended` (presence), and
-    /// `raw_output_bytes`.
+    /// Included fields: `status`, `exit_code`, `ended` (presence),
+    /// `raw_output_bytes`, `retry_state`, and `stalled`.
     ///
     /// `raw_output_bytes` is used instead of `output.len()` because when the
     /// output is truncated the formatted `output` string stays roughly the
     /// same length even as the underlying task output grows.  `raw_output_bytes`
     /// always reflects the true task output size, so it correctly detects
     /// progress for long-running tasks whose output exceeds the truncation limit.
+    /// `retry_state` so a nested retry loop is not mistaken for a frozen poll.
     pub fn progress_signature(&self) -> u64 {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
@@ -1066,6 +1131,8 @@ impl TaskOutputResult {
         self.exit_code.hash(&mut hasher);
         self.ended.is_some().hash(&mut hasher);
         self.raw_output_bytes.hash(&mut hasher);
+        self.retry_state.hash(&mut hasher);
+        self.stalled.hash(&mut hasher);
         hasher.finish()
     }
 }
@@ -1625,7 +1692,7 @@ pub fn build_task_output_description(naming: &TaskOutputToolNaming) -> String {
         "Get output and status from a background task{target_suffix}.\n\n\
          Usage notes:\n\
          - Pass {task_ids_param} with one or more ids from {sources}{monitor_note}; for a single task use a one-element array. Multiple ids with a positive {timeout_ms_param} wait until all complete\n\
-         - Omit {timeout_ms_param} or pass 0 for a non-blocking status snapshot; set a positive {timeout_ms_param} only when you must join this result before continuing, capped at {wait_cap}\n\
+         - Waiting is one blocking call that returns once, when the child finishes or reports. Do not poll. Snapshots do not add progress turns or progress narration to the parent. Omit {timeout_ms_param} or pass 0 only for a non-blocking status snapshot when you are not waiting; set a positive {timeout_ms_param} only when you must join this result before continuing, capped at {wait_cap}\n\
          - Returns current output, status, and exit code if completed{read_note}"
     )
 }
@@ -1693,7 +1760,7 @@ pub fn build_wait_tasks_description(naming: &WaitTasksToolNaming) -> String {
 
     format!(
         "Wait for multiple background tasks or subagents to complete.\n\n\
-         Prefer {background_retrieval_tool} with task_ids (omit timeout_ms or pass 0 for a snapshot). A positive timeout_ms waits only when you must join. This tool is kept for compatibility.\n\n\
+         Waiting is one blocking call that returns once, when the child finishes or reports. Do not poll. Snapshots do not add progress turns or progress narration to the parent. Prefer {background_retrieval_tool} with task_ids. A positive timeout_ms waits until the wait returns once. This tool is kept for compatibility.\n\n\
          Usage notes:\n\
          - task_ids: list of task IDs from {sources}\n\
          - mode: 'wait_all' or 'wait_any'\n\
@@ -1706,11 +1773,11 @@ mod tests {
     use super::*;
 
     fn result_with_status(status: &str) -> TaskOutputOutput {
-        TaskOutputOutput::Result(TaskOutputResult {
+        TaskOutputOutput::Result(Box::new(TaskOutputResult {
             task_id: "t".into(),
             status: status.into(),
             ..Default::default()
-        })
+        }))
     }
 
     #[test]
@@ -1771,6 +1838,52 @@ mod tests {
     }
 
     #[test]
+    fn child_retry_state_from_parts_strips_login_cta() {
+        let retry = ChildRetryState::from_parts(
+            Some("retrying".to_string()),
+            Some("auth".to_string()),
+            Some(1),
+            Some(3),
+            Some("Run /login to re-authenticate, then resend".to_string()),
+        );
+        assert_eq!(retry.kind.as_deref(), Some("auth"));
+        assert_eq!(retry.phase.as_deref(), Some("retrying"));
+        assert_eq!(retry.attempt, Some(1));
+        assert_eq!(retry.max_retries, Some(3));
+        let reason = retry.reason.expect("reason remains after stripping");
+        assert!(
+            !reason.to_ascii_lowercase().contains("/login"),
+            "from_parts must not leave a /login CTA: {reason}"
+        );
+        assert!(!reason.is_empty());
+    }
+
+    #[test]
+    fn progress_signature_changes_when_child_is_stalled() {
+        let running = TaskOutputResult {
+            status: "running".into(),
+            ..Default::default()
+        };
+        let stalled = TaskOutputResult {
+            status: "running".into(),
+            stalled: true,
+            retry_state: Some(ChildRetryState::from_parts(
+                Some("retrying".to_string()),
+                Some("auth".to_string()),
+                Some(1),
+                Some(3),
+                None::<String>,
+            )),
+            ..Default::default()
+        };
+        assert_ne!(
+            running.progress_signature(),
+            stalled.progress_signature(),
+            "stall plus retry_state must change the wait progress signature"
+        );
+    }
+
+    #[test]
     fn is_terminal_by_status() {
         assert!(!result_with_status("running").is_terminal());
         assert!(!result_with_status("pending").is_terminal());
@@ -1781,6 +1894,29 @@ mod tests {
         assert!(result_with_status("failed").is_terminal());
         assert!(result_with_status("cancelled").is_terminal());
         assert!(result_with_status("timed_out").is_terminal());
+    }
+
+    /// clippy::large_enum_variant (check-43): `Result` must stay boxed.
+    /// Unboxed [`TaskOutputResult`] is the large variant after R5 retry_state + stalled.
+    #[test]
+    fn task_output_output_result_variant_is_boxed() {
+        let unboxed = std::mem::size_of::<TaskOutputResult>();
+        let output = std::mem::size_of::<TaskOutputOutput>();
+        let second =
+            std::mem::size_of::<MultiTaskOutputResult>().max(std::mem::size_of::<String>());
+        assert!(
+            unboxed > second + 200,
+            "TaskOutputResult ({unboxed}) must stay large enough that an unboxed Result variant would trip clippy::large_enum_variant versus MultiResult/String ({second})"
+        );
+        assert!(
+            output < unboxed,
+            "TaskOutputOutput ({output}) must not store an unboxed TaskOutputResult ({unboxed})"
+        );
+        let gap = output.saturating_sub(second);
+        assert!(
+            gap < 200,
+            "TaskOutputOutput ({output}) vs second-largest payload ({second}) gap {gap} must stay under clippy large_enum_variant 200"
+        );
     }
 
     #[test]
@@ -2515,7 +2651,7 @@ mod tests {
             "Get output and status from a background task, monitor, or subagent.\n\n\
              Usage notes:\n\
              - Pass task_ids with one or more ids from background=true commands or subagents (a monitor's task_id is returned by monitor); for a single task use a one-element array. Multiple ids with a positive timeout_ms wait until all complete\n\
-             - Omit timeout_ms or pass 0 for a non-blocking status snapshot; set a positive timeout_ms only when you must join this result before continuing, capped at {max_wait_ms}\n\
+             - Waiting is one blocking call that returns once, when the child finishes or reports. Do not poll. Snapshots do not add progress turns or progress narration to the parent. Omit timeout_ms or pass 0 only for a non-blocking status snapshot when you are not waiting; set a positive timeout_ms only when you must join this result before continuing, capped at {max_wait_ms}\n\
              - Returns current output, status, and exit code if completed\n\
              - If output is large, use read_file on the output_file path"
         );
@@ -2538,7 +2674,7 @@ mod tests {
             "Get output and status from a background task or subagent.\n\n\
              Usage notes:\n\
              - Pass task_ids with one or more ids from run_in_background=true subagents; for a single task use a one-element array. Multiple ids with a positive timeout_ms wait until all complete\n\
-             - Omit timeout_ms or pass 0 for a non-blocking status snapshot; set a positive timeout_ms only when you must join this result before continuing, capped at {max_wait_ms}\n\
+             - Waiting is one blocking call that returns once, when the child finishes or reports. Do not poll. Snapshots do not add progress turns or progress narration to the parent. Omit timeout_ms or pass 0 only for a non-blocking status snapshot when you are not waiting; set a positive timeout_ms only when you must join this result before continuing, capped at {max_wait_ms}\n\
              - Returns current output, status, and exit code if completed\n\
              - If output is large, use read_file on the output_file path"
         );
@@ -2555,7 +2691,7 @@ mod tests {
         assert_eq!(
             desc,
             "Wait for multiple background tasks or subagents to complete.\n\n\
-             Prefer get_command_or_subagent_output with task_ids (omit timeout_ms or pass 0 for a snapshot). A positive timeout_ms waits only when you must join. This tool is kept for compatibility.\n\n\
+             Waiting is one blocking call that returns once, when the child finishes or reports. Do not poll. Snapshots do not add progress turns or progress narration to the parent. Prefer get_command_or_subagent_output with task_ids. A positive timeout_ms waits until the wait returns once. This tool is kept for compatibility.\n\n\
              Usage notes:\n\
              - task_ids: list of task IDs from background=true commands or subagents\n\
              - mode: 'wait_all' or 'wait_any'\n\
@@ -2816,3 +2952,7 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "task_wait_parent_turns.rs"]
+mod task_wait_parent_turns;

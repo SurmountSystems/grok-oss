@@ -46,8 +46,7 @@ impl TriggerRequest {
         if wire.v != WIRE_VERSION {
             return Err(ErrorClass::UnsupportedVersion);
         }
-        let reason =
-            ReasonToken::try_from(wire.reason.as_str()).map_err(|_| ErrorClass::InvalidReason)?;
+        let reason = wire.reason.parse().map_err(|_| ErrorClass::InvalidReason)?;
         let disk = Disk::from_str(&wire.disk).map_err(|_| ErrorClass::InvalidDisk)?;
         if !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&wire.deadline_ms) {
             return Err(ErrorClass::InvalidDeadline);

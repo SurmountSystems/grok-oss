@@ -1,6 +1,7 @@
 //! Validated wire tokens: handler names and trigger reasons.
 
 use std::fmt;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use crate::error::LifecycleError;
@@ -13,10 +14,10 @@ const MAX_REASON_BYTES: usize = 32;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HandlerName(Arc<str>);
 
-impl TryFrom<&str> for HandlerName {
-    type Error = LifecycleError;
+impl FromStr for HandlerName {
+    type Err = LifecycleError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         let bytes = value.as_bytes();
         let is_valid = bytes.len() <= MAX_HANDLER_NAME_BYTES
             && bytes
@@ -49,10 +50,10 @@ impl fmt::Display for HandlerName {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ReasonToken(Arc<str>);
 
-impl TryFrom<&str> for ReasonToken {
-    type Error = LifecycleError;
+impl FromStr for ReasonToken {
+    type Err = LifecycleError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         let bytes = value.as_bytes();
         let is_valid = bytes.len() <= MAX_REASON_BYTES
             && bytes.first().is_some_and(u8::is_ascii_lowercase)

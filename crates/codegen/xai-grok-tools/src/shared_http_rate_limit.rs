@@ -1,6 +1,6 @@
 //! Shared multi-process HTTP cooldowns for product tools that call rate-limited APIs.
 //!
-//! Product IPC is the flock JSON store in [`grok_rate_limit`] under
+//! Product IPC is the file lock JSON store in [`grok_rate_limit`] under
 //! `$GROK_HOME/rate_limits/` (same path the sampler, billing, Management, and
 //! GitHub update use). Type-appropriate keys use
 //! [`grok_rate_limit::api_class`] so Imagine / video / responses do not share

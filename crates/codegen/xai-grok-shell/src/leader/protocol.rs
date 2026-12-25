@@ -404,6 +404,17 @@ pub enum ControlCommand {
     ApplyIncludedLimits {
         account: IncludedLimitsAccount,
     },
+    /// SuperGrok pool usage printout. The agent leader answers this on
+    /// `leader.sock` by calling [`crate::auth::limits_leader_report`]. This
+    /// command does not call xAI. grok-oss limits output is a client
+    /// printout, not xAI billing truth. Pool usage in general does not
+    /// require `leader.sock`.
+    GetPoolUsage {
+        /// When true, poll now. When false, use a reading younger than the
+        /// snapshot TTL. Default false so a missing field does not force a poll.
+        #[serde(default)]
+        refresh: bool,
+    },
 }
 
 /// Account named by [`ControlCommand::ApplyIncludedLimits`].
@@ -416,6 +427,27 @@ pub enum ControlCommand {
 pub enum IncludedLimitsAccount {
     Personal,
     Business,
+}
+
+/// SuperGrok pool usage printout on the control channel.
+///
+/// Same field names as `crate::auth::PoolUsageReport`. Owned strings so the
+/// payload can round-trip on `leader.sock`. grok-oss limits output is a
+/// client printout, not xAI billing truth. SuperGrok is paid.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PoolUsageReport {
+    pub schema_version: String,
+    pub kind: String,
+    pub mode: String,
+    pub printout_not_billing_truth: bool,
+    #[serde(default)]
+    pub generated_at: serde_json::Value,
+    #[serde(default)]
+    pub accounts: serde_json::Value,
+    #[serde(default)]
+    pub total: serde_json::Value,
+    #[serde(default)]
+    pub leader: serde_json::Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -500,12 +532,24 @@ pub enum ControlPayload {
         from_version: String,
         to_version: String,
         grace_ms: u64,
+        /// Nested ids or an in-flight parent turn. `true` means this leader stays up until idle.
+        #[serde(default)]
+        active_work: bool,
     },
     /// Response to [`ControlCommand::RelaunchForUpdate`] when the leader will not relaunch.
     /// E.g. it is already running `to_version` or newer, or a relaunch is already in progress.
-    RelaunchDeclined { reason: String },
+    RelaunchDeclined {
+        reason: String,
+        /// Same meaning as [`Self::Relaunching::active_work`]. Omitted on older leaders.
+        #[serde(default)]
+        active_work: bool,
+    },
     /// Ack for [`ControlCommand::ApplyIncludedLimits`]. The pin is included limits for `account`.
     IncludedLimitsApplied { account: IncludedLimitsAccount },
+    /// Response to [`ControlCommand::GetPoolUsage`]. SuperGrok pool usage
+    /// printout from [`crate::auth::limits_leader_report`]. grok-oss limits
+    /// output is a client printout, not xAI billing truth.
+    PoolUsage(PoolUsageReport),
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -571,7 +615,8 @@ pub enum ServerMessage {
     },
     ControlResult {
         request_id: String,
-        result: Result<ControlPayload, ControlError>,
+        /// Boxed so unit variants stay small (`clippy::large_enum_variant`).
+        result: Box<Result<ControlPayload, ControlError>>,
     },
     Pong,
     Error {
@@ -1100,6 +1145,31 @@ mod tests {
     }
 
     #[test]
+    fn get_pool_usage_control_command_round_trips() {
+        let command = ControlCommand::GetPoolUsage { refresh: false };
+        let json = serde_json::to_string(&command).unwrap();
+        assert!(json.contains("\"type\":\"get_pool_usage\""));
+        assert!(json.contains("\"refresh\":false"));
+        let decoded: ControlCommand = serde_json::from_str(&json).unwrap();
+        assert_eq!(command, decoded);
+        let payload = ControlPayload::PoolUsage(PoolUsageReport {
+            schema_version: "1".into(),
+            kind: "supergrok_pool_usage".into(),
+            mode: "pooled".into(),
+            printout_not_billing_truth: true,
+            generated_at: serde_json::Value::Null,
+            accounts: serde_json::Value::Array(Vec::new()),
+            total: serde_json::Value::Null,
+            leader: serde_json::Value::Null,
+        });
+        let payload_json = serde_json::to_string(&payload).unwrap();
+        assert!(payload_json.contains("\"type\":\"pool_usage\""));
+        assert!(payload_json.contains("\"printout_not_billing_truth\":true"));
+        let decoded_payload: ControlPayload = serde_json::from_str(&payload_json).unwrap();
+        assert_eq!(payload, decoded_payload);
+    }
+
+    #[test]
     fn cursor_worker_status_payload_roundtrip() {
         let claim = CursorWorkerClaim {
             bc_id: "bc-1".into(),
@@ -1221,6 +1291,30 @@ mod tests {
             },
             legacy
         );
+    }
+
+    #[test]
+    fn relaunch_control_payloads_default_active_work_false() {
+        let launching: ControlPayload = serde_json::from_str(
+            r#"{"type":"relaunching","from_version":"0.1.0","to_version":"0.2.0","grace_ms":1000}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            launching,
+            ControlPayload::Relaunching {
+                active_work: false,
+                ..
+            }
+        ));
+        let declined: ControlPayload =
+            serde_json::from_str(r#"{"type":"relaunch_declined","reason":"already"}"#).unwrap();
+        assert!(matches!(
+            declined,
+            ControlPayload::RelaunchDeclined {
+                active_work: false,
+                ..
+            }
+        ));
     }
 
     #[test]

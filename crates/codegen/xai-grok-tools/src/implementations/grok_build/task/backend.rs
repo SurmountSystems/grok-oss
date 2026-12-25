@@ -56,6 +56,13 @@ pub trait SubagentBackend: Send + Sync + 'static {
         timeout_ms: Option<u64>,
     ) -> Option<SubagentSnapshot>;
 
+    /// Child model-retry / auth retry loop, when the nested agent has one.
+    /// Default is none so existing backends stay healthy still-running waits.
+    /// Tests fake this. Never tokens. Never a `/login` instruction.
+    async fn child_retry_state(&self, _id: &str) -> Option<xai_tool_types::ChildRetryState> {
+        None
+    }
+
     /// Admit one bounded message to an owned active descendant.
     ///
     /// Backends without active-message support return [`ActiveAgentMessageOutcome::Unsupported`].

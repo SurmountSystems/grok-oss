@@ -183,6 +183,53 @@ async fn goal_does_not_infra_pause_on_nested_401_no_auth_context() {
         .await;
 }
 
+/// Auth recovery succeeded and authenticated inference requests were still rejected.
+/// That later class is not an infra pause. The goal stays running.
+#[tokio::test(flavor = "current_thread")]
+async fn goal_does_not_infra_pause_on_auth_recovery_still_rejected_401() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (actor, _tmp, _event_rx) = make_goal_actor_with_events().await;
+            start_test_goal(&actor);
+
+            const TURN_ERR: &str = "Turn failed: Auth recovery succeeded but 4 authenticated inference requests were still rejected (401); giving up after 3 retries. Turn ran 8s wall-clock.";
+
+            actor
+                .apply_infra_pause_after_turn_err(TURN_ERR.to_owned())
+                .await;
+
+            assert_ne!(
+                actor.goal_tracker.lock().status(),
+                Some(crate::session::goal_tracker::GoalStatus::InfraPaused),
+                "Auth recovery succeeded but 4 authenticated inference requests were still rejected (401); giving up after 3 retries. Turn ran 8s wall-clock. must not leave the goal infra-paused"
+            );
+            assert_eq!(
+                actor.goal_tracker.lock().status(),
+                Some(crate::session::goal_tracker::GoalStatus::Active),
+                "the goal stays running"
+            );
+            let pause_message = actor
+                .goal_tracker
+                .lock()
+                .snapshot()
+                .and_then(|goal| goal.pause_message.clone());
+            assert_ne!(
+                pause_message.as_deref(),
+                Some(TURN_ERR),
+                "that give-up sentence must not be stored as the pause message, got {pause_message:?}"
+            );
+            assert!(
+                !pause_message
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("/login"),
+                "must not tell the Operator to /login, got {pause_message:?}"
+            );
+        })
+        .await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn repeating_sentence_stop_pauses_after_auto_retry_cap() {
     let local = tokio::task::LocalSet::new();

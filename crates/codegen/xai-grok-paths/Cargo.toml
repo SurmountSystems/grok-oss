@@ -5,6 +5,9 @@ name = "xai-grok-paths"
 version = "0.1.0"
 description = "Type-safe path wrappers for absolute and relative UTF-8 paths"
 
+[lib]
+doctest = false
+
 [dependencies]
 camino = { workspace = true }
 serde = { workspace = true }

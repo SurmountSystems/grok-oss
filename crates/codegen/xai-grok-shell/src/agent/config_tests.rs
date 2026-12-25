@@ -1044,6 +1044,7 @@ async fn resolve_credentials_serves_cached_provider_token() {
 }
 /// A set `env_key` shadows even a warm provider cache at resolve time, so the static credential wins on the wire and the provider never governs.
 #[tokio::test]
+#[serial_test::serial]
 async fn set_env_key_shadows_warm_provider_at_resolve_time() {
     use xai_grok_test_support::EnvGuard;
     let var = "GROK_TEST_ENVKEY_SHADOW";

@@ -75,6 +75,8 @@ impl Middleware for AuthRetryMiddleware {
             return Ok(resp);
         };
 
+        // 401 retry stamps a live snapshot after refresh, never a spawn-time frozen api_key.
+        // Nested 401 must not paint Authentication required / Run /login.
         let _retry_span = tracing::info_span!("auth.retry_401");
         let mut last_resp = resp;
         for _ in 0..self.max_retries {
@@ -270,6 +272,43 @@ mod tests {
         assert_eq!(resp.status(), 200);
         assert_eq!(p.refresh_count(), 0);
         mock.assert_async().await;
+    }
+
+    /// Nested long-running traffic must stamp the live credential snapshot, not a spawn-time
+    /// Authorization header. A 401 then retries with the refreshed live token. Nested 401
+    /// must not paint Authentication required / Run /login.
+    #[tokio::test]
+    async fn retry_overwrites_spawn_time_authorization_with_live_snapshot() {
+        let mut server = mockito::Server::new_async().await;
+        let m401 = server
+            .mock("GET", "/api")
+            .match_header("authorization", "Bearer stale-token")
+            .with_status(401)
+            .create_async()
+            .await;
+        let m200 = server
+            .mock("GET", "/api")
+            .match_header("authorization", "Bearer fresh-token")
+            .with_status(200)
+            .create_async()
+            .await;
+
+        let p = Arc::new(SimulatedAuthManager::simulated(
+            "stale-token",
+            "fresh-token",
+        ));
+        let client = build_client(p.clone(), 1).await;
+
+        let resp = client
+            .get(format!("{}/api", server.url()))
+            .header("authorization", "Bearer spawn-time-jwt")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(*p.refresh_count.lock().unwrap(), 1);
+        m401.assert_async().await;
+        m200.assert_async().await;
     }
 
     /// The stamp must describe the bearer of the attempt whose response the caller holds.

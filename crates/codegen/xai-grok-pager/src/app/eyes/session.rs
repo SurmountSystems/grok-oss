@@ -1,9 +1,8 @@
 //! Pseudoterminal session for `grok-oss eyes`.
 //!
-//! When a leader is already running for `$GROK_HOME`, verbs attach to that
-//! already-open session and do not start a second grok-oss. Otherwise the first
-//! verb opens a pseudoterminal and writes `eyes/session.json` in the grok home.
-//! Later verbs load that file. They do not call the model.
+//! When an L1 session-bus socket exists, look uses that bus. When no L1 socket
+//! exists, the first verb opens a labeled PTY simulation and writes
+//! `eyes/session.json`. Later verbs load that file. They do not call the model.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -11,10 +10,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 #[cfg(unix)]
 use portable_pty::MasterPty;
 use serde::{Deserialize, Serialize};
+use xai_grok_shell::session_bus::methods::SessionLookState;
 
 use crate::app::cli::EyesCommand;
 
-const SESSION_KIND: &str = "eyes-pty-session";
+const SESSION_KIND: &str = "eyes-pty-simulation";
+const LEGACY_PTY_KIND: &str = "eyes-pty-session";
 
 /// grok-oss children started on the PTY path. Live look never increments this.
 static GROK_OSS_SPAWNS: AtomicU32 = AtomicU32::new(0);
@@ -128,60 +129,42 @@ impl super::SessionUiState for EyesSession {
             .into_iter()
             .next()
     }
+
+    fn is_pty_simulation(&self) -> bool {
+        self.kind == SESSION_KIND || self.kind == LEGACY_PTY_KIND
+    }
+}
+
+/// Map session-bus look (goal/plan/todos) to composer/plan/queue. Transcript stays empty.
+pub(super) fn eyes_session_from_bus(state: SessionLookState) -> EyesSession {
+    let status = "Idle".to_string();
+    let ready = status != super::STARTING_STATUS;
+    let queue = state.todos;
+    let prompt_was_queued = !queue.is_empty();
+    let plan = state.plan.map(|line| vec![line]).unwrap_or_default();
+    EyesSession {
+        kind: super::live_leader::LIVE_KIND.to_string(),
+        pty_name: "live-leader".to_string(),
+        status,
+        ready,
+        composer: state.goal.unwrap_or_default(),
+        focus: Focus::Composer,
+        caret: true,
+        queue,
+        prompt_was_queued,
+        transcript: Vec::new(),
+        transcript_origin: 0,
+        plan,
+        plan_origin: 0,
+        controls: default_controls(),
+        last_touch: None,
+    }
 }
 
 impl EyesSession {
     fn start_new() -> Result<Self, EyesError> {
         let pty_name = open_eyes_pty()?;
         Ok(Self::from_pty(pty_name))
-    }
-
-    pub(super) fn from_live_snapshot(snap: super::live_leader::LiveLookSnapshot) -> Self {
-        let focus = if snap.composer_focused {
-            Focus::Composer
-        } else {
-            Focus::Transcript
-        };
-        let plan = snap.plan.map(|line| vec![line]).unwrap_or_default();
-        let prompt_was_queued = !snap.queue.is_empty();
-        let ready = snap.status != super::STARTING_STATUS;
-        Self {
-            kind: super::live_leader::LIVE_KIND.to_string(),
-            pty_name: "live-leader".to_string(),
-            status: snap.status,
-            ready,
-            composer: snap.composer,
-            focus,
-            caret: snap.composer_caret,
-            queue: snap.queue,
-            prompt_was_queued,
-            transcript: snap.transcript,
-            transcript_origin: 0,
-            plan,
-            plan_origin: 0,
-            controls: default_controls(),
-            last_touch: None,
-        }
-    }
-
-    pub(super) fn into_live_snapshot(
-        self,
-        generation: u64,
-        eyes_live: bool,
-    ) -> super::live_leader::LiveLookSnapshot {
-        use super::SessionUiState;
-        super::live_leader::LiveLookSnapshot {
-            kind: super::live_leader::LIVE_KIND.to_string(),
-            status: self.status_text(),
-            composer: self.composer.clone(),
-            composer_focused: self.composer_focused(),
-            composer_caret: self.composer_caret(),
-            queue: self.queue.clone(),
-            transcript: visible_lines(&self.transcript, self.transcript_origin),
-            plan: self.plan_line(),
-            eyes_live,
-            generation,
-        }
     }
 
     fn from_pty(pty_name: String) -> Self {
@@ -492,7 +475,8 @@ fn default_plan() -> Vec<String> {
 }
 
 fn default_controls() -> Vec<EyesControl> {
-    ["approve", "comment", "revise", "exit"]
+    // Plan-panel Approve has no bus path. Labels match `EYES_TOUCH_LABELS`.
+    ["revise", "comment", "exit"]
         .into_iter()
         .map(|label| EyesControl {
             id: format!("plan-{label}"),
@@ -556,7 +540,7 @@ fn load(path: &Path) -> Result<EyesSession, EyesError> {
             path.display()
         ))
     })?;
-    if session.kind != SESSION_KIND {
+    if session.kind != SESSION_KIND && session.kind != LEGACY_PTY_KIND {
         return Err(EyesError::new(format!(
             "eyes session {} is not an eyes pseudoterminal session",
             path.display()
@@ -584,6 +568,7 @@ fn io_err(path: &Path, error: std::io::Error) -> EyesError {
 pub(super) fn apply(session: &mut EyesSession, command: &EyesCommand) -> Result<String, EyesError> {
     match command {
         EyesCommand::Look => Ok(super::short_toon_look(session)),
+        EyesCommand::Screen { .. } => Err(EyesError::new("error: no_session")),
         EyesCommand::Type { text } => session.type_text(&text.join(" ")),
         EyesCommand::Key { key } => session.press_key(key),
         EyesCommand::Touch { label } => session.touch_label(label),
@@ -603,7 +588,7 @@ pub(super) fn run_at(path: &Path, command: &EyesCommand) -> Result<(), EyesError
     let mut session = load_or_start(path)?;
     let printed = apply(&mut session, command)?;
     save(path, &session)?;
-    println!("{printed}");
+    super::emit_eyes_output(&printed);
     Ok(())
 }
 
@@ -619,6 +604,7 @@ mod tests {
     use crate::app::cli::{Command, EyesCommand, PagerArgs};
     use crate::app::eyes::SessionUiState;
     use clap::Parser;
+    use xai_grok_shell::session_bus::methods::SessionLookState;
 
     fn look_of(session: &EyesSession) -> String {
         crate::app::eyes::short_toon_look(session)
@@ -662,7 +648,7 @@ mod tests {
         argv.extend(args.iter().copied());
         let parsed = PagerArgs::try_parse_from(argv).expect("eyes argv parses");
         match parsed.command {
-            Some(Command::Eyes(eyes)) => eyes.command,
+            Some(Command::Eyes(eyes)) => eyes.command.clone(),
             other => panic!("not eyes: {other:?}"),
         }
     }
@@ -833,13 +819,33 @@ mod tests {
     }
 
     #[test]
-    fn touch_approve_comment_revise_and_exit() {
-        for label in ["approve", "comment", "revise", "exit"] {
+    fn touch_comment_revise_and_exit_and_approve_is_not_on_the_control_list() {
+        for label in ["comment", "revise", "exit"] {
             let mut session = fresh();
             let printed = session.touch_label(label).expect(label);
             assert_eq!(printed, format!("touched {label}"));
             assert_eq!(session.last_touch.as_deref(), Some(label));
         }
+        let mut session = fresh();
+        let labels: Vec<&str> = session
+            .controls
+            .iter()
+            .map(|control| control.label.as_str())
+            .collect();
+        assert_eq!(labels, ["revise", "comment", "exit"]);
+        let error = session
+            .touch_label("approve")
+            .expect_err("approve is not a control");
+        assert!(error.to_string().contains("no control"), "{error}");
+        assert!(session.last_touch.is_none());
+        assert!(
+            !session
+                .transcript
+                .iter()
+                .any(|line| line.contains("touched")),
+            "{:?}",
+            session.transcript
+        );
     }
 
     #[test]
@@ -1147,42 +1153,44 @@ mod tests {
     }
 
     #[test]
-    fn touch_approve_activates_that_control_and_two_with_the_same_label_fail_and_name_both() {
+    fn touch_approve_is_not_a_control_and_two_with_the_same_label_fail_and_name_both() {
         let mut session = fresh();
-        let printed = apply(
+        let error = apply(
             &mut session,
             &EyesCommand::Touch {
                 label: "approve".to_string(),
             },
         )
-        .expect("touch approve");
-        assert_eq!(printed, "touched approve");
-        assert_eq!(session.last_touch.as_deref(), Some("approve"));
+        .expect_err("touch approve is not a live control");
+        let text = error.to_string();
+        assert!(text.contains("no control"), "{text}");
+        assert!(text.contains("approve"), "{text}");
+        assert!(session.last_touch.is_none());
         assert!(
-            session
+            !session
                 .transcript
                 .iter()
-                .any(|line| line == "touched approve"),
+                .any(|line| line.contains("touched")),
             "{:?}",
             session.transcript
         );
 
         let mut ambiguous = fresh();
         ambiguous.controls.push(EyesControl {
-            id: "second-approve".to_string(),
-            label: "approve".to_string(),
+            id: "second-comment".to_string(),
+            label: "comment".to_string(),
         });
         let error = apply(
             &mut ambiguous,
             &EyesCommand::Touch {
-                label: "approve".to_string(),
+                label: "comment".to_string(),
             },
         )
-        .expect_err("two controls labeled approve");
+        .expect_err("two controls labeled comment");
         let text = error.to_string();
         assert!(text.contains("two controls"), "{text}");
-        assert!(text.contains("plan-approve"), "{text}");
-        assert!(text.contains("second-approve"), "{text}");
+        assert!(text.contains("plan-comment"), "{text}");
+        assert!(text.contains("second-comment"), "{text}");
         assert!(ambiguous.last_touch.is_none());
         assert!(
             !ambiguous
@@ -1192,6 +1200,22 @@ mod tests {
             "{:?}",
             ambiguous.transcript
         );
+    }
+
+    #[test]
+    fn eyes_screen_apply_is_toon_error_not_implemented_stub() {
+        let mut session = fresh();
+        let error = apply(
+            &mut session,
+            &EyesCommand::Screen {
+                ansi: false,
+                png: None,
+            },
+        )
+        .expect_err("screen over PTY is a TOON error");
+        let text = error.to_string();
+        assert!(text.contains("error:"), "{text}");
+        assert!(!text.contains("screen is not implemented"), "{text}");
     }
 
     #[test]
@@ -1289,5 +1313,29 @@ mod tests {
         assert!(look.contains("composer_caret: false"), "{look}");
         assert!(session.queue.is_empty());
         assert!(!session.caret);
+    }
+
+    #[test]
+    fn bus_look_maps_goal_plan_and_todos_without_a_live_snapshot() {
+        let session = eyes_session_from_bus(SessionLookState {
+            goal: Some("composer from goal".to_string()),
+            plan: Some("plan from bus".to_string()),
+            todos: vec!["queued from todos".to_string()],
+            ..SessionLookState::default()
+        });
+        assert_eq!(session.kind, super::super::live_leader::LIVE_KIND);
+        assert!(!session.is_pty_simulation());
+        assert_eq!(session.composer, "composer from goal");
+        assert_eq!(session.queue, vec!["queued from todos".to_string()]);
+        assert_eq!(session.plan_line(), Some("plan from bus".to_string()));
+        assert!(session.transcript.is_empty());
+        assert_eq!(session.status_text(), "Idle");
+        assert!(session.composer_focused());
+        assert!(session.composer_caret());
+        let look = look_of(&session);
+        assert!(look.contains("composer: composer from goal"), "{look}");
+        assert!(look.contains("queue: queued from todos"), "{look}");
+        assert!(look.contains("plan: plan from bus"), "{look}");
+        assert!(!look.contains("simulation:"), "{look}");
     }
 }

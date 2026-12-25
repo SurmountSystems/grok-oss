@@ -223,6 +223,7 @@ fn persist_ack_waits_for_disk_flush_before_success() {
                     prefix_released: std::sync::atomic::AtomicBool::new(false),
                     last_auto_compact_saved_too_little: std::sync::atomic::AtomicBool::new(false),
                     cancel: Default::default(),
+                    regrowth_gap: Default::default(),
                 },
                 long_reasoning_reminder:
                     crate::session::long_reasoning_reminder::LongReasoningReminder {
@@ -346,6 +347,7 @@ fn persist_ack_waits_for_disk_flush_before_success() {
                 user_input_generation: std::sync::atomic::AtomicU64::new(0),
                 laziness_debug_log: None,
                 last_live_orphan_reconcile: std::cell::Cell::new(None),
+                inherit_pool_snapshot: Default::default(),
                 deferred_prefix: DeferredPrefix::new(),
                 mcp_startup_waits: Default::default(),
                 mcp_init_tasks: Default::default(),
@@ -797,6 +799,7 @@ fn first_turn_memory_injection_disabled_does_not_persist_to_chat_history() {
                     prefix_released: std::sync::atomic::AtomicBool::new(false),
                     last_auto_compact_saved_too_little: std::sync::atomic::AtomicBool::new(false),
                     cancel: Default::default(),
+                    regrowth_gap: Default::default(),
                 },
                 long_reasoning_reminder: crate::session::long_reasoning_reminder::LongReasoningReminder {
                     enabled: false,
@@ -922,6 +925,7 @@ fn first_turn_memory_injection_disabled_does_not_persist_to_chat_history() {
                 user_input_generation: std::sync::atomic::AtomicU64::new(0),
                 laziness_debug_log: None,
                 last_live_orphan_reconcile: std::cell::Cell::new(None),
+                inherit_pool_snapshot: Default::default(),
                 deferred_prefix: DeferredPrefix::new(),
                 mcp_startup_waits: Default::default(),
                 mcp_init_tasks: Default::default(),
@@ -1155,6 +1159,7 @@ async fn cancel_running_task_teardown_clears_running_and_pending_work() {
                     prefix_released: std::sync::atomic::AtomicBool::new(false),
                     last_auto_compact_saved_too_little: std::sync::atomic::AtomicBool::new(false),
                     cancel: Default::default(),
+                    regrowth_gap: Default::default(),
                 },
                 long_reasoning_reminder: crate::session::long_reasoning_reminder::LongReasoningReminder {
                     enabled: false,
@@ -1294,6 +1299,7 @@ async fn cancel_running_task_teardown_clears_running_and_pending_work() {
                 user_input_generation: std::sync::atomic::AtomicU64::new(0),
                 laziness_debug_log: None,
                 last_live_orphan_reconcile: std::cell::Cell::new(None),
+                inherit_pool_snapshot: Default::default(),
                 deferred_prefix: DeferredPrefix::new(),
                 mcp_startup_waits: Default::default(),
                 mcp_init_tasks: Default::default(),
@@ -2758,6 +2764,7 @@ async fn cancel_propagates_to_sampler_handle_so_no_further_emission() {
                     prefix_released: std::sync::atomic::AtomicBool::new(false),
                     last_auto_compact_saved_too_little: std::sync::atomic::AtomicBool::new(false),
                     cancel: Default::default(),
+                    regrowth_gap: Default::default(),
                 },
                 long_reasoning_reminder: crate::session::long_reasoning_reminder::LongReasoningReminder {
                     enabled: false,
@@ -2897,6 +2904,7 @@ async fn cancel_propagates_to_sampler_handle_so_no_further_emission() {
                 user_input_generation: std::sync::atomic::AtomicU64::new(0),
                 laziness_debug_log: None,
                 last_live_orphan_reconcile: std::cell::Cell::new(None),
+                inherit_pool_snapshot: Default::default(),
                 deferred_prefix: DeferredPrefix::new(),
                 mcp_startup_waits: Default::default(),
                 mcp_init_tasks: Default::default(),

@@ -13,6 +13,9 @@ authors = ["xAI"]
 [package.metadata.cargo-shear]
 ignored = ["xai-ratatui-inline"]
 
+[lib]
+doctest = false
+
 [dependencies]
 # The pager crate whose view-model (AppView / views / scrollback) this render
 # mode reads. NOTE: the dependency only points this way — `xai-grok-pager` must

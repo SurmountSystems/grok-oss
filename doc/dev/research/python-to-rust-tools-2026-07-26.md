@@ -65,7 +65,7 @@ overflow, `read_file` long-line hint, `search_replace` confusable.
 
 **A2 landed (embed + intercept):** in-process
 `util/implement_memory` ports host `memory.py` (`path` / `read` / `snapshot` /
-`update` with flock + 0o600). `BashTool::run` intercepts allowlisted
+`update` with file lock + 0o600). `BashTool::run` intercepts allowlisted
 `python3 …/implement/scripts/memory.py …` (and echo-pipe / `< file` update
 forms) and never spawns Python for those; user-project `python3 foo.py`
 still shells. Optional first-class tool name not registered this pass.
