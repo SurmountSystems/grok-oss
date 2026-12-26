@@ -132,9 +132,15 @@ async fn happy_path_first_writer_succeeds_silently() {
     let path = tmp.path().join("solo.txt");
     std::fs::write(&path, "hello\n").unwrap();
 
+    let shared = search_replace_resources(tmp.path(), "first-writer");
+    let canonical = crate::util::fs::try_canonicalize(&path)
+        .await
+        .unwrap_or_else(|_| path.clone());
+    crate::implementations::grok_build::session_file_access::record_access(&shared, canonical)
+        .await;
     let result = xai_tool_runtime::Tool::run(
         &SearchReplaceTool,
-        test_ctx(search_replace_resources(tmp.path(), "first-writer")),
+        test_ctx(shared),
         search_replace_input("solo.txt", "hello\n", "goodbye\n"),
     )
     .await
@@ -161,18 +167,33 @@ async fn lock_releases_after_the_tool_call_so_a_later_call_can_write() {
     let path = tmp.path().join("later.txt");
     std::fs::write(&path, "one\n").unwrap();
 
+    let canonical = crate::util::fs::try_canonicalize(&path)
+        .await
+        .unwrap_or_else(|_| path.clone());
+    let shared_first = search_replace_resources(tmp.path(), "first-writer");
+    crate::implementations::grok_build::session_file_access::record_access(
+        &shared_first,
+        canonical.clone(),
+    )
+    .await;
     let first = xai_tool_runtime::Tool::run(
         &SearchReplaceTool,
-        test_ctx(search_replace_resources(tmp.path(), "first-writer")),
+        test_ctx(shared_first),
         search_replace_input("later.txt", "one\n", "two\n"),
     )
     .await
     .unwrap();
     assert!(matches!(first, SearchReplaceOutput::EditsApplied(_)));
 
+    let shared_second = search_replace_resources(tmp.path(), "second-writer");
+    crate::implementations::grok_build::session_file_access::record_access(
+        &shared_second,
+        canonical,
+    )
+    .await;
     let second = xai_tool_runtime::Tool::run(
         &SearchReplaceTool,
-        test_ctx(search_replace_resources(tmp.path(), "second-writer")),
+        test_ctx(shared_second),
         search_replace_input("later.txt", "two\n", "three\n"),
     )
     .await
@@ -320,18 +341,33 @@ async fn sequential_search_replace_succeeds_after_the_first_tool_call_returns_wh
     try_reserve_writes([&path], &first);
     try_reserve_writes([&path], &second);
 
+    let canonical = crate::util::fs::try_canonicalize(&path)
+        .await
+        .unwrap_or_else(|_| path.clone());
+    let shared_first = search_replace_resources(tmp.path(), &first);
+    crate::implementations::grok_build::session_file_access::record_access(
+        &shared_first,
+        canonical.clone(),
+    )
+    .await;
     let first_result = xai_tool_runtime::Tool::run(
         &SearchReplaceTool,
-        test_ctx(search_replace_resources(tmp.path(), &first)),
+        test_ctx(shared_first),
         search_replace_input("shared-seq.txt", "one\n", "two\n"),
     )
     .await
     .expect("first agent's tool call must succeed");
     assert!(matches!(first_result, SearchReplaceOutput::EditsApplied(_)));
 
+    let shared_second = search_replace_resources(tmp.path(), &second);
+    crate::implementations::grok_build::session_file_access::record_access(
+        &shared_second,
+        canonical,
+    )
+    .await;
     let second_result = xai_tool_runtime::Tool::run(
         &SearchReplaceTool,
-        test_ctx(search_replace_resources(tmp.path(), &second)),
+        test_ctx(shared_second),
         search_replace_input("shared-seq.txt", "two\n", "three\n"),
     )
     .await
@@ -365,9 +401,15 @@ async fn search_replace_succeeds_when_a_sibling_only_has_a_soft_write_paths_assi
         "reminder must name the file: {note}"
     );
 
+    let shared = search_replace_resources(tmp.path(), "other-writer");
+    let canonical = crate::util::fs::try_canonicalize(&path)
+        .await
+        .unwrap_or_else(|_| path.clone());
+    crate::implementations::grok_build::session_file_access::record_access(&shared, canonical)
+        .await;
     let result = xai_tool_runtime::Tool::run(
         &SearchReplaceTool,
-        test_ctx(search_replace_resources(tmp.path(), "other-writer")),
+        test_ctx(shared),
         search_replace_input("reserved.txt", "keep\n", "overwrite\n"),
     )
     .await

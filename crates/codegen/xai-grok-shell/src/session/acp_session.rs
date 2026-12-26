@@ -1215,6 +1215,9 @@ impl InheritPoolSnapshot {
     }
 
     pub(crate) fn apply_to(&self, config: &mut xai_grok_sampler::SamplerConfig) {
+        if self.auth_pool.is_empty() {
+            return;
+        }
         config.auth_pool = self.auth_pool.clone();
         config.pool_token_refresher = self.pool_token_refresher.clone();
         config.pool_event_observer = self.pool_event_observer.clone();

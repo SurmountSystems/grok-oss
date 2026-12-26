@@ -13,12 +13,17 @@ use std::path::{Path, PathBuf};
 use xai_grok_pager_render::tui_screenshot::{
     capture_buffer_to_png_file, encode_ratatui_buffer_as_png,
 };
-use xai_grok_shell::session_bus::listen::send_screen_request;
+use xai_grok_shell::session_bus::listen::{send_screen_request, send_screen_subagent_request};
 use xai_grok_shell::session_bus::methods::{BusListContext, bus_sessions};
 use xai_grok_shell::session_bus::screen::{ScreenRequest, ScreenViewport, refuse_repo_png_path};
 
 /// Run `bus screen` against the session bus. Does not start a PTY.
-pub fn run_screen(session: Option<&str>, ansi: bool, png: Option<&Path>) -> Result<()> {
+pub fn run_screen(
+    session: Option<&str>,
+    ansi: bool,
+    png: Option<&Path>,
+    subagent: Option<&str>,
+) -> Result<()> {
     let (xdg, grok_home) = super::bus_cmd::runtime_paths()?;
     let session_id = match session {
         Some(name) => super::bus_cmd::resolve_unique_session(&xdg, &grok_home, name)?,
@@ -41,6 +46,38 @@ pub fn run_screen(session: Option<&str>, ansi: bool, png: Option<&Path>) -> Resu
             return super::bus_cmd::print_err("png_path");
         }
     }
+    if let Some(subagent_id) = subagent {
+        if !super::agent_view::subagent_screen::is_valid_subagent_id(subagent_id) {
+            return super::bus_cmd::print_err("invalid_subagent");
+        }
+        let request = ScreenRequest {
+            ansi,
+            png: png.map(Path::to_path_buf),
+            subagent: Some(subagent_id.to_owned()),
+        };
+        return match send_screen_subagent_request(&xdg, &session_id, &request) {
+            Ok(reply) => print_screen_reply(
+                reply.width,
+                reply.height,
+                &reply.rows,
+                reply.ansi.as_deref(),
+                ansi,
+                reply.png.as_deref(),
+                reply.subagent.as_deref(),
+            ),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::PermissionDenied
+                        | std::io::ErrorKind::InvalidInput
+                        | std::io::ErrorKind::InvalidData
+                ) =>
+            {
+                super::bus_cmd::print_err(&err.to_string())
+            }
+            Err(_) => super::bus_cmd::print_err("no_session"),
+        };
+    }
     #[cfg(unix)]
     if let Some(buffer) = super::bus_listen::last_presented_buffer_for(&session_id) {
         return print_screen_from_buffer(&buffer, ansi, png);
@@ -48,6 +85,7 @@ pub fn run_screen(session: Option<&str>, ansi: bool, png: Option<&Path>) -> Resu
     let request = ScreenRequest {
         ansi,
         png: png.map(Path::to_path_buf),
+        subagent: None,
     };
     match send_screen_request(&xdg, &session_id, &request) {
         Ok(reply) => print_screen_reply(
@@ -57,6 +95,7 @@ pub fn run_screen(session: Option<&str>, ansi: bool, png: Option<&Path>) -> Resu
             reply.ansi.as_deref(),
             ansi,
             reply.png.as_deref(),
+            None,
         ),
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
             super::bus_cmd::print_err(&err.to_string())
@@ -87,6 +126,7 @@ fn print_screen_from_buffer(buffer: &Buffer, ansi: bool, png: Option<&Path>) -> 
         viewport.ansi.as_deref(),
         ansi,
         png_written.as_deref(),
+        None,
     )
 }
 
@@ -97,6 +137,7 @@ fn print_screen_reply(
     stored_ansi: Option<&str>,
     want_ansi: bool,
     png: Option<&Path>,
+    subagent: Option<&str>,
 ) -> Result<()> {
     let mut extra = json!({
         "width": width,
@@ -120,7 +161,15 @@ fn print_screen_reply(
             object.insert("png".to_owned(), json!(png.display().to_string()));
         }
     }
-    super::bus_cmd::print_ok_fields("screen", extra, 0)
+    let kind = if let Some(subagent) = subagent {
+        if let Some(object) = extra.as_object_mut() {
+            object.insert("subagent".to_owned(), json!(subagent));
+        }
+        "screen.subagent"
+    } else {
+        "screen"
+    };
+    super::bus_cmd::print_ok_fields(kind, extra, 0)
 }
 
 /// Convert a stored last-presented buffer into a session-bus viewport.

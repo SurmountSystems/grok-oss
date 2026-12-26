@@ -19,6 +19,7 @@ use crate::sse;
 #[derive(Clone, Debug)]
 pub struct MockResponse {
     status: u16,
+    body: Option<&'static str>,
     reset_at: Option<u64>,
     success_text: String,
 }
@@ -27,6 +28,7 @@ impl MockResponse {
     pub fn streamed_success(text: impl Into<String>) -> Self {
         Self {
             status: 200,
+            body: None,
             reset_at: None,
             success_text: text.into(),
         }
@@ -35,9 +37,18 @@ impl MockResponse {
     pub fn status(code: u16) -> Self {
         Self {
             status: code,
+            body: None,
             reset_at: None,
             success_text: String::new(),
         }
+    }
+
+    pub fn monthly_usage_limit() -> Self {
+        let mut response = Self::status(402);
+        response.body = Some(
+            r#"{"code":"permission-denied","error":"Your team 61fab250-b2c1-40cf-b5b8-628e673a2eeb has reached its monthly additional usage limit. Please increase your monthly additional usage limit in your billing settings to continue making API requests."}"#,
+        );
+        response
     }
 
     pub fn with_reset_at(mut self, unix_secs: u64) -> Self {
@@ -83,6 +94,7 @@ impl MockApi {
                 let _ = addr_tx.send(addr);
                 let app = Router::new()
                     .route("/v1/chat/completions", post(handle_chat))
+                    .route("/v1/responses", post(handle_responses))
                     .with_state(state);
                 let _ = axum::serve(listener, app)
                     .with_graceful_shutdown(async move {
@@ -170,7 +182,31 @@ async fn handle_chat(
     (
         StatusCode::from_u16(canned.status).unwrap_or(StatusCode::TOO_MANY_REQUESTS),
         out_headers,
-        r#"{"error":{"message":"Rate limit exceeded"}}"#,
+        canned
+            .body
+            .unwrap_or(r#"{"error":{"message":"Rate limit exceeded"}}"#),
     )
         .into_response()
+}
+
+async fn handle_responses(
+    axum::extract::State(state): axum::extract::State<MockState>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let key = bearer_from(&headers);
+    let canned = state
+        .per_key
+        .lock()
+        .expect("mock api per-key lock")
+        .get(&key)
+        .cloned();
+    if canned.as_ref().is_none_or(|c| c.status == 200) {
+        state.seen.lock().expect("mock api seen lock").push(key);
+        let text = canned
+            .map(|c| c.success_text)
+            .unwrap_or_else(|| "ok".into());
+        let events = sse::responses_api_events(&text, "test-model");
+        return Sse::new(stream::iter(events.into_iter().map(Ok::<_, Infallible>))).into_response();
+    }
+    handle_chat(axum::extract::State(state), headers).await
 }

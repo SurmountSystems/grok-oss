@@ -202,6 +202,9 @@ impl PoolRefreshRouter {
                 reason: Some("no_leader".into()),
             }
         };
+        if result.result == "refreshed" {
+            SuperGrokPool::open(&self.home).invalidate_slot_secrets(user_id);
+        }
         match result.result.as_str() {
             "refreshed" => match SuperGrokPool::open(&self.home).read_secrets(user_id) {
                 Ok((key, refresh_token)) if key != held_key => {
@@ -285,6 +288,7 @@ impl PoolRefreshRouter {
                 },
             };
         }
+        pool.invalidate_slot_secrets(&request.user_id);
         let Ok((stored_key, refresh_token)) = pool.read_secrets(&request.user_id) else {
             return reply("failed", None);
         };
@@ -300,6 +304,7 @@ impl PoolRefreshRouter {
             return reply("failed", None);
         };
         // Re-read stored secrets immediately before the exchange.
+        pool.invalidate_slot_secrets(&request.user_id);
         let Ok((stored_key, refresh_token)) = pool.read_secrets(&request.user_id) else {
             return reply("failed", None);
         };
@@ -442,8 +447,8 @@ mod pool_leader_contract_tests {
     use crate::model::{AuthMode, GrokAuth};
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    struct CountingSlotRefresher {
-        calls: Arc<AtomicU32>,
+    pub(super) struct CountingSlotRefresher {
+        pub(super) calls: Arc<AtomicU32>,
     }
     #[async_trait::async_trait]
     impl PoolSlotRefresher for CountingSlotRefresher {
@@ -677,6 +682,128 @@ mod pool_leader_contract_tests {
             total(&routers),
             1,
             "the spent refresh token is never sent again"
+        );
+    }
+}
+
+#[cfg(test)]
+mod pool_cross_process_cache_tests {
+    use super::*;
+    use crate::credentials_store::test_hooks;
+    use crate::model::{AuthMode, GrokAuth};
+    use crate::pool::{pool_refresh_url, pool_secret_url};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn follower_reads_tokens_another_process_stored_after_leader_refresh() {
+        let _hooks = test_hooks::simulate_in_memory_keyring();
+        let dir = tempfile::tempdir().unwrap();
+        let _keyring = crate::pool::use_mock_keyring_for_pool_tests(dir.path());
+        let pool = SuperGrokPool::open(dir.path());
+        pool.add_account(
+            &GrokAuth {
+                key: "cross-process-old".into(),
+                auth_mode: AuthMode::Oidc,
+                user_id: "cross-process-user".into(),
+                email: Some("cross-process@example.com".into()),
+                refresh_token: Some("cross-process-old-refresh".into()),
+                ..GrokAuth::test_default()
+            },
+            &[],
+        )
+        .unwrap();
+        let (held, _) = pool.read_secrets("cross-process-user").unwrap();
+        assert_eq!(held, "cross-process-old");
+
+        // Another process holds leadership and stores new tokens without
+        // touching this process's credential cache.
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.path().join(POOL_LEADER_LOCK))
+            .unwrap();
+        lock.try_lock_exclusive().unwrap();
+        let listener = UnixListener::bind(dir.path().join(POOL_LEADER_SOCK)).unwrap();
+        let home = dir.path().to_path_buf();
+        let leader = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut line = String::new();
+            BufReader::new(read).read_line(&mut line).await.unwrap();
+            test_hooks::mock_seed(&pool_secret_url("cross-process-user"), "cross-process-new");
+            test_hooks::mock_seed(
+                &pool_refresh_url("cross-process-user"),
+                "cross-process-new-refresh",
+            );
+            SuperGrokPool::open(&home)
+                .clear_refresh_block("cross-process-user")
+                .unwrap();
+            let reply = SlotReply {
+                result: "refreshed".into(),
+                retry_after_secs: None,
+                reason: None,
+            };
+            let mut out = serde_json::to_string(&reply).unwrap();
+            out.push('\n');
+            write.write_all(out.as_bytes()).await.unwrap();
+        });
+
+        let follower = PoolRefreshRouter::new(
+            dir.path(),
+            Arc::new(super::pool_leader_contract_tests::CountingSlotRefresher {
+                calls: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            }),
+        );
+        let result = follower.refresh_slot("cross-process-user", &held).await;
+        leader.await.unwrap();
+        assert_eq!(
+            result,
+            RoutedPoolRefresh::Refreshed {
+                key: "cross-process-new".into(),
+                refresh_token: Some("cross-process-new-refresh".into()),
+            }
+        );
+        let loaded = pool.load_for_use(&[]).unwrap();
+        assert_eq!(loaded[0].key, "cross-process-new");
+        assert_eq!(
+            loaded[0].refresh_token.as_deref(),
+            Some("cross-process-new-refresh")
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn pool_reads_adopt_tokens_written_by_another_process() {
+        let _hooks = test_hooks::simulate_in_memory_keyring();
+        let dir = tempfile::tempdir().unwrap();
+        let _keyring = crate::pool::use_mock_keyring_for_pool_tests(dir.path());
+        let pool = SuperGrokPool::open(dir.path());
+        pool.add_account(
+            &GrokAuth {
+                key: "passive-old".into(),
+                auth_mode: AuthMode::Oidc,
+                user_id: "passive-user".into(),
+                email: Some("passive@example.com".into()),
+                refresh_token: Some("passive-old-refresh".into()),
+                ..GrokAuth::test_default()
+            },
+            &[],
+        )
+        .unwrap();
+        assert_eq!(pool.load_for_use(&[]).unwrap()[0].key, "passive-old");
+
+        test_hooks::mock_seed(&pool_secret_url("passive-user"), "passive-new");
+        test_hooks::mock_seed(&pool_refresh_url("passive-user"), "passive-new-refresh");
+        pool.clear_refresh_block("passive-user").unwrap();
+
+        let loaded = SuperGrokPool::open(dir.path()).load_for_use(&[]).unwrap();
+        assert_eq!(loaded[0].key, "passive-new");
+        assert_eq!(
+            loaded[0].refresh_token.as_deref(),
+            Some("passive-new-refresh")
         );
     }
 }

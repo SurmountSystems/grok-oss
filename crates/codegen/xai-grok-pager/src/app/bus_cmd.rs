@@ -267,9 +267,17 @@ fn run_command(command: &BusCommand) -> Result<()> {
             timeout,
         } => run_wait(session, state.as_deref(), *timeout),
         BusCommand::Plan { session } => run_plan(session),
-        BusCommand::Screen { session, ansi, png } => {
-            super::bus_screen::run_screen(session.as_deref(), *ansi, png.as_deref())
-        }
+        BusCommand::Screen {
+            session,
+            ansi,
+            png,
+            subagent,
+        } => super::bus_screen::run_screen(
+            session.as_deref(),
+            *ansi,
+            png.as_deref(),
+            subagent.as_deref(),
+        ),
         BusCommand::Resolve { name } => run_resolve(name),
         BusCommand::Subagents { session, depth } => run_subagents(session, *depth),
         BusCommand::Transcript {
@@ -2736,6 +2744,9 @@ mod tests {
                         }
                         got_expect = true;
                         break;
+                    }
+                    Some(AcceptedBus::Screen(pending)) => {
+                        let _ = pending.reply_error("subagent_screen_unsupported");
                     }
                     Some(AcceptedBus::Read) => {}
                     None => std::thread::sleep(Duration::from_millis(10)),

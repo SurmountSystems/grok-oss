@@ -389,10 +389,7 @@ pub(super) fn handle_exit_plan_mode(
     }
     if let Some(ref body) = state.plan_content {
         if agent.isolated_preview_shows_secondary_plan && source == PlanReviewSource::Inline {
-            agent.persist_session_plan_body_for(
-                xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY,
-                body,
-            );
+            agent.persist_inline_isolated_preview_body(body);
         } else {
             if source == PlanReviewSource::FileBacked {
                 agent.isolated_preview_shows_secondary_plan = false;

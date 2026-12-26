@@ -1123,3 +1123,102 @@ fn publish_live_sessions_syncs_restored_bus_arm_into_live_meta() {
     assert_eq!(row.connected_client.as_deref(), Some("Elephant"));
     unbind_live_session(&session);
 }
+
+/// Socket bound while unarmed, then session-load restore, then disconnect poll.
+/// The arm and restore file must stay. A real bus disconnect still clears both.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn rebuild_restore_after_socket_bind_keeps_arm_and_restore_file() {
+    use crate::app::agent_view::test_fixtures::make_agent;
+    use crate::app::app_view::tests::test_app;
+    use crate::app::bus_listen::{poll_connects, publish_live_sessions, unbind_live_session};
+    use xai_grok_shell::session_bus::methods::{BusListContext, bus_sessions};
+
+    let xdg = tempfile::Builder::new()
+        .prefix("e")
+        .tempdir_in("/tmp")
+        .expect("xdg");
+    let grok_home = tempfile::Builder::new()
+        .prefix("e")
+        .tempdir_in("/tmp")
+        .expect("grok_home");
+    std::fs::write(
+        grok_home.path().join("config.toml"),
+        "[bus]\nallow_act = true\n",
+    )
+    .expect("write bus config");
+    let _xdg = xai_grok_test_support::EnvGuard::set("XDG_RUNTIME_DIR", xdg.path());
+    let _relaunch = xai_grok_test_support::EnvGuard::set("GROK_REBUILD_RELAUNCH", "1");
+    let _thread_home = xai_dirs::set_thread_grok_home_for_tests(grok_home.path());
+    let session = unique_session("bind-rst");
+    let path = restore_path(xdg.path(), &session);
+
+    let mut live = BusArm::default();
+    live.connect_identity(&session, "e2e", "Elephant", None, true)
+        .expect("write restore file");
+    assert!(path.is_file(), "live connect writes the restore file");
+
+    let mut app = test_app();
+    let mut agent = make_agent();
+    agent.session.session_id = Some(agent_client_protocol::v1::schema::SessionId::new(
+        session.clone(),
+    ));
+    let agent_id = agent.session.id;
+    assert!(
+        !agent.bus_arm.is_armed(),
+        "bind must happen while bus_arm is unarmed"
+    );
+    app.agents.insert(agent_id, agent);
+
+    publish_live_sessions(&app);
+    let ctx = BusListContext {
+        xdg_runtime_dir: xdg.path(),
+        grok_home: grok_home.path(),
+    };
+    let start = Instant::now();
+    let mut saw_unconnected = false;
+    while start.elapsed() < Duration::from_secs(2) {
+        if let Ok(rows) = bus_sessions(&ctx)
+            && rows
+                .iter()
+                .any(|row| row.id == session && !row.act_armed && row.connected_client.is_none())
+        {
+            saw_unconnected = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        saw_unconnected,
+        "bind while unarmed must publish a socket with no connected client"
+    );
+
+    {
+        let agent = app.agents.get_mut(&agent_id).expect("agent");
+        super::restore_rebuild_bus_after_announce(&mut agent.bus_arm, &session);
+        assert!(
+            agent.bus_arm.is_armed(),
+            "session-load restore must arm bus_arm"
+        );
+        assert_eq!(agent.bus_arm.connected_client(), Some("Elephant"));
+    }
+    assert!(
+        path.is_file(),
+        "restore must leave the file so a later /rebuild can restore again"
+    );
+
+    poll_connects(&mut app);
+
+    let arm = &app.agents.get(&agent_id).expect("agent").bus_arm;
+    assert!(
+        arm.is_armed(),
+        "restore after bind must keep the arm after the disconnect poll"
+    );
+    assert_eq!(arm.connected_client(), Some("Elephant"));
+    assert!(
+        path.is_file(),
+        "restore file must stay after the disconnect poll"
+    );
+    unbind_live_session(&session);
+}

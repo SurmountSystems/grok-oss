@@ -924,6 +924,53 @@ fn read_session_plan_identity(cwd: &std::path::Path, sid: &str, identity: &str) 
         .unwrap_or_else(|_| panic!("session plan identity {identity}"))
 }
 
+fn is_crockford_ulid_for_test(text: &str) -> bool {
+    const CROCKFORD: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    text.len() == 26 && text.bytes().all(|b| CROCKFORD.contains(&b))
+}
+
+fn is_soft_plan_identity_name(name: &str) -> bool {
+    crate::slash::commands::plan::is_soft_plan_identity(name)
+}
+
+fn assert_soft_plan_words_plus_ulid(name: &str, words: &str) {
+    assert!(
+        crate::slash::commands::plan::is_soft_plan_identity(name),
+        "Isolated Preview identity must be two to six thoughtful words plus a ULID; got {name:?}"
+    );
+    assert!(
+        name.ends_with(".md"),
+        "Isolated Preview identity must end with .md; got {name:?}"
+    );
+    let stem = name.strip_suffix(".md").expect(".md");
+    let prefix = format!("{words}-");
+    assert!(
+        stem.starts_with(&prefix),
+        "Isolated Preview identity must start with {prefix:?}; got {name:?}"
+    );
+    let ulid = &stem[prefix.len()..];
+    assert!(
+        is_crockford_ulid_for_test(ulid),
+        "Isolated Preview identity must end with a 26-character Crockford ULID; got {name:?}"
+    );
+}
+
+fn assert_no_secondary_plan_md(cwd: &std::path::Path, sid: &str) {
+    let path = session_plan_dir(cwd, sid).join("secondary-plan.md");
+    assert!(
+        !path.is_file(),
+        "`/plan --soft` must not write secondary-plan.md; path={}",
+        path.display()
+    );
+}
+
+fn docked_preview_title(app: &AppView) -> Option<String> {
+    app.agents
+        .get(&AgentId(0))
+        .and_then(|agent| agent.line_viewer.as_ref())
+        .and_then(|viewer| viewer.title_override.clone())
+}
+
 fn concurrent_ulid_plan_files(cwd: &std::path::Path, sid: &str) -> Vec<(String, String)> {
     let dir = session_plan_dir(cwd, sid);
     let mut out = Vec::new();
@@ -934,7 +981,7 @@ fn concurrent_ulid_plan_files(cwd: &std::path::Path, sid: &str) -> Vec<(String, 
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if !xai_grok_shell::session::plan_file::is_plan_ulid_basename(&name) {
+        if !is_soft_plan_identity_name(&name) {
             continue;
         }
         let Ok(body) = std::fs::read_to_string(entry.path()) else {
@@ -2727,6 +2774,216 @@ fn plan_soft_does_not_collapse_exclusive_covering() {
     );
 }
 
+/// The first `/plan --soft` mints two to six thoughtful words plus a ULID.
+/// It does not write `secondary-plan.md`. The pane title is that filename.
+#[test]
+#[serial_test::serial(GROK_HOME)]
+fn plan_soft_first_isolated_preview_is_thoughtful_words_plus_ulid() {
+    let grok_home = tempfile::tempdir().expect("home");
+    let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", grok_home.path());
+    let proj = tempfile::tempdir().expect("cwd");
+    let cwd = proj.path().to_path_buf();
+    let sid = "plan-soft-first-thoughtful";
+    let primary = "# Primary plan stays\n\nDo not overwrite this primary plan.\n";
+    let mut app = make_app_with_agent(sid);
+    bind_session_home(&mut app, cwd.clone(), sid);
+    write_mill_session_plan_md(&cwd, sid, primary);
+    let _ = crate::app::dispatch::dispatch(
+        Action::SendPrompt("/plan --soft add feature".into()),
+        &mut app,
+    );
+    assert_no_secondary_plan_md(&cwd, sid);
+    let files = concurrent_ulid_plan_files(&cwd, sid);
+    assert_eq!(
+        files.len(),
+        1,
+        "first `/plan --soft` must mint one Isolated Preview file; got {files:?}"
+    );
+    let (name, body) = &files[0];
+    assert_soft_plan_words_plus_ulid(name, "add-feature");
+    assert!(
+        body.contains("add feature"),
+        "first Isolated Preview body must keep the feature; got {body:?}"
+    );
+    assert_eq!(
+        docked_preview_title(&app).as_deref(),
+        Some(name.as_str()),
+        "pane title must be the minted filename"
+    );
+    assert_eq!(
+        read_session_plan_identity(&cwd, sid, "plan.md"),
+        primary,
+        "`/plan --soft` must not rewrite primary plan.md"
+    );
+}
+
+/// A later Isolated Preview never replaces an earlier one. Two `/plan --soft`
+/// calls leave two thoughtful-words-plus-ULID files. The first body stays.
+#[test]
+#[serial_test::serial(GROK_HOME)]
+fn plan_soft_second_preview_keeps_first_file_and_body() {
+    let grok_home = tempfile::tempdir().expect("home");
+    let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", grok_home.path());
+    let proj = tempfile::tempdir().expect("cwd");
+    let cwd = proj.path().to_path_buf();
+    let sid = "plan-soft-two-files";
+    let primary = "# Primary plan stays\n\nDo not overwrite this primary plan.\n";
+    let mut app = make_app_with_agent(sid);
+    bind_session_home(&mut app, cwd.clone(), sid);
+    write_mill_session_plan_md(&cwd, sid, primary);
+    let _ = crate::app::dispatch::dispatch(
+        Action::SendPrompt("/plan --soft add feature one".into()),
+        &mut app,
+    );
+    let first_files = concurrent_ulid_plan_files(&cwd, sid);
+    assert_eq!(
+        first_files.len(),
+        1,
+        "first `/plan --soft` must mint one file; got {first_files:?}"
+    );
+    let (first_name, first_body) = &first_files[0];
+    assert_soft_plan_words_plus_ulid(first_name, "add-feature-one");
+    assert!(
+        first_body.contains("add feature one"),
+        "first Isolated Preview body must keep feature one; got {first_body:?}"
+    );
+    let first_name = first_name.clone();
+    let first_body = first_body.clone();
+    let _ = crate::app::dispatch::dispatch(
+        Action::SendPrompt("/plan --soft add feature two".into()),
+        &mut app,
+    );
+    assert_no_secondary_plan_md(&cwd, sid);
+    let files = concurrent_ulid_plan_files(&cwd, sid);
+    assert_eq!(
+        files.len(),
+        2,
+        "second `/plan --soft` must leave two Isolated Preview files; got {files:?}"
+    );
+    let after_first = files
+        .iter()
+        .find(|(name, _)| name == &first_name)
+        .expect("first Isolated Preview file must still exist");
+    assert_eq!(
+        after_first.1, first_body,
+        "second Isolated Preview must not overwrite the first body"
+    );
+    let second = files
+        .iter()
+        .find(|(name, _)| name != &first_name)
+        .expect("second Isolated Preview must mint a new file");
+    assert_soft_plan_words_plus_ulid(&second.0, "add-feature-two");
+    assert_ne!(
+        second.0, first_name,
+        "second Isolated Preview must not reuse the first filename"
+    );
+    assert!(
+        second.1.contains("add feature two"),
+        "second Isolated Preview body must keep feature two; got {:?}",
+        second.1
+    );
+    assert_eq!(
+        docked_preview_title(&app).as_deref(),
+        Some(second.0.as_str()),
+        "pane title must be the second minted filename"
+    );
+    assert_eq!(
+        read_session_plan_identity(&cwd, sid, "plan.md"),
+        primary,
+        "`/plan --soft` must not rewrite primary plan.md"
+    );
+}
+
+/// Zero usable words pad to `feature-plan-<ULID>.md`.
+#[test]
+#[serial_test::serial(GROK_HOME)]
+fn plan_soft_mint_pads_zero_usable_words() {
+    let grok_home = tempfile::tempdir().expect("home");
+    let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", grok_home.path());
+    let proj = tempfile::tempdir().expect("cwd");
+    let cwd = proj.path().to_path_buf();
+    let sid = "plan-soft-mint-zero";
+    let mut app = make_app_with_agent(sid);
+    bind_session_home(&mut app, cwd.clone(), sid);
+    let _ = crate::app::dispatch::dispatch(Action::SendPrompt("/plan --soft !!!".into()), &mut app);
+    assert_no_secondary_plan_md(&cwd, sid);
+    let files = concurrent_ulid_plan_files(&cwd, sid);
+    assert_eq!(
+        files.len(),
+        1,
+        "zero usable words must mint one Isolated Preview file; got {files:?}"
+    );
+    assert_soft_plan_words_plus_ulid(&files[0].0, "feature-plan");
+    assert_eq!(
+        docked_preview_title(&app).as_deref(),
+        Some(files[0].0.as_str()),
+        "pane title must be the padded zero-word filename"
+    );
+}
+
+/// One usable word pads to `{word}-plan-<ULID>.md`.
+#[test]
+#[serial_test::serial(GROK_HOME)]
+fn plan_soft_mint_pads_one_usable_word() {
+    let grok_home = tempfile::tempdir().expect("home");
+    let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", grok_home.path());
+    let proj = tempfile::tempdir().expect("cwd");
+    let cwd = proj.path().to_path_buf();
+    let sid = "plan-soft-mint-one";
+    let mut app = make_app_with_agent(sid);
+    bind_session_home(&mut app, cwd.clone(), sid);
+    let _ =
+        crate::app::dispatch::dispatch(Action::SendPrompt("/plan --soft Auth".into()), &mut app);
+    assert_no_secondary_plan_md(&cwd, sid);
+    let files = concurrent_ulid_plan_files(&cwd, sid);
+    assert_eq!(
+        files.len(),
+        1,
+        "one usable word must mint one Isolated Preview file; got {files:?}"
+    );
+    assert_soft_plan_words_plus_ulid(&files[0].0, "auth-plan");
+    assert_eq!(
+        docked_preview_title(&app).as_deref(),
+        Some(files[0].0.as_str()),
+        "pane title must be the padded one-word filename"
+    );
+}
+
+/// Two to six usable words stay as `{words}-<ULID>.md`. A seventh word is dropped.
+#[test]
+#[serial_test::serial(GROK_HOME)]
+fn plan_soft_mint_keeps_two_to_six_words() {
+    let grok_home = tempfile::tempdir().expect("home");
+    let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", grok_home.path());
+    let proj = tempfile::tempdir().expect("cwd");
+    let cwd = proj.path().to_path_buf();
+    let sid = "plan-soft-mint-six";
+    let mut app = make_app_with_agent(sid);
+    bind_session_home(&mut app, cwd.clone(), sid);
+    let _ = crate::app::dispatch::dispatch(
+        Action::SendPrompt("/plan --soft One Two Three Four Five Six Seven".into()),
+        &mut app,
+    );
+    assert_no_secondary_plan_md(&cwd, sid);
+    let files = concurrent_ulid_plan_files(&cwd, sid);
+    assert_eq!(
+        files.len(),
+        1,
+        "two to six words must mint one Isolated Preview file; got {files:?}"
+    );
+    assert_soft_plan_words_plus_ulid(&files[0].0, "one-two-three-four-five-six");
+    assert!(
+        !files[0].0.contains("seven"),
+        "a seventh word must not enter the Isolated Preview filename; got {:?}",
+        files[0].0
+    );
+    assert_eq!(
+        docked_preview_title(&app).as_deref(),
+        Some(files[0].0.as_str()),
+        "pane title must be the six-word filename"
+    );
+}
+
 /// A second `/plan --soft` while the first Isolated Preview is still in
 /// flight stores a new identity. It does not overwrite the first secondary
 /// body. It does not rewrite primary `plan.md`.
@@ -2746,20 +3003,28 @@ fn plan_soft_second_identity_keeps_the_first_secondary_body() {
         Action::SendPrompt("/plan --soft add feature one".into()),
         &mut app,
     );
-    let first =
-        read_session_plan_identity(&cwd, sid, xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY);
+    let first_files = concurrent_ulid_plan_files(&cwd, sid);
+    assert_eq!(
+        first_files.len(),
+        1,
+        "first `/plan --soft` must mint one Isolated Preview file; got {first_files:?}"
+    );
+    let (first_name, first) = &first_files[0];
+    assert_soft_plan_words_plus_ulid(first_name, "add-feature-one");
     assert!(
         first.contains("add feature one"),
-        "first `/plan --soft` must store feature one under secondary-plan.md; got {first:?}"
+        "first `/plan --soft` must store feature one under the minted Isolated Preview file; got {first:?}"
     );
+    let first_name = first_name.clone();
+    let first = first.clone();
     let _ = crate::app::dispatch::dispatch(
         Action::SendPrompt("/plan --soft add feature two".into()),
         &mut app,
     );
-    let first_after =
-        read_session_plan_identity(&cwd, sid, xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY);
-    assert!(
-        first_after.contains("add feature one"),
+    assert_no_secondary_plan_md(&cwd, sid);
+    let first_after = read_session_plan_identity(&cwd, sid, &first_name);
+    assert_eq!(
+        first_after, first,
         "second `/plan --soft` must keep the first secondary body; got {first_after:?}"
     );
     assert!(
@@ -2769,10 +3034,11 @@ fn plan_soft_second_identity_keeps_the_first_secondary_body() {
     let ulid_files = concurrent_ulid_plan_files(&cwd, sid);
     assert!(
         ulid_files.iter().any(|(name, body)| {
-            xai_grok_shell::session::plan_file::is_plan_ulid_basename(name)
+            is_soft_plan_identity_name(name)
+                && name != &first_name
                 && body.contains("add feature two")
         }),
-        "second `/plan --soft` must mint plan-<26 Crockford ULID>.md with feature two; got {ulid_files:?}"
+        "second `/plan --soft` must mint two to six thoughtful words plus a ULID with feature two; got {ulid_files:?}"
     );
     assert_eq!(
         read_session_plan_identity(&cwd, sid, "plan.md"),
@@ -2782,14 +3048,14 @@ fn plan_soft_second_identity_keeps_the_first_secondary_body() {
     let db = xai_grok_shell::util::grok_home::grok_home().join("grok_oss.db");
     if db.is_file() {
         let store = xai_grok_shell::grok_oss::open_at(&db).expect("grok_oss.db");
-        let secondary = store
-            .load_session_plan_body(sid, xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY)
+        let first_sql = store
+            .load_session_plan_body(sid, &first_name)
             .ok()
             .flatten();
-        if let Some(secondary) = secondary {
+        if let Some(first_sql) = first_sql {
             assert!(
-                secondary.contains("add feature one") && !secondary.contains("add feature two"),
-                "SQL secondary identity must keep feature one; got {secondary:?}"
+                first_sql.contains("add feature one") && !first_sql.contains("add feature two"),
+                "SQL first Isolated Preview identity must keep feature one; got {first_sql:?}"
             );
         }
     }
@@ -2822,35 +3088,34 @@ fn soft_plan_writes_a_new_feature_file_and_does_not_erase_the_older_one() {
         feature_markdown_names(&cwd.join("docs").join("features")).is_empty(),
         "a soft plan must not create a file under docs/features"
     );
-    let first =
-        read_session_plan_identity(&cwd, sid, xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY);
+    let files = concurrent_ulid_plan_files(&cwd, sid);
+    assert_eq!(
+        files.len(),
+        2,
+        "two `/plan --soft` calls must leave two Isolated Preview files; got {files:?}"
+    );
     assert!(
-        first.contains("add feature one"),
-        "feature one must remain stored under the first identity after feature two starts; got {first:?}"
+        files.iter().any(
+            |(name, body)| is_soft_plan_identity_name(name) && body.contains("add feature one")
+        ),
+        "feature one must remain stored under the first identity after feature two starts; got {files:?}"
     );
     let disk = read_session_plan_identity(&cwd, sid, "plan.md");
     assert_eq!(
         disk, primary,
         "a second soft plan must not erase primary plan.md"
     );
-    let agent = app.agents.get(&AgentId(0)).unwrap();
-    let docked = agent
-        .line_viewer
-        .as_ref()
-        .and_then(|viewer| viewer.title_override.as_deref())
-        .expect("the preview must show the docked session plan identity");
+    let docked =
+        docked_preview_title(&app).expect("the preview must show the docked session plan identity");
     assert!(
-        docked == xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY
-            || xai_grok_shell::session::plan_file::is_plan_ulid_basename(docked),
-        "the preview must show the docked identity, not docs/features; got {docked:?}"
+        is_soft_plan_identity_name(&docked),
+        "the preview must show the docked Isolated Preview identity, not docs/features; got {docked:?}"
     );
-    if docked != xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY {
-        let body = read_session_plan_identity(&cwd, sid, docked);
-        assert!(
-            body.contains("add feature two"),
-            "the docked identity must hold the second soft plan; got {body:?}"
-        );
-    }
+    let body = read_session_plan_identity(&cwd, sid, &docked);
+    assert!(
+        body.contains("add feature two"),
+        "the docked identity must hold the second soft plan; got {body:?}"
+    );
     let painted = leftover_isolated_preview_body(&app)
         .expect("second `/plan --soft` must paint Isolated Preview");
     assert!(
@@ -2887,21 +3152,18 @@ fn soft_plan_does_not_write_a_file_under_docs_features() {
         after, before,
         "a soft plan must not create a file under docs/features; before={before:?} after={after:?}"
     );
-    let session_plan = {
-        let cwd_str = cwd.to_string_lossy();
-        let encoded = urlencoding::encode(&cwd_str);
-        xai_grok_shell::util::grok_home::grok_home()
-            .join("sessions")
-            .join(encoded.as_ref())
-            .join(sid)
-            .join("secondary-plan.md")
-    };
-    let body = std::fs::read_to_string(&session_plan).unwrap_or_else(|_| {
-        panic!(
-            "the session plan must contain the plan body; missing {}",
-            session_plan.display()
-        )
-    });
+    assert_no_secondary_plan_md(&cwd, sid);
+    let files = concurrent_ulid_plan_files(&cwd, sid);
+    assert_eq!(
+        files.len(),
+        1,
+        "the session plan must be one Isolated Preview file; got {files:?}"
+    );
+    let (name, body) = &files[0];
+    assert!(
+        is_soft_plan_identity_name(name),
+        "the session plan must be two to six thoughtful words plus a ULID; got {name:?}"
+    );
     let painted = leftover_isolated_preview_body(&app)
         .expect("soft plan must paint the session plan in Isolated Preview");
     assert!(
@@ -2909,14 +3171,9 @@ fn soft_plan_does_not_write_a_file_under_docs_features() {
         "the session plan must contain the plan body the preview shows; file={body:?} painted={painted:?}"
     );
     assert_eq!(
-        app.agents
-            .get(&AgentId(0))
-            .unwrap()
-            .line_viewer
-            .as_ref()
-            .and_then(|viewer| viewer.title_override.as_deref()),
-        Some("secondary-plan.md"),
-        "the preview must show the session plan file"
+        docked_preview_title(&app).as_deref(),
+        Some(name.as_str()),
+        "the preview must show the minted session plan file"
     );
     assert!(
         !body.contains(operator_prompt),
@@ -2975,25 +3232,24 @@ fn soft_plan_presentation_creates_a_feature_file_and_does_not_start_until_approv
         feature_markdown_names(&features).is_empty(),
         "a soft plan must not create a file under docs/features"
     );
-    let session_plan = {
-        let cwd_str = cwd.to_string_lossy();
-        let encoded = urlencoding::encode(&cwd_str);
-        xai_grok_shell::util::grok_home::grok_home()
-            .join("sessions")
-            .join(encoded.as_ref())
-            .join(sid)
-            .join("secondary-plan.md")
-    };
-    let bytes = std::fs::read_to_string(&session_plan).expect("session plan");
-    assert_feature_plan_body(&bytes, operator_prompt, status_recap);
+    assert_no_secondary_plan_md(&cwd, sid);
+    let files = concurrent_ulid_plan_files(&cwd, sid);
+    assert_eq!(
+        files.len(),
+        1,
+        "the session plan must be one Isolated Preview file; got {files:?}"
+    );
+    let (name, bytes) = &files[0];
+    assert!(
+        is_soft_plan_identity_name(name),
+        "the session plan must be two to six thoughtful words plus a ULID; got {name:?}"
+    );
+    assert_feature_plan_body(bytes, operator_prompt, status_recap);
     let agent = app.agents.get(&AgentId(0)).unwrap();
     assert_eq!(
-        agent
-            .line_viewer
-            .as_ref()
-            .and_then(|viewer| viewer.title_override.as_deref()),
-        Some("secondary-plan.md"),
-        "the preview must show the session plan file"
+        docked_preview_title(&app).as_deref(),
+        Some(name.as_str()),
+        "the preview must show the minted session plan file"
     );
     let disk = {
         let cwd_str = cwd.to_string_lossy();
@@ -3092,16 +3348,23 @@ fn soft_plan_for_the_limits_menu_plans_use_limits_and_does_not_repeat_the_canned
         feature_markdown_names(&cwd.join("docs").join("features")).is_empty(),
         "a soft plan must not create a file under docs/features"
     );
-    let session_plan = {
-        let cwd_str = cwd.to_string_lossy();
-        let encoded = urlencoding::encode(&cwd_str);
-        xai_grok_shell::util::grok_home::grok_home()
-            .join("sessions")
-            .join(encoded.as_ref())
-            .join(sid)
-            .join("secondary-plan.md")
-    };
-    let bytes = std::fs::read_to_string(&session_plan).expect("session plan");
+    assert_no_secondary_plan_md(&cwd, sid);
+    let files = concurrent_ulid_plan_files(&cwd, sid);
+    assert_eq!(
+        files.len(),
+        1,
+        "the session plan must be one Isolated Preview file; got {files:?}"
+    );
+    let (name, bytes) = &files[0];
+    assert!(
+        is_soft_plan_identity_name(name),
+        "the session plan must be two to six thoughtful words plus a ULID; got {name:?}"
+    );
+    assert_eq!(
+        docked_preview_title(&app).as_deref(),
+        Some(name.as_str()),
+        "the preview must show the minted session plan file"
+    );
     assert!(
         !bytes.contains("instead of planning"),
         "compose_soft_feature_plan must not write the canned sentence; got {bytes:?}"

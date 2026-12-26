@@ -144,16 +144,74 @@ mod tests {
         }
     }
 
+    fn assert_unread_existing_refused(
+        result: &SearchReplaceOutput,
+        original: &str,
+        path: &std::path::Path,
+    ) {
+        match result {
+            SearchReplaceOutput::InvalidInput(msg) => {
+                assert!(
+                    msg.to_ascii_lowercase().contains("read"),
+                    "unread refusal should mention read: {msg}"
+                );
+            }
+            other => panic!("unread existing file must be refused, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            original,
+            "unread refusal must leave bytes unchanged"
+        );
+    }
+    #[tokio::test]
+    async fn search_replace_concise_refuses_unread_existing_file() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("test.txt");
+        let original = "hello world\n";
+        std::fs::write(&path, original).unwrap();
+        let tool = SearchReplaceConciseTool;
+        let resources = test_resources(tmp.path());
+        let result = xai_tool_runtime::Tool::run(
+            &tool,
+            test_ctx(resources.into_shared()),
+            make_input("test.txt", "hello", "goodbye"),
+        )
+        .await
+        .unwrap();
+        assert_unread_existing_refused(&result, original, &path);
+    }
+    async fn session_read(shared: crate::types::resources::SharedResources, rel: &str) {
+        let out = xai_tool_runtime::Tool::run(
+            &crate::implementations::grok_build::read_file::ReadFileTool,
+            test_ctx(shared),
+            crate::implementations::grok_build::read_file::ReadFileInput {
+                path: rel.to_string(),
+                offset: None,
+                limit: None,
+                pages: None,
+                format: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(out, crate::types::output::ReadFileOutput::FileContent(_)),
+            "session read of {rel} must succeed: {out:?}"
+        );
+    }
+
     #[tokio::test]
     async fn concise_tool_skips_read_guard() {
         let tmp = TempDir::new().unwrap();
         std::fs::write(tmp.path().join("test.txt"), "hello world\n").unwrap();
 
         let tool = SearchReplaceConciseTool;
-        let resources = test_resources(tmp.path());
+        let shared = test_resources(tmp.path()).into_shared();
+        session_read(shared.clone(), "test.txt").await;
 
         let input = make_input("test.txt", "hello", "goodbye");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared), input)
             .await
             .unwrap();
 
@@ -176,7 +234,8 @@ mod tests {
         std::fs::write(tmp.path().join("test.txt"), "aaa bbb aaa bbb aaa\n").unwrap();
 
         let tool = SearchReplaceConciseTool;
-        let resources = test_resources(tmp.path());
+        let shared = test_resources(tmp.path()).into_shared();
+        session_read(shared.clone(), "test.txt").await;
 
         let input = SearchReplaceInput {
             file_path: "test.txt".to_string(),
@@ -184,7 +243,7 @@ mod tests {
             new_string: "ccc".to_string(),
             replace_all: true,
         };
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared), input)
             .await
             .unwrap();
 

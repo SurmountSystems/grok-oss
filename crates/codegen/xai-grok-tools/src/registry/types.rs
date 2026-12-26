@@ -2570,6 +2570,15 @@ mod tests {
                     kind: None,
                 },
                 ToolConfig {
+                    id: "GrokBuild:read_file".to_string(),
+                    params: None,
+                    name_override: None,
+                    params_name_overrides: None,
+                    description_override: None,
+                    behavior_version: None,
+                    kind: None,
+                },
+                ToolConfig {
                     id: "GrokBuild:search_replace".to_string(),
                     params: Some(
                         serde_json::json!({ "skip_read_before_edit": true })
@@ -2592,6 +2601,15 @@ mod tests {
                 .finalize(config, ctx)
                 .expect("finalize should succeed — InputParam requirements are satisfied"),
         );
+        toolset
+            .call(
+                "read_file",
+                serde_json::json!({ "target_file": "test.txt" }),
+                "test-read",
+                None,
+            )
+            .await
+            .expect("read_file before search_replace");
         let result = toolset
             .call(
                 "search_replace",

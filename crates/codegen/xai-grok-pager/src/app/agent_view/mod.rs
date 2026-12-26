@@ -213,6 +213,7 @@ mod selection;
 mod session;
 mod session_mode;
 mod shell_completion;
+pub(crate) mod subagent_screen;
 mod subagent_takeover;
 mod subagents_list_feed;
 #[cfg(test)]
@@ -1466,9 +1467,9 @@ pub struct AgentView {
     /// Isolated Preview is showing the secondary plan from `/plan --soft`.
     /// Soft planning must not reset the primary session `plan.md`.
     pub(crate) isolated_preview_shows_secondary_plan: bool,
-    /// Last plan-revision Interject text. Isolated Preview secondary revise
-    /// stores `Update secondary-plan.md` here. Exclusive parked `/plan`
-    /// stores `Update plan.md`.
+    /// Last plan-revision Interject text. Isolated Preview Revise stores
+    /// `Update {displayed Isolated Preview filename}` here. Exclusive parked
+    /// `/plan` stores `Update plan.md`.
     pub(crate) last_isolated_preview_plan_feedback: Option<String>,
     /// Operator notes from the last Revise submit. A later Approve on the
     /// re-present must not wrap that leftover as this decision's review

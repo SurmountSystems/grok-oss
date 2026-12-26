@@ -18,6 +18,50 @@ pub(crate) fn accounts_tab_lines_from_home() -> Vec<String> {
     xai_grok_shell::auth::accounts_tab_lines(&map, pins.supergrok_identity, pins.use_console)
 }
 
+/// Accounts lines with `(current)` on the live pool account when that stored
+/// login exists. `live_account` is the masked pool label this session is
+/// using now (`live: true`). A pin that names a different login is not
+/// `(current)` on the Business tab.
+pub(crate) fn accounts_tab_lines_marking_live_account(live_account: Option<&str>) -> Vec<String> {
+    let mut lines = accounts_tab_lines_from_home();
+    let Some(live) = live_account
+        .map(str::trim)
+        .filter(|account| !account.is_empty())
+    else {
+        return lines;
+    };
+    for line in &mut lines {
+        let stripped = line
+            .strip_suffix(" (current)")
+            .unwrap_or(line.as_str())
+            .to_string();
+        if account_line_matches_live(&stripped, live) {
+            *line = format!("{stripped} (current)");
+        } else {
+            *line = stripped;
+        }
+    }
+    lines
+}
+
+fn account_line_matches_live(line: &str, live_account: &str) -> bool {
+    if line.contains(live_account) {
+        return true;
+    }
+    let email = line.split(" - ").next().unwrap_or(line).trim();
+    masked_account_email(email) == live_account
+}
+
+fn masked_account_email(email: &str) -> String {
+    match email.split_once('@') {
+        Some((local, domain)) => {
+            let prefix: String = local.chars().take(2).collect();
+            format!("{prefix}...@{domain}")
+        }
+        None => String::new(),
+    }
+}
+
 /// Paint the Accounts tab into `area`, one line per row, starting at the top.
 pub fn render_accounts_tab(buf: &mut Buffer, area: Rect, lines: &[String]) {
     for (index, line) in lines.iter().enumerate() {

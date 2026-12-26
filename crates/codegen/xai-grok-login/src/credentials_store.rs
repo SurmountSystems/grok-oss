@@ -1134,7 +1134,7 @@ pub mod test_hooks {
         }
     }
 
-    pub(super) fn mock_primary_active() -> bool {
+    pub(crate) fn mock_primary_active() -> bool {
         HOOKS.lock().expect("keyring test hooks lock").mock_primary
     }
 

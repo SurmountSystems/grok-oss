@@ -640,9 +640,33 @@ check-remote:
 	    echo "just check-remote: bubblewrap is not on the dev-shell PATH" >&2
 	    exit 2
 	  fi
-	  etc_copy=/home/nixbuilder/grok-oss-target/etc-overlay
-	  rm -rf "${etc_copy}"
-	  mkdir -p "${etc_copy}"
+	  etc_copy="$(mktemp -d /home/nixbuilder/grok-oss-target/etc-overlay.XXXXXX)" || exit $?
+	  sandbox_pid=""
+	  cleanup() {
+	    if [[ -n "${sandbox_pid}" ]]; then
+	      if kill -0 "${sandbox_pid}" 2>/dev/null; then
+	        kill -TERM "${sandbox_pid}" 2>/dev/null || true
+	        i=0
+	        while [[ $i -lt 20 ]]; do
+	          if ! kill -0 "${sandbox_pid}" 2>/dev/null; then
+	            break
+	          fi
+	          sleep 0.1
+	          i=$((i + 1))
+	        done
+	        if kill -0 "${sandbox_pid}" 2>/dev/null; then
+	          kill -KILL "${sandbox_pid}" 2>/dev/null || true
+	        fi
+	      fi
+	      wait "${sandbox_pid}" 2>/dev/null || true
+	      sandbox_pid=""
+	    fi
+	    rm -rf -- "${etc_copy}"
+	  }
+	  trap cleanup EXIT
+	  trap 'exit 129' HUP
+	  trap 'exit 130' INT
+	  trap 'exit 143' TERM
 	  # This copies readable entries from surmount-1 /etc and skips root-only files.
 	  while IFS= read -r -d '' src; do
 	    rel="${src#/etc/}"
@@ -668,7 +692,12 @@ check-remote:
 	  fi
 	  export GROK_CHECK_REMOTE_SANDBOX=1
 	  # Bubblewrap binds host /etc/passwd over the overlay copy.
-	  exec bwrap --dev-bind / / --tmpfs /tmp --bind "${etc_copy}" /etc --ro-bind /etc/passwd /etc/passwd --die-with-parent bash /home/nixbuilder/grok-oss-target/run-quality.sh
+	  sandbox_status=0
+	  bwrap --dev-bind / / --tmpfs /tmp --bind "${etc_copy}" /etc --ro-bind /etc/passwd /etc/passwd --die-with-parent bash /home/nixbuilder/grok-oss-target/run-quality.sh <&0 &
+	  sandbox_pid=$!
+	  wait "${sandbox_pid}" || sandbox_status=$?
+	  sandbox_pid=""
+	  exit "${sandbox_status}"
 	fi
 	export TMPDIR=/tmp
 	export TEMP=/tmp
@@ -906,9 +935,33 @@ test-remote *args: require_system
 	    echo "just test-remote: bubblewrap is not on the dev-shell PATH" >&2
 	    exit 2
 	  fi
-	  etc_copy=/home/nixbuilder/grok-oss-target/etc-overlay
-	  rm -rf "${etc_copy}"
-	  mkdir -p "${etc_copy}"
+	  etc_copy="$(mktemp -d /home/nixbuilder/grok-oss-target/etc-overlay.XXXXXX)" || exit $?
+	  sandbox_pid=""
+	  cleanup() {
+	    if [[ -n "${sandbox_pid}" ]]; then
+	      if kill -0 "${sandbox_pid}" 2>/dev/null; then
+	        kill -TERM "${sandbox_pid}" 2>/dev/null || true
+	        i=0
+	        while [[ $i -lt 20 ]]; do
+	          if ! kill -0 "${sandbox_pid}" 2>/dev/null; then
+	            break
+	          fi
+	          sleep 0.1
+	          i=$((i + 1))
+	        done
+	        if kill -0 "${sandbox_pid}" 2>/dev/null; then
+	          kill -KILL "${sandbox_pid}" 2>/dev/null || true
+	        fi
+	      fi
+	      wait "${sandbox_pid}" 2>/dev/null || true
+	      sandbox_pid=""
+	    fi
+	    rm -rf -- "${etc_copy}"
+	  }
+	  trap cleanup EXIT
+	  trap 'exit 129' HUP
+	  trap 'exit 130' INT
+	  trap 'exit 143' TERM
 	  while IFS= read -r -d '' src; do
 	    rel="${src#/etc/}"
 	    dest="${etc_copy}/${rel}"
@@ -932,7 +985,12 @@ test-remote *args: require_system
 	    exit 2
 	  fi
 	  export GROK_TEST_REMOTE_SANDBOX=1
-	  exec bwrap --dev-bind / / --tmpfs /tmp --bind "${etc_copy}" /etc --ro-bind /etc/passwd /etc/passwd --die-with-parent bash /home/nixbuilder/grok-oss-target/run-test-remote.sh
+	  sandbox_status=0
+	  bwrap --dev-bind / / --tmpfs /tmp --bind "${etc_copy}" /etc --ro-bind /etc/passwd /etc/passwd --die-with-parent bash /home/nixbuilder/grok-oss-target/run-test-remote.sh <&0 &
+	  sandbox_pid=$!
+	  wait "${sandbox_pid}" || sandbox_status=$?
+	  sandbox_pid=""
+	  exit "${sandbox_status}"
 	fi
 	export TMPDIR=/tmp
 	export TEMP=/tmp

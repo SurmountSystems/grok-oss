@@ -29,7 +29,8 @@ pub use client_identity::{
 };
 pub use ingest::{
     ConsiderLookChange, EmitSessionEnd, consider_look_change, dedupe_key, emit_session_end,
-    ingest_dir, maybe_flush_outbox, occupancy_path_is_nested, should_skip_ingest, ssh_argv,
+    flush_outbox_before_exit, ingest_dir, maybe_flush_outbox, occupancy_path_is_nested,
+    should_skip_ingest, ssh_argv,
 };
 pub use limits::limits_reply;
 pub use look_contract::{

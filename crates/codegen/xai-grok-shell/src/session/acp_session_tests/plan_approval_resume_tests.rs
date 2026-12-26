@@ -704,6 +704,16 @@ async fn same_batch_plan_write_before_exit_plan_mode_returns_new_body() {
                 )
                 .expect("bind_local_session");
 
+            let canonical_plan = dunce::canonicalize(&plan_path)
+                .unwrap_or_else(|_| plan_path.clone());
+            actor
+                .agent
+                .borrow()
+                .tool_bridge()
+                .update_resource(
+                    xai_grok_tools::implementations::grok_build::session_file_access::SessionFileAccessTracker::with_path(canonical_plan),
+                )
+                .await;
             // search_replace needs skip_read or a prior read; use empty
             // old_string only works for new files. Replace the full A body.
             let write_args = serde_json::json!({

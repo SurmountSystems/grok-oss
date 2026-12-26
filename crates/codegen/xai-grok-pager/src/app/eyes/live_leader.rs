@@ -117,6 +117,7 @@ fn run_bus_screen(session_id: &str, ansi: bool, png: Option<&Path>) -> Result<()
     let request = ScreenRequest {
         ansi,
         png: png.map(Path::to_path_buf),
+        subagent: None,
     };
     match send_screen_request(&xdg, session_id, &request) {
         Ok(reply) => {

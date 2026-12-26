@@ -22,10 +22,12 @@ use xai_grok_shell::session_bus::listen::{
     update_session_connected_label,
 };
 use xai_grok_shell::session_bus::look_contract::clip_last_line;
+#[cfg(not(test))]
+use xai_grok_shell::session_bus::maybe_flush_outbox;
 use xai_grok_shell::session_bus::{
     BgCommandRow, ClientIdentityCache, ConsiderLookChange, DescendantRow, EmitSessionEnd,
     IDENTITY_CACHE_MIN_INTERVAL, SubagentsSnapshot, consider_look_change, descendant_layer,
-    emit_session_end, maybe_flush_outbox, occupancy_path_is_nested, should_skip_ingest,
+    emit_session_end, occupancy_path_is_nested, should_skip_ingest,
 };
 use xai_grok_tools::implementations::editor_infra::format_soft_assignment_reminder;
 
@@ -366,6 +368,10 @@ enum PendingBus {
         session_id: String,
         pending: PendingSocketExpect,
     },
+    Screen {
+        session_id: String,
+        pending: xai_grok_shell::session_bus::listen::PendingSocketScreen,
+    },
     /// CLI look or Stream D already replied. Pulse the chip.
     Read { session_id: String },
 }
@@ -401,6 +407,10 @@ pub(crate) fn poll_connects(app: &mut AppView) -> bool {
                         session_id: id.clone(),
                         pending,
                     }),
+                    AcceptedBus::Screen(pending) => out.push(PendingBus::Screen {
+                        session_id: id.clone(),
+                        pending,
+                    }),
                     AcceptedBus::Read => out.push(PendingBus::Read {
                         session_id: id.clone(),
                     }),
@@ -414,6 +424,7 @@ pub(crate) fn poll_connects(app: &mut AppView) -> bool {
         let grok_home = xai_grok_config::grok_home();
         let allow_act = load_bus_config(&grok_home).allow_act;
         let mut acts = Vec::new();
+        let mut screens = Vec::new();
         for item in pending {
             match item {
                 PendingBus::Connect {
@@ -469,6 +480,12 @@ pub(crate) fn poll_connects(app: &mut AppView) -> bool {
                     handle_socket_expect(app, &session_id, pending);
                     note_armed_activity(app, &session_id);
                 }
+                PendingBus::Screen {
+                    session_id,
+                    pending,
+                } => {
+                    screens.push((session_id, pending));
+                }
                 PendingBus::Read { session_id } => {
                     note_armed_activity(app, &session_id);
                 }
@@ -480,6 +497,10 @@ pub(crate) fn poll_connects(app: &mut AppView) -> bool {
             }
             handle_socket_act(app, &session_id, act);
         }
+        for (session_id, pending) in screens {
+            handle_socket_screen(app, &session_id, pending);
+            note_armed_activity(app, &session_id);
+        }
     }
     let disconnected = apply_accepted_disconnects(app);
     let pulsing = app
@@ -488,6 +509,55 @@ pub(crate) fn poll_connects(app: &mut AppView) -> bool {
         .any(|agent| agent.bus_arm.take_pulse_poll_pending());
     let identity_painted = refresh_connected_identity_labels(app);
     painted || disconnected || pulsing || identity_painted
+}
+
+fn handle_socket_screen(
+    app: &AppView,
+    session_id: &str,
+    pending: xai_grok_shell::session_bus::listen::PendingSocketScreen,
+) {
+    let Some(agent) = app.agents.values().find(|agent| {
+        agent
+            .session
+            .session_id
+            .as_ref()
+            .is_some_and(|id| id.to_string() == session_id)
+    }) else {
+        let _ = pending.reply_error("no_session");
+        return;
+    };
+    let req = pending.request().clone();
+    let Some(child_id) = req.subagent.as_deref() else {
+        let _ = pending.reply_error("invalid_subagent");
+        return;
+    };
+    let area = last_presented_buffer_for(session_id)
+        .map(|buf| buf.area)
+        .unwrap_or_else(|| ratatui::layout::Rect::new(0, 0, 120, 50));
+    let buf = match super::agent_view::subagent_screen::render_subagent_offscreen(
+        agent, child_id, area,
+    ) {
+        Ok(buf) => buf,
+        Err(err) => {
+            let _ = pending.reply_error(err.wire_code());
+            return;
+        }
+    };
+    let viewport = if req.png.is_some() {
+        super::bus_screen::viewport_from_buffer_with_png(&buf)
+    } else {
+        super::bus_screen::viewport_from_buffer(&buf)
+    };
+    match xai_grok_shell::session_bus::screen::screen_snapshot(&agent.session.cwd, &req, &viewport)
+    {
+        Ok(mut reply) => {
+            reply.subagent = Some(child_id.to_owned());
+            let _ = pending.reply_ok(&reply);
+        }
+        Err(err) => {
+            let _ = pending.reply_error(err.code());
+        }
+    }
 }
 
 fn apply_act_client_label(app: &mut AppView, session_id: &str, act: &PendingSocketAct) -> bool {
@@ -1389,14 +1459,58 @@ fn ingest_look_if_changed(agent: &AgentView, next: &SessionLookState) {
         next,
         plan_path: plan_path_s.as_deref(),
     });
+    #[cfg(not(test))]
     maybe_flush_outbox(&grok_home);
     PREV_LOOK.with(|cell| {
         cell.borrow_mut().insert(session_id, next.clone());
     });
 }
 
+/// Queue look ingest for every live agent. Does not bind sockets or require `XDG_RUNTIME_DIR`.
+pub(crate) fn publish_ingest_looks(app: &AppView) {
+    for agent in app.agents.values() {
+        ingest_look_if_changed(agent, &look_state_from_agent(agent));
+    }
+}
+
 /// Queue `session_end` for one session id. Skips `AgentRole::Child` and `/subagents/` occupancy.
-pub(crate) fn emit_ingest_session_end(session_id: &str) {
+/// When `live` is set, look ingest and `session_end` use that agent; otherwise `INGEST_CTX`.
+pub(crate) fn emit_ingest_session_end(session_id: &str, live: Option<&AgentView>) {
+    if let Some(agent) = live {
+        if agent.session.session_id.is_none() {
+            return;
+        }
+        if skip_ingest_agent(agent) {
+            return;
+        }
+        let look = look_state_from_agent(agent);
+        let prev = PREV_LOOK.with(|cell| cell.borrow().get(session_id).cloned());
+        ingest_look_if_changed(agent, &look);
+        let grok_home = xai_grok_config::grok_home();
+        let occupancy = occupancy_path_for_agent(agent);
+        let session_title = ingest_session_title(agent);
+        let plan_path = ingest_plan_path(agent);
+        let plan_path_s = plan_path.as_ref().map(|p| p.to_string_lossy().into_owned());
+        let prev_state = prev
+            .as_ref()
+            .map(|p| p.state.as_str())
+            .unwrap_or(look.state.as_str());
+        emit_session_end(EmitSessionEnd {
+            grok_home: &grok_home,
+            session_id,
+            session_title: session_title.as_deref(),
+            turn_id: agent.session.ingest_turn_id(),
+            is_child: agent.child_link().is_some(),
+            occupancy_path: occupancy.as_deref(),
+            state: look.state.as_str(),
+            prev_state,
+            plan_path: plan_path_s.as_deref(),
+            pending_approval: look.pending_approval.as_deref(),
+        });
+        #[cfg(not(test))]
+        maybe_flush_outbox(&grok_home);
+        return;
+    }
     let ctx = INGEST_CTX.with(|cell| cell.borrow().get(session_id).cloned());
     let is_child = ctx.as_ref().is_some_and(|c| c.is_child);
     let occupancy = ctx.as_ref().and_then(|c| c.occupancy.clone());
@@ -1416,47 +1530,42 @@ pub(crate) fn emit_ingest_session_end(session_id: &str) {
         plan_path: ctx.as_ref().and_then(|c| c.plan_path.as_deref()),
         pending_approval: ctx.as_ref().and_then(|c| c.pending_approval.as_deref()),
     });
-    maybe_flush_outbox(&grok_home);
-}
-
-fn emit_ingest_session_end_for_agent(agent: &AgentView) {
-    let Some(id) = agent.session.session_id.as_ref() else {
-        return;
-    };
-    if skip_ingest_agent(agent) {
-        return;
-    }
-    let grok_home = xai_grok_config::grok_home();
-    let occupancy = occupancy_path_for_agent(agent);
-    let session_id = id.to_string();
-    let session_title = ingest_session_title(agent);
-    let plan_path = ingest_plan_path(agent);
-    let plan_path_s = plan_path.as_ref().map(|p| p.to_string_lossy().into_owned());
-    let look = look_state_from_agent(agent);
-    let prev = PREV_LOOK.with(|cell| cell.borrow().get(&session_id).cloned());
-    let prev_state = prev
-        .as_ref()
-        .map(|p| p.state.as_str())
-        .unwrap_or(look.state.as_str());
-    emit_session_end(EmitSessionEnd {
-        grok_home: &grok_home,
-        session_id: &session_id,
-        session_title: session_title.as_deref(),
-        turn_id: agent.session.ingest_turn_id(),
-        is_child: agent.child_link().is_some(),
-        occupancy_path: occupancy.as_deref(),
-        state: look.state.as_str(),
-        prev_state,
-        plan_path: plan_path_s.as_deref(),
-        pending_approval: look.pending_approval.as_deref(),
-    });
+    #[cfg(not(test))]
     maybe_flush_outbox(&grok_home);
 }
 
 /// Queue `session_end` for every non-child live agent on TUI/process exit.
 pub(crate) fn emit_ingest_session_ends(app: &AppView) {
     for agent in app.agents.values() {
-        emit_ingest_session_end_for_agent(agent);
+        let Some(id) = agent.session.session_id.as_ref() else {
+            continue;
+        };
+        emit_ingest_session_end(&id.to_string(), Some(agent));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn apply_effects_for_ingest_tests(
+    app: &mut AppView,
+    effects: Vec<super::actions::Effect>,
+) {
+    use super::actions::TaskResult;
+    use super::effects::{self, RestoreProgressMsg};
+    use tokio::task::JoinSet;
+
+    let flags = super::event_loop::session_flags_for_effects(app, &effects);
+    let mut tasks = JoinSet::<TaskResult>::new();
+    let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel::<RestoreProgressMsg>();
+    for effect in effects {
+        let _ = effects::execute(
+            effect,
+            &mut tasks,
+            &app.acp_tx,
+            &app.cwd,
+            app,
+            &flags,
+            &progress_tx,
+        );
     }
 }
 
@@ -3104,6 +3213,7 @@ mod look_stream_d_activity_tests {
         let request = xai_grok_shell::session_bus::screen::ScreenRequest {
             ansi: false,
             png: Some(path.clone()),
+            subagent: None,
         };
         let reply = xai_grok_shell::session_bus::listen::send_screen_request(
             armed.xdg.path(),
@@ -3442,3 +3552,11 @@ mod ingest_plan_path_resolve_tests {
         assert_eq!(ingest_plan_path(&agent), Some(ulid_path));
     }
 }
+
+#[cfg(test)]
+#[path = "bus_listen_quit_idle_tests.rs"]
+mod bus_listen_quit_idle_tests;
+
+#[cfg(test)]
+#[path = "bus_listen_unregister_look_tests.rs"]
+mod bus_listen_unregister_look_tests;

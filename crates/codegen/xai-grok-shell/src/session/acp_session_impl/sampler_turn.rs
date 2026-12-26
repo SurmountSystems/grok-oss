@@ -1054,7 +1054,9 @@ impl SessionActor {
             sampling.api_key = self.sampler_handle.current_api_key().await;
         }
         // Ranked overlay must not replace the login JWT chat credentials already hold.
-        if chat_holds_live_sampler_jwt {
+        // Pooled mode owns its live slot key; never clobber it with auth.json's JWT.
+        let pooled_live = xai_grok_sampler::pool_failover::active_key_is_pool_slot(&sampling);
+        if chat_holds_live_sampler_jwt && !pooled_live {
             sampling.api_key = live_sampler_jwt.clone();
         }
         if sampling.api_key.as_ref().is_none_or(|key| key.is_empty()) {
@@ -1063,9 +1065,11 @@ impl SessionActor {
                 None,
             );
         }
-        if crate::agent::inference_override::reconstruct_installs_inherited_session_bearer_resolver(
-            use_bearer_resolver,
-        ) && let Some(am) = self.auth_manager.as_ref()
+        if !pooled_live
+            && crate::agent::inference_override::reconstruct_installs_inherited_session_bearer_resolver(
+                use_bearer_resolver,
+            )
+            && let Some(am) = self.auth_manager.as_ref()
         {
             sampling.bearer_resolver = Some(
                 xai_grok_login::credential_provider::InheritedSessionBearerResolver::shared(
@@ -1777,6 +1781,29 @@ impl SessionActor {
         use xai_grok_sampler::SamplingErrorKind;
         let (streamed_output, mid_stream_retries) = self.live_streamed_retry_fields();
         let transient = transient.overlay_live_streamed(streamed_output, mid_stream_retries);
+
+        // Every pool slot already returned an exhausted-limit error. This is
+        // not a rejected login: do not refresh auth.json or resubmit the turn.
+        if matches!(error.kind, SamplingErrorKind::Auth)
+            && error.message.starts_with("Every pool slot is out (")
+            && error.message.contains("; last: exhausted)")
+        {
+            self.mark_turn_usage_unaccounted();
+            self.log_terminal_failure("api", Some(402), &error.message);
+            self.send_xai_notification(XaiSessionUpdate::RetryState(
+                crate::extensions::notification::RetryState::Failed {
+                    error_type: "api".to_string(),
+                    message: error.message.clone(),
+                },
+            ))
+            .await;
+            let data = crate::sampling::error::terminal_error_data(
+                error.message,
+                Some(402),
+                SamplingErrorKind::Api,
+            );
+            return Err(acp::Error::internal_error().data(data));
+        }
 
         // On an in-flight salvage continuation, a max-tokens failure or a probable context overflow is not terminal.
         // Return before the budgeted-child rewrites so the marker survives for workflow children.

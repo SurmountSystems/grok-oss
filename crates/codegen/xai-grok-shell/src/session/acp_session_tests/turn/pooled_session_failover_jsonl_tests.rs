@@ -59,7 +59,12 @@ fn retry_surfaces_429() -> xai_grok_sampler::RetryPolicy {
     }
 }
 
-async fn actor_under_test(mock: &MockApi) -> Arc<SessionActor> {
+async fn actor_under_test_unshared(
+    mock: &MockApi,
+) -> (
+    SessionActor,
+    tokio::sync::mpsc::UnboundedReceiver<xai_grok_sampler::SamplingEvent>,
+) {
     unsafe { std::env::set_var("GROK_DISABLE_SHARED_RATE_LIMIT", "1") };
     let retry_policy = retry_surfaces_429();
     let sampling_cfg = xai_grok_sampler::SamplerConfig {
@@ -100,17 +105,27 @@ async fn actor_under_test(mock: &MockApi) -> Arc<SessionActor> {
     cfg.rate_limit_retry_threshold = Some(xai_grok_sampler::RATE_LIMIT_RETRY_DISABLED);
     actor.chat_state_handle.update_sampling_config(cfg);
 
+    (actor, sampler_event_rx)
+}
+
+fn start_actor_drainer(
+    (actor, mut sampler_event_rx): (
+        SessionActor,
+        tokio::sync::mpsc::UnboundedReceiver<xai_grok_sampler::SamplingEvent>,
+    ),
+) -> Arc<SessionActor> {
     let actor = Arc::new(actor);
-    {
-        let drainer = actor.clone();
-        let mut sampler_event_rx = sampler_event_rx;
-        tokio::task::spawn_local(async move {
-            while let Some(event) = sampler_event_rx.recv().await {
-                drainer.handle_sampling_event(event).await;
-            }
-        });
-    }
+    let drainer = actor.clone();
+    tokio::task::spawn_local(async move {
+        while let Some(event) = sampler_event_rx.recv().await {
+            drainer.handle_sampling_event(event).await;
+        }
+    });
     actor
+}
+
+async fn actor_under_test(mock: &MockApi) -> Arc<SessionActor> {
+    start_actor_drainer(actor_under_test_unshared(mock).await)
 }
 
 async fn conversation_request(actor: &Arc<SessionActor>) -> ConversationRequest {
@@ -256,4 +271,158 @@ async fn a_pooled_session_turn_that_fails_over_writes_one_failover_line_to_unifi
             "unified JSONL must not contain {secret}: {raw}"
         );
     }
+}
+
+/// Live case: an OIDC main session with four pool slots, all carrying a
+/// transient refresh backoff. The first slots return the exact HTTP 402
+/// monthly-usage error; the turn must move through the pool on the wire.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn oidc_pooled_session_402_monthly_limit_fails_over_across_four_slots() {
+    let home = tempfile::TempDir::new().expect("temp grok home");
+    let _thread_home = xai_dirs::set_thread_grok_home_for_tests(home.path());
+    let _thread_log = xai_grok_telemetry::unified_log::redirect_this_thread_for_tests(
+        home.path().join("unified.jsonl"),
+    );
+    xai_grok_telemetry::unified_log::redirect_to_temp_for_tests();
+    let _thread_file_store =
+        xai_grok_login::credentials_store::force_file_backend_on_this_thread_for_tests();
+    let _disable_shared = EnvGuard::set("GROK_DISABLE_SHARED_RATE_LIMIT", "1");
+    let _no_grok_key = EnvGuard::unset("GROK_API_KEY");
+    let _no_grok_base = EnvGuard::unset("GROK_API_BASE");
+    let _no_code_key = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
+    let _no_xai_key = EnvGuard::unset("XAI_API_KEY");
+    let _no_openai_key = EnvGuard::unset("OPENAI_API_KEY");
+    let _no_openai_base = EnvGuard::unset("OPENAI_BASE_URL");
+
+    let mock = MockApi::start().await;
+    let pool = SuperGrokPool::open(home.path());
+    let keys: Vec<String> = (1..=4)
+        .map(|n| format!("oidc-402-pool-slot-{n}-key"))
+        .collect();
+    for (i, key) in keys.iter().enumerate() {
+        let user = format!("oidc-402-pool-user-{}", i + 1);
+        pool.add_account(
+            &GrokAuth {
+                key: key.clone(),
+                auth_mode: xai_grok_login::AuthMode::Oidc,
+                user_id: user.clone(),
+                email: Some(format!("oidc-402-{}@example.com", i + 1)),
+                refresh_token: Some(format!("{key}-refresh")),
+                ..Default::default()
+            },
+            &[],
+        )
+        .expect("seed pool slot");
+        pool.set_refresh_block(
+            &user,
+            jiff::Timestamp::now() + jiff::SignedDuration::from_mins(30),
+            "failed",
+        )
+        .expect("refresh backoff");
+        mock.on_key(key, MockResponse::monthly_usage_limit());
+    }
+    let main_key = "oidc-402-main-login-key";
+    mock.on_key(main_key, MockResponse::monthly_usage_limit());
+
+    let outcome = tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut actor = actor_under_test_unshared(&mock).await;
+            let inner = &mut actor.0;
+
+            let am = Arc::new(xai_grok_login::AuthManager::new(
+                home.path(),
+                xai_grok_login::GrokComConfig {
+                    auto_use_included_limits: true,
+                    ..Default::default()
+                },
+            ));
+            am.hot_swap(GrokAuth {
+                key: main_key.into(),
+                auth_mode: xai_grok_login::AuthMode::Oidc,
+                refresh_token: Some("oidc-402-main-refresh".into()),
+                expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
+                ..GrokAuth::test_default()
+            });
+            inner.auth_manager = Some(am);
+            inner.auth_method_id = test_auth_method_id("cached_token");
+            inner
+                .model_auth_memo
+                .replace(Some(crate::session::acp_session::ModelAuthMemo {
+                    model_id: "test".to_string(),
+                    facts: crate::agent::config::ModelAuthFacts {
+                        byok: crate::agent::auth_method::ModelByok::NotByok,
+                        auth_scheme: Default::default(),
+                    },
+                    provider: None,
+                }));
+            inner.sampler_handle.set_api_key(Some(main_key.into()));
+            let mut creds = inner.chat_state_handle.get_credentials().await;
+            creds.api_key = Some(main_key.into());
+            creds.auth_type = xai_chat_state::AuthType::SessionToken;
+            inner.chat_state_handle.update_credentials(creds);
+            let mut cfg = inner
+                .chat_state_handle
+                .get_sampling_config()
+                .await
+                .expect("sampling config");
+            cfg.api_backend = xai_grok_sampling_types::ApiBackend::Responses;
+            inner.chat_state_handle.update_sampling_config(cfg);
+
+            let actor = start_actor_drainer(actor);
+
+            let logged = actor.with_pooled_slot_log_ctx(serde_json::json!({})).await;
+            assert_eq!(logged.get("slots").and_then(|v| v.as_u64()), Some(4));
+            assert!(
+                logged.get("pool_slot").is_some(),
+                "logged context: {logged}"
+            );
+
+            let request = conversation_request(&actor).await;
+            let mut budget = actor.rate_limit_wait_budget(None);
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(8),
+                actor.run_turn_via_sampler(
+                    request,
+                    &mut budget,
+                    transient_state(0, true),
+                    false,
+                    TurnParkState::Fresh,
+                ),
+            )
+            .await
+            .expect("pooled 402 turn should finish");
+            match outcome {
+                Err(error) => format!("error: {error:?}"),
+                Ok(SamplerTurnOutcome::Response(_, _)) => "response".to_string(),
+                Ok(SamplerTurnOutcome::CompactAndResubmit) => "compact".to_string(),
+                Ok(SamplerTurnOutcome::RefreshAuthAndResubmit { .. }) => "refresh auth".to_string(),
+                Ok(SamplerTurnOutcome::EndChildWithoutCompact) => "end child".to_string(),
+                Ok(SamplerTurnOutcome::RetryTransient { .. }) => "retry transient".to_string(),
+                Ok(SamplerTurnOutcome::StayUpUnfinishedL2) => "stay up".to_string(),
+            }
+        })
+        .await;
+
+    let seen = mock.seen_api_keys();
+    let mut sorted = seen.clone();
+    sorted.sort();
+    let mut expected = keys.clone();
+    expected.sort();
+    assert_eq!(
+        sorted, expected,
+        "HTTP 402 must try every pool slot exactly once; sent: {seen:?}"
+    );
+    let snapshot = xai_grok_telemetry::unified_log::snapshot_log().unwrap_or_default();
+    let lines = failover_jsonl_lines(&snapshot);
+    assert_eq!(
+        lines.len(),
+        4,
+        "three failovers and one all-slots-out event; log:\n{}",
+        String::from_utf8_lossy(&snapshot)
+    );
+    assert!(
+        outcome.starts_with("error:") && outcome.contains("Every pool slot is out"),
+        "every slot returned 402; outcome: {outcome}"
+    );
 }

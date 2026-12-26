@@ -518,7 +518,16 @@ pub(crate) fn restore_rebuild_bus_after_announce(arm: &mut BusArm, session_id: &
     }
     let grok_home = xai_grok_config::grok_home();
     let allow_act = xai_grok_shell::session_bus::config::load_bus_config(&grok_home).allow_act;
-    let _ = arm.try_restore_rebuild(session_id, allow_act);
+    if !arm.try_restore_rebuild(session_id, allow_act) {
+        return;
+    }
+    // Socket may already be bound unarmed; copy identity once so the first
+    // disconnect poll sees a connected client. Not every frame.
+    if let (Some(client_id), Some(display)) = (arm.connected_client_id(), arm.connected_client()) {
+        let _ = xai_grok_shell::session_bus::listen::set_session_connected_identity(
+            session_id, client_id, display,
+        );
+    }
 }
 
 #[cfg(test)]

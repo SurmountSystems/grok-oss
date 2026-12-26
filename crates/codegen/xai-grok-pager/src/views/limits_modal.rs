@@ -222,6 +222,16 @@ fn super_grok_pool_section_lines(
     lines
 }
 
+fn pool_header_reset_for_tab(snap: &LimitsSnapshot, business_tab: bool) -> Option<Timestamp> {
+    let report = snap.pool_usage.as_ref()?;
+    report
+        .accounts
+        .iter()
+        .filter(|acct| pool_account_belongs_on_tab(acct, business_tab))
+        .filter_map(|acct| acct.next_reset)
+        .min()
+}
+
 fn pooled_used_pct_for_tab(snap: &LimitsSnapshot, business_tab: bool) -> Option<f64> {
     let report = snap.pool_usage.as_ref()?;
     let accounts: Vec<&xai_grok_shell::auth::PoolAccountUsage> = report
@@ -430,7 +440,7 @@ fn format_pool_account_row(
         _ => String::new(),
     };
     format!(
-        "  {}  {}{plan_bit}  {bar}  {used}  {remaining}{current}{reset_bit}",
+        "  {}  {}{current}{plan_bit}  {bar}  {used}  {remaining}{reset_bit}",
         acct.order, acct.account
     )
 }
@@ -1106,9 +1116,11 @@ fn missing_session_line(role: xai_grok_shell::auth::SupergrokAccountRole) -> &'s
 ///
 /// One `Limits` heading and one `Credits` heading. The plan row is this
 /// tab's identity only. Included usage is that account's percent remaining.
-/// Prepaid balance is that account's own cents when the billing response
-/// has them. Empty fields stay empty. A missing session adds one line.
-/// The other account's dollars stay off this tab.
+/// On the Business tab, when pooled usage is known, Included usage is the
+/// pooled total remaining percent. Prepaid balance is that account's own
+/// cents when the billing response has them. Empty fields stay empty. A
+/// missing session adds one line. The other account's dollars stay off this
+/// tab.
 fn personal_snapshot_poll_outcome_is_reauth() -> bool {
     let home = limits_reading_grok_home();
     let Some(doc) = xai_grok_shell::auth::read_limits_snapshot_file(&home) else {
@@ -1179,12 +1191,18 @@ fn account_section_lines(
     }
     lines.push(heavy_row_line(role, &fields, pooled));
     if let Some(period_end) = fields.period_end {
-        lines.push(format!(
-            "Resets in: {}",
-            format_reset_countdown(now, period_end)
-        ));
+        let business = role == xai_grok_shell::auth::SupergrokAccountRole::Business;
+        let same_as_pool = snap
+            .and_then(|s| pool_header_reset_for_tab(s, business))
+            .is_some_and(|reset| reset == period_end);
+        if !same_as_pool {
+            lines.push(format!(
+                "Resets in: {}",
+                format_reset_countdown(now, period_end)
+            ));
+        }
     }
-    if let Some(figure) = limits_percent_figure(fields.usage_pct) {
+    if let Some(figure) = limits_percent_figure(pooled.or(fields.usage_pct)) {
         lines.push(format!("  Included usage: {figure}"));
     }
     if let Some(flag) = fields.unified {
@@ -1852,7 +1870,22 @@ pub fn render_limits_modal(
         &state.snapshot,
     );
     let section_count = sections.len();
-    let account_lines = super::accounts_tab::accounts_tab_lines_from_home();
+    let live_account = if on_credits_tab {
+        state.snapshot.pool_usage.as_ref().and_then(|report| {
+            report
+                .accounts
+                .iter()
+                .find(|acct| acct.live)
+                .map(|acct| acct.account.as_str())
+        })
+    } else {
+        None
+    };
+    let account_lines = if on_credits_tab {
+        super::accounts_tab::accounts_tab_lines_marking_live_account(live_account)
+    } else {
+        super::accounts_tab::accounts_tab_lines_from_home()
+    };
     let account_count = account_lines.len();
     let mut body = account_lines;
     body.append(&mut sections);
@@ -1885,11 +1918,7 @@ pub fn render_limits_modal(
         } else {
             raw
         };
-        if is_pool_seat_row(&display_src) {
-            display_lines.push(display_src);
-        } else {
-            display_lines.extend(wrap_plain_line(&display_src, width));
-        }
+        display_lines.extend(wrap_plain_line(&display_src, width));
         if is_account {
             account_display_len = display_lines.len();
         }
@@ -2970,6 +2999,241 @@ mod tests {
         assert!(
             p3.contains("(current)") && !p1.contains("(current)"),
             "{owed}. painted (current) follows the live identity, not slot 1: p1={p1} p3={p3}"
+        );
+    }
+
+    fn paint_limits_tab_at_size(
+        state: &mut LimitsModalState,
+        tab: usize,
+        now: Timestamp,
+        width: u16,
+        height: u16,
+    ) -> String {
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, width, height);
+        state.window.active_tab = tab;
+        let mut buf = Buffer::empty(area);
+        render_limits_modal(&mut buf, area, state, &theme, false, now);
+        painted_lines(&buf, area).join("\n")
+    }
+
+    /// Painted Business-tab seat text at a terminal width, including wrap
+    /// continuation lines after the account row.
+    fn painted_seat_text(painted: &str, account: &str) -> String {
+        let lines: Vec<&str> = painted.lines().collect();
+        let Some(idx) = lines.iter().position(|line| line.contains(account)) else {
+            return String::new();
+        };
+        let mut parts = Vec::new();
+        for line in lines.iter().skip(idx) {
+            let inner = inner_card_line(line);
+            if parts.is_empty() {
+                parts.push(inner.to_string());
+                continue;
+            }
+            if inner.is_empty()
+                || inner.contains('@')
+                || inner.contains("total ")
+                || inner.contains("pool:")
+                || inner.contains("Resets in:")
+            {
+                break;
+            }
+            parts.push(inner.to_string());
+        }
+        parts.join(" ")
+    }
+
+    #[test]
+    fn business_tab_seat_row_full_text_fits_80_and_93_columns() {
+        let (snap, now) = snapshot_with_pool(four_ok_team_slots_own_percent_report());
+        let owed = "Business tab seat rows at 80-column and 93-column terminals keep the full remaining percent and (current) on the live seat, with no cut text such as 100% remain";
+        for width in [80_u16, 93] {
+            let mut state = LimitsModalState::new(snap.clone());
+            let painted = paint_limits_tab_at_size(&mut state, CREDITS_TAB, now, width, 50);
+            for (account, remaining, used, is_current) in [
+                ("t1...@example.com", "63% remaining", "37% used", true),
+                ("t2...@example.com", "100% remaining", "0% used", false),
+                ("t3...@example.com", "100% remaining", "0% used", false),
+                ("t4...@example.com", "100% remaining", "0% used", false),
+            ] {
+                let seat = painted_seat_text(&painted, account);
+                assert!(
+                    !seat.is_empty(),
+                    "{owed}. painted {width}-column card must include {account}:\n{painted}"
+                );
+                assert!(
+                    seat.contains(remaining)
+                        && seat.contains(used)
+                        && has_compact_progress_bar(&seat),
+                    "{owed}. {width}-column seat {account} must keep remaining and used percent in the painted text: {seat}\n{painted}"
+                );
+                assert!(
+                    !seat.contains(" remain") || seat.contains("remaining"),
+                    "{owed}. {width}-column seat {account} must not cut remaining to remain: {seat}\n{painted}"
+                );
+                if is_current {
+                    assert!(
+                        seat.contains("(current)"),
+                        "{owed}. {width}-column live seat must show (current) in full: {seat}\n{painted}"
+                    );
+                } else {
+                    assert!(
+                        !seat.contains("(current)"),
+                        "{owed}. {width}-column non-live seat must not show (current): {seat}\n{painted}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn business_tab_accounts_current_matches_live_seat() {
+        let home = tempfile::TempDir::new().expect("temp GROK_HOME");
+        let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+        {
+            use xai_grok_shell::auth::limits_pins::{LimitsPins, MeterSource, save_limits_pins};
+            use xai_grok_shell::auth::{
+                AuthMode, GrokAuth, SupergrokIdentityPin, upsert_supergrok_session,
+            };
+            clear_account_billing_cache();
+            let live = str::parse::<Timestamp>("2026-12-01T00:00:00Z").unwrap();
+            let base = "https://auth.x.ai::accounts-live-seat";
+            let mut map = std::collections::BTreeMap::new();
+            upsert_supergrok_session(
+                &mut map,
+                base,
+                GrokAuth {
+                    key: "personal-token-t1".into(),
+                    auth_mode: AuthMode::Oidc,
+                    user_id: "u-personal-t1".into(),
+                    email: Some("t1user@example.com".into()),
+                    principal_type: Some("User".into()),
+                    expires_at: Some(live),
+                    ..GrokAuth::default()
+                },
+            );
+            upsert_supergrok_session(
+                &mut map,
+                base,
+                GrokAuth {
+                    key: "business-token-t3".into(),
+                    auth_mode: AuthMode::Oidc,
+                    user_id: "u-business-t3".into(),
+                    email: Some("t3user@example.com".into()),
+                    principal_type: Some("Team".into()),
+                    team_id: Some(EXAMPLE_BUSINESS_TEAM_ID.into()),
+                    expires_at: Some(live),
+                    ..GrokAuth::default()
+                },
+            );
+            std::fs::write(
+                home.path().join("auth.json"),
+                serde_json::to_vec_pretty(&map).expect("auth.json"),
+            )
+            .expect("write auth.json");
+            save_limits_pins(&LimitsPins {
+                stay_supergrok: false,
+                use_console: false,
+                meter_source: Some(MeterSource::Included),
+                supergrok_identity: Some(SupergrokIdentityPin::Personal),
+            })
+            .expect("personal pin");
+        }
+        let (snap, now) = snapshot_with_pool(four_pooled_slots_current_is_third());
+        let mut state = LimitsModalState::new(snap);
+        let painted = paint_limits_tab(&mut state, CREDITS_TAB, now);
+        let owed = "on the Business tab, (current) in the Accounts section names the same account as the live pool seat, the account this session is using now";
+        assert!(
+            painted.contains("t3user@example.com - business (current)"),
+            "{owed}. Accounts must mark the live seat t3user@example.com, not the personal pin:\n{painted}"
+        );
+        assert!(
+            !painted.contains("t1user@example.com - personal (current)"),
+            "{owed}. Accounts must not mark the personal pin as current when the live seat is t3:\n{painted}"
+        );
+        let t3 = painted_seat_text(&painted, "t3...@example.com");
+        let t1 = painted_seat_text(&painted, "t1...@example.com");
+        assert!(
+            t3.contains("(current)"),
+            "{owed}. the live pool seat keeps (current): {t3}\n{painted}"
+        );
+        assert!(
+            !t1.contains("(current)"),
+            "{owed}. slot 1 is not the live seat: {t1}\n{painted}"
+        );
+        let _ = home;
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn business_tab_included_usage_agrees_with_pooled_total() {
+        let fixture = seed_dual_heavy_identities();
+        remember_ready_account_billing(
+            &fixture.business_id,
+            AccountBillingFields {
+                usage_pct: Some(63.0),
+                prepaid_cents: Some(0),
+                unified: None,
+                period_end: None,
+            },
+        );
+        let mut report = four_ok_team_slots_own_percent_report();
+        report.total.used_pct = Some(16.0);
+        let snap = dual_heavy_snapshot(fixture.personal_end).with_pool_usage(report);
+        let mut state = LimitsModalState::new(snap);
+        let painted = paint_limits_tab(&mut state, CREDITS_TAB, fixture.now);
+        let owed = "on the Business tab, when pooled usage is known, Included usage uses the pooled total remaining percent in the limits N% remaining label, matching 84% remaining on the pool total";
+        assert!(
+            painted.contains("Included usage: limits 84%"),
+            "{owed}. Included usage must be limits 84% remaining, not the seat billing remaining:\n{painted}"
+        );
+        assert!(
+            painted.contains("16% used") && painted.contains("84% remaining"),
+            "{owed}. pool total must keep 16% used 84% remaining:\n{painted}"
+        );
+        assert!(
+            !painted.contains("Included usage: limits 37%"),
+            "{owed}. Included usage must not keep the seat remaining 37%:\n{painted}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn business_tab_reset_time_shown_once_when_same() {
+        let fixture = seed_dual_heavy_identities();
+        remember_ready_account_billing(
+            &fixture.business_id,
+            AccountBillingFields {
+                usage_pct: Some(20.0),
+                prepaid_cents: Some(0),
+                unified: None,
+                period_end: Some(fixture.business_end),
+            },
+        );
+        let mut report = four_ok_team_slots_own_percent_report();
+        for acct in &mut report.accounts {
+            acct.next_reset = Some(fixture.business_end);
+        }
+        report.total.earliest_reset = Some(fixture.business_end);
+        report.total.latest_reset = Some(fixture.business_end);
+        let snap = dual_heavy_snapshot(fixture.personal_end).with_pool_usage(report);
+        let mut state = LimitsModalState::new(snap);
+        let painted = paint_limits_tab(&mut state, CREDITS_TAB, fixture.now);
+        let countdown = format_reset_countdown(fixture.now, fixture.business_end);
+        let owed = "when the Limits section and the pool section would both show the same reset time, the Business tab shows Resets in once";
+        let reset_lines = painted
+            .lines()
+            .filter(|line| line.contains("Resets in:"))
+            .count();
+        assert_eq!(
+            reset_lines, 1,
+            "{owed}. painted Resets in count must be 1, countdown {countdown}:\n{painted}"
+        );
+        assert!(
+            painted.contains(&format!("Resets in: {countdown}")),
+            "{owed}. the one reset line must keep the shared countdown {countdown}:\n{painted}"
         );
     }
 

@@ -2326,6 +2326,7 @@ async fn auth_complete_after_nested_bearer_no_auth_context_401_starts_nested_pos
         &mut tasks,
         &tx,
         Path::new("."),
+        &app,
         &SessionFlags::default(),
         &progress_tx,
     );

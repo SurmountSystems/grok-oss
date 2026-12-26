@@ -1,4 +1,6 @@
-//! Isolated Preview Revise: rewrite secondary-plan.md with still-working chrome.
+//! Isolated Preview Revise: rewrite the currently displayed Isolated Preview
+//! filename with still-working chrome. Exclusive parked `/plan` still
+//! updates `plan.md`. Isolated Preview must not rewrite primary `plan.md`.
 
 use super::PlanFeedbackInFlight;
 #[cfg(test)]

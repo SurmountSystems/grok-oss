@@ -169,6 +169,8 @@ pub(in crate::app::dispatch) fn confirmed_quit(app: &mut AppView) -> Vec<Effect>
     if let Some(tx) = &app.voice_cmd_tx {
         let _ = tx.try_send(xai_grok_voice::VoiceCommand::Shutdown);
     }
+    #[cfg(unix)]
+    crate::app::bus_listen::publish_ingest_looks(app);
     let mut effects = unregister_all_active_sessions(app);
     effects.push(Effect::Quit);
     effects
@@ -190,6 +192,8 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
     let effects = match action {
         Action::Quit | Action::QuitConfirmed => confirmed_quit(app),
         Action::QuitForUpdate => {
+            #[cfg(unix)]
+            crate::app::bus_listen::publish_ingest_looks(app);
             let mut effects = unregister_all_active_sessions(app);
             app.quit_for_update = true;
             effects.push(Effect::Quit);
@@ -228,6 +232,8 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
                     session_id,
                 });
             }
+            #[cfg(unix)]
+            crate::app::bus_listen::publish_ingest_looks(app);
             let mut effects = unregister_all_active_sessions(app);
             effects.push(Effect::Quit);
             effects

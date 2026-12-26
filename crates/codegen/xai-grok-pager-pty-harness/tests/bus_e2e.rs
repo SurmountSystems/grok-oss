@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use serde_json::json;
 use xai_grok_pager_pty_harness::{ContentController, EnvOp, PtyHarness, pager_binary};
+use xai_grok_test_support::{Conversation, MockToolCall, Tool};
 
 const TITLE: &str = "E2E Probe";
 const CLIENT: &str = "e2e";
@@ -1774,4 +1776,368 @@ async fn bus_e2e_connect_help_does_not_say_connecting_is_the_arm() {
         !text.contains("Connecting is the arm"),
         "bus connect --help must not say Connecting is the arm, got {dump}"
     );
+}
+
+#[derive(Debug, Clone)]
+struct NestedDescendant {
+    id: String,
+    layer: String,
+}
+
+fn descendant_rows_from_bus_subagents(stdout: &str) -> Vec<NestedDescendant> {
+    let mut rows = Vec::new();
+    let mut in_table = false;
+    let mut cols: Vec<String> = Vec::new();
+    for line in stdout.lines() {
+        let t = line.trim();
+        if t.starts_with("descendants[") {
+            in_table = true;
+            cols.clear();
+            if let Some(start) = t.find('{') {
+                if let Some(end) = t.find('}') {
+                    cols = t[start + 1..end]
+                        .split(',')
+                        .map(|s| s.trim().to_owned())
+                        .collect();
+                }
+            }
+            continue;
+        }
+        if in_table {
+            if t.is_empty()
+                || t.starts_with("bg_commands[")
+                || t.starts_with("note:")
+                || (t.contains(':') && !t.contains(','))
+            {
+                in_table = false;
+            } else {
+                let cells: Vec<&str> = t.split(',').map(str::trim).collect();
+                let get = |name: &str| {
+                    cols.iter()
+                        .position(|c| c == name)
+                        .and_then(|i| cells.get(i))
+                        .map(|s| s.trim_matches('"').to_owned())
+                        .unwrap_or_default()
+                };
+                let id = if cols.is_empty() {
+                    cells
+                        .first()
+                        .map(|s| s.trim_matches('"').to_owned())
+                        .unwrap_or_default()
+                } else {
+                    get("id")
+                };
+                let layer = if cols.is_empty() {
+                    cells
+                        .get(1)
+                        .map(|s| s.trim_matches('"').to_owned())
+                        .unwrap_or_default()
+                } else {
+                    get("layer")
+                };
+                if !id.is_empty() && (layer == "L2" || layer == "L3") {
+                    rows.push(NestedDescendant { id, layer });
+                }
+                continue;
+            }
+        }
+    }
+    if !rows.is_empty() {
+        return rows;
+    }
+    let mut current_id = String::new();
+    let mut current_layer = String::new();
+    let mut saw = false;
+    for line in stdout.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("id:") {
+            if saw && !current_id.is_empty() && (current_layer == "L2" || current_layer == "L3") {
+                rows.push(NestedDescendant {
+                    id: current_id.clone(),
+                    layer: current_layer.clone(),
+                });
+            }
+            current_id = rest.trim().trim_matches('"').to_owned();
+            current_layer.clear();
+            saw = true;
+        } else if let Some(rest) = line.strip_prefix("layer:") {
+            current_layer = rest.trim().trim_matches('"').to_owned();
+        }
+    }
+    if saw && !current_id.is_empty() && (current_layer == "L2" || current_layer == "L3") {
+        rows.push(NestedDescendant {
+            id: current_id,
+            layer: current_layer,
+        });
+    }
+    rows
+}
+
+fn first_descendant<'a>(rows: &'a [NestedDescendant], layer: &str) -> Option<&'a NestedDescendant> {
+    rows.iter()
+        .find(|row| row.layer == layer && !row.id.is_empty())
+}
+
+fn screen_kind_or_ok(stdout: &str) -> String {
+    if stdout.contains("screen.subagent") {
+        return "screen.subagent".to_owned();
+    }
+    toon_field(stdout, "kind")
+        .or_else(|| toon_field(stdout, "ok"))
+        .unwrap_or_default()
+}
+
+/// Headless `bus screen --subagent <id>` paints that nested L2 or L3 offscreen.
+/// Exact `DescendantRow.id`. Unknown descendant is `unknown_subagent`.
+/// Ordinary `bus screen` stays `kind: screen` and the L1 shortcut. Live TUI unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bus_screen_subagent_cli_renders_l3_and_unknown_id() {
+    const L1_PROMPT: &str = "L1_BUS_SCREEN_PROMPT spawn nested workers";
+    const L2_PROMPT: &str = "L2_BUS_SCREEN_PROMPT coordinate nested L3";
+    const L2_REPLY: &str = "L2_BUS_SCREEN_REPLY nested L3 started";
+    const L3_PROMPT: &str = "L3_BUS_SCREEN_PROMPT hold the nested job";
+    const L3_HOLD: &str = "L3_BUS_SCREEN_HOLD";
+    const UNKNOWN_ID: &str = "01a06b44-0000-7000-8000-0000deadbeef";
+    const DESCENDANT_TIMEOUT: Duration = Duration::from_secs(120);
+
+    let env = BusE2e::start().await;
+    let hold_flag = env.content.home().join("l3_bus_screen_hold");
+    env.content.server().set_conversations(vec![
+        Conversation::nth(1)
+            .calls([MockToolCall::new(
+                Tool::Task,
+                json!({
+                    "description": "l2-bus-screen",
+                    "prompt": L2_PROMPT,
+                    "subagent_type": "general-purpose",
+                    "background": true,
+                }),
+            )])
+            .reply("L1_BUS_SCREEN_REPLY nested workers started"),
+        Conversation::nth(2)
+            .calls([
+                MockToolCall::new(
+                    Tool::Task,
+                    json!({
+                        "description": "l3-bus-screen",
+                        "prompt": L3_PROMPT,
+                        "subagent_type": "general-purpose",
+                        "background": true,
+                    }),
+                ),
+                MockToolCall::new(
+                    Tool::Shell,
+                    json!({
+                        "command": format!(
+                            "while [ ! -e '{}' ]; do /bin/sleep 0.2; done",
+                            hold_flag.display()
+                        ),
+                        "description": "L2_BUS_SCREEN_HOLD",
+                    }),
+                ),
+            ])
+            .reply(L2_REPLY),
+        Conversation::nth(3)
+            .calls([MockToolCall::new(
+                Tool::Shell,
+                json!({
+                    "command": format!(
+                        "while [ ! -e '{}' ]; do /bin/sleep 0.2; done",
+                        hold_flag.display()
+                    ),
+                    "description": L3_HOLD,
+                }),
+            )])
+            .reply("L3_BUS_SCREEN_REPLY"),
+    ]);
+
+    let project = env.content.sandbox().temp_dir().join("e2e-screen-subagent");
+    fs::create_dir_all(&project).expect("mkdir project");
+    fs::create_dir_all(project.join(".git")).expect("mkdir .git");
+    let ops = [EnvOp::set("XDG_RUNTIME_DIR", &env.xdg_s)];
+    let mut tui = PtyHarness::spawn_with_content_env_ops_in_dir(
+        &env.binary,
+        ROWS,
+        COLS,
+        &env.content,
+        &["--yolo", "--trust"],
+        &ops,
+        Some(&project),
+    )
+    .expect("spawn grok-oss TUI with --yolo --trust");
+    tui.wait_for_text(WELCOME, WELCOME_TIMEOUT)
+        .expect("welcome screen");
+    let ids = wait_bound_session_socks(&mut tui, &env.xdg, 1, WELCOME_TIMEOUT);
+    assert!(!ids.is_empty(), "live TUI binds a session-bus socket");
+    env.assert_bind_fits_sun_path(&ids[0]);
+    let l1_id = ids[0].clone();
+
+    inject_keys_paced(&mut tui, L1_PROMPT.as_bytes());
+    tui.inject_keys(b"\r").expect("submit L1 prompt");
+
+    let mut last_subagents = String::new();
+    tui.wait_until(
+        "bus subagents descendant rows for nested L2 and L3",
+        DESCENDANT_TIMEOUT,
+        |_| {
+            let out = env.bus(&["subagents", &l1_id, "--depth", "2"]);
+            last_subagents = String::from_utf8_lossy(&out.stdout).into_owned();
+            let rows = descendant_rows_from_bus_subagents(&last_subagents);
+            first_descendant(&rows, "L2").is_some() && first_descendant(&rows, "L3").is_some()
+        },
+    )
+    .unwrap_or_else(|err| {
+        panic!(
+            "{err}\nlast bus subagents:\n{last_subagents}\nTUI:\n{}",
+            tui.screen_contents()
+        )
+    });
+    let descendants = descendant_rows_from_bus_subagents(&last_subagents);
+    let l2 = first_descendant(&descendants, "L2")
+        .unwrap_or_else(|| panic!("missing L2 descendant id, got {last_subagents}"));
+    let l3 = first_descendant(&descendants, "L3")
+        .unwrap_or_else(|| panic!("missing L3 descendant id, got {last_subagents}"));
+    let l2_id = l2.id.clone();
+    let l3_id = l3.id.clone();
+    assert_ne!(l2_id, l3_id, "L2 and L3 descendant ids must differ");
+    assert_ne!(l2_id, l1_id, "L2 id is not the L1 session id");
+    assert_ne!(l3_id, l1_id, "L3 id is not the L1 session id");
+
+    let ordinary_before = env.bus(&["screen", &l1_id]);
+    let ordinary_before_out = String::from_utf8_lossy(&ordinary_before.stdout).into_owned();
+    let ordinary_before_dump = stdout_stderr(&ordinary_before);
+    assert_toon_ok(&ordinary_before, "ordinary bus screen before --subagent");
+    assert_eq!(
+        screen_kind_or_ok(&ordinary_before_out),
+        "screen",
+        "ordinary bus screen stays kind: screen and the L1 shortcut, got {ordinary_before_dump}"
+    );
+    assert!(
+        ordinary_before_out.contains(L1_PROMPT),
+        "ordinary bus screen is the L1 dump, got {ordinary_before_dump}"
+    );
+    assert_eq!(
+        toon_field(&ordinary_before_out, "width").as_deref(),
+        Some("120"),
+        "viewport is 120 columns, got {ordinary_before_dump}"
+    );
+    assert_eq!(
+        toon_field(&ordinary_before_out, "height").as_deref(),
+        Some("50"),
+        "viewport is 50 rows, got {ordinary_before_dump}"
+    );
+    let tui_before = tui.screen_contents();
+    assert!(
+        tui_before.contains(L1_PROMPT),
+        "live TUI shows the L1 prompt before --subagent\n{tui_before}"
+    );
+
+    let l2_screen = env.bus(&["screen", &l1_id, "--subagent", &l2_id]);
+    let l2_out = String::from_utf8_lossy(&l2_screen.stdout);
+    let l2_dump = stdout_stderr(&l2_screen);
+    assert_toon_ok(
+        &l2_screen,
+        "bus screen --subagent L2 paints that nested agent offscreen",
+    );
+    assert_eq!(
+        screen_kind_or_ok(&l2_out),
+        "screen.subagent",
+        "wire kind for --subagent is screen.subagent, got {l2_dump}"
+    );
+    let l2_reply_id = toon_field(&l2_out, "subagent").unwrap_or_default();
+    assert_eq!(
+        l2_reply_id, l2_id,
+        "reply subagent: must equal the requested L2 id, not a unique prefix, got {l2_dump}"
+    );
+    assert!(
+        !l2_out.contains(L1_PROMPT),
+        "L2 offscreen rows are not the L1 dump, got {l2_dump}"
+    );
+    assert!(
+        l2_out.contains(L2_REPLY) || l2_out.contains("l3-bus-screen") || l2_out.contains(L2_PROMPT),
+        "L2 offscreen rows contain L2-specific content, got {l2_dump}"
+    );
+
+    let l3_screen = env.bus(&["screen", &l1_id, "--subagent", &l3_id]);
+    let l3_out = String::from_utf8_lossy(&l3_screen.stdout);
+    let l3_dump = stdout_stderr(&l3_screen);
+    assert_toon_ok(
+        &l3_screen,
+        "bus screen --subagent L3 paints that nested agent offscreen",
+    );
+    assert_eq!(
+        screen_kind_or_ok(&l3_out),
+        "screen.subagent",
+        "wire kind for --subagent is screen.subagent, got {l3_dump}"
+    );
+    let l3_reply_id = toon_field(&l3_out, "subagent").unwrap_or_default();
+    assert_eq!(
+        l3_reply_id, l3_id,
+        "reply subagent: must equal the requested L3 id, not a unique prefix, got {l3_dump}"
+    );
+    assert!(
+        !l3_out.contains(L1_PROMPT),
+        "L3 offscreen rows are not the L1 dump, got {l3_dump}"
+    );
+    assert!(
+        l3_out.contains(L3_HOLD) || l3_out.contains(L3_PROMPT),
+        "L3 offscreen rows contain L3-specific content, got {l3_dump}"
+    );
+
+    let unknown = env.bus(&["screen", &l1_id, "--subagent", UNKNOWN_ID]);
+    assert_toon_error_stdout(
+        &unknown,
+        "error: unknown_subagent",
+        "unknown descendant id is unknown_subagent",
+    );
+
+    if l2_id.len() > 8 {
+        let prefix = &l2_id[..8];
+        if prefix != l3_id && !l3_id.starts_with(prefix) {
+            let prefix_out = env.bus(&["screen", &l1_id, "--subagent", prefix]);
+            assert_toon_error_stdout(
+                &prefix_out,
+                "error: unknown_subagent",
+                "a unique prefix of a descendant id is unknown_subagent, not a match",
+            );
+        }
+    }
+
+    let empty = env.bus(&["screen", &l1_id, "--subagent", ""]);
+    assert_toon_error_stdout(
+        &empty,
+        "error: invalid_subagent",
+        "empty --subagent id is invalid_subagent",
+    );
+    let control = env.bus(&["screen", &l1_id, "--subagent", "\u{0001}"]);
+    assert_toon_error_stdout(
+        &control,
+        "error: invalid_subagent",
+        "control-character --subagent id is invalid_subagent",
+    );
+
+    tui.update(Duration::from_millis(400));
+    let tui_after = tui.screen_contents();
+    assert!(
+        tui_after.contains(L1_PROMPT),
+        "live TUI is unchanged by bus screen --subagent\n{tui_after}"
+    );
+
+    let ordinary_after = env.bus(&["screen", &l1_id]);
+    let ordinary_after_out = String::from_utf8_lossy(&ordinary_after.stdout);
+    let ordinary_after_dump = stdout_stderr(&ordinary_after);
+    assert_toon_ok(&ordinary_after, "ordinary bus screen after --subagent");
+    assert_eq!(
+        screen_kind_or_ok(&ordinary_after_out),
+        "screen",
+        "ordinary bus screen stays kind: screen after --subagent, got {ordinary_after_dump}"
+    );
+    assert!(
+        ordinary_after_out.contains(L1_PROMPT),
+        "ordinary bus screen is still the L1 shortcut after --subagent, got {ordinary_after_dump}"
+    );
+
+    fs::write(&hold_flag, b"release").expect("release nested L2/L3 hold");
+    tui.update(Duration::from_millis(400));
+    quit_gracefully(tui);
 }

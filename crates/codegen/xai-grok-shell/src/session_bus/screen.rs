@@ -16,17 +16,20 @@ pub const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
 /// TOON `ok:` value for a successful screen reply.
 pub const SCREEN_OK: &str = "screen";
 
-/// Session-bus `kind: screen` request body.
+/// Session-bus `kind: screen` / `kind: screen.subagent` request body.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScreenRequest {
     /// When true, include an ANSI dump of the painted viewport.
     pub ansi: bool,
     /// Absolute path outside the git working tree. When set, write a PNG there.
     pub png: Option<PathBuf>,
+    /// Nested descendant id for `kind: screen.subagent`. Ordinary `kind: screen` is `None`.
+    /// Empty `Some("")` is preserved so the dispatcher can return `invalid_subagent`.
+    pub subagent: Option<String>,
 }
 
 impl ScreenRequest {
-    /// Parse optional `ansi:` / `png:` from a complete `kind: screen` field map.
+    /// Parse optional `ansi:` / `png:` / `subagent:` from a complete screen field map.
     #[must_use]
     pub fn from_toon_fields(fields: &BTreeMap<String, String>) -> Self {
         let ansi = matches!(
@@ -38,7 +41,12 @@ impl ScreenRequest {
             .map(|value| value.trim())
             .filter(|value| !value.is_empty())
             .map(PathBuf::from);
-        Self { ansi, png }
+        let subagent = fields.get("subagent").map(|value| value.trim().to_owned());
+        Self {
+            ansi,
+            png,
+            subagent,
+        }
     }
 }
 
@@ -62,6 +70,8 @@ pub struct ScreenReply {
     pub rows: Vec<String>,
     pub ansi: Option<String>,
     pub png: Option<PathBuf>,
+    /// Echo of the requested nested id. Ordinary L1 `kind: screen` replies leave this `None`.
+    pub subagent: Option<String>,
 }
 
 /// Failures from a screen snapshot (PNG path or write). Never `not_armed`.
@@ -230,6 +240,7 @@ pub fn screen_snapshot(
         rows: viewport.rows.clone(),
         ansi: None,
         png: None,
+        subagent: request.subagent.clone(),
     };
     if request.ansi {
         reply.ansi = Some(
@@ -287,6 +298,11 @@ pub fn encode_screen_ok_toon(reply: &ScreenReply) -> String {
         payload.push_str(&png.display().to_string().replace(['\n', '\r'], " "));
         payload.push('\n');
     }
+    if let Some(subagent) = &reply.subagent {
+        payload.push_str("subagent: ");
+        payload.push_str(&subagent.replace(['\n', '\r'], " "));
+        payload.push('\n');
+    }
     payload
 }
 
@@ -327,12 +343,14 @@ pub fn screen_reply_from_toon_fields(fields: &BTreeMap<String, String>) -> Optio
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
+    let subagent = fields.get("subagent").map(|value| value.trim().to_owned());
     Some(ScreenReply {
         width,
         height,
         rows,
         ansi,
         png,
+        subagent,
     })
 }
 
@@ -429,6 +447,7 @@ mod tests {
         let request = ScreenRequest {
             ansi: false,
             png: Some(path.clone()),
+            subagent: None,
         };
         let encoded = encode_viewport_as_png(&sample_viewport()).expect("encode png bytes");
         assert!(

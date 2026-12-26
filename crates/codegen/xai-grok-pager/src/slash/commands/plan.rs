@@ -220,16 +220,18 @@ impl AgentView {
     }
 
     /// `/plan --soft [description]` docks Isolated Preview as a concurrent
-    /// plan. The first `--soft` uses `secondary-plan.md`. A second `--soft`
-    /// while that identity is still in flight mints `plan-<ULID>.md`. It
-    /// does not enter plan mode, does not enqueue that text as a Prompt,
-    /// and does not reset the primary session `plan.md`. Isolated Preview
-    /// must not immediately pull up leftover current `plan.md`. Exclusive
-    /// covering stays covering.
+    /// plan. The first `--soft` and a later Isolated Preview each mint two
+    /// to six thoughtful words plus a ULID. Zero usable words pad to
+    /// `feature-plan-<ULID>.md`. One usable word pads to `{word}-plan-<ULID>.md`.
+    /// A later Isolated Preview never replaces an earlier one. It does not
+    /// enter plan mode, does not enqueue that text as a Prompt, and does not
+    /// reset the primary session `plan.md`. Isolated Preview must not
+    /// immediately pull up leftover current `plan.md`. Exclusive covering
+    /// stays covering.
     pub(crate) fn dock_isolated_preview_with_feature(&mut self, feature: Option<String>) {
         let covering_open = self.exclusive_covering_is_open();
-        let identity = self.choose_soft_plan_identity();
         let feature = feature.filter(|s| !s.trim().is_empty());
+        let identity = self.choose_soft_plan_identity(feature.as_deref().unwrap_or(""));
         let existing = self.session_plan_body_from_identity(&identity);
         let leftover_primary = |s: &str| {
             s.contains("why the agent stopped")
@@ -288,14 +290,11 @@ impl AgentView {
         })
     }
 
-    /// First `/plan --soft` uses `secondary-plan.md`. A later `--soft` while
-    /// that identity is still in flight mints `plan-<ULID>.md`.
-    fn choose_soft_plan_identity(&self) -> String {
-        if self.secondary_soft_plan_in_flight() {
-            format!("plan-{}.md", xai_grok_tools::util::ulid::mint())
-        } else {
-            xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY.to_string()
-        }
+    /// First `/plan --soft` and a later Isolated Preview both mint two to
+    /// six thoughtful words plus a ULID. Older `plan-<ULID>.md` names stay
+    /// valid Isolated Preview identities. `secondary-plan.md` is not one.
+    fn choose_soft_plan_identity(&self, prompt: &str) -> String {
+        mint_soft_plan_identity(prompt)
     }
 
     fn secondary_soft_plan_in_flight(&self) -> bool {
@@ -306,16 +305,14 @@ impl AgentView {
             .line_viewer
             .as_ref()
             .and_then(|viewer| viewer.title_override.as_deref())
-            && (title == xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY
-                || xai_grok_shell::session::plan_file::is_plan_ulid_basename(title))
+            && is_soft_plan_identity(title)
         {
             return true;
         }
-        self.session_plan_body_from_identity(xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY)
-            .is_some_and(|body| !body.trim().is_empty())
+        false
     }
 
-    fn persist_session_plan_dock_open_for(&self, plan_identity: &str, open: bool) {
+    pub(crate) fn persist_session_plan_dock_open_for(&self, plan_identity: &str, open: bool) {
         let Some(sid) = self.session.session_id.as_ref().map(|s| s.0.to_string()) else {
             return;
         };
@@ -386,7 +383,9 @@ impl AgentView {
         if self.exclusive_covering_is_open() {
             return;
         }
-        let filename = self.docked_soft_plan_identity();
+        let Some(filename) = self.docked_soft_plan_identity() else {
+            return;
+        };
         let Some(path) = self.session_plan_markdown_path(&filename) else {
             return;
         };
@@ -419,15 +418,46 @@ impl AgentView {
         }
     }
 
-    fn docked_soft_plan_identity(&self) -> String {
-        self.line_viewer
+    pub(crate) fn docked_soft_plan_identity(&self) -> Option<String> {
+        if let Some(title) = self
+            .line_viewer
             .as_ref()
             .and_then(|viewer| viewer.title_override.clone())
-            .filter(|title| {
-                title == xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY
-                    || xai_grok_shell::session::plan_file::is_plan_ulid_basename(title)
-            })
-            .unwrap_or_else(|| xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY.to_string())
+            && is_soft_plan_identity(&title)
+        {
+            return Some(title);
+        }
+        if self.secondary_soft_plan_in_flight() {
+            return self.newest_session_soft_plan_identity();
+        }
+        None
+    }
+
+    fn newest_session_soft_plan_identity(&self) -> Option<String> {
+        let path = self.session_plan_markdown_path("_")?;
+        let dir = path.parent()?;
+        let mut best: Option<(std::time::SystemTime, String)> = None;
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !is_soft_plan_identity(&name) {
+                continue;
+            }
+            let Ok(mtime) = entry.metadata().and_then(|meta| meta.modified()) else {
+                continue;
+            };
+            let replace = match &best {
+                None => true,
+                Some((best_time, best_name)) => {
+                    mtime > *best_time || (mtime == *best_time && name > *best_name)
+                }
+            };
+            if replace {
+                best = Some((mtime, name));
+            }
+        }
+        best.map(|(_, name)| name)
     }
 
     fn session_plan_markdown_path(&self, plan_identity: &str) -> Option<std::path::PathBuf> {
@@ -451,6 +481,22 @@ impl AgentView {
             let _ = std::fs::create_dir_all(parent);
         }
         let _ = std::fs::write(path, body);
+    }
+
+    /// Persist inline Isolated Preview content. Isolated Preview identities
+    /// are thoughtful-words plus ULID (including older `plan-<ULID>.md`).
+    /// This path must not write `secondary-plan.md` and must not rewrite
+    /// primary `plan.md` when Isolated Preview is showing.
+    pub(crate) fn persist_inline_isolated_preview_body(&self, body: &str) {
+        if let Some(identity) = self.docked_soft_plan_identity() {
+            self.persist_session_plan_body_for(&identity, body);
+            self.write_session_plan_markdown(&identity, body);
+            return;
+        }
+        if self.isolated_preview_shows_secondary_plan {
+            return;
+        }
+        self.persist_session_plan_body(body);
     }
 
     fn session_plan_body_from_identity(&self, plan_identity: &str) -> Option<String> {
@@ -504,6 +550,48 @@ fn thoughtful_words(prompt: &str) -> Vec<String> {
         words.push(current);
     }
     words
+}
+
+/// Isolated Preview identity: two to six hyphenated thoughtful words, a
+/// hyphen, a 26-character Crockford ULID, and `.md`. Includes padded
+/// `feature-plan-<ULID>.md` and `{word}-plan-<ULID>.md`. Older
+/// `plan-<ULID>.md` names already on disk still match. `secondary-plan.md`
+/// does not.
+pub(crate) fn is_soft_plan_identity(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".md") else {
+        return false;
+    };
+    let Some((prefix, ulid)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    if !is_crockford_ulid(ulid) {
+        return false;
+    }
+    if prefix == "plan" {
+        return true;
+    }
+    let words: Vec<&str> = prefix.split('-').collect();
+    (2..=6).contains(&words.len())
+        && words
+            .iter()
+            .all(|word| !word.is_empty() && word.chars().all(|ch| ch.is_ascii_alphanumeric()))
+}
+
+fn is_crockford_ulid(text: &str) -> bool {
+    const CROCKFORD: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    text.len() == 26 && text.bytes().all(|b| CROCKFORD.contains(&b))
+}
+
+/// Mint two to six thoughtful words plus a ULID. Zero usable words pad to
+/// `feature-plan-<ULID>.md`. One usable word pads to `{word}-plan-<ULID>.md`.
+pub(crate) fn mint_soft_plan_identity(prompt: &str) -> String {
+    let words = thoughtful_words(prompt);
+    let ulid = xai_grok_tools::util::ulid::mint();
+    match words.as_slice() {
+        [] => format!("feature-plan-{ulid}.md"),
+        [word] => format!("{word}-plan-{ulid}.md"),
+        words => format!("{}-{ulid}.md", words.join("-")),
+    }
 }
 
 fn thoughtful_title(prompt: &str) -> String {
@@ -852,5 +940,52 @@ mod tests {
             !take_isolated_preview_open(&cwd, session_id),
             "persist open=false must clear the Isolated Preview dock marker"
         );
+    }
+
+    #[test]
+    fn is_soft_plan_identity_rejects_secondary_plan_md() {
+        assert!(!is_soft_plan_identity("secondary-plan.md"));
+        assert!(!is_soft_plan_identity("plan.md"));
+        assert!(!is_soft_plan_identity("feature-plan.md"));
+        assert!(!is_soft_plan_identity("auth-plan.md"));
+    }
+
+    #[test]
+    fn is_soft_plan_identity_accepts_padded_and_legacy_ulid_names() {
+        let ulid = xai_grok_tools::util::ulid::mint();
+        assert!(is_soft_plan_identity(&format!("plan-{ulid}.md")));
+        assert!(is_soft_plan_identity(&format!("feature-plan-{ulid}.md")));
+        assert!(is_soft_plan_identity(&format!("auth-plan-{ulid}.md")));
+        assert!(is_soft_plan_identity(&format!("add-feature-{ulid}.md")));
+        assert!(is_soft_plan_identity(&format!(
+            "one-two-three-four-five-six-{ulid}.md"
+        )));
+        assert!(!is_soft_plan_identity(&format!(
+            "one-two-three-four-five-six-seven-{ulid}.md"
+        )));
+        let mut invalid = ulid.clone();
+        invalid.replace_range(0..1, "I");
+        assert!(!is_soft_plan_identity(&format!("plan-{invalid}.md")));
+        assert!(!is_soft_plan_identity(&format!(
+            "plan-{}.md",
+            "O".repeat(26)
+        )));
+    }
+
+    #[test]
+    fn mint_soft_plan_identity_pads_zero_one_and_keeps_two_to_six() {
+        let zero = mint_soft_plan_identity("!!!");
+        assert!(is_soft_plan_identity(&zero));
+        assert!(zero.starts_with("feature-plan-") && zero.ends_with(".md"));
+        let one = mint_soft_plan_identity("Auth");
+        assert!(is_soft_plan_identity(&one));
+        assert!(one.starts_with("auth-plan-") && one.ends_with(".md"));
+        let two = mint_soft_plan_identity("add feature");
+        assert!(is_soft_plan_identity(&two));
+        assert!(two.starts_with("add-feature-") && two.ends_with(".md"));
+        let six = mint_soft_plan_identity("One Two Three Four Five Six Seven");
+        assert!(is_soft_plan_identity(&six));
+        assert!(six.starts_with("one-two-three-four-five-six-") && six.ends_with(".md"));
+        assert!(!six.contains("seven"));
     }
 }

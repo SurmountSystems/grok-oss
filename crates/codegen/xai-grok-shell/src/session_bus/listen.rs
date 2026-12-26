@@ -252,6 +252,8 @@ pub enum AcceptedBus {
     Act(PendingSocketAct),
     /// Read: fail unless the latest look contains every string.
     Expect(PendingSocketExpect),
+    /// Nested `kind: screen.subagent` waiting for the TUI to snapshot that descendant.
+    Screen(PendingSocketScreen),
     /// CLI look or Stream D already replied. Pager stamps chip activity.
     /// TUI disconnect-detect `query` is not this variant.
     Read,
@@ -366,6 +368,55 @@ impl PendingSocketExpect {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "session bus expect reply requires a Unix socket",
+            ))
+        }
+    }
+}
+
+/// Queued `kind: screen.subagent` from a second-process `grok-oss bus screen --subagent`.
+#[derive(Debug)]
+pub struct PendingSocketScreen {
+    request: super::screen::ScreenRequest,
+    #[cfg(unix)]
+    stream: std::os::unix::net::UnixStream,
+}
+
+impl PendingSocketScreen {
+    #[must_use]
+    pub fn request(&self) -> &super::screen::ScreenRequest {
+        &self.request
+    }
+
+    pub fn reply_ok(self, reply: &super::screen::ScreenReply) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            let mut stream = self.stream;
+            write_length_prefixed(&mut stream, &super::screen::encode_screen_ok_toon(reply));
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = reply;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "session bus screen reply requires a Unix socket",
+            ))
+        }
+    }
+
+    pub fn reply_error(self, code: &str) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            let mut stream = self.stream;
+            write_bus_error(&mut stream, code);
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = code;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "session bus screen reply requires a Unix socket",
             ))
         }
     }
@@ -1470,6 +1521,89 @@ pub fn send_screen_request(
     }
 }
 
+/// Nested `kind: screen.subagent`. Fails unless the reply names the requested id.
+pub fn send_screen_subagent_request(
+    xdg_runtime_dir: &Path,
+    session_id: &str,
+    request: &crate::session_bus::screen::ScreenRequest,
+) -> io::Result<crate::session_bus::screen::ScreenReply> {
+    let Some(want) = request.subagent.as_deref() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid_subagent",
+        ));
+    };
+    #[cfg(not(unix))]
+    {
+        let _ = (xdg_runtime_dir, session_id, request, want);
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "session bus screen requires a Unix socket",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+        let unsupported =
+            || io::Error::new(io::ErrorKind::InvalidData, "subagent_screen_unsupported");
+        let path = socket_path(xdg_runtime_dir, session_id);
+        let mut stream = UnixStream::connect(&path)?;
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        stream.write_all(&super::frames::encode_screen_subagent_frame_request(
+            request,
+        ))?;
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        loop {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let Some(chunk) = tmp.get(..n) else {
+                        break;
+                    };
+                    buf.extend_from_slice(chunk);
+                    if super::frames::is_screen_ok_frame(&buf) {
+                        let fields = toon_fields_from_frame(&buf).unwrap_or_default();
+                        let reply = super::screen::screen_reply_from_toon_fields(&fields)
+                            .unwrap_or_default();
+                        if reply.subagent.as_deref() != Some(want) {
+                            return Err(unsupported());
+                        }
+                        return Ok(reply);
+                    }
+                    if let Some(code) = super::frames::act_error_code_from_frame(&buf) {
+                        return Err(io::Error::new(io::ErrorKind::PermissionDenied, code));
+                    }
+                    if buf.len() > super::frames::MAX_MESSAGE_BYTES.saturating_add(4) {
+                        break;
+                    }
+                }
+                Err(err)
+                    if err.kind() == io::ErrorKind::WouldBlock
+                        || err.kind() == io::ErrorKind::TimedOut
+                        || err.kind() == io::ErrorKind::Interrupted =>
+                {
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if super::frames::is_screen_ok_frame(&buf) {
+            let fields = toon_fields_from_frame(&buf).unwrap_or_default();
+            let reply = super::screen::screen_reply_from_toon_fields(&fields).unwrap_or_default();
+            if reply.subagent.as_deref() != Some(want) {
+                return Err(unsupported());
+            }
+            return Ok(reply);
+        }
+        Err(unsupported())
+    }
+}
+
 /// Expect over the live session socket. Second process after connect sends
 /// length-prefixed TOON `kind: expect`. The live TUI replies `expect.ok`.
 pub fn send_expect(
@@ -1802,6 +1936,7 @@ fn serve_bound_socket(
 fn frame_is_complete_bus(buf: &[u8]) -> bool {
     super::frames::is_look_frame(buf)
         || super::frames::is_screen_frame(buf)
+        || super::frames::is_screen_subagent_frame(buf)
         || super::frames::is_expect_frame(buf)
         || super::frames::connect_client_from_frame(buf).is_some()
         || super::frames::act_from_frame(buf).is_some()
@@ -1872,6 +2007,11 @@ fn dispatch_complete_frame(
         let request = super::screen::ScreenRequest::from_toon_fields(&fields);
         write_screen_ok(&mut stream, session_id, &request);
         return Some(AcceptedBus::Read);
+    }
+    if super::frames::is_screen_subagent_frame(buf) {
+        let fields = toon_fields_from_frame(buf).unwrap_or_default();
+        let request = super::screen::ScreenRequest::from_toon_fields(&fields);
+        return Some(AcceptedBus::Screen(PendingSocketScreen { request, stream }));
     }
     if frame_kind_is(buf, "disconnect") {
         let _ = set_session_act_armed(session_id, false);
@@ -2139,6 +2279,10 @@ impl SessionListener {
             }
             AcceptedBus::Expect(pending) => {
                 let _ = pending.reply_error("expect_miss");
+                None
+            }
+            AcceptedBus::Screen(pending) => {
+                let _ = pending.reply_error("subagent_unavailable");
                 None
             }
             AcceptedBus::Read => None,
@@ -2423,6 +2567,11 @@ mod type_over_socket_tests {
                             .reply_error("expect_miss")
                             .expect("expect not in this test");
                     }
+                    Some(AcceptedBus::Screen(pending)) => {
+                        pending
+                            .reply_error("subagent_unavailable")
+                            .expect("screen.subagent not in this test");
+                    }
                     Some(AcceptedBus::Read) => {}
                     None => std::thread::sleep(Duration::from_millis(10)),
                 }
@@ -2545,6 +2694,11 @@ mod type_over_socket_tests {
                         }
                         got_expect = true;
                         break;
+                    }
+                    Some(AcceptedBus::Screen(pending)) => {
+                        pending
+                            .reply_error("subagent_unavailable")
+                            .expect("screen.subagent not in this test");
                     }
                     Some(AcceptedBus::Read) => {}
                     None => std::thread::sleep(Duration::from_millis(10)),
@@ -2747,6 +2901,9 @@ mod type_over_socket_tests {
                     }
                     Some(AcceptedBus::Expect(pending)) => {
                         let _ = pending.reply_error("expect_miss");
+                    }
+                    Some(AcceptedBus::Screen(pending)) => {
+                        let _ = pending.reply_error("subagent_unavailable");
                     }
                     Some(AcceptedBus::Read) => {}
                     None => std::thread::sleep(Duration::from_millis(10)),
@@ -3129,6 +3286,100 @@ mod look_ok_wire_tests {
         assert_eq!(row.tool, "run_terminal_command");
         assert_eq!(row.elapsed_secs, 570);
         drop(listener);
+        let _ = std::fs::remove_dir_all(&xdg);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod screen_subagent_client_tests {
+    use super::*;
+    use crate::session_bus::screen::{ScreenReply, ScreenRequest, encode_screen_ok_toon};
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+
+    fn unique_xdg() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "grok-bus-screen-sub-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let grok = grok_oss_dir(&dir);
+        std::fs::create_dir_all(&grok).expect("mkdir grok-oss");
+        std::fs::set_permissions(&grok, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod grok-oss");
+        dir
+    }
+
+    fn bind_dummy(xdg: &Path, session_id: &str) -> UnixListener {
+        UnixListener::bind(socket_path(xdg, session_id)).expect("bind dummy session socket")
+    }
+
+    fn request_l3() -> ScreenRequest {
+        ScreenRequest {
+            ansi: false,
+            png: None,
+            subagent: Some("l3-child".into()),
+        }
+    }
+
+    #[test]
+    fn send_screen_subagent_request_reports_unsupported_server() {
+        let xdg = unique_xdg();
+        let session_id = "sa-unsup";
+        let listener = bind_dummy(&xdg, session_id);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+        });
+        let err = send_screen_subagent_request(&xdg, session_id, &request_l3())
+            .expect_err("older server must not yield an L1 dump");
+        assert_eq!(
+            err.to_string(),
+            "subagent_screen_unsupported",
+            "connection close without a valid subagent screen reply is subagent_screen_unsupported, not an L1 screen"
+        );
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&xdg);
+    }
+
+    #[test]
+    fn send_screen_subagent_request_requires_matching_reply_id() {
+        let xdg = unique_xdg();
+        let session_id = "sa-mismatch";
+        let listener = bind_dummy(&xdg, session_id);
+        let l1 = ScreenReply {
+            width: 8,
+            height: 2,
+            rows: vec!["L1 SCREEN".into()],
+            ansi: None,
+            png: None,
+            subagent: None,
+        };
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let payload = encode_screen_ok_toon(&l1);
+            let _ = stream.write_all(&length_prefixed_payload(&payload));
+            let _ = stream.flush();
+        });
+        let err = send_screen_subagent_request(&xdg, session_id, &request_l3())
+            .expect_err("L1 screen.ok without matching subagent id must not succeed");
+        assert_eq!(
+            err.to_string(),
+            "subagent_screen_unsupported",
+            "missing or mismatched reply.subagent is subagent_screen_unsupported; never print the L1 screen"
+        );
+        let _ = server.join();
         let _ = std::fs::remove_dir_all(&xdg);
     }
 }

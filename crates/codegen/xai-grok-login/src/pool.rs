@@ -224,6 +224,25 @@ pub enum PoolError {
     PairingMismatch { what: &'static str },
 }
 
+#[cfg(test)]
+static MOCK_KEYRING_POOL_HOME: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) struct MockKeyringPoolGuard;
+
+#[cfg(test)]
+impl Drop for MockKeyringPoolGuard {
+    fn drop(&mut self) {
+        *MOCK_KEYRING_POOL_HOME.lock().unwrap() = None;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn use_mock_keyring_for_pool_tests(home: &Path) -> MockKeyringPoolGuard {
+    *MOCK_KEYRING_POOL_HOME.lock().unwrap() = Some(home.to_path_buf());
+    MockKeyringPoolGuard
+}
+
 impl SuperGrokPool {
     /// Open the pool under `grok_home`. Tests use the file-only credentials store.
     pub fn open(grok_home: impl AsRef<Path>) -> Self {
@@ -231,7 +250,15 @@ impl SuperGrokPool {
         let store = {
             #[cfg(test)]
             {
-                CredentialsStore::at_path(grok_home.join("provider_credentials.json"))
+                if MOCK_KEYRING_POOL_HOME.lock().unwrap().as_deref() == Some(grok_home.as_path())
+                    && crate::credentials_store::test_hooks::mock_primary_active()
+                {
+                    CredentialsStore::at_path_prefer_keyring(
+                        grok_home.join("provider_credentials.json"),
+                    )
+                } else {
+                    CredentialsStore::at_path(grok_home.join("provider_credentials.json"))
+                }
             }
             #[cfg(not(test))]
             {
@@ -315,10 +342,68 @@ impl SuperGrokPool {
         Ok(())
     }
 
+    /// Drop this process's cached secrets for one slot. Another process (the
+    /// pool leader) may have written newer tokens to Secret Service.
+    pub(crate) fn invalidate_slot_secrets(&self, user_id: &str) {
+        if self.store.uses_file_backend() {
+            return;
+        }
+        for url in [
+            pool_secret_url(user_id),
+            pool_refresh_url(user_id),
+            pool_pairing_url(user_id),
+        ] {
+            self.store.invalidate_cached_secret(&url);
+        }
+    }
+
+    /// Every token write rewrites the shared pool file atomically. When that
+    /// file changed, another process may have stored new tokens.
+    fn sync_secret_cache_with_pool_file(&self) {
+        if self.store.uses_file_backend() {
+            return;
+        }
+        #[derive(Clone, PartialEq, Eq)]
+        struct Stamp {
+            modified: Option<std::time::SystemTime>,
+            len: u64,
+            #[cfg(unix)]
+            unix: (u64, u64, i64, i64),
+        }
+        static SEEN: std::sync::LazyLock<
+            std::sync::Mutex<std::collections::HashMap<PathBuf, Stamp>>,
+        > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+        let path = self.path();
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return;
+        };
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let stamp = Stamp {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            #[cfg(unix)]
+            unix: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        };
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.get(&path) == Some(&stamp) {
+            return;
+        }
+        let Ok(file) = self.read_file() else {
+            return;
+        };
+        for slot in &file.slots {
+            self.invalidate_slot_secrets(&slot.user_id);
+        }
+        seen.insert(path, stamp);
+    }
+
     pub(crate) fn read_secrets(
         &self,
         user_id: &str,
     ) -> Result<(String, Option<String>), PoolError> {
+        self.sync_secret_cache_with_pool_file();
         if let Some(row) = self
             .read_file()?
             .slots

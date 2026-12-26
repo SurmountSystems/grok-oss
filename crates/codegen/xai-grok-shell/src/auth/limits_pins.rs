@@ -1352,6 +1352,11 @@ fn apply_pooled_live_and_failover(config: &mut xai_grok_sampler::SamplerConfig) 
         .or_else(|| first_not_limited_pool_key(config));
     if let Some(live) = live {
         config.api_key = Some(live);
+        if let Some(resolver) = config.bearer_resolver.take()
+            && config.stashed_bearer_resolver.is_none()
+        {
+            config.stashed_bearer_resolver = Some(resolver);
+        }
         if let Some(url) = config.session_base_url.clone() {
             config.base_url = url;
         }
