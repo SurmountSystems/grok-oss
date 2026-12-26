@@ -306,6 +306,7 @@ pub mod copy;
 pub mod dashboard;
 pub mod debug;
 pub mod delete;
+pub mod disconnect;
 pub mod docs;
 pub mod doctor;
 pub mod economic_mode;
@@ -475,6 +476,7 @@ pub fn builtin_commands() -> Vec<Arc<dyn SlashCommand>> {
         Arc::new(limits::LimitsCommand),
         Arc::new(spend::SpendCommand),
         Arc::new(rebuild::RebuildCommand),
+        Arc::new(disconnect::DisconnectCommand),
         Arc::new(loop_cmd::LoopCommand),
         Arc::new(context_only::ContextOnlyCommand),
         // Hidden easter egg: never listed, runs on bare `/gboom`.
@@ -551,6 +553,10 @@ pub(crate) mod tests {
             "/vim-mode should be registered"
         );
         assert!(reg.get("find").is_some(), "/find should be registered");
+        assert!(
+            reg.get("disconnect").is_some(),
+            "/disconnect must be registered"
+        );
     }
     #[test]
     fn loop_command_declares_scheduler_tool_requirement() {

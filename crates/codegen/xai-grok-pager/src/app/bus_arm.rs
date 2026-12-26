@@ -3,9 +3,9 @@
 //!
 //! `status_chip` maps a recorded client to compact status text `◉ <client>`.
 //! Hollow `◎` is render-only while the 500 ms activity pulse is open.
-//! Two matching Operator Press events within [`OPERATOR_TAKEOVER_WINDOW`]
-//! disarm until the next connect. A replay at the same Instant (the
-//! `ActionThenForward` re-handle of one physical key) is not a second press.
+//! Ctrl+Shift+B (`KeyCode::Char('b' | 'B')` with CONTROL|SHIFT) takeback
+//! disarms until the next connect. Ordinary keys, arrows, j/k, Escape,
+//! Enter, Tab, scrolling, and opening `/limits` do not disarm.
 //! Bus-origin keys never call this path.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -53,13 +53,12 @@ pub(crate) struct BusArm {
     /// Identity JSON path while connected. `poll_connects` refreshes display.
     identity_file: Option<PathBuf>,
     connected_session: Option<String>,
-    /// Two matching Operator presses within the takeover window while armed.
-    /// `refuse_act_if_not_armed` then returns `preempted`, not `not_armed`,
-    /// until the next connect. Disconnect clears this so a later act is
-    /// `not_armed`.
+    /// Ctrl+Shift+B takeback while armed. `refuse_act_if_not_armed` then
+    /// returns `preempted`, not `not_armed`, until the next connect.
+    /// Disconnect clears this so a later act is `not_armed`.
     preempted: bool,
-    /// First matching Operator Press while armed. Connect, disconnect, and a
-    /// successful disarm clear this.
+    /// Unused after Ctrl+Shift+B takeback replaced same-key-twice. Kept so
+    /// connect, disconnect, and takeback still clear it.
     pending: Option<(KeyCode, KeyModifiers, Instant)>,
     /// Last connect or `note_activity` stamp. Render pulses for 500 ms after this.
     /// Disconnect, Operator preemption, and connect-reject clear it. `None` is idle.
@@ -85,7 +84,9 @@ pub(crate) struct BusArm {
 /// How long the status-bar modem-light toggles after bus activity.
 pub(crate) const BUS_CHIP_PULSE: Duration = Duration::from_millis(500);
 
-/// Two matching Operator Press events within this window disarm the live client.
+/// Unused after Ctrl+Shift+B takeback replaced same-key-twice. Tests still
+/// time ordinary keys against this window.
+#[cfg(test)]
 pub(crate) const OPERATOR_TAKEOVER_WINDOW: Duration = Duration::from_secs(2);
 
 impl BusArm {
@@ -281,10 +282,13 @@ impl BusArm {
         Ok(())
     }
 
-    /// Restore from the single-use rebuild file after `/rebuild` re-exec.
+    /// Restore from the rebuild file after `/rebuild` re-exec.
     /// No-op unless `GROK_REBUILD_RELAUNCH` is set, the file's session id
     /// matches, `allow_act` is true, and this arm is not preempted. Then
-    /// calls [`Self::connect_identity`] and deletes the file.
+    /// calls [`Self::connect_identity`]. The file stays so a later `/rebuild`
+    /// of the same session can restore again. `connect_identity` rewrites it.
+    /// Delete only on [`Self::disconnect`], Ctrl+Shift+B takeback, or
+    /// `allow_act == false`.
     pub(crate) fn try_restore_rebuild(&mut self, session_id: &str, allow_act: bool) -> bool {
         if std::env::var_os("GROK_REBUILD_RELAUNCH").is_none() {
             return false;
@@ -293,6 +297,7 @@ impl BusArm {
             return false;
         }
         if !allow_act {
+            delete_rebuild_bus_restore(session_id);
             return false;
         }
         let Some(record) = read_rebuild_bus_restore(session_id) else {
@@ -301,17 +306,14 @@ impl BusArm {
         if record.session_id != session_id {
             return false;
         }
-        let restored = self
-            .connect_identity(
-                &record.session_id,
-                &record.client_id,
-                &record.display_name,
-                record.identity_file,
-                allow_act,
-            )
-            .is_ok();
-        delete_rebuild_bus_restore(session_id);
-        restored
+        self.connect_identity(
+            &record.session_id,
+            &record.client_id,
+            &record.display_name,
+            record.identity_file,
+            allow_act,
+        )
+        .is_ok()
     }
 
     /// Disconnect is always allowed. Clears session, client, preemption, and activity.
@@ -335,14 +337,12 @@ impl BusArm {
     }
 
     /// Count only [`KeyEventKind::Press`]. Repeat, Release, and modifier-only
-    /// keys leave `pending` unchanged and do not disarm.
-    /// First Press stores `pending` and stays armed.
-    /// A second Press with the same [`KeyCode`] and [`KeyModifiers`] within
-    /// [`OPERATOR_TAKEOVER_WINDOW`] disarms and returns true.
-    /// A replay at the same Instant is the same physical key, not a second
-    /// press (`ActionThenForward` re-handles `j` after FocusPrompt).
-    /// Any other Press becomes the new first pending press.
-    pub(crate) fn on_operator_keystroke(&mut self, key: &KeyEvent, now: Instant) -> bool {
+    /// keys do not disarm.
+    /// Ctrl+Shift+B (`'b'` or `'B'` with CONTROL|SHIFT) takeback deletes the
+    /// restore file, sets `preempted`, clears the chip, and returns true.
+    /// Ordinary keys, arrows, j/k, Escape, Enter, Tab, scrolling, and `/`
+    /// do not disarm.
+    pub(crate) fn on_operator_keystroke(&mut self, key: &KeyEvent, _now: Instant) -> bool {
         if key.kind != KeyEventKind::Press {
             return false;
         }
@@ -352,34 +352,27 @@ impl BusArm {
         if self.connected_client_id.is_none() && self.connected_client.is_none() {
             return false;
         }
-        if let Some((code, modifiers, instant)) = self.pending {
-            if key.code == code && key.modifiers == modifiers {
-                let elapsed = now.saturating_duration_since(instant);
-                if elapsed.is_zero() {
-                    return false;
-                }
-                if elapsed <= OPERATOR_TAKEOVER_WINDOW {
-                    if let Some(session) = self.connected_session.as_deref() {
-                        delete_rebuild_bus_restore(session);
-                    }
-                    self.connected_session = None;
-                    self.connected_client = None;
-                    self.connected_client_id = None;
-                    self.identity_file = None;
-                    self.preempted = true;
-                    self.last_activity_at = None;
-                    self.pulse_dirty = false;
-                    self.pulse_poll_pending = false;
-                    self.pulse_paint = false;
-                    self.chip_cell = None;
-                    self.typed_awaiting_enter = None;
-                    self.pending = None;
-                    return true;
-                }
-            }
+        let takeback = matches!(key.code, KeyCode::Char('b' | 'B'))
+            && key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+        if !takeback {
+            return false;
         }
-        self.pending = Some((key.code, key.modifiers, now));
-        false
+        if let Some(session) = self.connected_session.as_deref() {
+            delete_rebuild_bus_restore(session);
+        }
+        self.connected_session = None;
+        self.connected_client = None;
+        self.connected_client_id = None;
+        self.identity_file = None;
+        self.preempted = true;
+        self.last_activity_at = None;
+        self.pulse_dirty = false;
+        self.pulse_poll_pending = false;
+        self.pulse_paint = false;
+        self.chip_cell = None;
+        self.typed_awaiting_enter = None;
+        self.pending = None;
+        true
     }
 
     /// Remember composer text after a bus `type` act.

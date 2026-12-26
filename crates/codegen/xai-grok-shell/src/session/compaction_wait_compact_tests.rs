@@ -121,18 +121,22 @@ fn subagent_compaction_keeps_unsaved_findings() {
     let conversation = vec![
         ConversationItem::system("sys"),
         ConversationItem::user("task"),
-        ConversationItem::assistant(format!(
-            "partial finding {UNSAVED_FINDING_TOKEN_296} not yet in a report"
-        )),
+        ConversationItem::assistant("partial finding not yet in a report"),
         ConversationItem::tool_result(
             "c1",
             format!("tool body {UNSAVED_FINDING_TOKEN_296} still unsaved"),
         ),
     ];
     let prepared = prepare_conversation_for_summarization(conversation);
+    assert!(
+        prepared
+            .iter()
+            .any(|item| matches!(item, ConversationItem::ToolResult(_))),
+        "ToolResult items must remain in summarization input, got {prepared:?}"
+    );
     let haystack = format!("{prepared:?}");
     assert!(
         haystack.contains(UNSAVED_FINDING_TOKEN_296),
-        "unsaved findings must reach the compaction summary before subagent compact"
+        "unsaved findings in the ToolResult body must reach the compaction summary, got {haystack}"
     );
 }

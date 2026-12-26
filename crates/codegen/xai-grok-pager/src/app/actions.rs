@@ -794,6 +794,8 @@ pub enum Action {
     ShowNotes,
     /// `/rebuild` then re-exec this TUI onto the new binary.
     RebuildAndRelaunch,
+    /// `/disconnect` — drop the Session Bus arm for this session.
+    DisconnectBus,
     /// Capture a TUI screenshot (`/screenshot`).
     CaptureTuiScreenshot,
     /// Interrupt every in-process session and hold queues.

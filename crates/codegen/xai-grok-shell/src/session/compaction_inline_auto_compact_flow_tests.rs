@@ -965,6 +965,7 @@ async fn family_switch_compacts_lossy_with_new_model() {
                 "new-model",
                 "summarizer must be the NEW model"
             );
+            let mut saw_tool_body = false;
             for message in j(body, "input").as_array().unwrap() {
                 let keys: Vec<&String> = message.as_object().unwrap().keys().collect();
                 assert!(
@@ -977,7 +978,17 @@ async fn family_switch_compacts_lossy_with_new_model() {
                     j(message, "content").is_string(),
                     "non-text content in {message}"
                 );
+                if j(message, "content")
+                    .as_str()
+                    .is_some_and(|s| s.contains("file listing"))
+                {
+                    saw_tool_body = true;
+                }
             }
+            assert!(
+                saw_tool_body,
+                "lossy view must carry the ToolResult body as plain text"
+            );
         })
         .await;
 }

@@ -2625,18 +2625,17 @@ pub(crate) struct SpawnParentResult {
     pub message: String,
 }
 
-/// `"call bind_local_session() first"` (and the workspace session-not-found
-/// form) means the nested L2 cannot continue. Map that to a blocked result
-/// for L1. Other spawn errors stay failed.
-///
-/// GitHub issue 293 names live bind-loss. This mapping does not close that
-/// issue.
+/// `"call bind_local_session() first"` and workspace `"session not found"`
+/// mean the nested L2 cannot continue. Map those to a blocked result for
+/// L1, including live bind-loss after the session was bound. Other spawn
+/// errors stay failed.
 pub(crate) fn parent_result_for_spawn_error(error: &str) -> SpawnParentResult {
-    let kind = if error.contains("bind_local_session() first") {
-        SpawnParentResultKind::Blocked
-    } else {
-        SpawnParentResultKind::Failed
-    };
+    let kind =
+        if error.contains("bind_local_session() first") || error.contains("session not found") {
+            SpawnParentResultKind::Blocked
+        } else {
+            SpawnParentResultKind::Failed
+        };
     SpawnParentResult {
         kind,
         message: error.to_owned(),
