@@ -2772,26 +2772,27 @@ async fn paths_note_chains_across_compactions() {
     );
 }
 #[test]
-fn conversation_item_drops_tool_results() {
-    let result = strip_tool_messages_for_conversation_item(vec![
+fn prepare_for_summarization_keeps_tool_result_item() {
+    let result = prepare_conversation_for_summarization(vec![
         ConversationItem::system("system"),
         ConversationItem::user("hello"),
         ConversationItem::assistant("response"),
         ConversationItem::tool_result("call_1", "result"),
     ]);
-    assert_eq!(result.len(), 3);
+    assert_eq!(result.len(), 4);
     assert!(
-        !result
+        result
             .iter()
-            .any(|m| matches!(m, ConversationItem::ToolResult(_)))
+            .any(|m| matches!(m, ConversationItem::ToolResult(_))),
+        "summary prep must keep ToolResult bodies"
     );
 }
-/// Load-bearing: `strip_tool_messages_for_conversation_item` does NOT touch sibling `Reasoning` items.
-/// `prepare_conversation_for_summarization` chains `strip_reasoning_blocks` after this.
+/// Flatten does not touch sibling `Reasoning` items.
+/// `prepare_conversation_for_summarization` chains `strip_reasoning_blocks` after flatten.
 #[test]
-fn conversation_item_preserves_reasoning_siblings() {
+fn flatten_assistant_tool_calls_preserves_reasoning_siblings() {
     use xai_grok_sampling_types::{AssistantItem, rs};
-    let result = strip_tool_messages_for_conversation_item(vec![
+    let result = flatten_assistant_tool_calls(vec![
         ConversationItem::system("system"),
         ConversationItem::Reasoning(rs::ReasoningItem {
             id: Some("r_123".to_string()),
@@ -2807,9 +2808,14 @@ fn conversation_item_preserves_reasoning_siblings() {
             model_fingerprint: None,
             reasoning_effort: None,
         }),
+        ConversationItem::tool_result("call_1", "result"),
     ]);
-    assert_eq!(result.len(), 3);
+    assert_eq!(result.len(), 4);
     assert!(matches!(at(&result, 1), ConversationItem::Reasoning(_)));
+    assert!(
+        matches!(at(&result, 3), ConversationItem::ToolResult(_)),
+        "flatten must keep ToolResult bodies"
+    );
 }
 #[test]
 fn strip_reasoning_blocks_drops_reasoning_siblings() {
@@ -2849,6 +2855,7 @@ fn strip_reasoning_blocks_passes_other_items_through() {
 }
 /// Reproduces the production 400: signed `reasoning` plus `tool_calls` fails after text mutation.
 /// After `prepare_conversation_for_summarization` no `reasoning` may remain for the provider to validate.
+/// ToolResult stays so unsaved findings reach the compact model (Stream 2 / GitHub #296).
 #[test]
 fn prepare_for_summarization_drops_reasoning_sibling_on_mutated_assistant() {
     use xai_grok_sampling_types::{AssistantItem, ToolCall, rs};
@@ -2880,10 +2887,11 @@ fn prepare_for_summarization_drops_reasoning_sibling_on_mutated_assistant() {
         }),
         ConversationItem::tool_result("tc1", "match found"),
     ]);
+    // system, user, mutated assistant, ToolResult. Reasoning sibling dropped.
     assert_eq!(
         result.len(),
-        3,
-        "tool_result and reasoning sibling must be dropped"
+        4,
+        "summary prep keeps ToolResult and still drops the reasoning sibling"
     );
     assert!(
         !result
@@ -2891,6 +2899,11 @@ fn prepare_for_summarization_drops_reasoning_sibling_on_mutated_assistant() {
             .any(|m| matches!(m, ConversationItem::Reasoning(_))),
         "reasoning sibling must be dropped"
     );
+    let ConversationItem::ToolResult(t) = at(&result, 3) else {
+        panic!("expected ToolResult at index 3 so unsaved findings survive compaction");
+    };
+    assert_eq!(t.tool_call_id.as_str(), "tc1");
+    assert_eq!(t.content.as_ref(), "match found");
     let ConversationItem::Assistant(a) = at(&result, 2) else {
         panic!("expected assistant at index 2");
     };
@@ -2929,6 +2942,7 @@ fn prepare_for_summarization_drops_standalone_reasoning_sibling() {
     assert_eq!(a.content.as_ref(), "plain text response");
 }
 /// Multi-assistant conversation with mixed reasoning/tool_calls states.
+/// Summary prep keeps ToolResult bodies and still drops reasoning siblings.
 #[test]
 fn prepare_for_summarization_handles_multi_assistant_mixed_conversation() {
     use xai_grok_sampling_types::{AssistantItem, ToolCall, rs};
@@ -2977,11 +2991,19 @@ fn prepare_for_summarization_handles_multi_assistant_mixed_conversation() {
             reasoning_effort: None,
         }),
     ]);
-    assert_eq!(result.len(), 6);
-    assert!(
-        !result
-            .iter()
-            .any(|m| matches!(m, ConversationItem::ToolResult(_)))
+    // Two reasoning siblings dropped; both ToolResult items stay (8 items).
+    assert_eq!(result.len(), 8);
+    let tool_results: Vec<(&str, &str)> = result
+        .iter()
+        .filter_map(|m| match m {
+            ConversationItem::ToolResult(t) => Some((t.tool_call_id.as_str(), t.content.as_ref())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tool_results,
+        vec![("tc1", "match"), ("tc2", "stray")],
+        "summary prep must keep ToolResult bodies"
     );
     assert!(
         !result
@@ -3143,9 +3165,10 @@ fn test_prepare_for_summarization_strips_images() {
         _ => panic!("expected User item"),
     }
 }
-/// The segment view must KEEP verbatim tool I/O (calls + results) — that's
-/// what lets the model recover exact outputs — while the summary view drops
-/// it. Guards against anyone collapsing the two preps into one.
+/// Segment prep keeps structured tool calls and ToolResult bodies.
+/// Summary prep also keeps ToolResult bodies. It still flattens assistant
+/// tool_calls into text. Both paths strip images. The remaining distinction
+/// is structured tool_calls, not dropped ToolResult.
 #[test]
 fn prepare_conversation_for_segment_keeps_tool_io_unlike_summary() {
     use xai_grok_sampling_types::ToolCall;
@@ -3166,11 +3189,17 @@ fn prepare_conversation_for_segment_keeps_tool_io_unlike_summary() {
             .iter()
             .any(|i| matches!(i, ConversationItem::Assistant(a) if !a.tool_calls.is_empty()))
     };
-    let has_tool_result = |items: &[ConversationItem]| {
+    fn tool_result_bodies(items: &[ConversationItem]) -> Vec<(&str, &str)> {
         items
             .iter()
-            .any(|i| matches!(i, ConversationItem::ToolResult(_)))
-    };
+            .filter_map(|i| match i {
+                ConversationItem::ToolResult(t) => {
+                    Some((t.tool_call_id.as_str(), t.content.as_ref()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
     let has_image = |items: &[ConversationItem]| {
         items.iter().any(|i| {
             matches!(i, ConversationItem::User(u)
@@ -3182,11 +3211,20 @@ fn prepare_conversation_for_segment_keeps_tool_io_unlike_summary() {
         has_tool_calls(&seg),
         "segment view must keep structured tool calls"
     );
-    assert!(has_tool_result(&seg), "segment view must keep tool results");
+    assert_eq!(
+        tool_result_bodies(&seg),
+        vec![("c1", "fn main() {}")],
+        "segment view must keep ToolResult bodies"
+    );
     assert!(!has_image(&seg), "segment view must strip base64 images");
     let summ = prepare_conversation_for_summarization(conv);
     assert!(!has_tool_calls(&summ), "summary view flattens tool calls");
-    assert!(!has_tool_result(&summ), "summary view drops tool results");
+    assert_eq!(
+        tool_result_bodies(&summ),
+        vec![("c1", "fn main() {}")],
+        "summary view must keep ToolResult bodies"
+    );
+    assert!(!has_image(&summ), "summary view must strip base64 images");
 }
 /// Verbatim view keeps tool calls (with arguments) and results — no flattening, no dropped results.
 #[test]

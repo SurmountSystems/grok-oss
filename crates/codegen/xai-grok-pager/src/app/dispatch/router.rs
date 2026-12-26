@@ -1169,6 +1169,15 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
                 agent_id,
             }]
         }
+        Action::DisconnectBus => {
+            let crate::app::app_view::ActiveView::Agent(agent_id) = app.active_view else {
+                return vec![];
+            };
+            if let Some(agent) = app.agents.get_mut(&agent_id) {
+                crate::app::bus_listen::apply_bus_disconnect(agent);
+            }
+            vec![]
+        }
         Action::CaptureTuiScreenshot => {
             app.pending_tui_screenshot = true;
             vec![]

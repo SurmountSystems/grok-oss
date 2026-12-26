@@ -244,6 +244,22 @@ fn send_terminal_char(app: &mut AppView, ch: char, at: Instant) {
     );
 }
 
+fn terminal_takeback_event() -> Event {
+    Event::Key(crossterm::event::KeyEvent::new(
+        KeyCode::Char('b'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ))
+}
+
+fn send_terminal_takeback(app: &mut AppView, at: Instant) {
+    let _ = app.handle_input_at_with_paste_provenance(
+        &terminal_takeback_event(),
+        at,
+        PasteProvenance::Terminal,
+        InputOrigin::Terminal,
+    );
+}
+
 fn bus_is_armed(app: &AppView) -> bool {
     app.agents
         .get(&active_agent_id(app))
@@ -1157,7 +1173,7 @@ fn one_operator_press_keeps_the_bus_armed() {
 }
 
 #[test]
-fn same_operator_key_twice_within_2s_disarms() {
+fn ordinary_same_key_twice_stays_armed_ctrl_shift_b_disarms() {
     let mut app = test_app_with_agent();
     arm_app(&mut app, SESSION);
     let at = Instant::now();
@@ -1167,15 +1183,17 @@ fn same_operator_key_twice_within_2s_disarms() {
         "one Operator press must keep the bus armed"
     );
     send_terminal_char(&mut app, 'a', at + Duration::from_secs(1));
+    assert!(
+        bus_is_armed(&app),
+        "ordinary same Operator key twice within 2s must keep the bus armed"
+    );
+    send_terminal_takeback(&mut app, at + Duration::from_secs(2));
     let id = active_agent_id(&app);
     let arm = &app.agents.get(&id).expect("agent").bus_arm;
-    assert!(
-        !arm.is_armed(),
-        "same Operator key twice within 2s must disarm"
-    );
+    assert!(!arm.is_armed(), "Ctrl+Shift+B takeback must disarm");
     let err = arm
         .refuse_act_if_not_armed()
-        .expect_err("same key twice must refuse acts");
+        .expect_err("Ctrl+Shift+B takeback must refuse acts");
     assert_eq!(err, crate::app::bus_arm::BusArmError::Preempted);
 }
 
@@ -1236,8 +1254,8 @@ fn operator_j_action_then_forward_same_instant_leaves_chip() {
     send_terminal_char(&mut app, 'j', at + Duration::from_millis(80));
     let arm = &app.agents.get(&id).expect("agent").bus_arm;
     assert!(
-        !arm.is_armed(),
-        "the same Operator key twice within 2s must still disarm"
+        arm.is_armed(),
+        "ordinary same Operator key twice within 2s must keep the bus armed"
     );
 }
 
@@ -1736,13 +1754,18 @@ fn operator_keystroke_still_preempts_press() {
     send_terminal_char(&mut app, 'x', at);
     send_terminal_char(&mut app, 'x', at + Duration::from_secs(1));
     assert!(
+        app.agents.get(&agent).unwrap().bus_arm.is_armed(),
+        "ordinary same Operator key twice within 2s must keep the bus armed"
+    );
+    send_terminal_takeback(&mut app, at + Duration::from_secs(2));
+    assert!(
         !app.agents.get(&agent).unwrap().bus_arm.is_armed(),
-        "two identical operator keys within 2s must preempt the bus"
+        "Ctrl+Shift+B takeback must preempt the bus"
     );
     let err = bus_press_control(&mut app, agent, "pause.on").unwrap_err();
     assert_eq!(
         err,
         BusControlError::Disabled,
-        "operator keystroke still preempts bus control"
+        "Ctrl+Shift+B takeback still preempts bus control"
     );
 }

@@ -15,13 +15,18 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use xai_grok_pager_pty_harness::{ContentController, EnvOp, PtyExitPoll, PtyHarness, pager_binary};
+use xai_grok_pager_pty_harness::{ContentController, EnvOp, PtyHarness, pager_binary};
 
 const TITLE: &str = "E2E Probe";
 const CLIENT: &str = "e2e";
 const TWO_PARAGRAPH_PLAN: &str =
     "First paragraph of the parked plan.\n\nSecond paragraph after a blank line.\n";
 const CONNECTED_CHIP: &str = "◉ e2e";
+/// Ctrl+Shift+B takeback: kitty CSI-u code 98 (`b`), modifier 6 (Ctrl+Shift).
+/// Same encoding family as Ctrl+Enter (`\x1b[13;5u`) in this crate's PTY tests.
+const CTRL_SHIFT_B: &[u8] = b"\x1b[98;6u";
+/// Matching CSI-u release (`:3`) so a REPORT_EVENT_TYPES session does not keep Shift held.
+const CTRL_SHIFT_B_RELEASE: &[u8] = b"\x1b[98;6:3u";
 const TYPE_MARKER: &str = "E2EBUSMARKER";
 const MOCK_RESPONSE: &str = "MOCKRESPONSE";
 const SCROLL_TOP: &str = "E2ESCROLLTOP";
@@ -629,22 +634,18 @@ fn quit_gracefully(mut harness: PtyHarness) {
     harness.inject_keys(b"\x11").expect("ctrl-q arm");
     harness.update(Duration::from_millis(200));
     harness.inject_keys(b"\x11").expect("ctrl-q confirm");
-    let exit = harness
-        .wait_exit_code(Duration::from_secs(10))
-        .expect("wait exit");
-    assert_eq!(
-        exit,
-        PtyExitPoll::Exited(0),
-        "graceful quit should exit 0, got {exit:?}"
-    );
+    let code = harness
+        .wait_for_exit_and_drain(Duration::from_secs(10), Duration::from_secs(2))
+        .unwrap_or_else(|e| panic!("graceful quit should exit 0: {e}"));
+    assert_eq!(code, 0, "graceful quit should exit 0");
 }
 
 /// Step 9 e2e: temp GROK_HOME with `[bus] allow_act` and `allow_approve`, connect
 /// by title `--client e2e`, look / type / key Tab / scroll / expect. One `j`
 /// leaves `◉ e2e`. A following different key leaves it. `j` twice within 2
-/// seconds removes it and the next act is `preempted`.
+/// seconds leaves it. Ctrl+Shift+B removes it and the next act is `preempted`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bus_e2e_second_process_connects_by_title_looks_types_scrolls_expects_and_operator_key_disarms()
+async fn bus_e2e_second_process_connects_by_title_looks_types_scrolls_expects_and_ctrl_shift_b_disarms()
  {
     let env = BusE2e::start().await;
     env.content.set_response(long_scroll_body());
@@ -705,13 +706,22 @@ async fn bus_e2e_second_process_connects_by_title_looks_types_scrolls_expects_an
     tui.inject_keys(b"j").expect("first of two j");
     tui.update(Duration::from_millis(80));
     tui.inject_keys(b"j").expect("second of two j within 2s");
+    tui.update(Duration::from_millis(400));
+    tui.wait_for_text(CONNECTED_CHIP, Duration::from_secs(2))
+        .expect("j twice within 2 seconds leaves ◉ e2e");
+
+    tui.inject_keys(CTRL_SHIFT_B)
+        .expect("Ctrl+Shift+B takeback");
+    tui.update(Duration::from_millis(80));
+    tui.inject_keys(CTRL_SHIFT_B_RELEASE)
+        .expect("Ctrl+Shift+B release");
     tui.wait_for_text_absent(CONNECTED_CHIP, CHIP_TIMEOUT)
-        .expect("j twice within 2 seconds removes ◉ e2e");
+        .expect("Ctrl+Shift+B removes ◉ e2e");
 
     let next_act = env.bus(&["type", TITLE, "AFTERPREEMPT", "--client", CLIENT]);
     assert_preempted(&next_act);
 
-    quit_gracefully(tui);
+    drop(tui);
 }
 
 /// B1c addendum item 5: two same-titled sessions under that temp GROK_HOME.

@@ -4,8 +4,9 @@
 //! Do not close that issue from these tests.
 
 use super::{
-    bind_installed_toolset, bind_installed_toolset_is_caller_reactor_only,
-    live_dispatch_nested_l2_tool, nested_l2_workspace_is_bound, spawn_subagent_from_nested_l2,
+    SpawnParentResultKind, bind_installed_toolset, bind_installed_toolset_is_caller_reactor_only,
+    live_dispatch_nested_l2_tool, nested_l2_workspace_is_bound, parent_result_for_spawn_error,
+    spawn_subagent_from_nested_l2,
 };
 use agent_client_protocol::v1::schema as acp;
 use std::sync::Arc;
@@ -37,19 +38,117 @@ fn wait_tool_output(result: &ToolRunResult) -> Option<&str> {
     }
 }
 
-/// An L2 whose nested spawn fails with "call bind_local_session() first"
-/// must end and send a blocked wait-tool result to L1. A mapper that only
-/// this test calls is not that wire.
+/// An L2 whose nested spawn cannot continue must end and send a blocked
+/// wait-tool result to L1. Live bind-loss is: the session was bound, then
+/// `session not found`. Spawn-time unbound is not enough.
 #[tokio::test]
 async fn l2_that_cannot_continue_sends_blocked_result_to_l1() {
+    assert_eq!(
+        parent_result_for_spawn_error("call bind_local_session() first").kind,
+        SpawnParentResultKind::Blocked,
+        "bind-first stays blocked"
+    );
+    assert_eq!(
+        parent_result_for_spawn_error("workspace session not found: l2-lost").kind,
+        SpawnParentResultKind::Blocked,
+        "workspace session not found after a live bind must be blocked, not failed"
+    );
+    assert_eq!(
+        parent_result_for_spawn_error("session not found: l2-lost").kind,
+        SpawnParentResultKind::Blocked,
+        "session not found after a live bind must be blocked, not failed"
+    );
+    assert_eq!(
+        parent_result_for_spawn_error("recorded_spawn: test backend recorded the spawn").kind,
+        SpawnParentResultKind::Failed,
+        "other spawn errors stay failed"
+    );
+
     let ops = xai_grok_workspace::WorkspaceOps::for_test();
+    let sid = acp::SessionId::new("l2-live-bind-loss");
+    let cwd = std::env::temp_dir();
+    let toolset = Arc::new(xai_grok_tools::registry::types::FinalizedToolset::empty_for_test());
+    let hunk = xai_hunk_tracker::HunkTrackerHandle::noop();
+    let bound = bind_installed_toolset(&ops, &sid, &cwd, &hunk, &toolset);
+    assert!(
+        bound.is_some(),
+        "live bind-loss starts from a bound nested L2"
+    );
+    assert!(
+        nested_l2_workspace_is_bound(&ops, sid.0.as_ref()),
+        "the L2 was bound before bind-loss"
+    );
+    ops.end_local_session(sid.0.as_ref());
+    assert!(
+        !nested_l2_workspace_is_bound(&ops, sid.0.as_ref()),
+        "after bind-loss the workspace session is gone"
+    );
+
+    let spawn =
+        live_dispatch_nested_l2_tool(&ops, sid.0.as_ref(), "spawn_subagent", real_spawn_args())
+            .await
+            .expect(
+                "live bind-loss spawn must return a wait-tool result on the live dispatch path",
+            );
+    assert_eq!(
+        wait_tool_status(&spawn),
+        Some("blocked"),
+        "live spawn_subagent after bind-loss is a blocked wait-tool result, got {spawn:?}"
+    );
+    assert!(
+        wait_tool_output(&spawn).is_some_and(|m| m.contains("session not found")),
+        "blocked spawn result keeps the session-not-found error text, got {spawn:?}"
+    );
+    assert!(
+        !nested_l2_workspace_is_bound(&ops, sid.0.as_ref()),
+        "L2 session must end so L1 does not sit with a live idle child"
+    );
+
+    let wait = live_dispatch_nested_l2_tool(
+        &ops,
+        sid.0.as_ref(),
+        "get_command_or_subagent_output",
+        serde_json::json!({ "task_ids": ["l2-live-bind-loss"] }),
+    )
+    .await
+    .expect("L1 wait-tool finish must return blocked on live bind-loss, not hang");
+    assert_eq!(
+        wait_tool_status(&wait),
+        Some("blocked"),
+        "L1 get_command_or_subagent_output is blocked, got {wait:?}"
+    );
+    assert!(
+        wait_tool_output(&wait).is_some_and(|m| m.contains("session not found")),
+        "wait-tool blocked result must keep the session-not-found error text, got {wait:?}"
+    );
+
+    let fail =
+        spawn_subagent_from_nested_l2(&ops, sid.0.as_ref(), real_spawn_args(), Default::default())
+            .await
+            .expect_err("live bind-loss nested spawn still ends the L2 on the workspace path");
+    assert!(
+        fail.spawn_dispatched,
+        "bind-loss must dispatch spawn_subagent, not skip call_tool"
+    );
+    assert!(
+        fail.l2_session_ended,
+        "L2 session must end so L1 does not sit with a live idle child"
+    );
+    assert_eq!(fail.parent.kind, SpawnParentResultKind::Blocked);
+    assert!(
+        fail.wait_tool.message.contains("session not found"),
+        "workspace path bind-loss keeps session-not-found text, got {:?}",
+        fail.wait_tool.message
+    );
+
+    let ops_unbound = xai_grok_workspace::WorkspaceOps::for_test();
     let l2 = "l2-unbound";
     assert!(
-        !nested_l2_workspace_is_bound(&ops, l2),
+        !nested_l2_workspace_is_bound(&ops_unbound, l2),
         "this L2 has no workspace bind"
     );
 
-    let spawn = live_dispatch_nested_l2_tool(&ops, l2, "spawn_subagent", real_spawn_args())
+    let spawn = live_dispatch_nested_l2_tool(&ops_unbound, l2, "spawn_subagent", real_spawn_args())
         .await
         .expect("bind-first spawn must return a wait-tool result on the live dispatch path");
     assert_eq!(
@@ -62,12 +161,12 @@ async fn l2_that_cannot_continue_sends_blocked_result_to_l1() {
         "blocked spawn result keeps the bind-first error text, got {spawn:?}"
     );
     assert!(
-        !nested_l2_workspace_is_bound(&ops, l2),
+        !nested_l2_workspace_is_bound(&ops_unbound, l2),
         "L2 session must end so L1 does not sit with a live idle child"
     );
 
     let wait = live_dispatch_nested_l2_tool(
-        &ops,
+        &ops_unbound,
         l2,
         "get_command_or_subagent_output",
         serde_json::json!({ "task_ids": ["l2-unbound"] }),
@@ -84,9 +183,10 @@ async fn l2_that_cannot_continue_sends_blocked_result_to_l1() {
         "wait-tool blocked result must keep the bind-first error text, got {wait:?}"
     );
 
-    let fail = spawn_subagent_from_nested_l2(&ops, l2, real_spawn_args(), Default::default())
-        .await
-        .expect_err("unbound nested spawn still ends the L2 on the workspace path");
+    let fail =
+        spawn_subagent_from_nested_l2(&ops_unbound, l2, real_spawn_args(), Default::default())
+            .await
+            .expect_err("unbound nested spawn still ends the L2 on the workspace path");
     assert!(
         fail.spawn_dispatched,
         "bind-first must dispatch spawn_subagent, not skip call_tool"

@@ -22,6 +22,20 @@ fn press_mods(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
     KeyEvent::new(code, modifiers)
 }
 
+fn takeback_chord() -> KeyEvent {
+    press_mods(
+        KeyCode::Char('b'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    )
+}
+
+fn takeback_chord_upper() -> KeyEvent {
+    press_mods(
+        KeyCode::Char('B'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    )
+}
+
 fn with_kind(code: KeyCode, kind: KeyEventKind) -> KeyEvent {
     let mut key = KeyEvent::new(code, KeyModifiers::NONE);
     key.kind = kind;
@@ -85,12 +99,20 @@ fn operator_same_key_twice_disarms_until_next_connect() {
         "first press stays armed"
     );
     assert!(
-        arm.on_operator_keystroke(&key, base + Duration::from_secs(1)),
-        "second same press within 2s disarms"
+        !arm.on_operator_keystroke(&key, base + Duration::from_secs(1)),
+        "second same ordinary press within 2s must not disarm"
+    );
+    assert!(
+        arm.is_armed(),
+        "ordinary keys do not disarm until Ctrl+Shift+B takeback"
+    );
+    assert!(
+        arm.on_operator_keystroke(&takeback_chord(), base + Duration::from_secs(2)),
+        "Ctrl+Shift+B takeback must disarm"
     );
     assert!(
         !arm.is_armed(),
-        "same Operator key twice within 2s disarms until the next connect"
+        "Ctrl+Shift+B takeback disarms until the next connect"
     );
     let err = arm
         .refuse_act_if_not_armed()
@@ -154,11 +176,12 @@ fn operator_same_key_twice_clears_the_status_bar() {
     let base = Instant::now();
     let key = press(KeyCode::Char('a'));
     assert!(!arm.on_operator_keystroke(&key, base));
-    assert!(arm.on_operator_keystroke(&key, base + Duration::from_secs(1)));
+    assert!(!arm.on_operator_keystroke(&key, base + Duration::from_secs(1)));
+    assert!(arm.on_operator_keystroke(&takeback_chord(), base + Duration::from_secs(2)));
     assert_eq!(
         arm.status_chip(),
         None,
-        "same Operator key twice within 2s clears the status bar"
+        "Ctrl+Shift+B takeback must clear the status bar"
     );
 }
 
@@ -258,7 +281,8 @@ fn operator_preemption_clears_last_activity_at() {
     let base = Instant::now();
     let key = press(KeyCode::Char('a'));
     assert!(!arm.on_operator_keystroke(&key, base));
-    assert!(arm.on_operator_keystroke(&key, base + Duration::from_secs(1)));
+    assert!(!arm.on_operator_keystroke(&key, base + Duration::from_secs(1)));
+    assert!(arm.on_operator_keystroke(&takeback_chord(), base + Duration::from_secs(2)));
     assert_eq!(
         arm.last_activity_at, None,
         "Operator preemption must clear last_activity_at"
@@ -335,7 +359,8 @@ fn tick_pulse_false_after_operator_preemption_with_no_settle_redraw() {
     let base = Instant::now();
     let key = press(KeyCode::Char('a'));
     assert!(!arm.on_operator_keystroke(&key, base));
-    assert!(arm.on_operator_keystroke(&key, base + Duration::from_secs(1)));
+    assert!(!arm.on_operator_keystroke(&key, base + Duration::from_secs(1)));
+    assert!(arm.on_operator_keystroke(&takeback_chord(), base + Duration::from_secs(2)));
     assert!(
         !arm.tick_pulse(at),
         "Operator preemption must clear pulse-dirty immediately"
@@ -477,6 +502,87 @@ fn operator_one_press_keeps_connection() {
 }
 
 #[test]
+fn ctrl_shift_b_disarms_and_ordinary_keys_do_not() {
+    let mut arm = connect_armed();
+    let base = Instant::now();
+    let mut ordinary = vec![
+        press(KeyCode::Char('a')),
+        press(KeyCode::Char('a')),
+        press(KeyCode::Char('j')),
+        press(KeyCode::Char('k')),
+        press(KeyCode::Char('b')),
+        press(KeyCode::Char('/')),
+        press(KeyCode::Esc),
+        press(KeyCode::Enter),
+        press(KeyCode::Tab),
+        press(KeyCode::Up),
+        press(KeyCode::Down),
+        press(KeyCode::Left),
+        press(KeyCode::Right),
+        press(KeyCode::PageUp),
+        press(KeyCode::PageDown),
+        press_mods(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        press_mods(KeyCode::Char('b'), KeyModifiers::SHIFT),
+        press_mods(
+            KeyCode::Char('a'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ),
+    ];
+    let mut takeback_repeat = takeback_chord();
+    takeback_repeat.kind = KeyEventKind::Repeat;
+    ordinary.push(takeback_repeat);
+    let mut takeback_release = takeback_chord();
+    takeback_release.kind = KeyEventKind::Release;
+    ordinary.push(takeback_release);
+    for (i, key) in ordinary.iter().enumerate() {
+        let at = base + Duration::from_millis(10 * (i as u64 + 1));
+        assert!(
+            !arm.on_operator_keystroke(key, at),
+            "ordinary key {key:?} must not disarm"
+        );
+        assert!(
+            arm.is_armed(),
+            "ordinary keys, arrows, j/k, Escape, Enter, Tab, scrolling, and /limits keep the bus armed"
+        );
+        assert_eq!(
+            arm.status_chip().as_deref(),
+            Some(CONNECTED_CHIP),
+            "status bar chip stays visible while connected"
+        );
+        arm.refuse_act_if_not_armed()
+            .expect("acts stay allowed after ordinary keys");
+    }
+    assert!(
+        arm.on_operator_keystroke(&takeback_chord(), base + Duration::from_secs(1)),
+        "Ctrl+Shift+B takeback must disarm"
+    );
+    assert!(
+        !arm.is_armed(),
+        "Ctrl+Shift+B takeback disarms until the next connect"
+    );
+    assert_eq!(
+        arm.status_chip(),
+        None,
+        "takeback leaves the chip empty until the next connect"
+    );
+    let err = arm
+        .refuse_act_if_not_armed()
+        .expect_err("act after Ctrl+Shift+B takeback must be refused until the next connect");
+    assert_eq!(err, BusArmError::Preempted);
+    assert_eq!(err.code(), "preempted");
+    arm.connect(SESSION, CLIENT, true)
+        .expect("next connect re-arms");
+    assert!(arm.is_armed());
+    assert_eq!(arm.status_chip().as_deref(), Some(CONNECTED_CHIP));
+    assert!(
+        arm.on_operator_keystroke(&takeback_chord_upper(), Instant::now()),
+        "Ctrl+Shift+B with uppercase B must also takeback"
+    );
+    assert!(!arm.is_armed());
+    assert_eq!(arm.status_chip(), None);
+}
+
+#[test]
 fn operator_same_instant_replay_does_not_disarm() {
     let mut arm = connect_armed();
     let base = Instant::now();
@@ -492,8 +598,13 @@ fn operator_same_instant_replay_does_not_disarm() {
     assert!(arm.is_armed(), "one real Operator j leaves the chip");
     assert_eq!(arm.status_chip().as_deref(), Some(CONNECTED_CHIP));
     assert!(
-        arm.on_operator_keystroke(&key, base + Duration::from_millis(80)),
-        "a later matching press still disarms"
+        !arm.on_operator_keystroke(&key, base + Duration::from_millis(80)),
+        "a later matching ordinary press must not disarm"
+    );
+    assert!(arm.is_armed());
+    assert!(
+        arm.on_operator_keystroke(&takeback_chord(), base + Duration::from_secs(1)),
+        "Ctrl+Shift+B takeback must disarm after ordinary j"
     );
     assert!(!arm.is_armed());
 }
@@ -505,9 +616,12 @@ fn operator_same_key_twice_within_2s_disarms() {
     let key = press(KeyCode::Char('a'));
     assert!(!arm.on_operator_keystroke(&key, base));
     assert!(
-        arm.on_operator_keystroke(&key, base + Duration::from_secs(1)),
-        "same key twice within 2s must disarm"
+        !arm.on_operator_keystroke(&key, base + Duration::from_secs(1)),
+        "same ordinary key twice within 2s must not disarm"
     );
+    assert!(arm.is_armed());
+    assert_eq!(arm.connected_client(), Some(CLIENT));
+    assert!(arm.on_operator_keystroke(&takeback_chord(), base + Duration::from_secs(2)));
     assert!(!arm.is_armed());
     assert_eq!(arm.connected_client(), None);
 }
@@ -520,9 +634,11 @@ fn operator_same_key_exactly_2s_disarms() {
     let key = press(KeyCode::Char('a'));
     assert!(!arm.on_operator_keystroke(&key, base));
     assert!(
-        arm.on_operator_keystroke(&key, at_2s),
-        "same key at exactly 2s must disarm"
+        !arm.on_operator_keystroke(&key, at_2s),
+        "same ordinary key at exactly 2s must not disarm"
     );
+    assert!(arm.is_armed());
+    assert!(arm.on_operator_keystroke(&takeback_chord(), at_2s + Duration::from_millis(1)));
     assert!(!arm.is_armed());
 }
 
@@ -540,9 +656,11 @@ fn operator_same_key_more_than_2s_does_not_disarm() {
     assert!(arm.is_armed(), "stays armed after a late same-key press");
     assert_eq!(arm.connected_client(), Some(CLIENT));
     assert!(
-        arm.on_operator_keystroke(&key, after_window + Duration::from_secs(1)),
-        "the late press is the new first, so a matching press within 2s then disarms"
+        !arm.on_operator_keystroke(&key, after_window + Duration::from_secs(1)),
+        "a later matching ordinary press must not disarm"
     );
+    assert!(arm.is_armed());
+    assert!(arm.on_operator_keystroke(&takeback_chord(), after_window + Duration::from_secs(2)));
     assert!(!arm.is_armed());
 }
 
@@ -561,9 +679,11 @@ fn operator_different_key_resets_pending() {
     );
     assert!(arm.is_armed());
     assert!(
-        arm.on_operator_keystroke(&b, at_2s),
-        "a second matching press of the new key within 2s disarms"
+        !arm.on_operator_keystroke(&b, at_2s),
+        "a second matching ordinary press of the new key must not disarm"
     );
+    assert!(arm.is_armed());
+    assert!(arm.on_operator_keystroke(&takeback_chord(), at_2s + Duration::from_millis(1)));
     assert!(!arm.is_armed());
 }
 
@@ -582,9 +702,11 @@ fn operator_different_modifiers_reset_pending() {
     );
     assert!(arm.is_armed());
     assert!(
-        arm.on_operator_keystroke(&shifted, at_2s),
-        "a second press with those modifiers within 2s disarms"
+        !arm.on_operator_keystroke(&shifted, at_2s),
+        "a second ordinary press with those modifiers must not disarm"
     );
+    assert!(arm.is_armed());
+    assert!(arm.on_operator_keystroke(&takeback_chord(), at_2s + Duration::from_millis(1)));
     assert!(!arm.is_armed());
 }
 
@@ -608,9 +730,11 @@ fn operator_repeat_is_ignored() {
     );
     assert!(arm.is_armed());
     assert!(
-        arm.on_operator_keystroke(&down, at_2s),
-        "the original Press is still pending after Repeat"
+        !arm.on_operator_keystroke(&down, at_2s),
+        "a later matching ordinary Press after Repeat must not disarm"
     );
+    assert!(arm.is_armed());
+    assert!(arm.on_operator_keystroke(&takeback_chord(), at_2s + Duration::from_millis(1)));
     assert!(!arm.is_armed());
 }
 
@@ -634,9 +758,11 @@ fn operator_release_is_ignored() {
     );
     assert!(arm.is_armed());
     assert!(
-        arm.on_operator_keystroke(&down, at_2s),
-        "the original Press is still pending after Release"
+        !arm.on_operator_keystroke(&down, at_2s),
+        "a later matching ordinary Press after Release must not disarm"
     );
+    assert!(arm.is_armed());
+    assert!(arm.on_operator_keystroke(&takeback_chord(), at_2s + Duration::from_millis(1)));
     assert!(!arm.is_armed());
 }
 
@@ -667,23 +793,26 @@ fn disconnect_after_first_press_clears_pending() {
     let key = press(KeyCode::Char('a'));
     assert!(!arm.on_operator_keystroke(&key, base));
     assert!(arm.is_armed());
-    assert!(arm.pending.is_some(), "first press stores pending");
+    assert!(
+        arm.pending.is_none(),
+        "ordinary first press must not store pending after Ctrl+Shift+B takeback"
+    );
     arm.disconnect();
     assert!(
         arm.pending.is_none(),
-        "disconnect after a first press must clear pending"
+        "disconnect after a first press must leave pending clear"
     );
     arm.connect(SESSION, CLIENT, true)
         .expect("connect after disconnect must succeed");
     assert!(
         !arm.on_operator_keystroke(&key, at_1s),
-        "disconnect clears pending so the next press is a new first and does not disarm"
+        "ordinary press after reconnect must not disarm"
     );
     assert!(arm.is_armed());
     assert_eq!(arm.connected_client(), Some(CLIENT));
     assert!(
-        arm.on_operator_keystroke(&key, at_2s),
-        "the post-disconnect press is the new first, so a matching press within 2s then disarms"
+        arm.on_operator_keystroke(&takeback_chord(), at_2s),
+        "Ctrl+Shift+B takeback after reconnect must disarm"
     );
     assert!(!arm.is_armed());
 }
@@ -708,9 +837,11 @@ fn operator_modifier_is_ignored() {
     );
     assert!(arm.is_armed());
     assert!(
-        arm.on_operator_keystroke(&down, at_2s),
-        "the original Press is still pending after Modifier"
+        !arm.on_operator_keystroke(&down, at_2s),
+        "a later matching ordinary Press after Modifier must not disarm"
     );
+    assert!(arm.is_armed());
+    assert!(arm.on_operator_keystroke(&takeback_chord(), at_2s + Duration::from_millis(1)));
     assert!(!arm.is_armed());
 }
 
@@ -783,27 +914,42 @@ fn rebuild_bus_restore_ignores_different_session_id() {
 
 #[test]
 #[serial_test::serial]
-fn rebuild_bus_restore_is_consumed_once() {
+fn rebuild_restore_survives_second_rebuild() {
     let xdg = tempfile::TempDir::new().expect("xdg");
     let _xdg = xai_grok_test_support::EnvGuard::set("XDG_RUNTIME_DIR", xdg.path());
     let _reexec = xai_grok_test_support::EnvGuard::set("GROK_REBUILD_RELAUNCH", "1");
-    let session = unique_session("once");
+    let session = unique_session("twice");
     let mut live = BusArm::default();
     live.connect_identity(&session, "e2e", "Elephant", None, true)
         .expect("connect");
     let path = restore_path(xdg.path(), &session);
+    assert!(path.is_file(), "successful connect writes the restore file");
 
     let mut first = BusArm::default();
-    assert!(first.try_restore_rebuild(&session, true));
+    assert!(
+        first.try_restore_rebuild(&session, true),
+        "first /rebuild restores the arm"
+    );
     assert!(first.is_armed());
-    assert!(!path.exists(), "restore deletes the single-use file");
+    assert_eq!(first.connected_client_id(), Some("e2e"));
+    assert_eq!(first.connected_client(), Some("Elephant"));
+    assert!(
+        path.is_file(),
+        "restore must leave the file so a later /rebuild of the same session can restore again"
+    );
 
     let mut second = BusArm::default();
     assert!(
-        !second.try_restore_rebuild(&session, true),
-        "a second restore must not re-arm"
+        second.try_restore_rebuild(&session, true),
+        "a second /rebuild of the same session must restore again"
     );
-    assert!(!second.is_armed());
+    assert!(second.is_armed(), "second restore must re-arm");
+    assert_eq!(second.connected_client_id(), Some("e2e"));
+    assert_eq!(second.connected_client(), Some("Elephant"));
+    assert!(
+        path.is_file(),
+        "the restore file still exists after the second restore"
+    );
 }
 
 #[test]
@@ -817,8 +963,10 @@ fn rebuild_bus_restore_does_not_override_preempted_takeback() {
     arm.connect_identity(&session, "e2e", "Elephant", None, true)
         .expect("connect");
     let now = Instant::now();
-    assert!(!arm.on_operator_keystroke(&press(KeyCode::Char('x')), now));
-    assert!(arm.on_operator_keystroke(&press(KeyCode::Char('x')), now + Duration::from_millis(1)));
+    assert!(
+        arm.on_operator_keystroke(&takeback_chord(), now),
+        "Ctrl+Shift+B takeback must disarm"
+    );
     assert!(!arm.is_armed());
     assert_eq!(arm.refuse_act_if_not_armed(), Err(BusArmError::Preempted));
     let path = restore_path(xdg.path(), &session);
@@ -875,6 +1023,69 @@ fn rebuild_reexec_restores_act_armed_on_matching_session() {
     );
     assert_eq!(restored.connected_client_id(), Some("e2e"));
     assert_eq!(restored.connected_client(), Some("Elephant"));
+    assert_eq!(
+        restored.status_chip().as_deref(),
+        Some("◉ Elephant"),
+        "chip stays visible after restore_rebuild_bus_after_announce"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn slash_disconnect_clears_arm_and_restore_file() {
+    use crate::acp::model_state::ModelState;
+    use crate::app::app_view::tests::test_app_with_agent;
+    use crate::slash::command::CommandResult;
+    use crate::slash::commands::builtin_commands;
+
+    let xdg = tempfile::TempDir::new().expect("xdg");
+    let _xdg = xai_grok_test_support::EnvGuard::set("XDG_RUNTIME_DIR", xdg.path());
+    let session = unique_session("slash-disconnect");
+    let mut app = test_app_with_agent();
+    let id = *app.agents.keys().next().expect("fixture agent");
+    app.agents
+        .get_mut(&id)
+        .expect("fixture agent")
+        .bus_arm
+        .connect_identity(&session, "e2e", "Elephant", None, true)
+        .expect("connect");
+    let path = restore_path(xdg.path(), &session);
+    assert!(
+        path.is_file(),
+        "connect writes the restore file before /disconnect"
+    );
+    assert!(
+        app.agents
+            .get(&id)
+            .expect("fixture agent")
+            .bus_arm
+            .is_armed()
+    );
+
+    let models = ModelState::default();
+    let mut ctx = crate::slash::commands::tests::make_ctx(&models);
+    let cmd = builtin_commands()
+        .into_iter()
+        .find(|command| command.name() == "disconnect")
+        .expect("/disconnect must be registered");
+    let CommandResult::Action(action) = cmd.run(&mut ctx, "") else {
+        panic!("/disconnect must dispatch an Action");
+    };
+    crate::app::dispatch::dispatch(action, &mut app);
+
+    let arm = &app.agents.get(&id).expect("fixture agent").bus_arm;
+    assert!(!arm.is_armed(), "/disconnect must disarm");
+    assert_eq!(arm.status_chip(), None, "/disconnect clears the status bar");
+    let err = arm
+        .refuse_act_if_not_armed()
+        .expect_err("act after /disconnect must be refused");
+    assert_eq!(
+        err,
+        BusArmError::NotArmed,
+        "/disconnect is not_armed, not preempted"
+    );
+    assert_eq!(err.code(), "not_armed");
+    assert!(!path.exists(), "/disconnect must delete the restore file");
 }
 
 #[cfg(unix)]
