@@ -628,17 +628,23 @@ pub(crate) fn is_max_tokens_truncation(error_type: Option<&str>, raw: &str) -> b
         || lower.contains("response truncated")
 }
 
-/// Dest/resume report already written and nested implementors still running:
-/// a safety refusal or thought output-cap is not a failed Operator request.
+/// Dest already produced Operator-visible output, or nested implementors
+/// are still running: dest-complete output-cap, token-generation 500, or
+/// (when dest wrote and nested still run) a safety refusal is not a failed
+/// Operator request overlay.
 pub(crate) fn written_report_with_nested_running_is_not_turn_failure(
     nested_implementers_running: bool,
     had_output: bool,
     error_type: Option<&str>,
     message: &str,
 ) -> bool {
-    nested_implementers_running
-        && had_output
-        && (is_safety_refusal_message(message) || is_max_tokens_truncation(error_type, message))
+    if xai_grok_shell::sampling::error::is_token_generation_internal_error(message) {
+        return had_output || nested_implementers_running;
+    }
+    if is_max_tokens_truncation(error_type, message) && had_output {
+        return true;
+    }
+    nested_implementers_running && had_output && is_safety_refusal_message(message)
 }
 
 /// Model-host safety refusal, not HTTP 403 endpoint forbid and not a tool
@@ -1412,6 +1418,78 @@ mod tests {
                 "response truncated by max_tokens"
             ),
             "wire type max_tokens_truncation must classify as output-cap truncation"
+        );
+    }
+
+    /// Dest already produced Operator-visible output (`had_output` / Worked for)
+    /// plus `max_tokens_truncation` must not paint output-limit as the only
+    /// follow-through, even when nested implementers are no longer running.
+    #[test]
+    fn dest_complete_max_tokens_truncation_does_not_paint_output_limit_as_follow_through() {
+        let had_output = true;
+        let nested_implementers_running = false;
+        let error_type = Some("max_tokens_truncation");
+        let message = "response truncated by max_tokens";
+        let skip = written_report_with_nested_running_is_not_turn_failure(
+            nested_implementers_running,
+            had_output,
+            error_type,
+            message,
+        );
+        let painted = if skip {
+            String::new()
+        } else {
+            format_request_failure(None, Some(WireErrorType::MaxTokensTruncation), message)
+                .message()
+        };
+        assert!(
+            skip,
+            "dest-complete truncation must skip RequestFailed even when nested implementers are not running"
+        );
+        assert!(
+            !painted.contains("The model hit its output limit."),
+            "must not paint output-limit as follow-through, got {painted}"
+        );
+    }
+
+    /// HTTP 500 `Internal error during token generation` must not paint
+    /// wait-a-minute as a dead overlay when dest already wrote or nested
+    /// implementers are still running.
+    #[test]
+    fn token_generation_500_does_not_paint_wait_a_minute_when_dest_already_wrote() {
+        let error_type = Some("api");
+        let message = "API error (status 500 Internal Server Error): error: Internal error during token generation";
+        let skip_dest = written_report_with_nested_running_is_not_turn_failure(
+            false, true, error_type, message,
+        );
+        let painted_dest = if skip_dest {
+            String::new()
+        } else {
+            format_request_failure(None, Some(WireErrorType::Api), message).message()
+        };
+        assert!(
+            skip_dest,
+            "token-generation 500 after dest already wrote must skip RequestFailed"
+        );
+        assert!(
+            !painted_dest.contains("Wait a minute and send again."),
+            "must not paint wait-a-minute when dest already wrote, got {painted_dest}"
+        );
+        let skip_nested = written_report_with_nested_running_is_not_turn_failure(
+            true, false, error_type, message,
+        );
+        let painted_nested = if skip_nested {
+            String::new()
+        } else {
+            format_request_failure(None, Some(WireErrorType::Api), message).message()
+        };
+        assert!(
+            skip_nested,
+            "token-generation 500 while nested implementers are still running must skip RequestFailed"
+        );
+        assert!(
+            !painted_nested.contains("Wait a minute and send again."),
+            "must not paint wait-a-minute while nested implementers are still running, got {painted_nested}"
         );
     }
 

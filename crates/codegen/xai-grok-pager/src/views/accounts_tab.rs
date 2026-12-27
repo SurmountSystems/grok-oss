@@ -18,14 +18,16 @@ pub(crate) fn accounts_tab_lines_from_home() -> Vec<String> {
     xai_grok_shell::auth::accounts_tab_lines(&map, pins.supergrok_identity, pins.use_console)
 }
 
-/// Pooled Business-tab Accounts: heading `Accounts`, then one row per pool
-/// seat. Callers pass the already-formatted seat lines (same masked labels
-/// as Account pool rows, with used percent and `(current)` on the live seat).
+/// Pooled Business-tab Accounts: heading `Accounts (N pooled)`, then one row
+/// per pool seat. Callers pass the already-formatted seat lines (same masked
+/// labels as Account pool rows, with used percent and `(current)` on the live
+/// seat). `N` is the number of those seat rows.
 pub(crate) fn accounts_tab_lines_from_pool_seats(
     seat_rows: impl IntoIterator<Item = String>,
 ) -> Vec<String> {
-    let mut lines = vec!["Accounts".to_string()];
-    lines.extend(seat_rows);
+    let seats: Vec<String> = seat_rows.into_iter().collect();
+    let mut lines = vec![format!("Accounts ({} pooled)", seats.len())];
+    lines.extend(seats);
     lines
 }
 

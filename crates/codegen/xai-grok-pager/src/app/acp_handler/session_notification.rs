@@ -2770,8 +2770,9 @@ pub(super) fn apply_retry_state(
 }
 
 /// Same as [`apply_retry_state`], with whether nested implementers are still
-/// running. A safety-refusal or thought output-cap fail after this turn
-/// already wrote a dest/resume report is not a failed request.
+/// running. Dest-complete output-cap, token-generation 500, or a safety
+/// refusal after this turn already wrote a dest/resume report is not a
+/// failed request overlay.
 pub(super) fn apply_retry_state_with_nested(
     retry: &xai_grok_shell::extensions::notification::RetryState,
     session: &mut AgentSession,
@@ -2943,9 +2944,10 @@ pub(super) fn apply_retry_state_with_nested(
                 Some(error_type.as_str()),
                 message,
             ) {
-                // Dest/resume report already written and nested implementors
-                // still running: do not paint RequestFailed (safety refusal or
-                // thought output-cap) as if the whole turn failed.
+                // Dest already wrote, or nested implementors still running:
+                // do not paint RequestFailed (dest-complete output-cap,
+                // token-generation 500, or safety refusal) as if the whole
+                // turn failed.
             } else {
                 scrollback.push_block(RenderBlock::session_event(
                     crate::app::error_display::format_request_failure(None, Some(wire), message)
