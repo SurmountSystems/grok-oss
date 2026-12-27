@@ -1319,7 +1319,9 @@ fn pool_key_rate_limit_remaining(
 /// First not-limited pool account is the live `api_key`. Remaining pool
 /// accounts stay in order as failover. Console keys are last. Pooled mode
 /// has no primary: this does not overwrite `session_identity_key`. SuperGrok
-/// is paid.
+/// is paid. When every slot currently has a short reset_time, still pick a
+/// usable pool slot so a ranked auth.json login is not the live key. Do not
+/// hop to a stored console key.
 ///
 /// Live failover between pool slots runs in the sampler
 /// ([xai_grok_sampler::pool_failover]): this fills auth_pool with every
@@ -1349,7 +1351,16 @@ fn apply_pooled_live_and_failover(config: &mut xai_grok_sampler::SamplerConfig) 
                 && !pool_account_is_limited(account, config, now)
         })
         .map(|account| account.key.clone())
-        .or_else(|| first_not_limited_pool_key(config));
+        .or_else(|| first_not_limited_pool_key(config))
+        .or_else(|| {
+            ordered
+                .iter()
+                .find(|account| {
+                    !account.key.trim().is_empty()
+                        && !xai_grok_login::pool::slot_is_dead(&account.slot)
+                })
+                .map(|account| account.key.clone())
+        });
     if let Some(live) = live {
         config.api_key = Some(live);
         if let Some(resolver) = config.bearer_resolver.take()
@@ -2659,6 +2670,103 @@ preferred_method = "api_key"
             !config.failover_api_keys.iter().any(|k| k == "console-key"),
             "the stored console key is not in pooled failover"
         );
+    }
+
+    /// Grok OSS: pooled mode keeps a pool slot on api_key even when every
+    /// slot currently has a short reset_time, so a ranked auth.json login is
+    /// not the live key. Nested reconstruct must not replace that slot.
+    #[test]
+    #[serial_test::serial]
+    fn pooled_mode_keeps_a_pool_slot_when_ranked_login_is_not_in_the_pool() {
+        let home = TempDir::new().expect("temp grok home");
+        let _env = EnvGuard::set("GROK_HOME", home.path());
+        let _force = EnvGuard::set(crate::auth::credentials_store::FORCE_FILE_ENV, "1");
+        let _xai = EnvGuard::unset("XAI_API_KEY");
+        let _legacy = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
+        let _base = EnvGuard::unset("GROK_API_BASE");
+        let _grok_key = EnvGuard::unset("GROK_API_KEY");
+        let ranked = "ranked-auth-json-login";
+        let pool_keys = ["tok-1", "tok-2", "tok-3", "tok-4"];
+        for (i, key) in pool_keys.iter().enumerate() {
+            let n = i + 1;
+            seed_pool_account(
+                home.path(),
+                &format!("pool-{n}"),
+                &format!("pool-{n}@example.com"),
+                key,
+            );
+        }
+        let pool = crate::auth::SuperGrokPool::open(home.path());
+        for n in 1..=4 {
+            pool.observe_limited_wait(
+                &format!("pool-{n}"),
+                xai_grok_sampler::pool_failover::SERVER_ERROR_COOLDOWN,
+            )
+            .expect("mark pool slot limited");
+        }
+        let store = crate::auth::credentials_store::CredentialsStore::at_grok_home(home.path());
+        crate::auth::store_console_api_key(&store, "console-key").expect("store console");
+        seed_ranked_login_auth_json(home.path(), ranked);
+
+        let mut config = dual_auth_sampler(ranked, "console-key");
+        config.api_key = Some(ranked.into());
+        config.console_api_key = Some("console-key".into());
+        apply_limits_pins_to_sampler_config(&mut config);
+        assert!(
+            pool_keys
+                .iter()
+                .any(|key| config.api_key.as_deref() == Some(*key)),
+            "pooled mode must keep a pool slot live, got {:?}",
+            config.api_key
+        );
+        assert_ne!(
+            config.api_key.as_deref(),
+            Some(ranked),
+            "ranked auth.json login must not stay live because every slot has a short reset_time"
+        );
+        assert_eq!(
+            config.console_api_key, None,
+            "pooled mode must not hop to a stored console key"
+        );
+        assert_eq!(config.auth_pool.len(), 4);
+
+        crate::agent::inference_override::apply_reconstruct_turn_credentials(
+            &mut config,
+            Some(home.path()),
+        );
+        assert!(
+            pool_keys
+                .iter()
+                .any(|key| config.api_key.as_deref() == Some(*key)),
+            "nested reconstruct must not replace a pool slot with the ranked login, got {:?}",
+            config.api_key
+        );
+        assert_ne!(config.api_key.as_deref(), Some(ranked));
+        assert_eq!(config.console_api_key, None);
+    }
+
+    fn seed_ranked_login_auth_json(home: &std::path::Path, token: &str) {
+        use crate::auth::{AuthMode, GrokAuth, upsert_supergrok_session};
+        let live = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(7 * 24);
+        let mut map = std::collections::BTreeMap::new();
+        upsert_supergrok_session(
+            &mut map,
+            "https://auth.x.ai::ranked-login-not-in-pool",
+            GrokAuth {
+                key: token.into(),
+                auth_mode: AuthMode::Oidc,
+                user_id: "u-ranked-login".into(),
+                principal_type: Some("User".into()),
+                principal_id: Some("u-ranked-login".into()),
+                expires_at: Some(live),
+                ..GrokAuth::default()
+            },
+        );
+        fs::write(
+            home.join("auth.json"),
+            serde_json::to_vec_pretty(&map).expect("auth.json"),
+        )
+        .expect("write auth.json");
     }
 
     /// Named contract: inject_stored_console_keys_into_failover skips keys

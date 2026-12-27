@@ -19,9 +19,9 @@ pub(super) fn scoped_project_dirs(config_dir: &Path, cwd: &Path) -> Vec<PathBuf>
             }
         }
         if let Ok(worktrees) = repository.worktrees() {
-            // git2 0.21 StringArray::iter is Result<Option<&str>, Error>; skip missing names.
+            // git2 0.22 StringArray::iter is Result<&str, git2::Error>; skip names that fail to convert.
             for name in worktrees.iter().take(MAX_PROJECT_DIRS) {
-                let Ok(Some(name)) = name else {
+                let Ok(name) = name else {
                     continue;
                 };
                 if let Ok(worktree) = repository.find_worktree(name) {

@@ -3,13 +3,15 @@
 # Keep registry chacha20 0.10.2. Do not vendor a path copy.
 
 [patch.crates-io]
-# Official git rev 1932e0e (syntect PR 602 merge). Still crate version 5.3.0;
-# dump structs still 5.3.0. yaml-load is crate yaml-rust2 0.10.4, not yaml-rust
-# 0.4.5. Git syntect still uses bincode for dumps. This is official git, not a
-# path copy. Do not vendor a local syntect tree. Operator TTY owns cargo
-# update -p syntect.
+# Official git rev 8e5b9a7 (master 2026-12-04, includes PR 602 yaml-rust2 and
+# 7acaeb5 serde-wincode). Still crate version 5.3.0. yaml-load is crate
+# yaml-rust2 0.10.4, not yaml-rust 0.4.5. Dumps use serde-wincode 0.1.2, not
+# bincode (RUSTSEC-2025-0141). This is official git, not a path copy. Do not
+# vendor a local syntect tree.
 # See https://github.com/trishume/syntect/pull/602 (accessed: 2026-11-30).
-syntect = { git = "https://github.com/trishume/syntect", rev = "1932e0ebb201b78a4e0f3afb31ca453246a3ce37" }
+# See https://github.com/trishume/syntect/commit/7acaeb58af26f7686af10529f69a77020a34d352
+# (accessed: 2026-12-27).
+syntect = { git = "https://github.com/trishume/syntect", rev = "8e5b9a72db01a99037efde3e8852e217947d929d" }
 # No public git rev of advertised axum 0.8.9 has a matchit req that includes
 # 0.8.6. No public git rev of advertised crypto-common 0.1.7 has a
 # generic-array req that includes 0.14.9. Do not path-vendor those crates.
@@ -137,6 +139,7 @@ members = [
 [workspace.package]
 edition = "2024"
 license = "Apache-2.0"
+rust-version = "1.101.0"
 
 [workspace.dependencies]
 agent-client-protocol = { version = "5.6.1", features = ["unstable"] }
@@ -150,7 +153,7 @@ anyhow = { version = "1", features = ["backtrace"] }
 arboard = "3.6"
 arc-swap = "1.7"
 assert_matches = "1.5.0"
-async-compression = { version = "0.4.54", default-features = false, features = ["gzip", "zstd", "tokio"] }
+async-compression = { version = "0.4.55", default-features = false, features = ["gzip", "zstd", "tokio"] }
 async-lsp = { version = "0.2.3", features = ["tokio", "tracing"] }
 async-openai = { version = "0.43.0", features = ["responses"] }
 async-stream = "0.3"
@@ -293,7 +296,7 @@ semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_path_to_error = "0.1"
-serde-saphyr = "3.1.0"
+serde-saphyr = "3.2.0"
 serial_test = "4"
 sha1 = "0.11.0"
 sha2 = "0.11.3"
@@ -356,7 +359,7 @@ uuid = { version = "1", features = ["serde", "v4", "v5"] }
 vte = "0.15.0"
 wait-timeout = "0.2"
 walkdir = "3"
-webbrowser = { version = "1.2.8" }
+webbrowser = { version = "1.2.9" }
 webpki-roots = "1.0.12"
 which = "8"
 whoami = "2.1.3"
@@ -435,7 +438,7 @@ xai-tool-runtime = { path = "crates/common/xai-tool-runtime" }
 xai-tool-types = { path = "crates/common/xai-tool-types" }
 xai-tracing = { path = "crates/common/xai-tracing" }
 xai-tty-utils = { path = "crates/codegen/xai-tty-utils" }
-zbus = { version = "6.6.0" }
+zbus = { version = "6.9.0" }
 zip = "9"
 zstd = "0.14.5"
 

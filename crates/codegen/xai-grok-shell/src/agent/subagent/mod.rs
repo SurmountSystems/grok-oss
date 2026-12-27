@@ -2913,12 +2913,19 @@ pub(crate) async fn reconcile_orphaned_subagents_with_backend(
             }
         }
     }
+    let occupancy_held_elsewhere = xai_grok_active_sessions::session_held_by_other_live_process(
+        &xai_grok_config::grok_home(),
+        parent_session_id,
+    );
     for (subagent_id, replayed_spawn) in candidates {
         let inspection = backend.inspect(&subagent_id).await;
         if inspection
             .as_ref()
             .is_some_and(|inspection| inspection.snapshot.is_running())
         {
+            continue;
+        }
+        if occupancy_held_elsewhere && inspection.is_none() {
             continue;
         }
         let subagent_dir = subagents_dir.join(&subagent_id);

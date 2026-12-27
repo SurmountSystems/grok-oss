@@ -114,7 +114,7 @@ futures-util = { workspace = true }
 urlencoding = { workspace = true }
 gethostname = { workspace = true }
 gcloud-storage = { workspace = true }
-git2 = { version = "0.21", default-features = false, features = [
+git2 = { version = "0.22", default-features = false, features = [
     "vendored-libgit2",
 ] }
 notify = { workspace = true }
@@ -167,6 +167,7 @@ xai-grok-workspace = { workspace = true }
 # Backs the compatibility-only `xai_grok_shell::foreign_sessions` re-export.
 xai-grok-foreign-sessions = { workspace = true }
 xai-grok-subagent-resolution = { path = "../xai-grok-subagent-resolution" }
+xai-grok-active-sessions = { workspace = true }
 xai-grok-agent = { path = "../xai-grok-agent" }
 xai-grok-bundle = { workspace = true }
 # Integration tests compile this crate without cfg(test). They call
