@@ -274,6 +274,7 @@ impl AgentView {
         }
         self.plan_feedback_in_flight = Some(kind);
         self.isolated_preview_rewrite_wait_prompt = Some(operator_prompt.trim().to_string());
+        let displayed_soft = self.docked_soft_plan_identity();
         let body = crate::views::plan_approval_view::isolated_preview_rewrite_wait_markdown(
             operator_prompt,
         );
@@ -282,7 +283,9 @@ impl AgentView {
         };
         viewer.kind = crate::views::file_search::line_viewer::LineViewerKind::PlanPreview;
         viewer.title_override = Some(if self.isolated_preview_shows_secondary_plan {
-            xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY.to_string()
+            displayed_soft.unwrap_or_else(|| {
+                crate::views::plan_approval_view::PLAN_REWRITE_WAIT_HEADING.to_string()
+            })
         } else {
             crate::views::plan_approval_view::PLAN_REWRITE_WAIT_HEADING.to_string()
         });
@@ -582,20 +585,17 @@ impl AgentView {
     }
 
     pub(crate) fn persist_session_plan_dock_open(&self, open: bool) {
-        let Some(sid) = self.session.session_id.as_ref().map(|s| s.0.to_string()) else {
+        if let Some(identity) = self.docked_soft_plan_identity() {
+            self.persist_session_plan_dock_open_for(&identity, open);
             return;
-        };
-        let Some(store) = self.grok_oss_store_for_plan_choice() else {
-            return;
-        };
-        let identity = if self.isolated_preview_shows_secondary_plan {
-            xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY
-        } else {
-            xai_grok_shell::grok_oss::SESSION_PLAN_IDENTITY
-        };
-        if let Err(e) = store.set_session_plan_dock_open(&sid, identity, open) {
-            tracing::debug!(error = %e, "session_plans dock_open write failed (fail-open)");
         }
+        if self.isolated_preview_shows_secondary_plan {
+            return;
+        }
+        self.persist_session_plan_dock_open_for(
+            xai_grok_shell::grok_oss::SESSION_PLAN_IDENTITY,
+            open,
+        );
     }
 
     pub(crate) fn persist_session_plan_body(&self, body: &str) {
@@ -617,8 +617,9 @@ impl AgentView {
         }
     }
 
-    /// Persist a named plan identity. Soft planning writes the secondary
-    /// plan and must not reset the primary session `plan.md`.
+    /// Persist a named plan identity. Isolated Preview writes the displayed
+    /// Isolated Preview filename and must not reset the primary session
+    /// `plan.md`.
     pub(crate) fn persist_session_plan_body_for(&self, plan_identity: &str, body: &str) {
         if body.trim().is_empty() {
             return;
@@ -1245,11 +1246,21 @@ impl AgentView {
             Some(PlanFeedbackInFlight::Updating | PlanFeedbackInFlight::Revising)
         );
         let preview_title = if rewrite_wait {
-            crate::views::plan_approval_view::PLAN_REWRITE_WAIT_HEADING.to_string()
+            if self.isolated_preview_shows_secondary_plan {
+                self.docked_soft_plan_identity().unwrap_or_else(|| {
+                    crate::views::plan_approval_view::PLAN_REWRITE_WAIT_HEADING.to_string()
+                })
+            } else {
+                crate::views::plan_approval_view::PLAN_REWRITE_WAIT_HEADING.to_string()
+            }
         } else if approval_empty {
             "plan.md (empty)".to_string()
         } else if self.isolated_preview_shows_secondary_plan {
-            xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY.to_string()
+            self.docked_soft_plan_identity().unwrap_or_else(|| {
+                body.as_deref()
+                    .and_then(plan_heading_title)
+                    .unwrap_or_else(|| "plan.md".to_string())
+            })
         } else {
             body.as_deref()
                 .and_then(plan_heading_title)
@@ -1900,29 +1911,34 @@ impl AgentView {
         }
     }
     /// Exclusive `/plan` primary `plan.md` hides on revision submit.
-    /// Isolated Preview `secondary-plan.md` does not.
+    /// Isolated Preview (the displayed Isolated Preview filename) does not.
     fn exclusive_plan_revise_should_hide_pane(&self) -> bool {
         if self.isolated_preview_shows_secondary_plan {
             return false;
         }
         if self.line_viewer.as_ref().is_some_and(|viewer| {
-            viewer.title_override.as_deref() == Some("secondary-plan.md")
-                || viewer.path.file_name().and_then(|name| name.to_str())
-                    == Some("secondary-plan.md")
+            viewer
+                .title_override
+                .as_deref()
+                .is_some_and(crate::slash::commands::plan::is_soft_plan_identity)
+                || viewer
+                    .path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(crate::slash::commands::plan::is_soft_plan_identity)
         }) {
             return false;
         }
         true
     }
 
-    /// Interject sentence for a plan revision. Isolated Preview secondary
-    /// names `secondary-plan.md`. Exclusive parked `/plan` names `plan.md`.
+    /// Interject sentence for a plan revision. Isolated Preview names the
+    /// currently displayed Isolated Preview filename. Exclusive parked
+    /// `/plan` names `plan.md`.
     fn plan_revision_interject_text(&self, feedback: Option<&str>) -> String {
-        let update_target = if self.isolated_preview_shows_secondary_plan {
-            "secondary-plan.md"
-        } else {
-            "plan.md"
-        };
+        let update_target = self
+            .docked_soft_plan_identity()
+            .unwrap_or_else(|| "plan.md".to_string());
         let feedback_block = feedback
             .map(str::trim)
             .filter(|s| !s.is_empty())

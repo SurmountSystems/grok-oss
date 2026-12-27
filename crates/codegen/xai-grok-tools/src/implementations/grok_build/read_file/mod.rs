@@ -421,6 +421,51 @@ pub(crate) async fn run_read_file(
     invoking_param_names: &crate::types::resources::InvokingToolParamNames,
     slot: Option<&crate::types::source_summary::SourceSummarySlot>,
 ) -> Result<ReadFileOutput, xai_tool_runtime::ToolError> {
+    let file_path = input.path.clone();
+    let result = run_read_file_inner(
+        input,
+        cwd_override.clone(),
+        contract_version,
+        resources.clone(),
+        streamable_out,
+        invoking_param_names,
+        slot,
+    )
+    .await?;
+    if matches!(result, ReadFileOutput::FileContent(_)) {
+        let (cwd, display_cwd) = {
+            let res = resources.lock().await;
+            let cwd = match cwd_override {
+                Some(ref dir) => dir.clone(),
+                None => res.require::<Cwd>()?.0.clone(),
+            };
+            let display_cwd = res.get::<DisplayCwd>().map(|d| d.0.clone());
+            (cwd, display_cwd)
+        };
+        let canonical =
+            crate::implementations::grok_build::session_file_access::canonical_tool_path(
+                &cwd,
+                display_cwd.as_deref(),
+                &file_path,
+            )
+            .await;
+        crate::implementations::grok_build::session_file_access::record_access(
+            &resources, canonical,
+        )
+        .await;
+    }
+    Ok(result)
+}
+
+async fn run_read_file_inner(
+    input: ReadFileInput,
+    cwd_override: Option<std::path::PathBuf>,
+    contract_version: Option<&str>,
+    resources: SharedResources,
+    streamable_out: Option<&mut bool>,
+    invoking_param_names: &crate::types::resources::InvokingToolParamNames,
+    slot: Option<&crate::types::source_summary::SourceSummarySlot>,
+) -> Result<ReadFileOutput, xai_tool_runtime::ToolError> {
     let (cwd, display_cwd, fs, hints_enabled, max_lines, whole_read_policy);
     {
         let res = resources.lock().await;

@@ -359,12 +359,20 @@ pub(crate) fn announce_rebuild_relaunch_identity_with(
     agent.scrollback.push_block(RenderBlock::system(chrome));
 }
 
+/// Identity string painted after `/rebuild` exec.
+///
+/// pager-bin calls `set_full_version` at startup. This returns that stamp.
+/// Unstamped library tests still see plain `VERSION`.
+pub(crate) fn rebuild_relaunch_identity_source() -> &'static str {
+    xai_grok_version::full_version()
+}
+
 /// Announce compile-time grok-oss version plus git SHA after rebuild exec.
 pub(crate) fn announce_rebuild_relaunch_identity(agent: &mut crate::app::agent_view::AgentView) {
     announce_rebuild_relaunch_identity_with(
         agent,
         is_rebuild_reexec_process(),
-        option_env!("VERSION_WITH_COMMIT").unwrap_or(env!("CARGO_PKG_VERSION")),
+        rebuild_relaunch_identity_source(),
         xai_grok_update::channel_label(),
     );
 }
@@ -871,7 +879,63 @@ mod tests {
         );
     }
 
-    /// Named contract: TUI peer re-exec paints `Running grok-oss <version> [stable]`.
+    /// Named contract: `rebuild_relaunch_identity_source` follows
+    /// `set_full_version`. pager-bin stamps this at startup. A library
+    /// test that skips `set_full_version` still sees plain VERSION.
+    #[test]
+    fn rebuild_relaunch_identity_source_contains_sha_form() {
+        xai_grok_version::set_full_version("1.0.45 (27d8c2ea1a63)");
+        let identity = rebuild_relaunch_identity_source();
+        assert!(
+            identity.contains(" (") && identity.contains(')'),
+            "rebuild_relaunch_identity_source must return version plus SHA form after set_full_version; got {identity:?}"
+        );
+    }
+
+    /// Named contract: announce and the identity source must not fall back
+    /// to `CARGO_PKG_VERSION`. The source returns `full_version()`.
+    #[test]
+    fn announce_rebuild_relaunch_identity_does_not_fallback_to_cargo_pkg_version() {
+        let src = include_str!("rebuild.rs");
+        let announce = rust_fn_from_sig(src, "fn announce_rebuild_relaunch_identity(");
+        let source = rust_fn_from_sig(src, "fn rebuild_relaunch_identity_source(");
+        assert!(
+            !announce.contains("CARGO_PKG_VERSION"),
+            "announce_rebuild_relaunch_identity must not fall back to CARGO_PKG_VERSION; got {announce}"
+        );
+        assert!(
+            !source.contains("CARGO_PKG_VERSION"),
+            "rebuild_relaunch_identity_source must not fall back to CARGO_PKG_VERSION; got {source}"
+        );
+        assert!(
+            source.contains("full_version()"),
+            "rebuild_relaunch_identity_source must return full_version(); got {source}"
+        );
+    }
+
+    fn rust_fn_from_sig<'a>(src: &'a str, sig: &str) -> &'a str {
+        let start = src.find(sig).unwrap_or_else(|| panic!("missing {sig}"));
+        let rest = &src[start..];
+        let open = rest
+            .find('{')
+            .unwrap_or_else(|| panic!("no body for {sig}"));
+        let mut depth = 0i32;
+        for (i, ch) in rest[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &rest[..=open + i];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unclosed {sig}");
+    }
+
+    /// Named contract: TUI peer re-exec paints `Running grok-oss <version> (sha) [stable]`.
     ///
     /// TUI SIGUSR1 (`signal_handler.rs:96` then `event_loop.rs:2252`) and
     /// leader-disconnect (`event_loop.rs:2242`) both arm
@@ -885,16 +949,16 @@ mod tests {
     /// history; it does not replace scrollback, so the Running line stays.
     #[test]
     fn peer_rebuild_reexec_announces_running_product_identity() {
-        let version = env!("CARGO_PKG_VERSION");
-        let expected = format!("Running grok-oss {version} [stable]");
+        let identity = "1.0.45 (27d8c2ea1a63)";
+        let expected = "Running grok-oss 1.0.45 (27d8c2ea1a63) [stable]";
         assert_eq!(
-            rebuild_relaunch_identity_chrome(version, " [stable]"),
+            rebuild_relaunch_identity_chrome(identity, " [stable]"),
             expected
         );
 
         let mut app = crate::app::app_view::tests::test_app_with_agent();
         let agent = app.agents.get_mut(&crate::app::agent::AgentId(0)).unwrap();
-        announce_rebuild_relaunch_identity_with(agent, false, version, " [stable]");
+        announce_rebuild_relaunch_identity_with(agent, false, identity, " [stable]");
         assert!(
             agent.toast.is_none(),
             "is_reexec = false must not paint Running grok-oss identity chrome"
@@ -909,11 +973,11 @@ mod tests {
             })
             .collect();
         assert!(
-            !system_before.iter().any(|t| t == &expected),
+            !system_before.iter().any(|t| t == expected),
             "is_reexec = false must not push {expected:?}; got {system_before:?}"
         );
 
-        announce_rebuild_relaunch_identity_with(agent, true, version, " [stable]");
+        announce_rebuild_relaunch_identity_with(agent, true, identity, " [stable]");
         let toast = agent
             .toast
             .as_ref()
@@ -930,7 +994,7 @@ mod tests {
             })
             .collect();
         assert!(
-            system.iter().any(|t| t == &expected),
+            system.iter().any(|t| t == expected),
             "peer re-exec scrollback must keep {expected:?}; got {system:?}"
         );
     }

@@ -232,6 +232,15 @@ pub(crate) async fn run_search_replace(
         "search_replace",
     )
     .await?;
+    if tokio::fs::try_exists(&path).await.unwrap_or(false)
+        && !crate::implementations::grok_build::session_file_access::has_access(&resources, &path)
+            .await
+    {
+        return Ok(SearchReplaceOutput::InvalidInput(format!(
+            "Error: File '{}' has not been read in this session. Call read_file on it before editing.",
+            input.file_path
+        )));
+    }
     let (empty_old_string_does_not_override, include_user_edit_hint);
     {
         let res = resources.lock().await;
@@ -276,6 +285,17 @@ pub(crate) async fn run_search_replace(
         .await?
     };
     if let SearchReplaceOutput::EditsApplied(applied) = &result {
+        let canonical =
+            crate::implementations::grok_build::session_file_access::canonical_tool_path(
+                &cwd,
+                display_cwd.as_deref(),
+                &input.file_path,
+            )
+            .await;
+        crate::implementations::grok_build::session_file_access::record_access(
+            &resources, canonical,
+        )
+        .await;
         let (mut added, mut removed) = (0i64, 0i64);
         for detail in &applied.edits.details {
             let (a, r) = crate::types::output::line_diff(&detail.old_string, &detail.new_string);
@@ -952,6 +972,64 @@ mod tests {
             replace_all: false,
         }
     }
+    async fn mark_dir_files_read(shared: &SharedResources, dir: &std::path::Path) {
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            if let Ok(rd) = std::fs::read_dir(&cur) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.is_file() {
+                        let canonical = crate::util::fs::try_canonicalize(&p).await.unwrap_or(p);
+                        crate::implementations::grok_build::session_file_access::record_access(
+                            shared, canonical,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+    }
+    async fn session_read(shared: SharedResources, rel: &str) {
+        let out = xai_tool_runtime::Tool::run(
+            &crate::implementations::grok_build::read_file::ReadFileTool,
+            test_ctx(shared),
+            crate::implementations::grok_build::read_file::ReadFileInput {
+                path: rel.to_string(),
+                offset: None,
+                limit: None,
+                pages: None,
+                format: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(out, crate::types::output::ReadFileOutput::FileContent(_)),
+            "session read of {rel} must succeed: {out:?}"
+        );
+    }
+    fn assert_unread_existing_refused(
+        result: &SearchReplaceOutput,
+        original: &str,
+        path: &std::path::Path,
+    ) {
+        match result {
+            SearchReplaceOutput::InvalidInput(msg) => {
+                assert!(
+                    msg.to_ascii_lowercase().contains("read"),
+                    "unread refusal should mention read: {msg}"
+                );
+            }
+            other => panic!("unread existing file must be refused, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            original,
+            "unread refusal must leave bytes unchanged"
+        );
+    }
     fn description_renderer() -> TemplateRenderer {
         let edit_params = std::collections::HashMap::from([
             ("old_string".to_string(), "old_string".to_string()),
@@ -1031,7 +1109,9 @@ mod tests {
         let tool = SearchReplaceTool;
         let resources = test_resources(tmp.path());
         let input = make_input("test.txt", "hello", "goodbye");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -1071,14 +1151,26 @@ mod tests {
             "harness skip_read_before_edit config must validate against SearchReplaceParams",
         );
     }
-    /// Consecutive edits to the same file succeed without any prior read.
+    /// First unread edit is refused and bytes stay. After a recorded read,
+    /// consecutive edits succeed without a second read.
     #[tokio::test]
     async fn consecutive_edits_succeed_without_prior_read() {
         let tmp = TempDir::new().unwrap();
-        std::fs::write(tmp.path().join("test.txt"), "hello world\n").unwrap();
+        let path = tmp.path().join("test.txt");
+        let original = "hello world\n";
+        std::fs::write(&path, original).unwrap();
         let tool = SearchReplaceTool;
         let resources = test_resources(tmp.path());
         let shared = resources.into_shared();
+        let unread = xai_tool_runtime::Tool::run(
+            &tool,
+            test_ctx(shared.clone()),
+            make_input("test.txt", "hello", "hi"),
+        )
+        .await
+        .unwrap();
+        assert_unread_existing_refused(&unread, original, &path);
+        session_read(shared.clone(), "test.txt").await;
         let result1 = xai_tool_runtime::Tool::run(
             &tool,
             test_ctx(shared.clone()),
@@ -1088,7 +1180,7 @@ mod tests {
         .unwrap();
         assert!(
             matches!(result1, SearchReplaceOutput::EditsApplied(_)),
-            "first edit unexpectedly returned {:?}",
+            "first edit after read unexpectedly returned {:?}",
             result1
         );
         let result2 = xai_tool_runtime::Tool::run(
@@ -1100,16 +1192,18 @@ mod tests {
         .unwrap();
         assert!(
             matches!(result2, SearchReplaceOutput::EditsApplied(_)),
-            "second edit unexpectedly returned {:?}",
+            "second edit without another read unexpectedly returned {:?}",
             result2
         );
-        let content = std::fs::read_to_string(tmp.path().join("test.txt")).unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
         assert_eq!(content, "hi earth\n");
     }
     #[tokio::test]
     async fn skip_read_before_edit_param() {
         let tmp = TempDir::new().unwrap();
-        std::fs::write(tmp.path().join("test.txt"), "hello\n").unwrap();
+        let path = tmp.path().join("test.txt");
+        let original = "hello\n";
+        std::fs::write(&path, original).unwrap();
         let tool = SearchReplaceTool;
         let mut resources = test_resources(tmp.path());
         resources.insert(Params(SearchReplaceParams {
@@ -1121,13 +1215,136 @@ mod tests {
         let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
             .await
             .unwrap();
+        assert_unread_existing_refused(&result, original, &path);
+    }
+    #[tokio::test]
+    async fn search_replace_refuses_unread_existing_file() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("test.txt");
+        let original = "hello world\n";
+        std::fs::write(&path, original).unwrap();
+        let tool = SearchReplaceTool;
+        let resources = test_resources(tmp.path());
+        let result = xai_tool_runtime::Tool::run(
+            &tool,
+            test_ctx(resources.into_shared()),
+            make_input("test.txt", "hello", "goodbye"),
+        )
+        .await
+        .unwrap();
+        assert_unread_existing_refused(&result, original, &path);
+    }
+    #[tokio::test]
+    async fn search_replace_allows_file_read_in_same_session() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("test.txt");
+        std::fs::write(&path, "hello world\n").unwrap();
+        let tool = SearchReplaceTool;
+        let resources = test_resources(tmp.path());
+        let shared = resources.into_shared();
+        session_read(shared.clone(), "test.txt").await;
+        let result = xai_tool_runtime::Tool::run(
+            &tool,
+            test_ctx(shared),
+            make_input("test.txt", "hello", "goodbye"),
+        )
+        .await
+        .unwrap();
         match result {
             SearchReplaceOutput::EditsApplied(_) => {
-                let content = std::fs::read_to_string(tmp.path().join("test.txt")).unwrap();
-                assert_eq!(content, "goodbye\n");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "goodbye world\n");
             }
-            other => panic!("Expected EditsApplied, got {:?}", other),
+            other => panic!("expected EditsApplied after same-session read, got {other:?}"),
         }
+    }
+    #[tokio::test]
+    async fn search_replace_allows_file_created_in_same_session() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("created.txt");
+        let tool = SearchReplaceTool;
+        let resources = test_resources(tmp.path());
+        let shared = resources.into_shared();
+        let created = xai_tool_runtime::Tool::run(
+            &tool,
+            test_ctx(shared.clone()),
+            make_input("created.txt", "", "hello world\n"),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(created, SearchReplaceOutput::EditsApplied(_)),
+            "create unexpectedly returned {created:?}"
+        );
+        let result = xai_tool_runtime::Tool::run(
+            &tool,
+            test_ctx(shared),
+            make_input("created.txt", "hello", "goodbye"),
+        )
+        .await
+        .unwrap();
+        match result {
+            SearchReplaceOutput::EditsApplied(_) => {
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "goodbye world\n");
+            }
+            other => panic!("expected EditsApplied after same-session create, got {other:?}"),
+        }
+    }
+    #[tokio::test]
+    async fn search_replace_allows_file_edited_in_same_session() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("test.txt");
+        std::fs::write(&path, "hello world\n").unwrap();
+        let tool = SearchReplaceTool;
+        let resources = test_resources(tmp.path());
+        let shared = resources.into_shared();
+        session_read(shared.clone(), "test.txt").await;
+        let first = xai_tool_runtime::Tool::run(
+            &tool,
+            test_ctx(shared.clone()),
+            make_input("test.txt", "hello", "hi"),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(first, SearchReplaceOutput::EditsApplied(_)),
+            "first edit after read unexpectedly returned {first:?}"
+        );
+        let second = xai_tool_runtime::Tool::run(
+            &tool,
+            test_ctx(shared),
+            make_input("test.txt", "world", "earth"),
+        )
+        .await
+        .unwrap();
+        match second {
+            SearchReplaceOutput::EditsApplied(_) => {
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "hi earth\n");
+            }
+            other => panic!("expected EditsApplied after same-session edit, got {other:?}"),
+        }
+    }
+    #[tokio::test]
+    async fn search_replace_refuses_when_owner_session_id_absent() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("test.txt");
+        let original = "hello world\n";
+        std::fs::write(&path, original).unwrap();
+        let tool = SearchReplaceTool;
+        let resources = test_resources(tmp.path());
+        assert!(
+            resources
+                .get::<crate::types::resources::OwnerSessionId>()
+                .is_none(),
+            "test resources must not insert OwnerSessionId"
+        );
+        let result = xai_tool_runtime::Tool::run(
+            &tool,
+            test_ctx(resources.into_shared()),
+            make_input("test.txt", "hello", "goodbye"),
+        )
+        .await
+        .unwrap();
+        assert_unread_existing_refused(&result, original, &path);
     }
     #[tokio::test]
     async fn file_not_found() {
@@ -1271,7 +1488,9 @@ mod tests {
             new_string: "ccc".to_string(),
             replace_all: true,
         };
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -1299,7 +1518,9 @@ mod tests {
             ..Default::default()
         }));
         let input = make_input("test.txt", "aaa", "ccc");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -1325,6 +1546,7 @@ mod tests {
         std::fs::write(&path, original).unwrap();
         let tool = SearchReplaceTool;
         let shared = test_resources(tmp.path()).into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
         let empty = xai_tool_runtime::Tool::run(
             &tool,
             test_ctx(shared.clone()),
@@ -1409,7 +1631,9 @@ mod tests {
             ..Default::default()
         }));
         let input = make_input("test.txt", "aaa", "ccc");
-        let mut ctx = test_ctx(resources.into_shared());
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let mut ctx = test_ctx(shared.clone());
         ctx.extensions.insert(xai_tool_runtime::BehaviorVersion(
             "legacy-0.4.10".to_string(),
         ));
@@ -1438,7 +1662,9 @@ mod tests {
             ..Default::default()
         }));
         let input = make_input("test.txt", "xyz", "abc");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -1465,7 +1691,9 @@ mod tests {
             ..Default::default()
         }));
         let input = make_input("test.txt", "xyz", "abc");
-        let mut ctx = test_ctx(resources.into_shared());
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let mut ctx = test_ctx(shared.clone());
         ctx.extensions.insert(xai_tool_runtime::BehaviorVersion(
             "legacy-0.4.10".to_string(),
         ));
@@ -1494,7 +1722,9 @@ mod tests {
             ..Default::default()
         }));
         let input = make_input("existing.txt", "", "new content");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -1515,7 +1745,9 @@ mod tests {
         let tool = SearchReplaceTool;
         let resources = test_resources(tmp.path());
         let input = make_input("existing.txt", "", "completely new content\n");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -1538,7 +1770,9 @@ mod tests {
             ..Default::default()
         }));
         let input = make_input("existing.txt", "", "completely new content\n");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -1562,7 +1796,9 @@ mod tests {
             ..Default::default()
         }));
         let input = make_input("existing.txt", "", "replacement content\n");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -1613,7 +1849,9 @@ mod tests {
             ..Default::default()
         }));
         let input = make_input("empty.txt", "", "new content\n");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -1642,7 +1880,9 @@ mod tests {
         param_map.insert(ToolKind::Edit, sr_params);
         resources.insert(TemplateRenderer::new(Default::default(), param_map));
         let input = make_input("test.txt", "aaa", "ccc");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -1684,7 +1924,9 @@ mod tests {
             )]),
         ));
         let input = make_input("test.txt", "aaa", "ccc");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -1717,7 +1959,14 @@ mod tests {
         let input = make_input("test.txt", "hello", "goodbye");
         xai_tool_runtime::Tool::run(
             &tool,
-            test_ctx_with_call_id(resources.into_shared(), "call-99"),
+            test_ctx_with_call_id(
+                {
+                    let shared = resources.into_shared();
+                    mark_dir_files_read(&shared, tmp.path()).await;
+                    shared
+                },
+                "call-99",
+            ),
             input,
         )
         .await
@@ -1859,7 +2108,9 @@ mod tests {
             "pub fn n() {}\n",
             "pub fn n() { let dead = 1; }\n",
         );
-        xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         let on_disk = std::fs::read_to_string(tmp.path().join("src/lib.rs")).unwrap();
@@ -1999,7 +2250,9 @@ mod tests {
             ..Default::default()
         }));
         let input = make_input("build/output.js", "var x = 1;", "var x = 2;");
-        let mut ctx = test_ctx(resources.into_shared());
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let mut ctx = test_ctx(shared.clone());
         ctx.extensions.insert(xai_tool_runtime::BehaviorVersion(
             "legacy-0.4.10".to_string(),
         ));
@@ -2062,7 +2315,9 @@ mod tests {
             "fn main() {}",
             "fn main() { println!(\"hi\"); }",
         );
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -2087,7 +2342,9 @@ mod tests {
             ..Default::default()
         }));
         let input = make_input("build/output.js", "var x = 1;", "var x = 2;");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -2234,7 +2491,9 @@ neutTest_set);
         let tool = SearchReplaceTool;
         let resources = test_resources(tmp.path());
         let input = make_input("main.c", "			oCollMode_set,", "replaced");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -2377,7 +2636,9 @@ neutTest_set);
             ..Default::default()
         }));
         let input = make_input("doc.md", "\"stream through\"", "replacement");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -2409,7 +2670,9 @@ neutTest_set);
             ..Default::default()
         }));
         let input = make_input("test.txt", "xyz", "abc");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -2438,7 +2701,9 @@ neutTest_set);
             ..Default::default()
         }));
         let input = make_input("doc.md", "totally_unrelated_string", "replacement");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -2469,7 +2734,9 @@ neutTest_set);
         let mut resources = test_resources(tmp.path());
         resources.insert(Params(fallback_params()));
         let input = make_input("f.txt", "hello", "goodbye");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -2497,7 +2764,9 @@ neutTest_set);
         let mut resources = test_resources(tmp.path());
         resources.insert(Params(fallback_params()));
         let input = make_input("f.txt", "\"hello\"", "\"goodbye\"");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -2518,7 +2787,9 @@ neutTest_set);
         let mut resources = test_resources(tmp.path());
         resources.insert(Params(fallback_params()));
         let input = make_input("f.txt", "foo--bar", "foo-bar");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -2539,7 +2810,9 @@ neutTest_set);
         let mut resources = test_resources(tmp.path());
         resources.insert(Params(fallback_params()));
         let input = make_input("f.txt", "hello world", "hello_world");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -2560,7 +2833,9 @@ neutTest_set);
         let mut resources = test_resources(tmp.path());
         resources.insert(Params(fallback_params()));
         let input = make_input("f.txt", "wait...", "done");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -2585,7 +2860,9 @@ neutTest_set);
         let mut resources = test_resources(tmp.path());
         resources.insert(Params(fallback_params()));
         let input = make_input("f.txt", "\"a\"", "\"b\"");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -2613,7 +2890,9 @@ neutTest_set);
         resources.insert(Params(fallback_params()));
         let mut input = make_input("f.txt", "\"a\"", "\"b\"");
         input.replace_all = true;
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -2639,7 +2918,9 @@ neutTest_set);
             include_user_edit_hint: false,
         }));
         let input = make_input("f.txt", "\"hello\"", "replaced");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         assert!(
@@ -2661,7 +2942,9 @@ neutTest_set);
         let mut resources = test_resources(tmp.path());
         resources.insert(Params(fallback_params()));
         let input = make_input("f.txt", "\"hello\"", "\"goodbye\"");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -2684,7 +2967,9 @@ neutTest_set);
         let mut resources = test_resources(tmp.path());
         resources.insert(Params(fallback_params()));
         let input = make_input("f.txt", "\"target\"", "\"replaced\"");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -2725,7 +3010,9 @@ neutTest_set);
             ..Default::default()
         }));
         let input = make_input("test.txt", "hello\nworld\n", "goodbye\nearth\n");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -2749,7 +3036,9 @@ neutTest_set);
             ..Default::default()
         }));
         let input = make_input("test.txt", "bbb", "BBB");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -2773,7 +3062,9 @@ neutTest_set);
             ..Default::default()
         }));
         let input = make_input("test.txt", "hello", "goodbye");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -2802,7 +3093,9 @@ neutTest_set);
             new_string: "qux".to_string(),
             replace_all: true,
         };
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {
@@ -2829,7 +3122,9 @@ neutTest_set);
             ..Default::default()
         }));
         let input = make_input("test.txt", "line2\nline3", "REPLACED");
-        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+        let shared = resources.into_shared();
+        mark_dir_files_read(&shared, tmp.path()).await;
+        let result = xai_tool_runtime::Tool::run(&tool, test_ctx(shared.clone()), input)
             .await
             .unwrap();
         match result {

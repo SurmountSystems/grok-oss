@@ -486,3 +486,145 @@ fn shell_sampling_attempt_and_retry_logs_include_1_based_pool_slot() {
         });
     });
 }
+
+/// Regression: when chat credentials and the live sampler both hold an
+/// auth.json JWT (chat_holds_live_sampler_jwt == true) while pooled mode is
+/// active, reconstruct_sampling_config must NOT overwrite the pool slot key
+/// back to live_sampler_jwt and must NOT install InheritedSessionBearerResolver
+/// over the pooled slot key.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn reconstruct_pooled_keeps_pool_slot_key_over_chat_live_sampler_jwt_and_omits_bearer_resolver()
+ {
+    let home = tempfile::TempDir::new().expect("temp grok home");
+    let _thread_home = xai_dirs::set_thread_grok_home_for_tests(home.path());
+    let _thread_file_store =
+        xai_grok_login::credentials_store::force_file_backend_on_this_thread_for_tests();
+    let _disable_shared = EnvGuard::set("GROK_DISABLE_SHARED_RATE_LIMIT", "1");
+    let _no_grok_key = EnvGuard::unset("GROK_API_KEY");
+    let _no_grok_base = EnvGuard::unset("GROK_API_BASE");
+    let _no_code_key = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
+    let _no_xai_key = EnvGuard::unset("XAI_API_KEY");
+    let _no_openai_key = EnvGuard::unset("OPENAI_API_KEY");
+    let _no_openai_base = EnvGuard::unset("OPENAI_BASE_URL");
+    seed_two_pool_slots(home.path());
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let auth_json_jwt = "us1_stale_auth_json_jwt_not_in_pool";
+            let mut seed =
+                xai_grok_sampler::SamplerConfig::test_defaults("https://cli-chat-proxy.x.ai/v1");
+            seed.api_key = Some(auth_json_jwt.into());
+            let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+            let handle = xai_grok_sampler::SamplerActor::spawn(
+                seed,
+                xai_grok_sampler::RetryPolicy::default(),
+                event_tx,
+            );
+            let (gateway_tx, _) = tokio::sync::mpsc::unbounded_channel();
+            let (persistence_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut actor =
+                create_test_actor(50_000, 100_000, 85, gateway_tx, persistence_tx).await;
+            actor.chat_state_handle.update_sampling_config(
+                xai_grok_sampling_types::SamplingConfig {
+                    base_url: "https://cli-chat-proxy.x.ai/v1".into(),
+                    model: "grok-4.6".into(),
+                    context_window: std::num::NonZeroU64::new(256_000).unwrap(),
+                    ..Default::default()
+                },
+            );
+            actor
+                .chat_state_handle
+                .update_credentials(xai_chat_state::Credentials {
+                    api_key: Some(auth_json_jwt.into()),
+                    failover_api_keys: Vec::new(),
+                    auth_type: xai_chat_state::AuthType::SessionToken,
+                    ..Default::default()
+                });
+            actor.sampler_handle = handle;
+
+            let reconstructed = actor.reconstruct_full_config().await;
+            assert_eq!(reconstructed.auth_pool.len(), 2, "pool must have 2 slots");
+            assert!(
+                xai_grok_sampler::pool_failover::active_key_is_pool_slot(&reconstructed),
+                "reconstruct in pooled mode must keep a pool slot key instead of overwriting with auth.json live_sampler_jwt; active={:?}",
+                reconstructed.api_key
+            );
+            let (pool_slot, slots) = SessionActor::pooled_slot_log_fields(&reconstructed);
+            assert_eq!(slots, 2);
+            assert!(pool_slot.is_some(), "pool_slot must be 1-based Some, not None");
+            assert!(
+                reconstructed.bearer_resolver.is_none(),
+                "pooled mode must not install InheritedSessionBearerResolver over pool slot api_key"
+            );
+        })
+        .await;
+}
+
+/// Regression: a subagent spawned before the parent had a populated auth_pool
+/// carries an empty InheritPoolSnapshot. Applying that empty snapshot during
+/// reconstruct_sampling_config must NOT wipe auth_pool populated from disk.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn subagent_empty_inherit_pool_snapshot_does_not_wipe_reconstructed_auth_pool() {
+    let home = tempfile::TempDir::new().expect("temp grok home");
+    let _thread_home = xai_dirs::set_thread_grok_home_for_tests(home.path());
+    let _thread_file_store =
+        xai_grok_login::credentials_store::force_file_backend_on_this_thread_for_tests();
+    let _disable_shared = EnvGuard::set("GROK_DISABLE_SHARED_RATE_LIMIT", "1");
+    let _no_grok_key = EnvGuard::unset("GROK_API_KEY");
+    let _no_grok_base = EnvGuard::unset("GROK_API_BASE");
+    let _no_code_key = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
+    let _no_xai_key = EnvGuard::unset("XAI_API_KEY");
+    let _no_openai_key = EnvGuard::unset("OPENAI_API_KEY");
+    let _no_openai_base = EnvGuard::unset("OPENAI_BASE_URL");
+    seed_two_pool_slots(home.path());
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let mut seed =
+                xai_grok_sampler::SamplerConfig::test_defaults("https://cli-chat-proxy.x.ai/v1");
+            seed.api_key = Some("us1_stale_subagent_seed".into());
+            let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+            let handle = xai_grok_sampler::SamplerActor::spawn(
+                seed,
+                xai_grok_sampler::RetryPolicy::default(),
+                event_tx,
+            );
+            let (gateway_tx, _) = tokio::sync::mpsc::unbounded_channel();
+            let (persistence_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut actor =
+                create_test_actor(50_000, 100_000, 85, gateway_tx, persistence_tx).await;
+            actor.chat_state_handle.update_sampling_config(
+                xai_grok_sampling_types::SamplingConfig {
+                    base_url: "https://cli-chat-proxy.x.ai/v1".into(),
+                    model: "grok-4.6".into(),
+                    context_window: std::num::NonZeroU64::new(256_000).unwrap(),
+                    ..Default::default()
+                },
+            );
+            actor
+                .chat_state_handle
+                .update_credentials(xai_chat_state::Credentials {
+                    api_key: Some("us1_stale_subagent_seed".into()),
+                    failover_api_keys: Vec::new(),
+                    auth_type: xai_chat_state::AuthType::SessionToken,
+                    ..Default::default()
+                });
+            actor.startup_hints.is_subagent = true;
+            actor.sampler_handle = handle;
+            let reconstructed = actor.reconstruct_full_config().await;
+            assert_eq!(
+                reconstructed.auth_pool.len(),
+                2,
+                "empty InheritPoolSnapshot must not wipe auth_pool populated from disk"
+            );
+            assert!(
+                xai_grok_sampler::pool_failover::active_key_is_pool_slot(&reconstructed),
+                "subagent in pooled mode must use a pool slot key"
+            );
+        })
+        .await;
+}

@@ -36,6 +36,7 @@ use actions::{
     WorkspaceMutation, WorkspaceMutationFailure, WorkspaceWriteCompletion,
 };
 use actions::PermissionModeKind;
+use crate::app::app_view::AppView;
 use crate::app::session_startup::stamp_span_traceparent;
 use crate::views::usage_modal::SessionInfoField;
 #[cfg(test)]
@@ -137,6 +138,8 @@ pub(crate) fn execute(
     tasks: &mut JoinSet<TaskResult>,
     acp_tx: &AcpAgentTx,
     cwd: &Path,
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    app: &AppView,
     session_flags: &SessionFlags,
     progress_tx: &tokio::sync::mpsc::UnboundedSender<RestoreProgressMsg>,
 ) -> (bool, EffectMeta) {
@@ -168,7 +171,14 @@ pub(crate) fn execute(
             crate::app::signal_handler::clear_current_session_id_if(&session_id);
             #[cfg(unix)]
             {
-                crate::app::bus_listen::emit_ingest_session_end(&session_id.to_string());
+                let live = app.agents.values().find(|agent| {
+                    agent
+                        .session
+                        .session_id
+                        .as_ref()
+                        .is_some_and(|id| id == &session_id)
+                });
+                crate::app::bus_listen::emit_ingest_session_end(&session_id.to_string(), live);
                 crate::app::bus_listen::unbind_live_session(&session_id.to_string());
             }
             unregister_active_session_best_effort(&session_id);

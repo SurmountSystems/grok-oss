@@ -90,6 +90,15 @@ async fn seeded_active_plan_actor_with_edit_tools() -> (
             plan_path.clone(),
         ))
         .await;
+    let canonical_plan = dunce::canonicalize(&plan_path).unwrap_or_else(|_| plan_path.clone());
+    actor
+        .agent
+        .borrow()
+        .tool_bridge()
+        .update_resource(
+            xai_grok_tools::implementations::grok_build::session_file_access::SessionFileAccessTracker::with_path(canonical_plan),
+        )
+        .await;
     // Phase-2 file tools dispatch through workspace_ops; without a bound session, search_replace hard-errors before writing plan.md
     actor
         .workspace_ops

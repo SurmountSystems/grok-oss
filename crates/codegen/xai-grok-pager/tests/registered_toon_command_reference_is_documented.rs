@@ -484,13 +484,32 @@ fn registered_toon_command_reference_is_documented() {
             "magenta",
             "◉ <client>",
             "500 ms",
-            "same key twice within 2 seconds",
+            "Ctrl+Shift+B",
             "takes control back",
             "clears the status bar",
             "bus disconnect NAME",
+            "/disconnect",
             "/connect-session",
         ],
         "Connect an elephant.",
+    );
+
+    assert!(
+        elephant_body.contains("Ctrl+Shift+B"),
+        "Connect an elephant. must document Ctrl+Shift+B takeback"
+    );
+    assert!(
+        elephant_body.contains("/disconnect"),
+        "Connect an elephant. must document `/disconnect`"
+    );
+    assert!(
+        elephant_body.contains("grok-oss bus disconnect")
+            || disconnect_body.contains("grok-oss bus disconnect"),
+        "Connect an elephant. takeback must document `grok-oss bus disconnect`"
+    );
+    assert!(
+        !elephant_body.contains("same key twice within 2 seconds"),
+        "Connect an elephant. must not require same key twice within 2 seconds"
     );
 
     assert!(

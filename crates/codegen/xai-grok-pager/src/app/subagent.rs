@@ -669,7 +669,7 @@ pub(crate) fn apply_usage_jsonl_context_fallback(
 /// Best-effort streamed replay of a child's inherited conversation.
 /// `Err`: the read failed, so callers must not mark the child replayed.
 /// The `child_cwd` hint skips the full relocation scan when it matches.
-fn replay_inherited_updates(
+pub(crate) fn replay_inherited_updates(
     child_view: &mut crate::app::agent_view::AgentView,
     child_session_id: &str,
     parent_cwd: &std::path::Path,

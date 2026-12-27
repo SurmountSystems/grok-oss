@@ -1,6 +1,8 @@
 //! This module contains all compaction methods: manual `/compact`, auto-compact threshold checks, and inline auto-compact with auto-continue.
 //! It also holds error-recovery compaction, preflight overflow detection, and checkpoint persistence.
 //! These methods form a second `impl SessionActor` block that lives alongside the primary one in `acp_session.rs`.
+#[path = "lossy_view.rs"]
+mod lossy_view;
 use super::SessionActor;
 use super::is_project_instructions;
 use crate::extensions::notification::MODEL_FAMILY_SWITCH_COMPACT_BANNER;
@@ -22,6 +24,7 @@ use crate::session::two_pass::{
     note_for_two_pass_pass2, split_conversation_for_two_pass,
 };
 use agent_client_protocol::v1::schema as acp;
+use lossy_view::flatten_lossy_view;
 use std::sync::Arc;
 use xai_chat_state::compaction_image_context::CompactionImageContext;
 use xai_chat_state::compaction_utils::{
@@ -1237,6 +1240,7 @@ impl SessionActor {
                 summary_strips_reasoning,
             )
         } else {
+            // ToolResult bodies stay so unsaved findings reach the compact model.
             xai_chat_state::compaction_utils::prepare_conversation_for_summarization(
                 full_conversation,
             )
@@ -1376,6 +1380,9 @@ impl SessionActor {
             sampling_timeout_secs: 0,
         };
         let mut request_turns = simplified_messages.clone();
+        if matches!(input_stage, CompactInputStage::Lossy) {
+            request_turns = flatten_lossy_view(request_turns);
+        }
         let mut input_overflow_rejections: u32 = 0;
         let two_pass_output = self
             .try_two_pass_pass2_apply(user_context.as_deref(), summary_strips_reasoning)
@@ -1473,11 +1480,13 @@ impl SessionActor {
                                     )
                                 }
                                 CompactInputStage::Lossy => {
-                                    xai_chat_state::compaction_utils::fit_conversation_to_budget(
-                                        xai_chat_state::compaction_utils::prepare_conversation_for_summarization(
-                                            conv,
+                                    flatten_lossy_view(
+                                        xai_chat_state::compaction_utils::fit_conversation_to_budget(
+                                            xai_chat_state::compaction_utils::prepare_conversation_for_summarization(
+                                                conv,
+                                            ),
+                                            lossy_input_budget(context_window, compaction_tool_tokens),
                                         ),
-                                        lossy_input_budget(context_window, compaction_tool_tokens),
                                     )
                                 }
                                 CompactInputStage::Verbatim => {

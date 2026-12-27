@@ -265,6 +265,17 @@ pub fn all_slots_out_message(slots: usize, last: PoolFailure) -> String {
     )
 }
 
+/// Pool slots carry their own static SuperGrok bearer in `config.api_key`.
+/// Clear any auth.json `bearer_resolver` so `SamplingClient::stamped_headers`
+/// sends the rotated or refreshed pool slot key on the wire.
+fn clear_bearer_resolver_for_pool_slot(config: &mut SamplerConfig) {
+    if let Some(resolver) = config.bearer_resolver.take()
+        && config.stashed_bearer_resolver.is_none()
+    {
+        config.stashed_bearer_resolver = Some(resolver);
+    }
+}
+
 /// Handle a failed live request in pooled mode. See the module docs.
 pub async fn handle_pooled_failure(config: &mut SamplerConfig, err: &SamplingError) -> PooledStep {
     if config.auth_pool.is_empty() {
@@ -299,6 +310,7 @@ pub async fn handle_pooled_failure(config: &mut SamplerConfig, err: &SamplingErr
             entry.api_key = fresh.clone();
         }
         config.api_key = Some(fresh);
+        clear_bearer_resolver_for_pool_slot(config);
         emit(
             config,
             PoolFailoverEvent {
@@ -335,6 +347,7 @@ pub async fn handle_pooled_failure(config: &mut SamplerConfig, err: &SamplingErr
                 .unwrap_or_default();
             config.failover_api_keys.retain(|k| k.trim() != key.trim());
             config.api_key = Some(key);
+            clear_bearer_resolver_for_pool_slot(config);
             emit(
                 config,
                 PoolFailoverEvent {
@@ -627,6 +640,67 @@ mod tests {
         assert_eq!(
             (config.api_key.clone(), config.failover_api_keys.clone()),
             before
+        );
+    }
+
+    /// Regression: pooled failover on HTTP 402 and slot refresh on HTTP 401
+    /// must clear bearer_resolver, otherwise SamplingClient::stamped_headers
+    /// keeps sending the old resolver bearer instead of the rotated/refreshed slot key.
+    #[tokio::test]
+    async fn pooled_failover_clears_bearer_resolver_so_next_slot_key_is_sent_on_wire() {
+        #[derive(Debug)]
+        struct StaleResolver(&'static str);
+        impl crate::config::BearerResolver for StaleResolver {
+            fn current_bearer(&self) -> Option<String> {
+                Some(self.0.to_string())
+            }
+        }
+
+        let mut config = pooled_config("http://example-host.invalid/go72-bearer-402/v1", 2);
+        config.bearer_resolver = Some(Arc::new(StaleResolver("stale-auth-json-jwt")));
+
+        let step =
+            handle_pooled_failure(&mut config, &api_err(402, "monthly additional usage limit"))
+                .await;
+        assert!(
+            matches!(step, PooledStep::Retry { .. }),
+            "expected Retry, got {step:?}"
+        );
+        let expected_slot_2 = "http://example-host.invalid/go72-bearer-402/v1-pool-key-2";
+        assert_eq!(config.api_key.as_deref(), Some(expected_slot_2));
+        assert!(
+            config.bearer_resolver.is_none(),
+            "pool failover must clear bearer_resolver so the next pool slot key is sent"
+        );
+        let client = crate::SamplingClient::new(config.clone()).expect("client");
+        let auth = client
+            .post_headers()
+            .get(reqwest::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        assert_eq!(
+            auth.as_deref(),
+            Some(format!("Bearer {expected_slot_2}").as_str())
+        );
+
+        // Also verify the 401 refresh-once branch clears bearer_resolver.
+        let mut config_refresh = pooled_config("http://example-host.invalid/go72-bearer-401/v1", 2);
+        config_refresh.bearer_resolver = Some(Arc::new(StaleResolver("stale-auth-json-jwt")));
+        config_refresh.pool_token_refresher = Some(Arc::new(|_uid| {
+            Box::pin(async { Some("pool-key-1-refreshed".to_string()) })
+        }));
+        let step_ref = handle_pooled_failure(&mut config_refresh, &api_err(401, "expired")).await;
+        assert!(
+            matches!(step_ref, PooledStep::Retry { .. }),
+            "expected Retry, got {step_ref:?}"
+        );
+        assert_eq!(
+            config_refresh.api_key.as_deref(),
+            Some("pool-key-1-refreshed")
+        );
+        assert!(
+            config_refresh.bearer_resolver.is_none(),
+            "pool slot refresh must clear bearer_resolver so the refreshed slot key is sent"
         );
     }
 }

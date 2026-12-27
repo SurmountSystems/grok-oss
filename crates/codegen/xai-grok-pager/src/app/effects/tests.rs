@@ -1,5 +1,17 @@
 #![cfg_attr(rustfmt, rustfmt::skip)]
 use super::*;
+use std::path::Path;
+fn call_execute(
+    effect: Effect,
+    tasks: &mut JoinSet<TaskResult>,
+    acp_tx: &AcpAgentTx,
+    cwd: &Path,
+    session_flags: &SessionFlags,
+    progress_tx: &tokio::sync::mpsc::UnboundedSender<RestoreProgressMsg>,
+) -> (bool, EffectMeta) {
+    let app = crate::app::app_view::tests::test_app();
+    super::execute(effect, tasks, acp_tx, cwd, &app, session_flags, progress_tx)
+}
 fn nth<T>(xs: &[T], i: usize) -> &T {
     let Some(x) = xs.get(i) else {
         panic!("expected index {i}, len {}", xs.len());
@@ -267,7 +279,7 @@ async fn unstick_resend_prompt_recovered_bearer_true_posts_recovered_bearer_jwt_
     });
     let mut tasks = JoinSet::new();
     let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel();
-    execute(
+    call_execute(
         Effect::UnstickResendPrompt {
             agent_id: AgentId(0),
             session_id: acp::SessionId::new("cs-nested-401"),
@@ -319,7 +331,7 @@ async fn unstick_resend_prompt_recovered_bearer_true_without_jwt_still_posts() {
     });
     let mut tasks = JoinSet::new();
     let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel();
-    execute(
+    call_execute(
         Effect::UnstickResendPrompt {
             agent_id: AgentId(0),
             session_id: acp::SessionId::new("cs-nested-401"),
@@ -1865,7 +1877,7 @@ async fn check_marketplace_updates_dispatches_update_and_skips_failed_notificati
     });
     let mut tasks = JoinSet::new();
     let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel();
-    execute(
+    call_execute(
         Effect::CheckMarketplaceUpdates {
             agent_id: AgentId(7),
             session_id: acp::SessionId::new(Arc::from("test-session")),
@@ -1908,7 +1920,7 @@ async fn refused_interjection_shows_the_refusal_sentence() {
     });
     let mut tasks = JoinSet::new();
     let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel();
-    execute(
+    call_execute(
         Effect::SendInterject {
             agent_id: AgentId(4),
             session_id: acp::SessionId::new("test-session"),
@@ -1942,7 +1954,7 @@ async fn foreign_scan_task_echoes_sequence_without_enabled_sources() {
     let mut tasks = JoinSet::new();
     let app_coordinator = crate::app::ForeignScanCoordinator::default();
     app_coordinator.begin_request(41);
-    execute(
+    call_execute(
         Effect::ScanForeignSessions {
             cwd: PathBuf::from("/path/that/must/not/be-read"),
             compat: xai_grok_foreign_sessions::EnabledForeignSessionSources::default(),
@@ -1970,7 +1982,7 @@ async fn foreign_resume_detection_runs_as_task_result() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut tasks = JoinSet::new();
-    let (quit, _) = execute(
+    let (quit, _) = call_execute(
         Effect::CanonicalizeForeignResumeCwd {
             requested_cwd: PathBuf::from("/path/that/does-not-exist"),
             launch_token: 7,
@@ -1995,7 +2007,7 @@ async fn foreign_resume_detection_runs_as_task_result() {
     }
     let canonical_cwd = dunce::canonicalize(tempfile::tempdir().unwrap().path())
         .unwrap();
-    let (quit, _) = execute(
+    let (quit, _) = call_execute(
         Effect::DetectForeignResumeHint {
             canonical_cwd: canonical_cwd.clone(),
             compat: xai_grok_foreign_sessions::EnabledForeignSessionSources::default(),
@@ -2064,7 +2076,7 @@ async fn fetch_session_list_pushes_query_and_echoes_seq() {
     let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel();
     let run = |effect: Effect| {
         let mut tasks = JoinSet::new();
-        execute(
+        call_execute(
             effect,
             &mut tasks,
             &tx,
@@ -2216,7 +2228,7 @@ async fn fetch_dashboard_sessions_explicitly_excludes_headless() {
     });
     let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut tasks = JoinSet::new();
-    execute(
+    call_execute(
         Effect::FetchDashboardSessions,
         &mut tasks,
         &tx,
@@ -2258,7 +2270,7 @@ async fn fetch_session_list_sends_kind_facet_filter() {
     });
     let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut tasks = JoinSet::new();
-    execute(
+    call_execute(
         Effect::FetchSessionList {
             host: crate::views::session_picker_surface::SessionPickerHost::Welcome,
             cwd_override: None,
@@ -2308,7 +2320,7 @@ async fn fetch_workflows_list_sends_session_id() {
     let session_id = acp::SessionId::new(Arc::from("test-session"));
     let mut tasks = JoinSet::new();
     let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel();
-    execute(
+    call_execute(
         Effect::FetchWorkflowsList {
             agent_id: AgentId(3),
             session_id: session_id.clone(),
@@ -2344,7 +2356,7 @@ async fn debounce_session_search_echoes_query_and_seq() {
     let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut tasks = JoinSet::new();
     use crate::views::session_picker_surface::SessionPickerHost;
-    execute(
+    call_execute(
         Effect::DebounceSessionSearch {
             host: SessionPickerHost::Welcome,
             generation: 5,
@@ -2397,7 +2409,7 @@ async fn deep_search_sessions_echoes_routing_and_policy() {
     });
     let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut tasks = JoinSet::new();
-    execute(
+    call_execute(
         Effect::DeepSearchSessions {
             host: SessionPickerHost::AgentModal,
             generation: 11,
@@ -2432,7 +2444,7 @@ async fn load_card_detail_echoes_identity_and_zeroes_missing_session() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut tasks = JoinSet::new();
-    execute(
+    call_execute(
         Effect::LoadCardDetail {
             host: SessionPickerHost::Welcome,
             generation: 6,

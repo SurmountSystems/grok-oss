@@ -3,8 +3,13 @@
 //! the repo root is not next to this crate (crane helperSrc). Quality
 //! workspace nextest from the full tree proves these.
 
+use std::env;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn repo_root() -> Option<PathBuf> {
     let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -3311,5 +3316,725 @@ fn committed_doctest_crate_list_equals_crates_with_doctests() {
     let list = root.join(crate::doctest_crates::COMMITTED_LIST_REL);
     if let Err(e) = crate::doctest_crates::compare_scan_to_list_file(&scanned, &list) {
         panic!("{e}");
+    }
+}
+
+fn quoted_inner_heredoc(justfile: &str, delimiter: &str) -> String {
+    let open = format!("<<-'{delimiter}'");
+    let start = justfile.find(&open).unwrap_or_else(|| {
+        panic!("justfile must open quoted inner heredoc {delimiter} with {open}")
+    });
+    let after_open = &justfile[start + open.len()..];
+    let body = after_open
+        .strip_prefix('\n')
+        .or_else(|| after_open.strip_prefix("\r\n"))
+        .unwrap_or(after_open);
+    let mut out = String::new();
+    for line in body.lines() {
+        if line.trim() == delimiter {
+            assert!(
+                !out.is_empty(),
+                "{delimiter} quoted inner heredoc body must not be empty"
+            );
+            return out;
+        }
+        out.push_str(line.trim_start_matches('\t'));
+        out.push('\n');
+    }
+    panic!("justfile must close quoted inner heredoc {delimiter}")
+}
+
+fn overlay_setup_script(inner: &str, delimiter: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0;
+    let mut seen = false;
+    for line in inner.lines() {
+        let t = line.trim();
+        if !seen {
+            out.push_str(line);
+            out.push('\n');
+            if t.starts_with("if ") && t.contains("SANDBOX") {
+                seen = true;
+                depth = 1;
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+        match t.split_whitespace().next().unwrap_or("") {
+            "if" => depth += 1,
+            "fi" => {
+                depth -= 1;
+                if depth == 0 {
+                    return out;
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("{delimiter} inner heredoc must contain a SANDBOX overlay if-block:\n{inner}")
+}
+
+fn remote_run_script_name(delimiter: &str) -> &'static str {
+    match delimiter {
+        "GROK_CHECK_REMOTE_QUALITY" => "run-quality.sh",
+        "GROK_TEST_REMOTE_RUN" => "run-test-remote.sh",
+        other => panic!("unknown remote overlay delimiter {other}"),
+    }
+}
+
+fn toml_key_value_block(body: &str, key: &str) -> Option<String> {
+    let mut collecting: Option<String> = None;
+    for line in body.lines() {
+        let t = line.trim();
+        if t.starts_with('#') {
+            continue;
+        }
+        let t = t.split('#').next().unwrap_or("").trim();
+        if let Some(acc) = collecting.as_mut() {
+            acc.push(' ');
+            acc.push_str(t);
+            if t.contains('}') {
+                return Some(acc.clone());
+            }
+            continue;
+        }
+        let Some((k, v)) = t.split_once('=') else {
+            continue;
+        };
+        if k.trim() != key {
+            continue;
+        }
+        let v = v.trim();
+        if v.starts_with('{') && !v.contains('}') {
+            collecting = Some(v.to_string());
+            continue;
+        }
+        return Some(v.to_string());
+    }
+    collecting
+}
+
+fn inline_table_get(table: &str, key: &str) -> Option<String> {
+    let inner = table.trim().trim_start_matches('{').trim_end_matches('}');
+    for part in inner.split(',') {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        if k.trim() == key {
+            return Some(v.trim().to_string());
+        }
+    }
+    None
+}
+
+fn assert_slow_timeout_kills_hung_tests(body: &str, profile: &str) {
+    let retries = toml_key_value_block(body, "retries").unwrap_or_else(|| {
+        panic!("{profile} must keep existing retries {{ backoff = \"fixed\", count = 1, delay = \"1s\", jitter = false }}:\n{body}")
+    });
+    assert!(
+        retries.contains("backoff = \"fixed\"")
+            && retries.contains("count = 1")
+            && retries.contains("delay = \"1s\"")
+            && retries.contains("jitter = false"),
+        "{profile} must keep existing retries {{ backoff = \"fixed\", count = 1, delay = \"1s\", jitter = false }}:\n{retries}"
+    );
+    let slow = toml_key_value_block(body, "slow-timeout").unwrap_or_else(|| {
+        panic!(
+            "{profile} must set slow-timeout = {{ period = \"60s\", terminate-after = 5, grace-period = \"10s\", on-timeout = \"fail\" }}:\n{body}"
+        )
+    });
+    assert_eq!(
+        inline_table_get(&slow, "period").as_deref(),
+        Some("\"60s\""),
+        "{profile} slow-timeout period must be \"60s\":\n{slow}"
+    );
+    assert_eq!(
+        inline_table_get(&slow, "terminate-after").as_deref(),
+        Some("5"),
+        "{profile} slow-timeout terminate-after must be 5:\n{slow}"
+    );
+    assert_eq!(
+        inline_table_get(&slow, "grace-period").as_deref(),
+        Some("\"10s\""),
+        "{profile} slow-timeout grace-period must be \"10s\":\n{slow}"
+    );
+    assert_eq!(
+        inline_table_get(&slow, "on-timeout").as_deref(),
+        Some("\"fail\""),
+        "{profile} slow-timeout on-timeout must be \"fail\":\n{slow}"
+    );
+}
+
+fn assert_unique_overlay_setup(inner: &str, delimiter: &str) {
+    assert!(
+        inner.contains("mktemp -d /home/nixbuilder/grok-oss-target/etc-overlay.XXXXXX"),
+        "{delimiter} must mktemp a unique overlay under grok-oss-target:\n{inner}"
+    );
+    assert!(
+        inner.contains("trap cleanup EXIT"),
+        "{delimiter} must trap cleanup EXIT:\n{inner}"
+    );
+    assert!(
+        inner.contains("trap 'exit 129' HUP"),
+        "{delimiter} must trap HUP as exit 129:\n{inner}"
+    );
+    assert!(
+        inner.contains("trap 'exit 130' INT"),
+        "{delimiter} must trap INT as exit 130:\n{inner}"
+    );
+    assert!(
+        inner.contains("trap 'exit 143' TERM"),
+        "{delimiter} must trap TERM as exit 143:\n{inner}"
+    );
+    assert!(
+        !inner.contains("exec bwrap"),
+        "{delimiter} must not exec bwrap (background, wait, then clear sandbox_pid):\n{inner}"
+    );
+    assert!(
+        inner.contains("sandbox_pid=\"\""),
+        "{delimiter} must clear sandbox_pid so EXIT cleanup does not signal a finished process:\n{inner}"
+    );
+    assert!(
+        inner.contains("if [[ ! -r \"${src}\" ]]")
+            && inner.contains("cp -L")
+            && inner.contains("${etc_copy}/hosts"),
+        "{delimiter} must keep the /etc copy loop (skip unreadable entries, copy hosts as a regular file):\n{inner}"
+    );
+}
+
+const BWRAP_STUB: &str = r#"#!/usr/bin/env bash
+set -eu
+etc_copy=""
+prev=""
+for a in "$@"; do
+  if [[ "${prev}" == "--bind" ]]; then
+    etc_copy="${a}"
+    break
+  fi
+  prev="${a}"
+done
+mkdir -p "${BWRAP_STUB_DIR}"
+printf '%s\n' "${etc_copy}" > "${BWRAP_STUB_DIR}/etc_copy"
+printf '%s\n' "$$" > "${BWRAP_STUB_DIR}/pid"
+mode="${BWRAP_STUB_MODE:-exit0}"
+case "${mode}" in
+  hold)
+    while [[ ! -f "${BWRAP_STUB_DIR}/release" ]]; do
+      sleep 0.05
+    done
+    exit 0
+    ;;
+  exit7)
+    exit 7
+    ;;
+  ignore-term)
+    trap '' TERM
+    while [[ ! -f "${BWRAP_STUB_DIR}/release" ]]; do
+      sleep 0.05
+    done
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#;
+
+struct OverlayWork {
+    root: PathBuf,
+    target: PathBuf,
+    src: PathBuf,
+    fake_etc: PathBuf,
+    bin: PathBuf,
+    sentinel: PathBuf,
+}
+
+impl OverlayWork {
+    fn new(tag: &str, with_hosts: bool) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = env::temp_dir().join(format!(
+            "grok-nix-helper-overlay-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let target = root.join("target");
+        let src = root.join("src");
+        let fake_etc = root.join("fake-etc");
+        let bin = root.join("bin");
+        let sentinel = target.join("etc-overlay.other-invocation");
+        fs::create_dir_all(&target).unwrap_or_else(|e| panic!("mkdir {}: {e}", target.display()));
+        fs::create_dir_all(&src).unwrap_or_else(|e| panic!("mkdir {}: {e}", src.display()));
+        fs::create_dir_all(&fake_etc)
+            .unwrap_or_else(|e| panic!("mkdir {}: {e}", fake_etc.display()));
+        fs::create_dir_all(&bin).unwrap_or_else(|e| panic!("mkdir {}: {e}", bin.display()));
+        fs::create_dir_all(&sentinel)
+            .unwrap_or_else(|e| panic!("mkdir {}: {e}", sentinel.display()));
+        fs::write(sentinel.join("keep"), b"keep\n")
+            .unwrap_or_else(|e| panic!("write sentinel: {e}"));
+        fs::write(fake_etc.join("passwd"), b"root:x:0:0:root:/root:/bin/sh\n")
+            .unwrap_or_else(|e| panic!("write fake passwd: {e}"));
+        if with_hosts {
+            fs::write(fake_etc.join("hosts"), b"127.0.0.1 localhost\n")
+                .unwrap_or_else(|e| panic!("write fake hosts: {e}"));
+        }
+        let bwrap = bin.join("bwrap");
+        fs::write(&bwrap, BWRAP_STUB).unwrap_or_else(|e| panic!("write bwrap stub: {e}"));
+        let mut perms = fs::metadata(&bwrap)
+            .unwrap_or_else(|e| panic!("stat bwrap stub: {e}"))
+            .permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&bwrap, perms).unwrap_or_else(|e| panic!("chmod bwrap stub: {e}"));
+        Self {
+            root,
+            target,
+            src,
+            fake_etc,
+            bin,
+            sentinel,
+        }
+    }
+}
+
+impl Drop for OverlayWork {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+struct ChildGuard {
+    child: Option<Child>,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn id(&self) -> u32 {
+        self.child.as_ref().map(Child::id).unwrap_or(0)
+    }
+
+    fn wait_timeout(&mut self, timeout: Duration) -> Option<ExitStatus> {
+        wait_with_timeout(self.child.as_mut()?, timeout)
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn rewrite_overlay_paths(script: &str, work: &OverlayWork) -> String {
+    let target = work.target.to_str().expect("utf-8 overlay target");
+    let src = work.src.to_str().expect("utf-8 overlay src");
+    let fake_etc = work.fake_etc.to_str().expect("utf-8 fake-etc");
+    let passwd = work.fake_etc.join("passwd");
+    let hosts = work.fake_etc.join("hosts");
+    // Do not blanket-replace "/etc": that also rewrites etc-overlay.
+    script
+        .replace("/home/nixbuilder/grok-oss-target", target)
+        .replace("/home/nixbuilder/grok-oss-src", src)
+        .replace("/etc/passwd", passwd.to_str().expect("utf-8 fake passwd"))
+        .replace("/etc/hosts", hosts.to_str().expect("utf-8 fake hosts"))
+        .replace("find /etc ", &format!("find {fake_etc} "))
+        .replace("${src#/etc/}", &format!("${{src#{fake_etc}/}}"))
+}
+
+fn spawn_overlay(
+    work: &OverlayWork,
+    rewritten: &str,
+    script_name: &str,
+    stub_dir: &Path,
+    mode: &str,
+) -> ChildGuard {
+    fs::create_dir_all(stub_dir).unwrap_or_else(|e| panic!("mkdir {}: {e}", stub_dir.display()));
+    let script_path = work.target.join(script_name);
+    fs::write(&script_path, rewritten)
+        .unwrap_or_else(|e| panic!("write {}: {e}", script_path.display()));
+    let stdout =
+        fs::File::create(stub_dir.join("stdout")).unwrap_or_else(|e| panic!("create stdout: {e}"));
+    let stderr =
+        fs::File::create(stub_dir.join("stderr")).unwrap_or_else(|e| panic!("create stderr: {e}"));
+    let mut path = work.bin.clone().into_os_string();
+    path.push(":");
+    if let Some(old) = env::var_os("PATH") {
+        path.push(old);
+    }
+    let child = Command::new("bash")
+        .arg(&script_path)
+        .env("PATH", path)
+        .env("BWRAP_STUB_DIR", stub_dir)
+        .env("BWRAP_STUB_MODE", mode)
+        .env_remove("GROK_CHECK_REMOTE_SANDBOX")
+        .env_remove("GROK_TEST_REMOTE_SANDBOX")
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn overlay setup: {e}"));
+    ChildGuard::new(child)
+}
+
+fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return Some(st),
+            Ok(None) => {}
+            Err(e) => panic!("wait overlay setup: {e}"),
+        }
+        if start.elapsed() >= timeout {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn wait_for_file(path: &Path, timeout: Duration) -> String {
+    let start = Instant::now();
+    loop {
+        if let Ok(s) = fs::read_to_string(path) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+        if start.elapsed() >= timeout {
+            panic!("timed out waiting for {}", path.display());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn pid_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn send_sigterm(pid: u32) {
+    let _ = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn slurp(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_default()
+}
+
+fn etc_overlay_entries(target: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<_> = fs::read_dir(target)
+        .unwrap_or_else(|e| panic!("read {}: {e}", target.display()))
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("etc-overlay"))
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+fn assert_sentinel_kept(work: &OverlayWork, what: &str) {
+    assert!(
+        work.sentinel.join("keep").is_file(),
+        "{what} must not remove another invocation's overlay directory {}",
+        work.sentinel.display()
+    );
+}
+
+fn assert_status_code(status: Option<ExitStatus>, want: i32, stub_dir: &Path, what: &str) {
+    let stdout = slurp(&stub_dir.join("stdout"));
+    let stderr = slurp(&stub_dir.join("stderr"));
+    let Some(st) = status else {
+        panic!("{what} timed out (want exit {want}); stdout={stdout} stderr={stderr}");
+    };
+    assert_eq!(
+        st.code(),
+        Some(want),
+        "{what} must exit {want}, got {st:?}; stdout={stdout} stderr={stderr}"
+    );
+}
+
+fn assert_only_sentinel_overlays(work: &OverlayWork, what: &str) {
+    let entries = etc_overlay_entries(&work.target);
+    assert_eq!(
+        entries,
+        vec![work.sentinel.clone()],
+        "{what} must remove that invocation's overlay and leave the other invocation's directory; leftover={entries:?}"
+    );
+    assert_sentinel_kept(work, what);
+}
+
+#[test]
+fn remote_recipes_use_unique_etc_overlay_dirs() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    for delimiter in ["GROK_CHECK_REMOTE_QUALITY", "GROK_TEST_REMOTE_RUN"] {
+        let inner = quoted_inner_heredoc(&just, delimiter);
+        assert_unique_overlay_setup(&inner, delimiter);
+    }
+}
+
+#[test]
+fn nextest_profiles_terminate_hung_tests() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let src = read(&root, ".config/nextest.toml");
+    let default_body = toml_table_body(&src, "profile.default")
+        .unwrap_or_else(|| panic!(".config/nextest.toml must contain [profile.default]:\n{src}"));
+    let ci_body = toml_table_body(&src, "profile.ci")
+        .unwrap_or_else(|| panic!(".config/nextest.toml must contain [profile.ci]:\n{src}"));
+    assert_eq!(
+        toml_key_value_block(&default_body, "fail-fast").as_deref(),
+        Some("false"),
+        "profile.default must keep fail-fast = false:\n{default_body}"
+    );
+    assert_eq!(
+        toml_key_value_block(&ci_body, "fail-fast").as_deref(),
+        Some("true"),
+        "profile.ci must keep fail-fast = true:\n{ci_body}"
+    );
+    assert_slow_timeout_kills_hung_tests(&default_body, "profile.default");
+    assert_slow_timeout_kills_hung_tests(&ci_body, "profile.ci");
+}
+
+#[test]
+fn remote_etc_overlay_concurrent_runs_are_isolated() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let quality = quoted_inner_heredoc(&just, "GROK_CHECK_REMOTE_QUALITY");
+    let test_remote = quoted_inner_heredoc(&just, "GROK_TEST_REMOTE_RUN");
+    let work = OverlayWork::new("concurrent", true);
+    let quality_script = rewrite_overlay_paths(
+        &overlay_setup_script(&quality, "GROK_CHECK_REMOTE_QUALITY"),
+        &work,
+    );
+    let test_script = rewrite_overlay_paths(
+        &overlay_setup_script(&test_remote, "GROK_TEST_REMOTE_RUN"),
+        &work,
+    );
+    let stub_a = work.root.join("stub-a");
+    let stub_b = work.root.join("stub-b");
+    let mut a = spawn_overlay(
+        &work,
+        &quality_script,
+        remote_run_script_name("GROK_CHECK_REMOTE_QUALITY"),
+        &stub_a,
+        "hold",
+    );
+    let mut b = spawn_overlay(
+        &work,
+        &test_script,
+        remote_run_script_name("GROK_TEST_REMOTE_RUN"),
+        &stub_b,
+        "hold",
+    );
+    let path_a = wait_for_file(&stub_a.join("etc_copy"), Duration::from_secs(8));
+    let path_b = wait_for_file(&stub_b.join("etc_copy"), Duration::from_secs(8));
+    let dir_a = PathBuf::from(&path_a);
+    let dir_b = PathBuf::from(&path_b);
+    let stdout_a = slurp(&stub_a.join("stdout"));
+    let stderr_a = slurp(&stub_a.join("stderr"));
+    let stdout_b = slurp(&stub_b.join("stdout"));
+    let stderr_b = slurp(&stub_b.join("stderr"));
+    assert_ne!(
+        dir_a, dir_b,
+        "concurrent check-remote and test-remote overlay dirs must be distinct; a={path_a} b={path_b}; stdout_a={stdout_a} stderr_a={stderr_a} stdout_b={stdout_b} stderr_b={stderr_b}"
+    );
+    assert!(
+        dir_a.is_dir() && dir_b.is_dir(),
+        "both overlay directories must remain present until the holds end; a={path_a} exists={} b={path_b} exists={}",
+        dir_a.is_dir(),
+        dir_b.is_dir()
+    );
+    fs::write(stub_a.join("release"), b"").unwrap();
+    fs::write(stub_b.join("release"), b"").unwrap();
+    let st_a = a.wait_timeout(Duration::from_secs(8));
+    let st_b = b.wait_timeout(Duration::from_secs(8));
+    assert_status_code(st_a, 0, &stub_a, "held check-remote overlay setup");
+    assert_status_code(st_b, 0, &stub_b, "held test-remote overlay setup");
+}
+
+#[test]
+fn remote_etc_overlay_cleanup_preserves_exit_status() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    for delimiter in ["GROK_CHECK_REMOTE_QUALITY", "GROK_TEST_REMOTE_RUN"] {
+        let inner = quoted_inner_heredoc(&just, delimiter);
+        let setup = overlay_setup_script(&inner, delimiter);
+        let script_name = remote_run_script_name(delimiter);
+
+        let success = OverlayWork::new(&format!("{delimiter}-success"), true);
+        let rewritten = rewrite_overlay_paths(&setup, &success);
+        let stub = success.root.join("stub");
+        let mut child = spawn_overlay(&success, &rewritten, script_name, &stub, "exit0");
+        let overlay = PathBuf::from(wait_for_file(
+            &stub.join("etc_copy"),
+            Duration::from_secs(8),
+        ));
+        let st = child.wait_timeout(Duration::from_secs(8));
+        assert_status_code(st, 0, &stub, &format!("{delimiter} success"));
+        assert!(
+            !overlay.exists(),
+            "{delimiter} success must remove that invocation's overlay {}",
+            overlay.display()
+        );
+        assert_only_sentinel_overlays(&success, &format!("{delimiter} success"));
+
+        let hosts_fail = OverlayWork::new(&format!("{delimiter}-hosts"), false);
+        let rewritten = rewrite_overlay_paths(&setup, &hosts_fail);
+        let stub = hosts_fail.root.join("stub");
+        let mut child = spawn_overlay(&hosts_fail, &rewritten, script_name, &stub, "exit0");
+        let st = child.wait_timeout(Duration::from_secs(8));
+        let stdout = slurp(&stub.join("stdout"));
+        let stderr = slurp(&stub.join("stderr"));
+        let Some(st) = st else {
+            panic!(
+                "{delimiter} early hosts-copy failure timed out; stdout={stdout} stderr={stderr}"
+            );
+        };
+        assert_ne!(
+            st.code(),
+            Some(0),
+            "{delimiter} early hosts-copy failure must exit nonzero, got {st:?}; stdout={stdout} stderr={stderr}"
+        );
+        assert_only_sentinel_overlays(
+            &hosts_fail,
+            &format!("{delimiter} early hosts-copy failure"),
+        );
+
+        let exit7 = OverlayWork::new(&format!("{delimiter}-exit7"), true);
+        let rewritten = rewrite_overlay_paths(&setup, &exit7);
+        let stub = exit7.root.join("stub");
+        let mut child = spawn_overlay(&exit7, &rewritten, script_name, &stub, "exit7");
+        let overlay = PathBuf::from(wait_for_file(
+            &stub.join("etc_copy"),
+            Duration::from_secs(8),
+        ));
+        let st = child.wait_timeout(Duration::from_secs(8));
+        assert_status_code(st, 7, &stub, &format!("{delimiter} bwrap exit 7"));
+        assert!(
+            !overlay.exists(),
+            "{delimiter} bwrap exit 7 must remove that invocation's overlay {}",
+            overlay.display()
+        );
+        assert_only_sentinel_overlays(&exit7, &format!("{delimiter} bwrap exit 7"));
+
+        let term = OverlayWork::new(&format!("{delimiter}-term"), true);
+        let rewritten = rewrite_overlay_paths(&setup, &term);
+        let stub = term.root.join("stub");
+        let mut child = spawn_overlay(&term, &rewritten, script_name, &stub, "hold");
+        let overlay = PathBuf::from(wait_for_file(
+            &stub.join("etc_copy"),
+            Duration::from_secs(8),
+        ));
+        let _ = wait_for_file(&stub.join("pid"), Duration::from_secs(8));
+        let started = Instant::now();
+        send_sigterm(child.id());
+        let st = child.wait_timeout(Duration::from_secs(6));
+        let elapsed = started.elapsed();
+        assert_status_code(
+            st,
+            143,
+            &stub,
+            &format!("{delimiter} SIGTERM of the inner script"),
+        );
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "{delimiter} cleanup must poll kill -0 every 0.1s and must not sleep a fixed two seconds before reaping a sandbox that already exited: {elapsed:?}"
+        );
+        assert!(
+            !overlay.exists(),
+            "{delimiter} SIGTERM of the inner script must remove that invocation's overlay {}",
+            overlay.display()
+        );
+        assert_only_sentinel_overlays(&term, &format!("{delimiter} SIGTERM of the inner script"));
+
+        let ignore = OverlayWork::new(&format!("{delimiter}-ignore"), true);
+        let rewritten = rewrite_overlay_paths(&setup, &ignore);
+        let stub = ignore.root.join("stub");
+        let mut child = spawn_overlay(&ignore, &rewritten, script_name, &stub, "ignore-term");
+        let overlay = PathBuf::from(wait_for_file(
+            &stub.join("etc_copy"),
+            Duration::from_secs(8),
+        ));
+        let stub_pid: u32 = wait_for_file(&stub.join("pid"), Duration::from_secs(8))
+            .parse()
+            .unwrap_or_else(|e| panic!("parse stub pid: {e}"));
+        let started = Instant::now();
+        send_sigterm(child.id());
+        let mut alive_during_poll = false;
+        let mut saw_alive_after_half_second = false;
+        let mut dead_after_poll = false;
+        let mut status = None;
+        loop {
+            let elapsed = started.elapsed();
+            let alive = pid_alive(stub_pid);
+            if elapsed >= Duration::from_millis(400) && elapsed <= Duration::from_millis(900) {
+                if alive {
+                    saw_alive_after_half_second = true;
+                }
+                alive_during_poll |= alive;
+            }
+            if elapsed >= Duration::from_millis(2200) && !alive {
+                dead_after_poll = true;
+            }
+            if let Some(st) = child.wait_timeout(Duration::from_millis(50)) {
+                status = Some(st);
+                if !pid_alive(stub_pid) && elapsed >= Duration::from_millis(1500) {
+                    dead_after_poll = true;
+                }
+                break;
+            }
+            if elapsed >= Duration::from_secs(6) {
+                break;
+            }
+        }
+        assert!(
+            saw_alive_after_half_second || alive_during_poll,
+            "{delimiter} cleanup must not SIGKILL until the 2-second poll shows the sandbox still running (stub pid {stub_pid})"
+        );
+        assert!(
+            dead_after_poll,
+            "{delimiter} cleanup must SIGKILL only if the sandbox PID is still running after the 2-second poll, then wait (stub pid {stub_pid} still alive={})",
+            pid_alive(stub_pid)
+        );
+        assert_status_code(
+            status,
+            143,
+            &stub,
+            &format!("{delimiter} SIGTERM-ignoring stub"),
+        );
+        assert!(
+            !overlay.exists(),
+            "{delimiter} SIGTERM-ignoring stub must remove that invocation's overlay {}",
+            overlay.display()
+        );
+        assert_only_sentinel_overlays(&ignore, &format!("{delimiter} SIGTERM-ignoring stub"));
+        assert_sentinel_kept(&ignore, &format!("{delimiter} SIGTERM-ignoring stub"));
     }
 }

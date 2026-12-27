@@ -43,16 +43,14 @@ impl ModelRequestHistory {
         self.0
     }
 }
-/// Drops tool results and backend tool calls, flattening assistant `tool_calls` into text.
-/// Mutates assistant text in place — do not send this to a provider that validates signed `reasoning`.
+/// Flatten assistant `tool_calls` into text and drop backend tool calls.
+/// ToolResult bodies stay (unsaved findings). Mutates assistant text in
+/// place — do not send this to a provider that validates signed `reasoning`.
 /// Use [`prepare_conversation_for_summarization`], which also strips `reasoning`.
-pub(crate) fn strip_tool_messages_for_conversation_item(
-    conversation: Vec<ConversationItem>,
-) -> Vec<ConversationItem> {
+fn flatten_assistant_tool_calls(conversation: Vec<ConversationItem>) -> Vec<ConversationItem> {
     conversation
         .into_iter()
         .filter_map(|item| match item {
-            ConversationItem::ToolResult(_) => None,
             ConversationItem::BackendToolCall(_) => None,
             ConversationItem::Assistant(mut a) => {
                 if !a.tool_calls.is_empty() {
@@ -112,14 +110,16 @@ pub fn strip_images(conversation: Vec<ConversationItem>) -> Vec<ConversationItem
         .collect()
 }
 /// Prepare a conversation for a summarization call (compaction or memory flush).
-/// Strips tool messages, reasoning, and images. Reasoning must go because text mutation
-/// invalidates signed `thinking` blocks, which strict providers reject with a 400.
+/// Keeps ToolResult bodies so unsaved findings reach the compact model.
+/// Still strips images, reasoning, and backend tool calls. Flattens assistant
+/// `tool_calls` into text. Reasoning must go because text mutation invalidates
+/// signed `thinking` blocks, which strict providers reject with a 400.
 pub fn prepare_conversation_for_summarization(
     conversation: Vec<ConversationItem>,
 ) -> Vec<ConversationItem> {
-    strip_images(strip_reasoning_blocks(
-        strip_tool_messages_for_conversation_item(strip_repetitive_generation(conversation)),
-    ))
+    strip_images(strip_reasoning_blocks(flatten_assistant_tool_calls(
+        strip_repetitive_generation(conversation),
+    )))
 }
 /// Segment-store prep (`segments` mode): keep tool I/O verbatim, strip only images + reasoning.
 pub fn prepare_conversation_for_segment(

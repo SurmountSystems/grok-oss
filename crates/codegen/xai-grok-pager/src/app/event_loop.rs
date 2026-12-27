@@ -3362,7 +3362,14 @@ fn finish_run_with_stall_flush(
 fn finish_run(app: &mut AppView) -> RunResult {
     app.abandon_startup();
     #[cfg(unix)]
-    crate::app::bus_listen::emit_ingest_session_ends(app);
+    {
+        crate::app::bus_listen::publish_ingest_looks(app);
+        crate::app::bus_listen::emit_ingest_session_ends(app);
+    }
+    #[cfg(all(unix, not(test)))]
+    {
+        xai_grok_shell::session_bus::flush_outbox_before_exit(&xai_grok_config::grok_home());
+    }
     let exit_info = app.active_agent().and_then(|agent| {
         let sid = agent.session.session_id.as_ref()?;
         let summary = if app.screen_mode.is_fullscreen() {
@@ -4258,7 +4265,8 @@ fn drain_effects(
         else {
             continue;
         };
-        let (quit, meta) = effects::execute(eff, tasks, &app.acp_tx, &app.cwd, &flags, progress_tx);
+        let (quit, meta) =
+            effects::execute(eff, tasks, &app.acp_tx, &app.cwd, app, &flags, progress_tx);
         if let Some((seq, abort_handle)) = meta.auth_abort_handle
             && let super::app_view::AuthState::Authenticating {
                 request_seq,
@@ -4294,11 +4302,19 @@ mod tests {
     #[test]
     fn finish_run_wires_session_end_ingest() {
         let src = include_str!("event_loop.rs");
-        let idx = src.find("fn finish_run").expect("finish_run");
+        let idx = src.find("fn finish_run(app").expect("finish_run");
         let body = &src[idx..idx.saturating_add(1500)];
+        assert!(
+            body.contains("publish_ingest_looks"),
+            "finish_run must publish look ingest before session_end"
+        );
         assert!(
             body.contains("emit_ingest_session_ends"),
             "finish_run must emit session_end ingest"
+        );
+        assert!(
+            body.contains("flush_outbox_before_exit"),
+            "finish_run must flush the ingest outbox before exit"
         );
         assert!(
             include_str!("bus_listen.rs").contains("emit_session_end("),
@@ -6507,8 +6523,17 @@ mod tests {
         scrollback.push_block(RenderBlock::agent_message("Pinned the seed.\nSecond line."));
         app
     }
+    fn pin_finish_run_home() -> (tempfile::TempDir, xai_dirs::ThreadGrokHomeGuard) {
+        let home = tempfile::Builder::new()
+            .prefix("e")
+            .tempdir_in("/tmp")
+            .expect("temp grok home");
+        let guard = xai_dirs::set_thread_grok_home_for_tests(home.path());
+        (home, guard)
+    }
     #[test]
     fn finish_run_fullscreen_quit_builds_summary() {
+        let (_home, _guard) = pin_finish_run_home();
         let mut app = seeded_quit_app(crate::app::ScreenMode::Fullscreen);
         let info = finish_run(&mut app).exit_info.expect("agent exit info");
         assert_eq!(info.session_id, "test-session");
@@ -6524,6 +6549,7 @@ mod tests {
     #[test]
     fn finish_run_unanswered_prompt_omits_stale_response() {
         use crate::scrollback::block::RenderBlock;
+        let (_home, _guard) = pin_finish_run_home();
         let mut app = seeded_quit_app(crate::app::ScreenMode::Fullscreen);
         let ActiveView::Agent(id) = app.active_view else {
             panic!("test app must start on an agent");
@@ -6543,6 +6569,7 @@ mod tests {
     }
     #[test]
     fn finish_run_inline_and_minimal_quits_omit_summary() {
+        let (_home, _guard) = pin_finish_run_home();
         let mut app = seeded_quit_app(crate::app::ScreenMode::Inline);
         let info = finish_run(&mut app).exit_info.expect("agent exit info");
         assert!(info.summary.is_none());
@@ -6554,6 +6581,7 @@ mod tests {
     }
     #[test]
     fn finish_run_empty_session_omits_summary() {
+        let (_home, _guard) = pin_finish_run_home();
         let mut app = crate::app::app_view::tests::test_app_with_agent();
         app.screen_mode = crate::app::ScreenMode::Fullscreen;
         let info = finish_run(&mut app).exit_info.expect("agent exit info");
@@ -6561,6 +6589,7 @@ mod tests {
     }
     #[test]
     fn finish_run_non_agent_views_have_no_exit_info() {
+        let (_home, _guard) = pin_finish_run_home();
         for view in [ActiveView::Welcome, ActiveView::AgentDashboard] {
             let mut app = seeded_quit_app(crate::app::ScreenMode::Fullscreen);
             app.active_view = view;
@@ -6582,6 +6611,7 @@ mod tests {
     }
     #[test]
     fn finish_run_unused_home_session_has_no_exit_info() {
+        let (_home, _guard) = pin_finish_run_home();
         let mut app = crate::app::app_view::tests::test_app();
         app.screen_mode = crate::app::ScreenMode::Fullscreen;
         crate::app::dispatch::maybe_create_home_session(&mut app);
@@ -6655,6 +6685,7 @@ mod tests {
     /// A failed install never sets the field (see handle_rebuild_done).
     #[test]
     fn finish_run_carries_rebuild_relaunch_when_armed() {
+        let (_home, _guard) = pin_finish_run_home();
         let mut app = seeded_quit_app(crate::app::ScreenMode::Fullscreen);
         app.rebuild_relaunch = Some(crate::app::app_view::RebuildRelaunch {
             session_id: "test-session".into(),

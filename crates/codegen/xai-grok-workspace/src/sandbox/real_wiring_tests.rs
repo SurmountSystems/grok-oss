@@ -1094,6 +1094,10 @@ async fn a_file_tool_never_writes_a_mode_layer_under_enforce() {
     wrote
         .outcome
         .unwrap_or_else(|error| panic!("write: {error}"));
+    let read_notes = run_tool(&handle, "read_file", json!({ "target_file": notes })).await;
+    read_notes
+        .outcome
+        .unwrap_or_else(|error| panic!("read_file: {error}"));
     let edited = run_tool(
         &handle,
         "search_replace",

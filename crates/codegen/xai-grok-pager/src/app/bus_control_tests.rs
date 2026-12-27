@@ -3,8 +3,8 @@
 //! Connect records the client; disconnect clears it. Plan-panel Approve is
 //! gated by `allow_plan_approve` (default false).
 
-use crate::app::actions::{Action, Effect};
-use crate::app::agent::{AgentId, AgentState, QueueEntryKind};
+use crate::app::actions::{Action, Effect, TaskResult};
+use crate::app::agent::{AgentCommand, AgentId, AgentState, QueueEntryKind};
 use crate::app::agent_view::{ActivePane, PromptMode};
 use crate::app::app_view::tests::test_app_with_agent;
 use crate::app::app_view::{ActiveView, AppView, PasteProvenance};
@@ -16,6 +16,7 @@ use crate::app::bus_origin::InputOrigin;
 use crate::app::cli::{BusCommand, Command, PagerArgs};
 use crate::app::eyes::SessionUiState;
 use crate::scrollback::RenderBlock;
+use crate::scrollback::blocks::SessionEvent;
 use crate::views::file_search::line_viewer::SelectedPlanCta;
 use clap::Parser;
 use crossterm::event::{Event, KeyCode, KeyModifiers};
@@ -38,6 +39,8 @@ const PLAN_SLASH: &str = "/plan update the auth gate please";
 const PLAN_DESC: &str = "update the auth gate please";
 /// Local-only slash: `/rebuild` parks `RunRebuild` and must not mint a fake turn.
 const REBUILD_SLASH: &str = "/rebuild";
+/// Local compact slash: `/compact` starts `CommandRunning { Compact }` and must not mint a fake turn.
+const COMPACT_SLASH: &str = "/compact";
 
 /// Short temp root. Bind temp path is `$XDG_RUNTIME_DIR/grok-oss/{id}.sock.{pid}.tmp`.
 /// Linux `sockaddr_un.sun_path` is 108 bytes. Pin under `/tmp`.
@@ -181,6 +184,16 @@ fn pending_copies(app: &AppView, needle: &str) -> usize {
         .count()
 }
 
+fn session_events(app: &AppView) -> Vec<SessionEvent> {
+    let agent = app.active_agent().expect("agent");
+    (0..agent.scrollback.len())
+        .filter_map(|i| match agent.scrollback.entry(i).map(|e| &e.block) {
+            Some(RenderBlock::SessionEvent(ev)) => Some(ev.event.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Pager-side live submit: drain armed a prompt id, in-flight text, prompt ack, and a running turn.
 fn live_submit_holds(app: &AppView, needle: &str) -> bool {
     app.agents.values().any(|agent| {
@@ -238,6 +251,22 @@ fn terminal_char_event(ch: char) -> Event {
 fn send_terminal_char(app: &mut AppView, ch: char, at: Instant) {
     let _ = app.handle_input_at_with_paste_provenance(
         &terminal_char_event(ch),
+        at,
+        PasteProvenance::Terminal,
+        InputOrigin::Terminal,
+    );
+}
+
+fn terminal_takeback_event() -> Event {
+    Event::Key(crossterm::event::KeyEvent::new(
+        KeyCode::Char('b'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ))
+}
+
+fn send_terminal_takeback(app: &mut AppView, at: Instant) {
+    let _ = app.handle_input_at_with_paste_provenance(
+        &terminal_takeback_event(),
         at,
         PasteProvenance::Terminal,
         InputOrigin::Terminal,
@@ -781,6 +810,236 @@ fn bus_type_rebuild_slash_then_enter_does_not_start_fake_turn() {
     );
 }
 
+/// `/compact` plus bus Enter must keep CommandRunning Compact, not mint a fake model turn.
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_compact_enter_keeps_command_running_compact() {
+    let home = TempDir::new("compact-enter-home");
+    let runtime = TempDir::new("compact-enter-run");
+    let state = TempDir::new("compact-enter-state");
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state);
+    write_bus_config(&home, true);
+    let session_id = unique_session_id("cp");
+    let _listener = bind_l1(&runtime, &home, &session_id);
+
+    let mut app = test_app_with_agent();
+    arm_app(&mut app, &session_id);
+
+    let type_origin = origin_id(&session_id, "type");
+    act::type_text(act_request(
+        &runtime,
+        &home,
+        &state,
+        &session_id,
+        &type_origin,
+        COMPACT_SLASH,
+    ))
+    .expect("bus type must be accepted when armed");
+    assert!(
+        crate::app::bus_adapter::poll(&mut app),
+        "poll must drain /compact into the composer"
+    );
+    assert!(
+        app.composer_text().contains(COMPACT_SLASH),
+        "bus type must land /compact in the composer before Enter; composer={:?}",
+        app.composer_text()
+    );
+
+    let key_origin = origin_id(&session_id, "key");
+    act::key(act_request(
+        &runtime,
+        &home,
+        &state,
+        &session_id,
+        &key_origin,
+        "Enter",
+    ))
+    .expect("bus key Enter must be accepted when armed");
+    assert!(
+        crate::app::bus_adapter::poll(&mut app),
+        "poll must drain Enter into the real TUI"
+    );
+
+    let id = active_agent_id(&app);
+    let (in_flight, prompt_ack, current_prompt_id, state, compact_running) = {
+        let agent = app.active_agent().expect("agent");
+        (
+            agent
+                .session
+                .in_flight_prompt
+                .as_ref()
+                .map(|prompt| prompt.text.clone()),
+            agent.prompt_ack.is_some(),
+            agent.session.current_prompt_id.clone(),
+            format!("{:?}", agent.session.state),
+            matches!(
+                agent.session.state,
+                AgentState::CommandRunning {
+                    command: AgentCommand::Compact,
+                    ..
+                }
+            ),
+        )
+    };
+    let dump = format!(
+        "pending={:?} queued={:?} in_flight={in_flight:?} prompt_ack={prompt_ack} current_prompt_id={current_prompt_id:?} state={state} composer={:?}",
+        app.pending_effects,
+        app.queued_prompts(),
+        app.composer_text()
+    );
+    assert!(
+        app.pending_effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Compact { .. })),
+        "bus /compact Enter must park Effect::Compact; {dump}"
+    );
+    assert!(
+        compact_running && !prompt_ack && current_prompt_id.is_none(),
+        "bus /compact Enter must keep CommandRunning Compact with no prompt_ack and no current_prompt_id; {dump}"
+    );
+    assert!(
+        in_flight.is_none(),
+        "bus /compact Enter must not leave an in-flight /compact prompt; {dump}"
+    );
+    assert!(
+        !live_submit_holds(&app, COMPACT_SLASH),
+        "bus /compact Enter must not paint a live submit; {dump}"
+    );
+    assert_eq!(
+        pending_copies(&app, COMPACT_SLASH),
+        0,
+        "bus /compact Enter must not leave /compact queued; {dump}"
+    );
+    assert!(
+        session_events(&app)
+            .iter()
+            .any(|event| matches!(event, SessionEvent::CompactStarted)),
+        "bus /compact Enter must start compact; events={:?} {dump}",
+        session_events(&app)
+    );
+
+    crate::app::dispatch::dispatch(
+        Action::TaskComplete(TaskResult::CompactComplete {
+            agent_id: id,
+            result: Ok(()),
+        }),
+        &mut app,
+    );
+    let (after_state, after_idle) = {
+        let agent = app.active_agent().expect("agent");
+        (
+            format!("{:?}", agent.session.state),
+            agent.session.state.is_idle(),
+        )
+    };
+    let after_dump = format!(
+        "after CompactComplete state={after_state} idle={after_idle} events={:?}",
+        session_events(&app)
+    );
+    assert!(
+        after_idle,
+        "CompactComplete while CommandRunning Compact must finish the command; {after_dump}"
+    );
+    assert!(
+        session_events(&app)
+            .iter()
+            .any(|event| matches!(event, SessionEvent::CompactCompleted { .. })),
+        "CompactComplete while CommandRunning Compact must paint CompactCompleted; {after_dump}"
+    );
+}
+
+/// A late CompactComplete during a normal prompt TurnRunning must not end that turn.
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_compact_late_completion_does_not_end_normal_turn() {
+    let home = TempDir::new("compact-late-home");
+    let runtime = TempDir::new("compact-late-run");
+    let state = TempDir::new("compact-late-state");
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state);
+    write_bus_config(&home, true);
+    let session_id = unique_session_id("cl");
+    let _listener = bind_l1(&runtime, &home, &session_id);
+
+    let mut app = test_app_with_agent();
+    arm_app(&mut app, &session_id);
+
+    let type_origin = origin_id(&session_id, "type");
+    act::type_text(act_request(
+        &runtime,
+        &home,
+        &state,
+        &session_id,
+        &type_origin,
+        TYPED,
+    ))
+    .expect("bus type must be accepted when armed");
+    assert!(
+        crate::app::bus_adapter::poll(&mut app),
+        "poll must drain the prompt into the composer"
+    );
+    let key_origin = origin_id(&session_id, "key");
+    act::key(act_request(
+        &runtime,
+        &home,
+        &state,
+        &session_id,
+        &key_origin,
+        "Enter",
+    ))
+    .expect("bus key Enter must be accepted when armed");
+    assert!(
+        crate::app::bus_adapter::poll(&mut app),
+        "poll must drain Enter into the real TUI"
+    );
+    assert!(
+        live_submit_holds(&app, TYPED),
+        "normal bus Enter must start a live prompt turn; queued={:?} composer={:?} state={:?}",
+        app.queued_prompts(),
+        app.composer_text(),
+        app.active_agent().expect("agent").session.state
+    );
+
+    let id = active_agent_id(&app);
+    crate::app::dispatch::dispatch(
+        Action::TaskComplete(TaskResult::CompactComplete {
+            agent_id: id,
+            result: Ok(()),
+        }),
+        &mut app,
+    );
+
+    let (turn_running, state) = {
+        let agent = app.active_agent().expect("agent");
+        (
+            agent.session.state.is_turn_running(),
+            format!("{:?}", agent.session.state),
+        )
+    };
+    let dump = format!(
+        "state={state} events={:?} live={}",
+        session_events(&app),
+        live_submit_holds(&app, TYPED)
+    );
+    assert!(
+        turn_running,
+        "CompactComplete during a normal TurnRunning must leave that turn running; {dump}"
+    );
+    assert!(
+        live_submit_holds(&app, TYPED),
+        "CompactComplete during a normal TurnRunning must not drop the live submit; {dump}"
+    );
+    assert!(
+        session_events(&app)
+            .iter()
+            .all(|event| !matches!(event, SessionEvent::CompactCompleted { .. })),
+        "CompactComplete during a normal TurnRunning must not paint CompactCompleted; {dump}"
+    );
+}
+
 /// S5: bus touch Revise / Comment / Exit drive the real plan panel.
 #[test]
 #[serial(eyes_live_grok_home)]
@@ -1157,7 +1416,7 @@ fn one_operator_press_keeps_the_bus_armed() {
 }
 
 #[test]
-fn same_operator_key_twice_within_2s_disarms() {
+fn ordinary_same_key_twice_stays_armed_ctrl_shift_b_disarms() {
     let mut app = test_app_with_agent();
     arm_app(&mut app, SESSION);
     let at = Instant::now();
@@ -1167,15 +1426,17 @@ fn same_operator_key_twice_within_2s_disarms() {
         "one Operator press must keep the bus armed"
     );
     send_terminal_char(&mut app, 'a', at + Duration::from_secs(1));
+    assert!(
+        bus_is_armed(&app),
+        "ordinary same Operator key twice within 2s must keep the bus armed"
+    );
+    send_terminal_takeback(&mut app, at + Duration::from_secs(2));
     let id = active_agent_id(&app);
     let arm = &app.agents.get(&id).expect("agent").bus_arm;
-    assert!(
-        !arm.is_armed(),
-        "same Operator key twice within 2s must disarm"
-    );
+    assert!(!arm.is_armed(), "Ctrl+Shift+B takeback must disarm");
     let err = arm
         .refuse_act_if_not_armed()
-        .expect_err("same key twice must refuse acts");
+        .expect_err("Ctrl+Shift+B takeback must refuse acts");
     assert_eq!(err, crate::app::bus_arm::BusArmError::Preempted);
 }
 
@@ -1236,8 +1497,8 @@ fn operator_j_action_then_forward_same_instant_leaves_chip() {
     send_terminal_char(&mut app, 'j', at + Duration::from_millis(80));
     let arm = &app.agents.get(&id).expect("agent").bus_arm;
     assert!(
-        !arm.is_armed(),
-        "the same Operator key twice within 2s must still disarm"
+        arm.is_armed(),
+        "ordinary same Operator key twice within 2s must keep the bus armed"
     );
 }
 
@@ -1736,13 +1997,18 @@ fn operator_keystroke_still_preempts_press() {
     send_terminal_char(&mut app, 'x', at);
     send_terminal_char(&mut app, 'x', at + Duration::from_secs(1));
     assert!(
+        app.agents.get(&agent).unwrap().bus_arm.is_armed(),
+        "ordinary same Operator key twice within 2s must keep the bus armed"
+    );
+    send_terminal_takeback(&mut app, at + Duration::from_secs(2));
+    assert!(
         !app.agents.get(&agent).unwrap().bus_arm.is_armed(),
-        "two identical operator keys within 2s must preempt the bus"
+        "Ctrl+Shift+B takeback must preempt the bus"
     );
     let err = bus_press_control(&mut app, agent, "pause.on").unwrap_err();
     assert_eq!(
         err,
         BusControlError::Disabled,
-        "operator keystroke still preempts bus control"
+        "Ctrl+Shift+B takeback still preempts bus control"
     );
 }

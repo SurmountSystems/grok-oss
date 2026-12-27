@@ -160,6 +160,7 @@ impl ClusterClient {
                 &mut self.tasks,
                 &self.app.acp_tx,
                 &self.app.cwd,
+                &self.app,
                 &flags,
                 &self.progress_tx,
             );

@@ -479,6 +479,7 @@ pub const PAGER_COMMAND_KEYS: &[&str] = &[
     "dashboard",
     "debug",
     "delete",
+    "disconnect",
     "docs",
     "doctor",
     "double-entry",

@@ -244,6 +244,24 @@ pub(crate) fn format_request_failure(
             wire,
         };
     }
+    let is_usage_limit = status == Some(402)
+        || (!status.is_some_and(|c| (500..600).contains(&c))
+            && (is_billing_usage_limit_message(raw)
+                || extracted
+                    .as_deref()
+                    .is_some_and(is_billing_usage_limit_message)));
+    if is_usage_limit {
+        let headline = match status {
+            Some(code) => format!("Usage limit reached ({code})"),
+            None => "Usage limit reached".to_string(),
+        };
+        return FormattedRequestFailure {
+            status,
+            headline,
+            detail: extracted.unwrap_or_else(|| raw.to_string()),
+            wire,
+        };
+    }
     // Safety refusal bodies (gRPC-style `permission-denied: I can't help with
     // that request.`) sometimes ride HTTP 403. That is not endpoint forbid
     // and not a tool-permission hub deny. Do not headline Request denied (403).
@@ -307,6 +325,13 @@ fn refine_untyped_wire(
     }
 }
 
+fn is_billing_usage_limit_message(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("monthly additional usage limit")
+        || lower.contains("usage limit in your billing settings")
+        || lower.contains("monthly spending limit")
+}
+
 fn http_wire_from_dump(raw: &str) -> Option<WireErrorType> {
     // SamplingError::Http Display is `request error: {source}`.
     raw.trim()
@@ -325,6 +350,11 @@ struct Classified {
 fn classify(status: Option<u16>, wire: WireErrorType) -> Classified {
     if let Some(code) = status {
         let (prefix, action, default_why) = match code {
+            402 => (
+                "Usage limit reached",
+                None,
+                Some("Your account or team has reached its usage or billing limit."),
+            ),
             400 | 422 => (
                 "Bad request",
                 None,
@@ -1506,6 +1536,42 @@ mod tests {
             )
             .headline,
             "Connection failed"
+        );
+    }
+
+    /// Regression: HTTP 402 team monthly additional usage limit must not
+    /// render as Server error / Something went wrong on our side even when
+    /// RetryState::Failed carries status = None and wire = WireErrorType::Api.
+    #[test]
+    fn format_request_failure_402_usage_limit_does_not_render_as_server_error() {
+        let body = "permission-denied: Your team 61fab250-b2c1-40cf-b5b8-628e673a2eeb has reached its monthly additional usage limit. Please increase your monthly additional usage limit in your billing settings to continue making API requests.";
+
+        let statusless = format_request_failure(None, Some(WireErrorType::Api), body);
+        assert_eq!(statusless.headline, "Usage limit reached");
+        assert!(
+            statusless.detail.contains("monthly additional usage limit"),
+            "detail should preserve the billing limit message, got: {}",
+            statusless.detail
+        );
+        assert!(
+            !statusless
+                .detail
+                .contains("Something went wrong on our side"),
+            "must not mask 402 as a 5xx server error: {}",
+            statusless.detail
+        );
+
+        let with_402 = format_request_failure(Some(402), Some(WireErrorType::Api), body);
+        assert_eq!(with_402.headline, "Usage limit reached (402)");
+        assert!(
+            with_402.detail.contains("monthly additional usage limit"),
+            "detail should preserve the billing limit message, got: {}",
+            with_402.detail
+        );
+        assert!(
+            !with_402.detail.contains("Something went wrong on our side"),
+            "must not mask 402 as a 5xx server error: {}",
+            with_402.detail
         );
     }
 }

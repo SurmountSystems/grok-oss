@@ -121,6 +121,12 @@ fn restore_recovered_bearer_if_ranked_primary_is_rejected_live(
     if recovered == rejected {
         return;
     }
+    // The previous sampler key is normally the pool slot this turn is using,
+    // not a rejected bearer. Keep the pool's selected slot so the request and
+    // its failover stay on the pool instead of the auth.json login.
+    if xai_grok_sampler::pool_failover::active_key_is_pool_slot(sampling) {
+        return;
+    }
     if sampling.api_key.as_deref().map(str::trim) == Some(rejected) {
         sampling.api_key = Some(recovered.to_string());
     }

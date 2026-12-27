@@ -5,8 +5,8 @@
 //! with a non-Terminal paste origin trips the existing debug assert.
 //! Extract lands `crate::app::bus_origin::InputOrigin` as a sibling argument
 //! on `AppView::handle_input_at_with_paste_provenance`. `InputOrigin::Bus`
-//! skips first-keystroke preemption. `InputOrigin::Terminal` still trips it.
-//! Public `handle_input` stays Operator/terminal origin.
+//! skips Operator takeback. `InputOrigin::Terminal` still trips Ctrl+Shift+B
+//! takeback. Public `handle_input` stays Operator/terminal origin.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -16,8 +16,8 @@ use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use crate::app::app_view::PasteProvenance;
 use crate::app::bus_origin::InputOrigin;
 
-const CONTRACT: &str = "A bus-origin key through handle_input_at_with_paste_provenance never disarms, even under the same-key-twice rule: the first press does not disarm; the second press of the same key within OPERATOR_TAKEOVER_WINDOW does not disarm.";
-const TERMINAL_CONTRACT: &str = "An Operator terminal-origin key through handle_input_at_with_paste_provenance disarms only under the same-key-twice rule: the first press does not disarm; the second press of the same key within OPERATOR_TAKEOVER_WINDOW does.";
+const CONTRACT: &str = "A bus-origin key through handle_input_at_with_paste_provenance never disarms: ordinary keys do not disarm, and bus-origin Ctrl+Shift+B does not takeback.";
+const TERMINAL_CONTRACT: &str = "An Operator terminal-origin Ctrl+Shift+B through handle_input_at_with_paste_provenance disarms: ordinary keys do not disarm; Ctrl+Shift+B takeback disarms and acts fail with preempted.";
 
 struct TempHome(PathBuf);
 
@@ -75,6 +75,14 @@ fn press_key() -> Event {
     ))
 }
 
+fn takeback_key() -> Event {
+    Event::Key(crossterm::event::KeyEvent::new_with_kind(
+        KeyCode::Char('b'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        KeyEventKind::Press,
+    ))
+}
+
 /// Same Press key the Operator preemption test uses, tagged bus origin.
 #[test]
 #[serial_test::serial(eyes_live_grok_home)]
@@ -111,16 +119,22 @@ fn bus_injected_keys_do_not_trip_operator_preemption() {
         PasteProvenance::Terminal,
         InputOrigin::Bus,
     );
+    let _ = app.handle_input_at_with_paste_provenance(
+        &takeback_key(),
+        now + crate::app::bus_arm::OPERATOR_TAKEOVER_WINDOW + std::time::Duration::from_millis(1),
+        PasteProvenance::Terminal,
+        InputOrigin::Bus,
+    );
     let arm = &app.agents.values().next().expect("fixture agent").bus_arm;
     assert!(
         arm.is_armed(),
-        "{CONTRACT} second same bus-origin press within OPERATOR_TAKEOVER_WINDOW disarmed"
+        "{CONTRACT} second same bus-origin press or bus-origin Ctrl+Shift+B disarmed"
     );
     arm.refuse_act_if_not_armed()
         .expect("bus-origin presses must leave acts allowed");
 }
 
-/// Terminal-origin keys disarm only under the same-key-twice rule.
+/// Terminal-origin keys disarm only on Ctrl+Shift+B takeback.
 #[test]
 #[serial_test::serial(eyes_live_grok_home)]
 fn terminal_origin_keys_still_trip_operator_preemption() {
@@ -148,7 +162,7 @@ fn terminal_origin_keys_still_trip_operator_preemption() {
             .expect("fixture agent")
             .bus_arm
             .is_armed(),
-        "{TERMINAL_CONTRACT} first press disarmed"
+        "{TERMINAL_CONTRACT} ordinary terminal press disarmed"
     );
     let _ = app.handle_input_at_with_paste_provenance(
         &press_key(),
@@ -156,18 +170,33 @@ fn terminal_origin_keys_still_trip_operator_preemption() {
         PasteProvenance::Terminal,
         InputOrigin::Terminal,
     );
+    assert!(
+        app.agents
+            .values()
+            .next()
+            .expect("fixture agent")
+            .bus_arm
+            .is_armed(),
+        "{TERMINAL_CONTRACT} second same ordinary press disarmed"
+    );
+    let _ = app.handle_input_at_with_paste_provenance(
+        &takeback_key(),
+        now + crate::app::bus_arm::OPERATOR_TAKEOVER_WINDOW + std::time::Duration::from_millis(1),
+        PasteProvenance::Terminal,
+        InputOrigin::Terminal,
+    );
     let arm = &app.agents.values().next().expect("fixture agent").bus_arm;
     assert!(
         !arm.is_armed(),
-        "{TERMINAL_CONTRACT} second same press within OPERATOR_TAKEOVER_WINDOW left the arm live"
+        "{TERMINAL_CONTRACT} Ctrl+Shift+B takeback left the arm live"
     );
     let err = arm
         .refuse_act_if_not_armed()
-        .expect_err("second same terminal-origin press must refuse acts");
+        .expect_err("terminal-origin Ctrl+Shift+B must refuse acts");
     assert_eq!(
         err,
         crate::app::bus_arm::BusArmError::Preempted,
-        "{TERMINAL_CONTRACT} second same press must be preempted, not not_armed"
+        "{TERMINAL_CONTRACT} Ctrl+Shift+B takeback must be preempted, not not_armed"
     );
 }
 
@@ -237,10 +266,10 @@ fn operator_keystroke_emits_preemption_event_for_subscribers() {
     );
     assert!(
         sub.recv_timeout(Duration::from_millis(200)).is_err(),
-        "first Operator press must not emit a preemption event"
+        "ordinary Operator press must not emit a preemption event"
     );
     let _ = app.handle_input_at_with_paste_provenance(
-        &press_key(),
+        &takeback_key(),
         now + crate::app::bus_arm::OPERATOR_TAKEOVER_WINDOW,
         PasteProvenance::Terminal,
         InputOrigin::Terminal,
@@ -249,7 +278,7 @@ fn operator_keystroke_emits_preemption_event_for_subscribers() {
         .recv_timeout(Duration::from_millis(200))
         .unwrap_or_else(|_| {
             panic!(
-                "second same Operator press within OPERATOR_TAKEOVER_WINDOW must emit a preemption event immediately for subscribed clients"
+                "Operator Ctrl+Shift+B takeback must emit a preemption event immediately for subscribed clients"
             )
         });
     assert_eq!(

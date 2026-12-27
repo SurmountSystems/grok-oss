@@ -1,12 +1,13 @@
 //! Isolated Preview Revise contracts.
 //!
-//! Operator: Revise on the secondary plan must revise `secondary-plan.md`.
-//! It must not toast "No comments to send" and stop. Still-working chrome
-//! stays up while that rewrite runs. The secondary plan must not rewrite
-//! the primary `plan.md`. A screenshot paste stays an image chip. A click
-//! on the session directory opens the system file manager and shows a
-//! brief toast. A click on the header `tasks N/N` chip opens the Subagents
-//! list without dismissing Isolated Preview.
+//! Operator: Revise on Isolated Preview must revise the currently displayed
+//! Isolated Preview filename (thoughtful words plus ULID, including older
+//! `plan-<ULID>.md`). It must not toast "No comments to send" and stop.
+//! Still-working chrome stays up while that rewrite runs. Isolated Preview
+//! must not rewrite primary `plan.md`. A screenshot paste stays an image
+//! chip. A click on the session directory opens the system file manager and
+//! shows a brief toast. A click on the header `tasks N/N` chip opens the
+//! Subagents list without dismissing Isolated Preview.
 //!
 //! Red before the helpers existed: `park_isolated_preview_revise_decision`
 //! and `isolated_preview_revise_notes_from_comments` were missing (compile
@@ -24,23 +25,37 @@ use crate::views::plan_approval_view::{PLAN_REWRITE_WAIT_STATUS, PlanFeedbackInF
 use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY;
 use xai_grok_shell::tools::{TodoItem, TodoStatus};
 
+/// Thoughtful-words plus Crockford ULID Isolated Preview identity.
+const DISPLAYED_SOFT_PLAN: &str = "add-feature-01ARZ3NDEKTSV4RRFFQ69G5FAV.md";
+/// Older Isolated Preview identity already on disk.
+const LEGACY_SOFT_PLAN: &str = "plan-01ARZ3NDEKTSV4RRFFQ69G5FAV.md";
+/// A second Isolated Preview file that Revise must leave unchanged.
+const OTHER_SOFT_PLAN: &str = "other-feature-01BX5ZZKBKACTAV9WEVGEMMVRZ.md";
+
 fn docked_isolated_preview() -> AgentView {
+    docked_isolated_preview_named(DISPLAYED_SOFT_PLAN)
+}
+
+fn docked_isolated_preview_named(filename: &str) -> AgentView {
     let mut view = make_agent();
     view.isolated_preview_shows_secondary_plan = true;
     view.session.cwd = std::path::PathBuf::from("/tmp/isolated-preview-session");
-    let body = "# Secondary plan\n\nKeep the primary plan separate.\n".to_string();
+    let body = "# Isolated Preview\n\nKeep the primary plan separate.\n".to_string();
     view.latest_inline_plan_content = Some(body.clone());
-    if let Some(mut viewer) =
-        LineViewerState::open_markdown_content("secondary-plan.md", body, None)
-    {
+    if let Some(mut viewer) = LineViewerState::open_markdown_content(filename, body, None) {
         viewer.kind = LineViewerKind::PlanPreview;
-        viewer.title_override = Some("secondary-plan.md".to_string());
+        viewer.title_override = Some(filename.to_string());
         view.line_viewer = Some(viewer);
     }
     view
+}
+
+fn pane_title(view: &AgentView) -> Option<String> {
+    view.line_viewer
+        .as_ref()
+        .and_then(|viewer| viewer.title_override.clone())
 }
 
 fn footer_revise(view: &mut AgentView) -> bool {
@@ -80,7 +95,8 @@ fn chrome_blob(view: &AgentView) -> String {
 /// Operator: "let's see if revise works sensibly... crap... not working... no comments to send? nonsense."
 ///
 /// Empty comments are not a reason to no-op. Isolated Preview Revise still
-/// sends feedback that revises `secondary-plan.md`.
+/// sends feedback that revises the currently displayed Isolated Preview
+/// filename.
 #[test]
 fn isolated_preview_revise_no_comments_to_send_is_nonsense() {
     let mut view = docked_isolated_preview();
@@ -105,8 +121,12 @@ fn isolated_preview_revise_no_comments_to_send_is_nonsense() {
         "toasting \"No comments to send\" and stopping is the nonsense path; toasts were: {toasts}"
     );
     assert!(
-        feedback.contains("secondary-plan.md"),
-        "feedback must name secondary-plan.md, got: {feedback}"
+        feedback.contains(DISPLAYED_SOFT_PLAN),
+        "feedback must name the displayed Isolated Preview filename, got: {feedback}"
+    );
+    assert!(
+        !feedback.contains("Update secondary-plan.md"),
+        "Isolated Preview Revise must not name secondary-plan.md, got: {feedback}"
     );
     assert_eq!(
         view.plan_feedback_in_flight_for_test(),
@@ -117,8 +137,9 @@ fn isolated_preview_revise_no_comments_to_send_is_nonsense() {
 
 /// Operator: "I do like that this is a secondary plan, so it's not rewriting the primary plan."
 ///
-/// Isolated Preview Revise rewrites `secondary-plan.md` only. Exclusive
-/// parked `/plan` still updates `plan.md`. The secondary path must not.
+/// Isolated Preview Revise rewrites the displayed Isolated Preview file
+/// only. Exclusive parked `/plan` still updates `plan.md`. The Isolated
+/// Preview path must not.
 #[test]
 fn isolated_preview_revise_rewrites_secondary_plan_not_primary() {
     let mut secondary = docked_isolated_preview();
@@ -127,21 +148,24 @@ fn isolated_preview_revise_rewrites_secondary_plan_not_primary() {
     assert!(footer_revise(&mut secondary));
     let secondary_feedback = feedback_text(&secondary);
     assert!(
-        secondary_feedback.contains(SECONDARY_PLAN_IDENTITY)
-            || secondary_feedback.contains("secondary-plan.md"),
-        "Isolated Preview feedback must name the secondary plan, got: {secondary_feedback}"
+        secondary_feedback.contains(DISPLAYED_SOFT_PLAN),
+        "Isolated Preview feedback must name the displayed Isolated Preview filename, got: {secondary_feedback}"
     );
     assert!(
-        secondary_feedback.contains("Update secondary-plan.md"),
-        "Interject must say Update secondary-plan.md, got: {secondary_feedback}"
+        secondary_feedback.contains(&format!("Update {DISPLAYED_SOFT_PLAN}")),
+        "Interject must say Update {DISPLAYED_SOFT_PLAN}, got: {secondary_feedback}"
     );
     assert!(
         !secondary_feedback.contains("Update plan.md"),
         "secondary revise must not tell the implementer to update primary plan.md, got: {secondary_feedback}"
     );
     assert!(
+        !secondary_feedback.contains("Update secondary-plan.md"),
+        "Isolated Preview Revise must not name secondary-plan.md, got: {secondary_feedback}"
+    );
+    assert!(
         !secondary.isolated_preview_feedback_rewrites_primary_plan_md(),
-        "secondary-plan.md must not rewrite primary plan.md"
+        "Isolated Preview must not rewrite primary plan.md"
     );
 
     let mut exclusive = make_agent();
@@ -160,6 +184,144 @@ fn isolated_preview_revise_rewrites_secondary_plan_not_primary() {
     assert!(
         !primary_feedback.contains("Update secondary-plan.md"),
         "exclusive parked /plan must not retarget secondary-plan.md, got: {primary_feedback}"
+    );
+    assert!(
+        !primary_feedback.contains(&format!("Update {DISPLAYED_SOFT_PLAN}")),
+        "exclusive parked /plan must not retarget Isolated Preview, got: {primary_feedback}"
+    );
+}
+
+/// Isolated Preview Revise names the currently displayed thoughtful-words
+/// plus ULID filename. The pane title is that filename. It does not name
+/// `secondary-plan.md` or primary `plan.md`.
+#[test]
+fn isolated_preview_revise_names_displayed_soft_plan_filename() {
+    let mut view = docked_isolated_preview_named(DISPLAYED_SOFT_PLAN);
+    view.plan_approval_view = None;
+    view.set_plan_comment_for_test("keep this Isolated Preview");
+    assert_eq!(pane_title(&view).as_deref(), Some(DISPLAYED_SOFT_PLAN));
+    assert!(footer_revise(&mut view));
+    let feedback = feedback_text(&view);
+    assert!(
+        feedback.contains(&format!("Update {DISPLAYED_SOFT_PLAN}")),
+        "Interject must name the displayed Isolated Preview filename, got: {feedback}"
+    );
+    assert!(
+        !feedback.contains("Update secondary-plan.md"),
+        "Isolated Preview Revise must not name secondary-plan.md, got: {feedback}"
+    );
+    assert!(
+        !feedback.contains("Update plan.md"),
+        "Isolated Preview Revise must not rewrite plan.md, got: {feedback}"
+    );
+    assert_eq!(
+        pane_title(&view).as_deref(),
+        Some(DISPLAYED_SOFT_PLAN),
+        "pane title must stay the displayed Isolated Preview filename"
+    );
+}
+
+/// Older `plan-<ULID>.md` Isolated Preview files are still Isolated
+/// Preview identities. Revise names that file, not `secondary-plan.md`.
+#[test]
+fn isolated_preview_revise_legacy_plan_ulid_filename() {
+    let mut view = docked_isolated_preview_named(LEGACY_SOFT_PLAN);
+    view.plan_approval_view = None;
+    view.set_plan_comment_for_test("keep this older Isolated Preview");
+    assert_eq!(pane_title(&view).as_deref(), Some(LEGACY_SOFT_PLAN));
+    assert!(footer_revise(&mut view));
+    let feedback = feedback_text(&view);
+    assert!(
+        feedback.contains(&format!("Update {LEGACY_SOFT_PLAN}")),
+        "Interject must name the older Isolated Preview filename, got: {feedback}"
+    );
+    assert!(
+        !feedback.contains("Update secondary-plan.md"),
+        "Isolated Preview Revise must not name secondary-plan.md, got: {feedback}"
+    );
+    assert!(
+        !feedback.contains("Update plan.md"),
+        "Isolated Preview Revise must not rewrite plan.md, got: {feedback}"
+    );
+    assert_eq!(
+        pane_title(&view).as_deref(),
+        Some(LEGACY_SOFT_PLAN),
+        "pane title must stay the older Isolated Preview filename"
+    );
+}
+
+/// Two Isolated Preview files exist. The displayed one is revised. Primary
+/// `plan.md` and the other Isolated Preview file stay unchanged.
+#[test]
+#[serial_test::serial(GROK_HOME)]
+fn isolated_preview_revise_leaves_primary_and_other_soft_plans() {
+    let grok_home = tempfile::tempdir().expect("home");
+    let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", grok_home.path());
+    let _thread_home = xai_dirs::set_thread_grok_home_for_tests(grok_home.path());
+    let proj = tempfile::tempdir().expect("cwd");
+    let cwd = proj.path().to_path_buf();
+    let sid = "hb12-s4-two-files";
+    let primary = "# Primary plan stays\n\nDo not overwrite this primary plan.\n";
+    let displayed_body = "# Displayed Isolated Preview\n\nThis is the one being revised.\n";
+    let other_body = "# Other Isolated Preview\n\nThis file must stay unchanged.\n";
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    let encoded = urlencoding::encode(&cwd_str);
+    let dir = xai_grok_shell::util::grok_home::grok_home()
+        .join("sessions")
+        .join(encoded.as_ref())
+        .join(sid);
+    std::fs::create_dir_all(&dir).expect("session plan dir");
+    std::fs::write(dir.join("plan.md"), primary).expect("plan.md");
+    std::fs::write(dir.join(DISPLAYED_SOFT_PLAN), displayed_body)
+        .expect("displayed Isolated Preview");
+    std::fs::write(dir.join(OTHER_SOFT_PLAN), other_body).expect("other Isolated Preview");
+
+    let mut view = docked_isolated_preview_named(DISPLAYED_SOFT_PLAN);
+    view.session.cwd = cwd;
+    view.session.session_id = Some(agent_client_protocol::v1::schema::SessionId::new(sid));
+    view.plan_approval_view = None;
+    view.set_plan_comment_for_test("revise only the displayed Isolated Preview");
+    assert!(footer_revise(&mut view));
+    let feedback = feedback_text(&view);
+    assert!(
+        feedback.contains(&format!("Update {DISPLAYED_SOFT_PLAN}")),
+        "Interject must name the displayed Isolated Preview filename, got: {feedback}"
+    );
+    assert!(
+        !feedback.contains(&format!("Update {OTHER_SOFT_PLAN}")),
+        "Interject must not name the other Isolated Preview filename, got: {feedback}"
+    );
+    assert!(
+        !feedback.contains("Update plan.md"),
+        "Isolated Preview Revise must not rewrite plan.md, got: {feedback}"
+    );
+    assert!(
+        !feedback.contains("Update secondary-plan.md"),
+        "Isolated Preview Revise must not name secondary-plan.md, got: {feedback}"
+    );
+    view.persist_inline_isolated_preview_body(
+        "# Revised displayed Isolated Preview\n\nRevised body.\n",
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("plan.md")).expect("plan.md after persist"),
+        primary,
+        "primary plan.md must stay unchanged"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join(OTHER_SOFT_PLAN))
+            .expect("other Isolated Preview after persist"),
+        other_body,
+        "the other Isolated Preview file must stay unchanged"
+    );
+    assert!(
+        !dir.join("secondary-plan.md").is_file(),
+        "Isolated Preview persist must not write secondary-plan.md"
+    );
+    let displayed_after = std::fs::read_to_string(dir.join(DISPLAYED_SOFT_PLAN))
+        .expect("displayed Isolated Preview after persist");
+    assert!(
+        displayed_after.contains("Revised displayed Isolated Preview"),
+        "the displayed Isolated Preview file must receive the revised body; got {displayed_after:?}"
     );
 }
 

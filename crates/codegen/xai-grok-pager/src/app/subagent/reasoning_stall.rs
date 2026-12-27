@@ -4,6 +4,10 @@
 //! [`crate::app::app_view::AppView::tick`] will call [`tick_reasoning_stall`].
 //! Nudge is [`Effect::SendInterject`] (`x.ai/interject`). Kill is
 //! [`Effect::KillSubagent`] (`x.ai/subagent/cancel`) on the parent session.
+//! One 10-minute `SendInterject` only. A later 10-minute interval is not
+//! another nudge. After the nudge, trailing idle text and a turn restart
+//! from that interject are not progress and must not reset the 15-minute
+//! kill clock.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -105,8 +109,10 @@ pub(crate) struct ReasoningStallTick<'a> {
 
 /// Watchdog step. Real progress is `tool_call_count`, `turn_count`, or
 /// non-reasoning output length before the 10-minute nudge. Reasoning-only
-/// `last_progress_at` is not. After the nudge, idle leftover text is not
-/// progress and must not reset the 15-minute kill clock.
+/// `last_progress_at` is not. After the nudge, trailing idle text and a
+/// turn restart from that `SendInterject` are not progress and must not
+/// reset the 15-minute kill clock. One 10-minute `SendInterject` only; a
+/// later 10-minute interval is not another nudge.
 pub(crate) fn tick_reasoning_stall(
     map: &mut ReasoningStallMap,
     tick: ReasoningStallTick<'_>,
@@ -131,14 +137,18 @@ pub(crate) fn tick_reasoning_stall(
             parent_finish: None,
         });
 
-    let leftover_after_nudge =
+    let trailing_idle_after_nudge =
         entry.nudged && output_advanced(entry.last_non_reasoning_output_len, output);
+    let turn_after_nudge = entry.nudged && count_advanced(entry.last_turn_count, turns);
     let progressed = tick.busy_with_work
         || count_advanced(entry.last_tool_call_count, tools)
-        || count_advanced(entry.last_turn_count, turns)
+        || (!entry.nudged && count_advanced(entry.last_turn_count, turns))
         || (!entry.nudged && output_advanced(entry.last_non_reasoning_output_len, output));
-    if leftover_after_nudge {
+    if trailing_idle_after_nudge {
         entry.last_non_reasoning_output_len = output;
+    }
+    if turn_after_nudge {
+        entry.last_turn_count = turns;
     }
     if progressed {
         entry.last_tool_call_count = tools;

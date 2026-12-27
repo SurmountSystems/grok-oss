@@ -20,7 +20,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
 use std::sync::Arc;
@@ -180,6 +180,41 @@ pub fn emit_session_end(req: EmitSessionEnd<'_>) {
 /// Wake the ingest drain thread. Returns immediately; ssh is not on this thread.
 pub fn maybe_flush_outbox(grok_home: &Path) {
     kick_ingest_drain(grok_home);
+}
+
+/// Drain the outbox on a helper thread. Returns when that helper finishes or after 2 seconds.
+pub fn flush_outbox_before_exit(grok_home: &Path) {
+    let home = grok_home.to_path_buf();
+    let (done_tx, done_rx) = mpsc::channel();
+    match thread::Builder::new()
+        .name("session-bus-ingest-exit".into())
+        .spawn(move || {
+            if exit_flush_has_work(&home) {
+                run_production_flush(&home);
+            }
+            let _ = done_tx.send(());
+        }) {
+        Ok(_) => {
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "session bus ingest exit flush thread failed to start"
+            );
+        }
+    }
+}
+
+fn exit_flush_has_work(grok_home: &Path) -> bool {
+    let cfg = load_bus_config(grok_home);
+    if resolved_ingest_host_and_command(&cfg, &ingest_env).is_none() {
+        return false;
+    }
+    if !ingest_dir(grok_home).is_dir() {
+        return false;
+    }
+    !read_outbox(&outbox_path(grok_home)).is_empty()
 }
 
 fn kick_ingest_drain(grok_home: &Path) {
@@ -659,6 +694,13 @@ fn retry_store() -> &'static Mutex<HashMap<PathBuf, HashMap<String, RetryState>>
     STORE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Process-wide flush lock. Not recursive. Held for all of `flush_with`.
+/// `rewrite_outbox_after_send` must not acquire it.
+fn flush_mutex() -> &'static Mutex<()> {
+    static MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
+    MUTEX.get_or_init(|| Mutex::new(()))
+}
+
 /// Process-memory counts keyed by grok home plus `(session_id, prompt_id)`.
 #[derive(Eq, Hash, PartialEq)]
 struct PlanReadyPresentationKey {
@@ -730,9 +772,20 @@ thread_local! {
     static FLUSH_ON_THIS_THREAD: Cell<bool> = const { Cell::new(false) };
 }
 
+fn restamp_ts_for_send(line: &str) -> String {
+    let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(line) else {
+        return line.to_owned();
+    };
+    obj.insert("ts".into(), Value::String(rfc3339_now()));
+    Value::Object(obj).to_string()
+}
+
 fn flush_with(grok_home: &Path, transport: &dyn IngestTransport) {
     #[cfg(test)]
     FLUSH_ON_THIS_THREAD.with(|c| c.set(true));
+    let _flush = flush_mutex()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let cfg = load_bus_config(grok_home);
     let Some((host, command)) = resolved_ingest_host_and_command(&cfg, &ingest_env) else {
         return;
@@ -769,7 +822,8 @@ fn flush_with(grok_home: &Path, transport: &dyn IngestTransport) {
     if due.is_empty() {
         return;
     }
-    let outcome = transport.send_batch(&host, &command, &due);
+    let restamped: Vec<String> = due.iter().map(|line| restamp_ts_for_send(line)).collect();
+    let outcome = transport.send_batch(&host, &command, &restamped);
     rewrite_outbox_after_send(grok_home, &due, now, outcome);
 }
 
@@ -918,7 +972,9 @@ fn clear_retry(grok_home: &Path, key: &str) {
 mod tests {
     use super::super::look_contract::{BgCommandRow, DescendantRow};
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::{Condvar, Mutex, mpsc};
+    use std::thread;
+    use std::time::Duration;
     use tempfile::TempDir;
 
     struct RecordedCall {
@@ -1028,6 +1084,138 @@ mod tests {
             }
         }
         out
+    }
+
+    struct SlowTransport {
+        started: Mutex<bool>,
+        started_cv: Condvar,
+        finished: Mutex<bool>,
+        finished_cv: Condvar,
+        ran_on: Mutex<Option<thread::ThreadId>>,
+    }
+
+    impl SlowTransport {
+        fn new() -> Self {
+            Self {
+                started: Mutex::new(false),
+                started_cv: Condvar::new(),
+                finished: Mutex::new(false),
+                finished_cv: Condvar::new(),
+                ran_on: Mutex::new(None),
+            }
+        }
+    }
+
+    impl IngestTransport for SlowTransport {
+        fn send_batch(&self, _host: &str, _command: &str, lines: &[String]) -> SendOutcome {
+            *self
+                .ran_on
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(thread::current().id());
+            {
+                let mut started = self
+                    .started
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *started = true;
+                self.started_cv.notify_one();
+            }
+            thread::sleep(Duration::from_millis(400));
+            {
+                let mut finished = self
+                    .finished
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *finished = true;
+                self.finished_cv.notify_one();
+            }
+            SendOutcome {
+                exit_code: 0,
+                stdout: ok_stdout(lines),
+            }
+        }
+    }
+
+    struct BlockedUntilReleaseTransport {
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        started: Mutex<bool>,
+        started_cv: Condvar,
+        finished: Mutex<bool>,
+        finished_cv: Condvar,
+        ran_on: Mutex<Option<thread::ThreadId>>,
+        calls: Mutex<Vec<RecordedCall>>,
+    }
+
+    impl BlockedUntilReleaseTransport {
+        fn pair() -> (Self, mpsc::Sender<()>) {
+            let (tx, rx) = mpsc::channel();
+            (
+                Self {
+                    release_rx: Mutex::new(Some(rx)),
+                    started: Mutex::new(false),
+                    started_cv: Condvar::new(),
+                    finished: Mutex::new(false),
+                    finished_cv: Condvar::new(),
+                    ran_on: Mutex::new(None),
+                    calls: Mutex::new(Vec::new()),
+                },
+                tx,
+            )
+        }
+
+        fn lines(&self) -> Vec<String> {
+            self.calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .flat_map(|c| c.lines.clone())
+                .collect()
+        }
+    }
+
+    impl IngestTransport for BlockedUntilReleaseTransport {
+        fn send_batch(&self, host: &str, command: &str, lines: &[String]) -> SendOutcome {
+            *self
+                .ran_on
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(thread::current().id());
+            {
+                let mut started = self
+                    .started
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *started = true;
+                self.started_cv.notify_one();
+            }
+            self.calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(RecordedCall {
+                    host: host.to_owned(),
+                    command: command.to_owned(),
+                    lines: lines.to_vec(),
+                });
+            let rx = self
+                .release_rx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(rx) = rx {
+                let _ = rx.recv();
+            }
+            {
+                let mut finished = self
+                    .finished
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *finished = true;
+                self.finished_cv.notify_one();
+            }
+            SendOutcome {
+                exit_code: 0,
+                stdout: ok_stdout(lines),
+            }
+        }
     }
 
     struct Harness {
@@ -2126,62 +2314,13 @@ mod tests {
     #[test]
     fn ingest_flush_does_not_block_caller_thread() {
         use std::cell::Cell;
-        use std::sync::{Arc, Condvar, Mutex};
-        use std::thread;
-        use std::time::{Duration, Instant};
-
-        struct SlowTransport {
-            delay: Duration,
-            started: Mutex<bool>,
-            started_cv: Condvar,
-            finished: Mutex<bool>,
-            finished_cv: Condvar,
-            ran_on: Mutex<Option<thread::ThreadId>>,
-        }
-
-        impl IngestTransport for SlowTransport {
-            fn send_batch(&self, _host: &str, _command: &str, lines: &[String]) -> SendOutcome {
-                *self
-                    .ran_on
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some(thread::current().id());
-                {
-                    let mut started = self
-                        .started
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *started = true;
-                    self.started_cv.notify_one();
-                }
-                thread::sleep(self.delay);
-                {
-                    let mut finished = self
-                        .finished
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *finished = true;
-                    self.finished_cv.notify_one();
-                }
-                SendOutcome {
-                    exit_code: 0,
-                    stdout: ok_stdout(lines),
-                }
-            }
-        }
+        use std::sync::Arc;
+        use std::time::Instant;
 
         let h = Harness::sending_on();
         let (prev, next) = thinking_to_plan();
         h.consider(Some(&prev), &next, false, None);
-        let delay = Duration::from_millis(400);
-        let transport = Arc::new(SlowTransport {
-            delay,
-            started: Mutex::new(false),
-            started_cv: Condvar::new(),
-            finished: Mutex::new(false),
-            finished_cv: Condvar::new(),
-            ran_on: Mutex::new(None),
-        });
+        let transport = Arc::new(SlowTransport::new());
         let _guard = install_test_drain_transport(transport.clone());
         let caller = thread::current().id();
         FLUSH_ON_THIS_THREAD.with(|c| c.set(false));
@@ -2760,4 +2899,9 @@ mod tests {
         ts.parse::<jiff::Timestamp>()
             .unwrap_or_else(|err| panic!("ts must parse as RFC3339 UTC: {ts}: {err}"));
     }
+
+    #[path = "ingest_exit_flush_tests.rs"]
+    mod ingest_exit_flush_tests;
+    #[path = "ingest_restamp_tests.rs"]
+    mod ingest_restamp_tests;
 }

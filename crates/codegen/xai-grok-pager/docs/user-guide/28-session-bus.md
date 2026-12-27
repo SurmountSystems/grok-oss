@@ -36,6 +36,8 @@ There is no `/bus arm`. The elephant runs connect only when the operator tells i
 
 `grok-oss bus disconnect NAME` disarms by session title or by session id. Disconnect is always allowed. An exact id match always wins. Disconnect takes `--format` and `--verbosity` like every other bus command. It does not take `--depth`. The status bar chip clears. After disconnect, acts fail with `not_armed` until the next connect.
 
+In the live TUI, `/disconnect` does the same for this session. Ctrl+Shift+B takeback also disarms, but acts then fail with `preempted` until the next connect. `/disconnect` and `grok-oss bus disconnect` leave acts `not_armed`, not `preempted`.
+
 ```bash
 grok-oss bus disconnect NAME
 grok-oss bus disconnect 01JFNEWSESSION00000000000000
@@ -1052,7 +1054,7 @@ error: not_found
 | `ambiguous` | Several live sessions matched a title. Nothing is armed. The reply lists each match's `id`, `binary_version`, and `binary_built_at`. An exact id is never this code. |
 | `act_disabled` | `[bus] allow_act` is false. Connect and other act verbs are refused. |
 | `not_armed` | The session is not connected, or the act's client does not match the connected client. This plan does not add a `not_connected` code. |
-| `preempted` | One Operator key leaves the `◉ <client>` chip. Pressing the same key twice within 2 seconds takes control back, clears the status bar, and disarms the session. Keys from bus `type` / `key` / `scroll` / `touch` do not count. Acts then fail with `preempted` until the next `bus connect`. No auto re-arm. |
+| `preempted` | Ctrl+Shift+B takeback while connected. That chord deletes the restore file, clears the status bar chip, and disarms the session. Ordinary keys, arrows, j/k, Escape, Enter, Tab, scrolling, and `/limits` do not count. Keys from bus `type` / `key` / `scroll` / `touch` do not count. Acts then fail with `preempted` until the next `bus connect`. No auto re-arm. `/disconnect` and `grok-oss bus disconnect NAME` are `not_armed`, not this code. |
 | `readonly` | The session is read-only for this client. Act tier is refused. `look` and `screen` still work. |
 | `peer_rejected` | Peer credentials on the session socket did not match this user. |
 | `bad_frame` | The socket frame was not TOON `v: 1`, was malformed, or exceeded 64 KiB. |
@@ -1140,9 +1142,9 @@ The elephant then runs `bus connect NAME --client NAME`. When `--client` is omit
 
 The TUI status bar shows a compact magenta status indicator `◉ <client>` while that session is connected. The status indicator tracks a rename of the display name from the identity file or a bus frame `client_label`. Bus reads and acts pulse it for about 500 ms between `◉` and `◎`, then it settles to filled `◉ <client>`.
 
-Pressing the same key twice within 2 seconds takes control back, clears the status bar, and acts then fail with `preempted` until the next connect. No auto re-arm. No immediate re-attach.
+Ctrl+Shift+B takes control back, deletes the restore file, clears the status bar, and acts then fail with `preempted` until the next connect. Ordinary keys, arrows, j/k, Escape, Enter, Tab, scrolling, and `/limits` do not disarm. No auto re-arm. No immediate re-attach.
 
-The elephant runs `bus disconnect NAME` to disarm without waiting for the operator to press the same key twice within 2 seconds.
+The elephant runs `bus disconnect NAME` to disarm without waiting for Ctrl+Shift+B. The Operator can type `/disconnect` in this session for the same drop. Both leave acts `not_armed`.
 
 Grok Bot writes `/connect-session` from this section. The elephant runs connect only when the operator tells it to, via that skill. This tree does not write that skill.
 

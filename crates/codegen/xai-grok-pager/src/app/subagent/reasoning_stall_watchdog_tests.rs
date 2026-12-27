@@ -1,8 +1,9 @@
 //! Stall watchdog: 10-minute nudge, 15-minute kill, parent gets a finish.
 //!
 //! Kill is a cancelled or blocked finish for the parent. It is not a second
-//! nudge. Idle leftover text after the nudge must not reset the 15-minute kill
-//! clock (GitHub issue 293).
+//! nudge. Trailing idle text after the nudge must not reset the 15-minute kill
+//! clock (GitHub issue 293). A later 10-minute interval must not SendInterject
+//! again.
 
 use super::*;
 use crate::app::agent::{AgentId, AgentState};
@@ -17,8 +18,8 @@ use std::sync::Arc;
 const SUBAGENT: &str = "sa-watchdog-parent-report";
 const CHILD: &str = "child-session";
 const WAIT_TOOL: &str = "wait-1";
-/// Ordinary leftover text after the 10-minute nudge. Not a tool call or turn.
-const IDLE_LEFTOVER_LEN: usize = 80;
+/// Ordinary trailing idle text after the 10-minute nudge. Not a tool call.
+const TRAILING_IDLE_LEN: usize = 80;
 
 fn parent_sid() -> acp::SessionId {
     acp::SessionId::new("parent-session")
@@ -33,6 +34,13 @@ fn send_interject_count(effects: &[Effect], child: &acp::SessionId) -> usize {
                 Effect::SendInterject { session_id, .. } if session_id == child
             )
         })
+        .count()
+}
+
+fn send_prompt_count(effects: &[Effect]) -> usize {
+    effects
+        .iter()
+        .filter(|effect| matches!(effect, Effect::SendPrompt { .. }))
         .count()
 }
 
@@ -56,7 +64,7 @@ fn parent_finish_is_cancelled_or_blocked(status: Option<&str>) -> bool {
     matches!(status, Some("cancelled" | "blocked"))
 }
 
-fn push_idle_leftover(app: &mut crate::app::app_view::AppView, len: usize) {
+fn push_trailing_idle_text(app: &mut crate::app::app_view::AppView, len: usize) {
     let parent = app
         .agents
         .get_mut(&AgentId(0))
@@ -71,6 +79,26 @@ fn push_idle_leftover(app: &mut crate::app::app_view::AppView, len: usize) {
         )));
 }
 
+/// The 10-minute `SendInterject` restarts the child turn (`TurnRunning`).
+/// That bump is not a tool call and must not reset the kill clock.
+fn restart_child_turn_after_nudge(app: &mut crate::app::app_view::AppView) {
+    let parent = app
+        .agents
+        .get_mut(&AgentId(0))
+        .expect("test app has agent 0");
+    {
+        let info = parent
+            .subagent_sessions
+            .get_mut(CHILD)
+            .expect("child registry row");
+        info.attempt.turn_count = Some(1);
+    }
+    let child = parent
+        .subagent_view_mut(CHILD)
+        .expect("child view is inserted");
+    child.session.state = AgentState::TurnRunning;
+}
+
 fn wait_tool_status(app: &crate::app::app_view::AppView) -> Option<&str> {
     app.agents
         .get(&AgentId(0))
@@ -78,7 +106,8 @@ fn wait_tool_status(app: &crate::app::app_view::AppView) -> Option<&str> {
 }
 
 /// Kill at 15 minutes reports cancelled or blocked to the parent wait-tool.
-/// Idle leftover text after the 10-minute nudge must not reset that kill clock.
+/// Trailing idle text after the 10-minute nudge must not reset that kill clock.
+/// A later 10-minute interval must not SendInterject or SendPrompt again.
 #[test]
 fn watchdog_ends_stalled_child_with_report_to_parent() {
     with_app_stall_map(|map| map.forget(SUBAGENT));
@@ -123,6 +152,11 @@ fn watchdog_ends_stalled_child_with_report_to_parent() {
         "10-minute nudge stays SendInterject once"
     );
     assert_eq!(
+        send_prompt_count(&nudged),
+        0,
+        "nudge must not be SendPrompt; that queues behind a stuck turn"
+    );
+    assert_eq!(
         kill_count(&nudged, &parent),
         0,
         "kill is at 15 minutes, not at the nudge"
@@ -133,32 +167,35 @@ fn watchdog_ends_stalled_child_with_report_to_parent() {
         wait_tool_status(&app)
     );
 
-    push_idle_leftover(&mut app, IDLE_LEFTOVER_LEN);
+    restart_child_turn_after_nudge(&mut app);
+    push_trailing_idle_text(&mut app, TRAILING_IDLE_LEN);
     let t_idle = t_nudge + Duration::from_secs(1);
     let idle = app.apply_reasoning_stall(t_idle);
     assert_eq!(
         send_interject_count(&idle, &child_sid),
         0,
-        "idle leftover text after the nudge must not send another nudge"
+        "trailing idle text after the nudge must not send another nudge"
     );
+    assert_eq!(send_prompt_count(&idle), 0);
     assert_eq!(
         kill_count(&idle, &parent),
         0,
-        "kill stays at 15 minutes, not at leftover text"
+        "kill stays at 15 minutes, not at trailing idle text"
     );
 
-    push_idle_leftover(&mut app, IDLE_LEFTOVER_LEN + 40);
+    push_trailing_idle_text(&mut app, TRAILING_IDLE_LEN + 40);
     let t_kill = t0 + KILL_AFTER;
     let killed = app.apply_reasoning_stall(t_kill);
     assert_eq!(
         send_interject_count(&killed, &child_sid),
         0,
-        "15-minute stall must not send another nudge after idle leftover text"
+        "15-minute stall must not send another nudge after trailing idle text"
     );
+    assert_eq!(send_prompt_count(&killed), 0);
     assert_eq!(
         kill_count(&killed, &parent),
         1,
-        "kill must still fire at 15 minutes when the child only writes idle leftover text after the 10-minute nudge, got {killed:?}"
+        "kill must still fire at 15 minutes when the child only writes trailing idle text after the 10-minute nudge, got {killed:?}"
     );
     {
         let info = app
@@ -188,6 +225,24 @@ fn watchdog_ends_stalled_child_with_report_to_parent() {
             .tracker
             .wait_tool_finishes_cancelled_or_blocked()),
         "L1 wait-tool tracker records cancelled or blocked"
+    );
+
+    let t_second_interval = t_nudge + NUDGE_AFTER;
+    let second_interval = app.apply_reasoning_stall(t_second_interval);
+    assert_eq!(
+        send_interject_count(&second_interval, &child_sid),
+        0,
+        "a later 10-minute interval must not send another SendInterject, got {second_interval:?}"
+    );
+    assert_eq!(
+        send_prompt_count(&second_interval),
+        0,
+        "a second 10-minute tick must not SendPrompt, got {second_interval:?}"
+    );
+    assert_eq!(
+        kill_count(&second_interval, &parent),
+        0,
+        "the later 10-minute interval must not send another kill after the 15-minute finish, got {second_interval:?}"
     );
 
     let t_after = t_kill + Duration::from_secs(10 * 60);

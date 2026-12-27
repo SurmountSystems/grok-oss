@@ -347,6 +347,9 @@ pub enum BusCommand {
         /// Write a PNG to this path.
         #[arg(long, value_name = "PATH")]
         png: Option<PathBuf>,
+        /// Render a specific descendant (L2/L3) child view offscreen by exact child session id.
+        #[arg(long, value_name = "CHILD_SESSION_ID")]
+        subagent: Option<String>,
     },
     /// Attach to a named live L1. Connect arms that session for that client. Waits for TUI TOON with act_armed true.
     Connect {
@@ -2707,7 +2710,13 @@ mod tests {
         .expect("bus screen SESSION --ansi --png PATH must parse");
         match parsed.command.and_then(Command::into_bus_args) {
             Some(BusArgs {
-                command: BusCommand::Screen { session, ansi, png },
+                command:
+                    BusCommand::Screen {
+                        session,
+                        ansi,
+                        png,
+                        subagent,
+                    },
                 ..
             }) => {
                 assert_eq!(session.as_deref(), Some("SESSION"));
@@ -2716,6 +2725,7 @@ mod tests {
                     png.as_deref(),
                     Some(std::path::Path::new("/tmp/grok-oss-screen-test.png"))
                 );
+                assert!(subagent.is_none(), "expected --subagent to default to None");
             }
             other => panic!("expected BusCommand::Screen, got {other:?}"),
         }

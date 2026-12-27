@@ -228,6 +228,26 @@ pub fn encode_screen_frame_request(ansi: bool, png: Option<&Path>) -> Vec<u8> {
     length_prefixed(payload.as_bytes())
 }
 
+/// Length-prefixed TOON `kind: screen.subagent` request. Exact kind, not `kind: screen`.
+#[must_use]
+pub fn encode_screen_subagent_frame_request(request: &super::screen::ScreenRequest) -> Vec<u8> {
+    let mut payload = String::from("v: 1\nkind: screen.subagent\n");
+    if request.ansi {
+        payload.push_str("ansi: true\n");
+    }
+    if let Some(path) = &request.png {
+        payload.push_str("png: ");
+        payload.push_str(&toon_line_value(&path.display().to_string()));
+        payload.push('\n');
+    }
+    if let Some(id) = &request.subagent {
+        payload.push_str("subagent: ");
+        payload.push_str(&toon_line_value(id));
+        payload.push('\n');
+    }
+    length_prefixed(payload.as_bytes())
+}
+
 /// True when `bytes` is a complete look request frame.
 #[must_use]
 pub fn is_look_frame(bytes: &[u8]) -> bool {
@@ -238,6 +258,12 @@ pub fn is_look_frame(bytes: &[u8]) -> bool {
 #[must_use]
 pub fn is_screen_frame(bytes: &[u8]) -> bool {
     frame_kind_is(bytes, "screen")
+}
+
+/// True when `bytes` is a complete `kind: screen.subagent` request. Exact match only.
+#[must_use]
+pub fn is_screen_subagent_frame(bytes: &[u8]) -> bool {
+    frame_kind_is(bytes, "screen.subagent")
 }
 
 /// Optional `png:` path from a complete `kind: screen` frame.
@@ -736,6 +762,88 @@ mod connect_frame_tests {
         assert_eq!(
             act_error_code_from_frame(&err).as_deref(),
             Some("not_armed")
+        );
+    }
+}
+
+#[cfg(test)]
+mod screen_subagent_frame_tests {
+    use super::{
+        encode_screen_frame_request, encode_screen_subagent_frame_request, is_screen_frame,
+        is_screen_subagent_frame,
+    };
+    use crate::session_bus::screen::ScreenRequest;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    fn fields_from_frame(bytes: &[u8]) -> BTreeMap<String, String> {
+        let length = u32::from_be_bytes(bytes[..4].try_into().expect("length prefix"));
+        let text = std::str::from_utf8(&bytes[4..4 + length as usize]).expect("utf8 payload");
+        let mut fields = BTreeMap::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some((key, value)) = line.split_once(':') {
+                fields.insert(key.trim().to_owned(), value.trim().to_owned());
+            }
+        }
+        fields
+    }
+
+    #[test]
+    fn screen_subagent_request_round_trips() {
+        let request = ScreenRequest {
+            ansi: true,
+            png: Some(PathBuf::from("/tmp/out.png")),
+            subagent: Some("l3-child".into()),
+        };
+        let bytes = encode_screen_subagent_frame_request(&request);
+        assert!(
+            is_screen_subagent_frame(&bytes),
+            "kind: screen.subagent must round-trip as an exact frame kind"
+        );
+        assert!(
+            !is_screen_frame(&bytes),
+            "is_screen_frame is an exact match and must not treat screen.subagent as screen"
+        );
+        let fields = fields_from_frame(&bytes);
+        assert_eq!(
+            fields.get("kind").map(String::as_str),
+            Some("screen.subagent")
+        );
+        assert_eq!(fields.get("ansi").map(String::as_str), Some("true"));
+        assert_eq!(fields.get("png").map(String::as_str), Some("/tmp/out.png"));
+        assert_eq!(fields.get("subagent").map(String::as_str), Some("l3-child"));
+        assert_eq!(ScreenRequest::from_toon_fields(&fields), request);
+
+        let ordinary = encode_screen_frame_request(false, None);
+        assert!(is_screen_frame(&ordinary));
+        assert!(
+            !is_screen_subagent_frame(&ordinary),
+            "ordinary kind: screen must not match is_screen_subagent_frame"
+        );
+        let ordinary_fields = fields_from_frame(&ordinary);
+        assert_eq!(
+            ordinary_fields.get("kind").map(String::as_str),
+            Some("screen")
+        );
+        assert_eq!(ordinary_fields.get("subagent"), None);
+        assert_eq!(
+            ScreenRequest::from_toon_fields(&ordinary_fields).subagent,
+            None
+        );
+
+        let empty = ScreenRequest {
+            subagent: Some(String::new()),
+            ..ScreenRequest::default()
+        };
+        let empty_bytes = encode_screen_subagent_frame_request(&empty);
+        let empty_fields = fields_from_frame(&empty_bytes);
+        assert_eq!(
+            ScreenRequest::from_toon_fields(&empty_fields)
+                .subagent
+                .as_deref(),
+            Some(""),
+            "empty subagent must stay Some(\"\") so the dispatcher can return invalid_subagent"
         );
     }
 }
