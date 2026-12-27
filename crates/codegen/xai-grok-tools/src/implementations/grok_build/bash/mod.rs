@@ -2109,6 +2109,13 @@ impl xai_tool_runtime::Tool for BashTool {
             return Err(xai_tool_runtime::ToolError::invalid_arguments(message));
         }
 
+        if let Some(message) = crate::util::workspace_dot_grok::try_parse_workspace_dot_grok_refuse(
+            &input.command,
+            &cwd,
+        ) {
+            return Err(xai_tool_runtime::ToolError::invalid_arguments(message));
+        }
+
         // --- Skill-script intercepts (embedded Rust; never spawn python) ---
         // Known allowlisted host skill scripts are handled in-process.
         // Any other python or python3 exec is refused after this block.
@@ -6708,8 +6715,19 @@ mod tests {
         Result<BashToolOutput, xai_tool_runtime::ToolError>,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
-        let (resources, called) =
+        run_bash_tracking_success_at(cmd, PathBuf::from("/tmp")).await
+    }
+
+    async fn run_bash_tracking_success_at(
+        cmd: &str,
+        cwd: PathBuf,
+    ) -> (
+        Result<BashToolOutput, xai_tool_runtime::ToolError>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let (mut resources, called) =
             make_tracking_resources_with(MockTerminal::success("should-not-run-cargo\n", 0));
+        resources.insert(Cwd(cwd));
         let tool = BashTool;
         let result =
             xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), make_input(cmd))
@@ -6931,5 +6949,80 @@ mod tests {
             "cargo rustc -p is not a rustc one-shot: {cmd}"
         );
         result.expect("cargo rustc -p must not be refused as rustc probe junk");
+    }
+
+    fn assert_workspace_dot_grok_refused(
+        result: Result<BashToolOutput, xai_tool_runtime::ToolError>,
+        called: &std::sync::atomic::AtomicBool,
+        cmd: &str,
+    ) {
+        assert!(
+            !called.load(std::sync::atomic::Ordering::SeqCst),
+            "workspace .grok write must not reach TerminalBackend: {cmd}"
+        );
+        let message = refuse_message_from_result(result, cmd);
+        assert!(
+            !message.contains("should-not-run-cargo"),
+            "refuse for `{cmd}` leaked the mock shell output: {message}"
+        );
+        assert!(
+            message.contains("~/.agents/reports/") && message.contains("~/.agents/plans/"),
+            "refuse for `{cmd}` must name ~/.agents/reports/ and ~/.agents/plans/: {message}"
+        );
+    }
+
+    // Grok OSS: file-level infer-from-path verify. This diverges from upstream xAI because a shell redirect into workspace .grok/ must be refused.
+    #[tokio::test]
+    async fn redirect_into_workspace_dot_grok_is_refused_and_does_not_spawn_shell() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let grok_home = tempfile::TempDir::new().unwrap();
+        let _guard = xai_dirs::set_thread_grok_home_for_tests(grok_home.path());
+        let cmd = "echo x > .grok/bar";
+        let (result, called) =
+            run_bash_tracking_success_at(cmd, workspace.path().to_path_buf()).await;
+        assert_workspace_dot_grok_refused(result, &called, cmd);
+        assert!(
+            !workspace.path().join(".grok/bar").exists(),
+            "refused redirect must not create .grok/bar"
+        );
+    }
+
+    // Grok OSS: file-level infer-from-path verify. This diverges from upstream xAI because `rm -rf` of workspace .grok/ must be refused.
+    #[tokio::test]
+    async fn rm_rf_workspace_dot_grok_is_refused_and_does_not_spawn_shell() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let grok_home = tempfile::TempDir::new().unwrap();
+        let _guard = xai_dirs::set_thread_grok_home_for_tests(grok_home.path());
+        let cmd = "rm -rf .grok/foo";
+        let (result, called) =
+            run_bash_tracking_success_at(cmd, workspace.path().to_path_buf()).await;
+        assert_workspace_dot_grok_refused(result, &called, cmd);
+    }
+
+    // Grok OSS: file-level infer-from-path verify. This diverges from upstream xAI because leftover write spellings into workspace .grok/ must not reach TerminalBackend.
+    #[tokio::test]
+    async fn leftover_write_spellings_into_workspace_dot_grok_are_refused_and_do_not_spawn_shell() {
+        let leftover = [
+            "tee .grok/bar",
+            "cp x .grok/bar",
+            "mv x .grok/bar",
+            "touch .grok/bar",
+            "mkdir .grok/bar",
+            "install x .grok/bar",
+            "echo x>.grok/bar",
+            "command rm -rf .grok/foo",
+        ];
+        for cmd in leftover {
+            let workspace = tempfile::TempDir::new().unwrap();
+            let grok_home = tempfile::TempDir::new().unwrap();
+            let _guard = xai_dirs::set_thread_grok_home_for_tests(grok_home.path());
+            let (result, called) =
+                run_bash_tracking_success_at(cmd, workspace.path().to_path_buf()).await;
+            assert_workspace_dot_grok_refused(result, &called, cmd);
+            assert!(
+                !workspace.path().join(".grok").exists(),
+                "refused `{cmd}` must not create workspace .grok"
+            );
+        }
     }
 }

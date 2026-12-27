@@ -120,6 +120,11 @@ impl xai_tool_runtime::Tool for WriteTool {
         {
             return Err(xai_tool_runtime::ToolError::invalid_arguments(message));
         }
+        if let Some(message) =
+            crate::util::workspace_dot_grok::refuse_write_if_workspace_dot_grok(&path, &cwd)
+        {
+            return Err(xai_tool_runtime::ToolError::invalid_arguments(message));
+        }
         let _write_lock =
             crate::implementations::editor_infra::per_path_write_lock::acquire_for_tool(
                 &path, &ctx, &resources, "write",
@@ -575,6 +580,32 @@ mod tests {
         assert!(
             !path.exists(),
             "refused write must not create {name} at the workspace root"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_tool_refuses_workspace_dot_grok_reports_and_plans() {
+        let tmp = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let _guard = xai_dirs::set_thread_grok_home_for_tests(home.path());
+        let tool = WriteTool;
+        let resources = test_resources(tmp.path());
+        let input = WriteInput {
+            file_path: ".grok/reports/note.md".to_string(),
+            content: "note\n".to_string(),
+        };
+        let err = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+            .await
+            .expect_err("write must refuse <workspace>/.grok/reports/");
+        assert_eq!(err.kind, xai_tool_runtime::ToolErrorKind::InvalidArguments);
+        assert!(
+            err.detail.contains("~/.agents/reports/") && err.detail.contains("~/.agents/plans/"),
+            "refuse must name ~/.agents/reports/ and ~/.agents/plans/: {}",
+            err.detail
+        );
+        assert!(
+            !tmp.path().join(".grok/reports/note.md").exists(),
+            "refused write must not create the file"
         );
     }
 }

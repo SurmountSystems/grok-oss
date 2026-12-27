@@ -1376,6 +1376,7 @@ ${%- endif %}
 - Return absolute file paths and relevant code snippets in your final response.
 
 Workspace boundary:
+- Reports live under ~/.agents/reports/. Live plans live under ~/.agents/plans/. Do not create or write <workspace>/.grok/ for reports, plans, or scratch.
 - Default scope is the workspace in <user_info>. Stay within it unless told otherwise.
 - Do not run whole-filesystem searches unless the user clearly requires it.";
 
@@ -1405,6 +1406,7 @@ Guidelines:
 - Maximize parallel tool calls for speed.
 
 Workspace boundary:
+- Reports live under ~/.agents/reports/. Live plans live under ~/.agents/plans/. Do not create or write <workspace>/.grok/ for reports, plans, or scratch.
 - Your default search scope is the workspace in <user_info>. Do not search outside it unless asked.
 - If not found in the workspace, report that rather than broadening scope.";
 
@@ -1440,6 +1442,7 @@ List 3-5 files most critical for implementing this plan:
 - path/to/file3 - [Brief reason: e.g., \"Pattern to follow\"]
 
 Workspace boundary:
+- Reports live under ~/.agents/reports/. Live plans live under ~/.agents/plans/. Do not create or write <workspace>/.grok/ for reports, plans, or scratch.
 - Your default analysis scope is the workspace in <user_info>. Stay within it unless asked otherwise.
 - Note explicitly if the design requires understanding external dependencies.";
 
@@ -2381,6 +2384,39 @@ mod tests {
         assert!(EXPLORE_PROMPT.contains("=== READ-ONLY MODE ==="));
         assert!(PLAN_PROMPT.contains("=== READ-ONLY MODE ==="));
         assert!(!GENERAL_PURPOSE_PROMPT.contains("READ-ONLY"));
+    }
+
+    const AGENTS_REPORTS_AND_PLANS_HOMES: &str = "- Reports live under ~/.agents/reports/. Live plans live under ~/.agents/plans/. Do not create or write <workspace>/.grok/ for reports, plans, or scratch.";
+
+    fn workspace_boundary_names_agents_homes(prompt: &str) -> bool {
+        let Some(heading) = prompt.find("Workspace boundary:") else {
+            return false;
+        };
+        prompt[heading..].contains(AGENTS_REPORTS_AND_PLANS_HOMES)
+    }
+
+    #[test]
+    fn general_purpose_prompt_names_agents_reports_and_plans_homes() {
+        assert!(
+            workspace_boundary_names_agents_homes(GENERAL_PURPOSE_PROMPT),
+            "GENERAL_PURPOSE_PROMPT must name ~/.agents/reports/ and ~/.agents/plans/ under Workspace boundary:"
+        );
+    }
+
+    #[test]
+    fn explore_prompt_names_agents_reports_and_plans_homes() {
+        assert!(
+            workspace_boundary_names_agents_homes(EXPLORE_PROMPT),
+            "EXPLORE_PROMPT must name ~/.agents/reports/ and ~/.agents/plans/ under Workspace boundary:"
+        );
+    }
+
+    #[test]
+    fn plan_prompt_names_agents_reports_and_plans_homes() {
+        assert!(
+            workspace_boundary_names_agents_homes(PLAN_PROMPT),
+            "PLAN_PROMPT must name ~/.agents/reports/ and ~/.agents/plans/ under Workspace boundary:"
+        );
     }
 
     #[cfg(feature = "prompt-render")]
