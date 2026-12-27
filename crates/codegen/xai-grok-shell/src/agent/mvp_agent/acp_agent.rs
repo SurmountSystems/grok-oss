@@ -1626,6 +1626,34 @@ impl AcpAgent for MvpAgent {
                 acp::Error::internal_error().data("session failed to respond")
             })?;
         await_turn_span.close();
+        if matches!(
+            &stop_result,
+            Ok(ok) if matches!(
+                ok.completion_kind,
+                crate::session::commands::PromptCompletionKind::SideChannelCompleted
+            )
+        ) {
+            // This command ran beside another turn. Do not announce a turn end,
+            // mark the session idle, or take the running turn's captured data.
+            let meta = build_prompt_response_meta(PromptResponseMetaArgs {
+                session_id: &arguments.session_id.to_string(),
+                prompt_id: &prompt_id,
+                total_tokens: 0,
+                model_id: &model,
+                last_turn_usage: None,
+                prompt_usage: None,
+                cancellation_category: None,
+                cancellation_context: None,
+                cancel_trigger: None,
+                structured_output: None,
+                tool_overrides: None,
+                completion_kind: None,
+            });
+            return Ok(
+                acp::PromptResponse::new(acp::StopReason::EndTurn)
+                    .meta(meta.as_object().cloned()),
+            );
+        }
         let removed_from_queue = matches!(
             &stop_result,
             Ok(ok) if matches!(ok.completion_kind, crate::session::commands::PromptCompletionKind::RemovedFromQueue)

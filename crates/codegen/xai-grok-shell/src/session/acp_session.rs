@@ -1198,6 +1198,7 @@ pub(crate) struct InheritPoolSnapshot {
     pub pool_token_refresher: Option<xai_grok_sampler::pool_failover::SharedPoolTokenRefresher>,
     pub pool_event_observer: Option<xai_grok_sampler::pool_failover::SharedPoolEventObserver>,
     pub pool_health_probe: Option<xai_grok_sampler::pool_failover::SharedPoolHealthProbe>,
+    pub pool_cooldown_probe: Option<xai_grok_sampler::pool_failover::SharedPoolCooldownProbe>,
     pub pool_headroom_order: Option<xai_grok_sampler::pool_failover::SharedPoolHeadroomOrder>,
     pub pool_limited_wait_observer: Option<xai_grok_sampler::auth::SharedPoolLimitedWaitObserver>,
 }
@@ -1209,6 +1210,7 @@ impl InheritPoolSnapshot {
             pool_token_refresher: config.pool_token_refresher.clone(),
             pool_event_observer: config.pool_event_observer.clone(),
             pool_health_probe: config.pool_health_probe.clone(),
+            pool_cooldown_probe: config.pool_cooldown_probe.clone(),
             pool_headroom_order: config.pool_headroom_order.clone(),
             pool_limited_wait_observer: config.pool_limited_wait_observer.clone(),
         }
@@ -1222,6 +1224,7 @@ impl InheritPoolSnapshot {
         config.pool_token_refresher = self.pool_token_refresher.clone();
         config.pool_event_observer = self.pool_event_observer.clone();
         config.pool_health_probe = self.pool_health_probe.clone();
+        config.pool_cooldown_probe = self.pool_cooldown_probe.clone();
         config.pool_headroom_order = self.pool_headroom_order.clone();
         config.pool_limited_wait_observer = self.pool_limited_wait_observer.clone();
     }
@@ -2069,6 +2072,9 @@ mod feedback_turn_lookup_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/idle_resume_tests.rs"]
 mod idle_resume_tests;
+#[cfg(test)]
+#[path = "acp_session_tests/turn/idle_timeout_refresh_tests.rs"]
+mod idle_timeout_refresh_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/image_strip_tests.rs"]
 mod image_strip_tests;

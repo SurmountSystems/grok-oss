@@ -252,6 +252,7 @@ impl ShellToolsetConfig {
             pool_token_refresher: None,
             pool_event_observer: None,
             pool_health_probe: None,
+            pool_cooldown_probe: None,
             pool_headroom_order: None,
         };
         let mut toolset = base.unwrap_or_else(|| Self {

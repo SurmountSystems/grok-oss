@@ -653,9 +653,22 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             vec![]
         }
         Action::Expand => {
-            with_scrollback(app, |s| {
-                if !s.toggle_group_expansion() {
-                    s.expand_selected();
+            with_active_agent(app, |agent| {
+                let tool_row = agent
+                    .scrollback
+                    .selected()
+                    .and_then(|idx| agent.scrollback.entry(idx))
+                    .is_some_and(|e| e.block.is_tool_call());
+                // A collapsed tool row expands itself even when layout tagged
+                // its slot as a group header. Other group headers toggle.
+                if tool_row && agent.selected_hidden_foldable() {
+                    agent.expand_selected_hidden();
+                } else if !agent.scrollback.toggle_group_expansion() {
+                    if agent.selected_hidden_foldable() {
+                        agent.expand_selected_hidden();
+                    } else {
+                        agent.scrollback.expand_selected();
+                    }
                 }
             });
             vec![]

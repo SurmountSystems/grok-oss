@@ -1246,11 +1246,15 @@ impl AgentView {
             2 if is_prompt => {
                 if foldable {
                     self.scrollback.toggle_fold_selected();
+                } else if self.selected_hidden_foldable() {
+                    self.expand_selected_hidden();
                 }
                 self.scrollback.scroll_to_entry_top(idx);
             }
             2 => {
-                if foldable {
+                if self.selected_hidden_foldable() {
+                    self.expand_selected_hidden();
+                } else if foldable {
                     self.expand_or_toggle_selected_fold();
                 }
             }
@@ -3694,5 +3698,200 @@ mod tests {
         assert!(agent.deferred_text_press.is_none(), "btw stays exact-only");
         assert!(agent.pending_block_drag.is_none());
         assert!(agent.pending_text_drag.is_none());
+    }
+}
+
+#[cfg(test)]
+mod collapsed_transcript_double_click_tests {
+    use super::super::test_fixtures::make_agent;
+    use super::super::{AgentPane, AgentView};
+    use crate::actions::ActionRegistry;
+    use crate::appearance::TextSelection;
+    use crate::scrollback::block::RenderBlock;
+    use crate::scrollback::text_selection::{ResolvedSelectableLine, ResolvedSelectionModel};
+    use crate::scrollback::types::DisplayMode;
+    use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::layout::Rect;
+    use std::time::{Duration, Instant};
+
+    const LONG: &str = "first line of the prompt\nsecond line\nthird line\nfourth hidden line";
+    const LONG_IMAGE: &str =
+        "Here.\n\n1. [Image #1]\n2. more of the folded prompt body\n3. still hidden until expand";
+    const SHORT_IMAGE: &str = "[Image #1] look at this screenshot\nsecond line of the image prompt\nthird line with hidden ending";
+
+    struct RestoreSelection(TextSelection);
+    impl Drop for RestoreSelection {
+        fn drop(&mut self) {
+            crate::appearance::cache::set_keep_text_selection(self.0);
+        }
+    }
+    fn set_selection(value: TextSelection) -> RestoreSelection {
+        let previous = crate::appearance::cache::load_keep_text_selection();
+        crate::appearance::cache::set_keep_text_selection(value);
+        RestoreSelection(previous)
+    }
+
+    fn agent_with(block: RenderBlock, mode: DisplayMode, width: u16) -> AgentView {
+        let mut agent = make_agent();
+        agent.scrollback.push_block(block);
+        let entry = agent.scrollback.entry_mut(0).unwrap();
+        entry.set_display_mode(mode);
+        let id = entry.id;
+        agent.scrollback.mark_structurally_dirty(id);
+        agent.scrollback.prepare_layout(width, 24);
+        agent.pane_areas.scrollback = Rect::new(0, 0, width, 24);
+        agent.active_pane = AgentPane::Scrollback;
+        agent
+    }
+
+    fn default_double_click(agent: &mut AgentView) {
+        let t = Instant::now();
+        let (last, _) = agent.handle_scrollback_click(t, 0, false);
+        agent.last_click = last;
+        assert_ne!(
+            agent.scrollback.entry(0).unwrap().display_mode,
+            DisplayMode::Expanded,
+            "a single click only selects"
+        );
+        let (last, _) = agent.handle_scrollback_click(t + Duration::from_millis(100), 0, false);
+        agent.last_click = last;
+    }
+
+    fn mouse_double_click(agent: &mut AgentView) {
+        let mut model = ResolvedSelectionModel::default();
+        model.push_line(ResolvedSelectableLine {
+            entry_idx: 0,
+            range_id: 0,
+            block_line_idx: 0,
+            screen_y: 5,
+            screen_x: 0,
+            selectable_cols: 0..24,
+            text: "first line of the prompt".to_string(),
+            painted_region: None,
+            joiner_to_previous: None,
+        });
+        agent.last_scrollback_selection_model = model;
+        let registry = ActionRegistry::defaults();
+        for _ in 0..2 {
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+            ] {
+                let _ = agent.handle_input(
+                    &Event::Mouse(MouseEvent {
+                        kind,
+                        column: 2,
+                        row: 5,
+                        modifiers: crossterm::event::KeyModifiers::NONE,
+                    }),
+                    &registry,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn double_click_expands_selected_collapsed_user_prompt() {
+        assert_eq!(TextSelection::default(), TextSelection::Flash);
+        let _restore = set_selection(TextSelection::default());
+        for mode in [DisplayMode::Collapsed, DisplayMode::Truncated] {
+            let mut agent = agent_with(RenderBlock::user_prompt(LONG), mode, 80);
+            default_double_click(&mut agent);
+            assert_eq!(
+                agent.scrollback.entry(0).unwrap().display_mode,
+                DisplayMode::Expanded
+            );
+            assert!(agent.block_viewer.is_none());
+            assert!(agent.persistent_text_selection.is_none());
+        }
+
+        // A collapsed tool without content is not foldable, but is still hidden.
+        let mut tool = agent_with(
+            RenderBlock::tool_call("Tool", "src/lib.rs", true),
+            DisplayMode::Collapsed,
+            80,
+        );
+        assert!(!tool.scrollback.entry(0).unwrap().is_foldable());
+        assert!(!tool.scrollback.is_selected_group_header());
+        default_double_click(&mut tool);
+        assert_eq!(
+            tool.scrollback.entry(0).unwrap().display_mode,
+            DisplayMode::Expanded,
+            "double-click must expand a collapsed tool"
+        );
+        assert!(tool.block_viewer.is_none());
+    }
+
+    #[test]
+    fn double_click_on_collapsed_image_prompt_expands() {
+        let _restore = set_selection(TextSelection::default());
+        for (text, width, foldable) in [(LONG_IMAGE, 80, true), (SHORT_IMAGE, 24, false)] {
+            for mode in [DisplayMode::Collapsed, DisplayMode::Truncated] {
+                let mut agent = agent_with(RenderBlock::user_prompt(text), mode, width);
+                let entry = agent.scrollback.entry(0).unwrap();
+                assert_eq!(entry.is_foldable(), foldable);
+                let appearance = crate::appearance::AppearanceConfig::default();
+                let before = entry
+                    .output_uncached(&entry.context(width, &appearance, None))
+                    .lines
+                    .iter()
+                    .flat_map(|l| l.content.spans.iter())
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>();
+                assert!(before.contains('…'), "fixture must hide content: {before}");
+
+                default_double_click(&mut agent);
+
+                assert_eq!(
+                    agent.scrollback.entry(0).unwrap().display_mode,
+                    DisplayMode::Expanded,
+                    "double-click must expand the {mode:?} [Image #1] prompt"
+                );
+                assert!(agent.block_viewer.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn word_select_double_click_expands_collapsed_user_prompt() {
+        let _restore = set_selection(TextSelection::WordSelect);
+        for (text, width, foldable) in [
+            (LONG, 80, true),
+            (LONG_IMAGE, 80, true),
+            (SHORT_IMAGE, 24, false),
+        ] {
+            for mode in [DisplayMode::Collapsed, DisplayMode::Truncated] {
+                let mut agent = agent_with(RenderBlock::user_prompt(text), mode, width);
+                assert_eq!(agent.scrollback.entry(0).unwrap().is_foldable(), foldable);
+
+                mouse_double_click(&mut agent);
+
+                assert_eq!(
+                    agent.scrollback.entry(0).unwrap().display_mode,
+                    DisplayMode::Expanded,
+                    "word_select double-click must expand the {mode:?} prompt"
+                );
+                assert!(
+                    agent.persistent_text_selection.is_none(),
+                    "expanding double-click must not select a word"
+                );
+                assert!(agent.block_viewer.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn word_select_double_click_on_expanded_user_prompt_still_selects_word() {
+        let _restore = set_selection(TextSelection::WordSelect);
+        let mut agent = agent_with(RenderBlock::user_prompt(LONG), DisplayMode::Expanded, 80);
+        mouse_double_click(&mut agent);
+        assert_eq!(
+            agent.scrollback.entry(0).unwrap().display_mode,
+            DisplayMode::Expanded
+        );
+        assert!(
+            agent.persistent_text_selection.is_some(),
+            "word_select still selects a word in an expanded prompt"
+        );
     }
 }

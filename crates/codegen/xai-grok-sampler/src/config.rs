@@ -178,6 +178,8 @@ pub struct SamplerConfig {
     /// Shared-store health of a pool slot by user id (other sessions' cooldowns).
     #[serde(skip)]
     pub pool_health_probe: Option<crate::pool_failover::SharedPoolHealthProbe>,
+    #[serde(skip)]
+    pub pool_cooldown_probe: Option<crate::pool_failover::SharedPoolCooldownProbe>,
     /// Pool user ids, best headroom first, for choosing the next slot.
     #[serde(skip)]
     pub pool_headroom_order: Option<crate::pool_failover::SharedPoolHeadroomOrder>,
@@ -329,6 +331,7 @@ impl Default for SamplerConfig {
             pool_token_refresher: None,
             pool_event_observer: None,
             pool_health_probe: None,
+            pool_cooldown_probe: None,
             pool_headroom_order: None,
         }
     }

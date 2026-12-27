@@ -987,7 +987,7 @@ impl SessionActor {
             max_retries: cfg.max_retries.or(Some(self.max_retries)),
             rate_limit_retry_threshold: cfg.rate_limit_retry_threshold,
             stream_tool_calls: cfg.stream_tool_calls.unwrap_or(false),
-            idle_timeout_secs: None,
+            idle_timeout_secs: Some(self.inference_idle_timeout.as_secs()),
             client_identifier: self.client_identifier.clone(),
             deployment_id: xai_grok_cloud_config::managed_config::resolve_deployment_id(
                 xai_grok_cloud_config::managed_config::resolve_deployment_key().as_deref(),
@@ -1023,6 +1023,7 @@ impl SessionActor {
             pool_token_refresher: None,
             pool_event_observer: None,
             pool_health_probe: None,
+            pool_cooldown_probe: None,
             pool_headroom_order: None,
         };
         let ranked_auto_home = if use_bearer_resolver
@@ -1043,7 +1044,10 @@ impl SessionActor {
             ranked_auto_home.as_deref(),
             recovered_bearer.as_deref().and(live_sampler_jwt.as_deref()),
         );
-        if self.startup_hints.is_subagent {
+        // The current pool on disk wins: a subagent's spawn-time snapshot can
+        // hold tokens that have since been refreshed. Use that snapshot only
+        // when this reconstruct did not load a pool.
+        if self.startup_hints.is_subagent && sampling.auth_pool.is_empty() {
             self.inherit_pool_snapshot.apply_to(&mut sampling);
         }
         if sampling
@@ -1978,7 +1982,10 @@ impl SessionActor {
         // The drainer already recorded `record_error_typed` from the `SamplingEvent::Failed` event
         // Here we send the `RetryState::Failed` notification, which the drainer intentionally skips because it would fire mid-retry
         let detailed_message = if error.kind == SamplingErrorKind::IdleTimeout {
-            crate::sampling::error::idle_timeout_user_message(self.inference_idle_timeout.as_secs())
+            crate::sampling::error::idle_timeout_info_user_message(
+                &error,
+                self.inference_idle_timeout.as_secs(),
+            )
         } else {
             error.message.clone()
         };

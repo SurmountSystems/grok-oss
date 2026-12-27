@@ -649,6 +649,48 @@ fn finish_bus_enter_live_submit(
     if captured.trim().is_empty() {
         return;
     }
+    // A person confirms a mid-message /goal mention with a second Enter.
+    // The Session Bus submits once, so send that mention as ordinary text now.
+    // Painting a turn here without sending would wait forever for an ack.
+    let held_goal_mention = app.active_agent().is_some_and(|agent| {
+        let submitted = agent.prompt.submitted_text_without_image_chips(captured);
+        agent
+            .prompt
+            .slash_controller
+            .mention_submit_anyway_matches(&submitted)
+    });
+    if held_goal_mention && !parked_live_submit_effect(app, captured) {
+        let before = app.pending_effects.len();
+        dispatch_and_keep_effects(app, Action::SendPrompt(captured.to_string()));
+        let produced = app.pending_effects.len() > before;
+        let accepted = produced
+            || bus_enter_live_submit_holds(app, captured)
+            || app.active_agent().is_some_and(|agent| {
+                agent
+                    .session
+                    .pending_prompts
+                    .iter()
+                    .any(|prompt| prompt.text.trim() == captured.trim())
+            });
+        if !accepted {
+            // Nothing reached the shell. Keep the text and stay idle.
+            if let Some(agent) = mut_agent(app) {
+                if agent.prompt.text().trim().is_empty() {
+                    agent.prompt.set_text(captured);
+                }
+                agent.prompt.slash_controller.clear_mention_submit_anyway();
+            }
+            return;
+        }
+        if eyes_key_enter && !type_then_enter {
+            if !bus_enter_live_submit_holds(app, captured) {
+                paint_live_submit_from_parked_effects(app, captured);
+            }
+            clear_composer_after_live_submit(app);
+            drop_queued_copies_of(app, captured);
+            return;
+        }
+    }
     if !bus_enter_live_submit_holds(app, captured) && parked_live_submit_effect(app, captured) {
         paint_live_submit_from_parked_effects(app, captured);
     }
@@ -902,3 +944,7 @@ fn live_bus_home() -> std::path::PathBuf {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(xai_grok_config::grok_home)
 }
+
+#[cfg(test)]
+#[path = "bus_mid_text_goal_tests.rs"]
+mod bus_mid_text_goal_tests;

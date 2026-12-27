@@ -846,6 +846,95 @@ impl AgentView {
     }
 }
 
+/// Parsed user texts from chat_history.jsonl, reused while the file's path,
+/// length, and modified time stay the same.
+mod chat_history_cache {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::SystemTime;
+
+    const MAX_CACHED_FILES: usize = 32;
+
+    struct Entry {
+        len: u64,
+        modified: SystemTime,
+        texts: Arc<Vec<String>>,
+        last_used: u64,
+    }
+
+    #[derive(Default)]
+    struct Cache {
+        entries: HashMap<PathBuf, Entry>,
+        clock: u64,
+    }
+
+    fn read_uncached(path: &std::path::Path) -> Option<Arc<Vec<String>>> {
+        std::fs::read_to_string(path).ok().map(|blob| {
+            Arc::new(xai_grok_shell::session::prompt_wal::user_texts_from_chat_history_jsonl(&blob))
+        })
+    }
+
+    pub(super) fn user_texts(path: PathBuf) -> Option<Arc<Vec<String>>> {
+        static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+        let mut cache = CACHE
+            .get_or_init(|| Mutex::new(Cache::default()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // Take metadata before reading so a concurrent write is detected on
+        // the next paint.
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            cache.entries.remove(&path);
+            return read_uncached(&path);
+        };
+        let Ok(modified) = metadata.modified() else {
+            cache.entries.remove(&path);
+            return read_uncached(&path);
+        };
+        let len = metadata.len();
+        cache.clock = cache.clock.wrapping_add(1);
+        let now = cache.clock;
+        if let Some(entry) = cache.entries.get_mut(&path)
+            && entry.len == len
+            && entry.modified == modified
+        {
+            entry.last_used = now;
+            return Some(Arc::clone(&entry.texts));
+        }
+
+        cache.entries.remove(&path);
+        let texts = read_uncached(&path)?;
+        if cache.entries.len() >= MAX_CACHED_FILES
+            && let Some(oldest) = cache
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(path, _)| path.clone())
+        {
+            cache.entries.remove(&oldest);
+        }
+        cache.entries.insert(
+            path,
+            Entry {
+                len,
+                modified,
+                texts: Arc::clone(&texts),
+                last_used: now,
+            },
+        );
+        Some(texts)
+    }
+}
+
+impl AgentView {
+    pub(crate) fn cached_chat_history_user_texts(
+        path: std::path::PathBuf,
+    ) -> Option<std::sync::Arc<Vec<String>>> {
+        chat_history_cache::user_texts(path)
+    }
+}
+
 #[cfg(test)]
 mod queue_edit_routing_tests {
     use super::test_fixtures::{
@@ -2457,3 +2546,215 @@ mod watcher_tests {
 #[cfg(test)]
 #[path = "queue_send_now_offer_tests.rs"]
 mod queue_send_now_offer_tests;
+
+#[cfg(test)]
+mod chat_history_paint_cache_tests {
+    use crate::app::agent::{AgentId, AgentState, QueueEntryKind, QueuedPrompt};
+    use crate::scrollback::block::RenderBlock;
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime};
+
+    fn history(texts: &[&str]) -> String {
+        texts
+            .iter()
+            .map(|text| {
+                format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "type": "user",
+                        "content": [{"type": "text", "text": text}],
+                    })
+                )
+            })
+            .collect()
+    }
+
+    fn path(cwd: &std::path::Path, sid: &str) -> PathBuf {
+        xai_grok_shell::session::prompt_wal::chat_history_path(cwd.to_string_lossy().as_ref(), sid)
+            .expect("chat_history.jsonl path")
+    }
+
+    fn write(path: &std::path::Path, content: &str, modified: SystemTime) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    }
+
+    fn queue(agent: &mut crate::app::agent_view::AgentView, texts: &[&str]) {
+        agent.session.pending_prompts.clear();
+        agent.shared_queue.clear();
+        for (i, text) in texts.iter().enumerate() {
+            agent.session.pending_prompts.push_back(QueuedPrompt::plain(
+                (i + 1) as u64,
+                *text,
+                QueueEntryKind::Prompt,
+            ));
+        }
+    }
+
+    fn remaining(agent: &crate::app::agent_view::AgentView) -> Vec<String> {
+        agent
+            .session
+            .pending_prompts
+            .iter()
+            .map(|p| p.text.clone())
+            .collect()
+    }
+
+    #[test]
+    #[serial_test::serial(GROK_HOME)]
+    fn sync_queue_pane_drops_row_matching_history_only_human_turn_when_scrollback_is_non_empty() {
+        let grok_home = tempfile::tempdir().unwrap();
+        let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", grok_home.path());
+        let proj = tempfile::tempdir().unwrap();
+        let sid = "paint-cache-nonempty-scrollback";
+        let compacted = "Human turn removed from scrollback by compaction";
+        let live = "Human turn still visible in scrollback";
+        let unsent = "Follow-up that has not been sent";
+        write(
+            &path(proj.path(), sid),
+            &history(&[compacted, live]),
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+        );
+
+        let mut app = crate::app::app_view::tests::test_app_with_agent();
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        agent.session.session_id = Some(sid.into());
+        agent.session.cwd = proj.path().to_path_buf();
+        agent.session.state = AgentState::TurnRunning;
+        agent.scrollback.push_block(RenderBlock::user_prompt(live));
+        assert!(!agent.scrollback.is_empty());
+        assert!(
+            !agent
+                .committed_human_turn_texts(true, false)
+                .iter()
+                .any(|t| t == compacted)
+        );
+
+        for _ in 0..2 {
+            queue(agent, &[compacted, live, unsent]);
+            agent.sync_queue_pane();
+            assert_eq!(remaining(agent), vec![unsent.to_string()]);
+            assert_eq!(agent.queue.entry_texts(), vec![unsent]);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(GROK_HOME)]
+    fn sync_queue_pane_reuses_chat_history_when_path_len_and_mtime_are_unchanged() {
+        let grok_home = tempfile::tempdir().unwrap();
+        let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", grok_home.path());
+        let proj = tempfile::tempdir().unwrap();
+        let sid = "paint-cache-unchanged-history";
+        let first = "Recorded human prompt alpha";
+        let second = "Recorded human prompt bravo";
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let file = path(proj.path(), sid);
+        write(&file, &history(&[first]), modified);
+
+        let mut app = crate::app::app_view::tests::test_app_with_agent();
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        agent.session.session_id = Some(sid.into());
+        agent.session.cwd = proj.path().to_path_buf();
+        agent.session.state = AgentState::TurnRunning;
+        agent
+            .scrollback
+            .push_block(RenderBlock::user_prompt("Visible live human turn"));
+        queue(agent, &[first]);
+        agent.sync_queue_pane();
+        assert!(remaining(agent).is_empty());
+
+        // Change only the bytes on disk. With the same path, length, and
+        // modified time, a cached paint must keep using the parsed texts.
+        write(&file, &history(&[second]), modified);
+        let meta = std::fs::metadata(&file).unwrap();
+        assert_eq!(meta.len(), history(&[first]).len() as u64);
+        assert_eq!(meta.modified().unwrap(), modified);
+
+        for _ in 0..5 {
+            queue(agent, &[first, second]);
+            agent.sync_queue_pane();
+            assert_eq!(
+                remaining(agent),
+                vec![second.to_string()],
+                "repeated paints must not reread chat_history.jsonl when its path, length, and modified time are unchanged"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(GROK_HOME)]
+    fn sync_queue_pane_rereads_chat_history_when_path_len_or_mtime_changes() {
+        let grok_home = tempfile::tempdir().unwrap();
+        let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", grok_home.path());
+        let proj = tempfile::tempdir().unwrap();
+        let sid = "paint-cache-invalidation";
+        let other_sid = "paint-cache-other-session";
+        let alpha = "Recorded human prompt alpha";
+        let bravo = "Recorded human prompt bravo";
+        let charlie = "Recorded human prompt charlie";
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t1 = t0 + Duration::from_secs(10);
+        let file = path(proj.path(), sid);
+
+        let mut app = crate::app::app_view::tests::test_app_with_agent();
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        agent.session.session_id = Some(sid.into());
+        agent.session.cwd = proj.path().to_path_buf();
+        agent.session.state = AgentState::TurnRunning;
+
+        // A missing file contributes nothing; creating it is picked up.
+        queue(agent, &[alpha]);
+        agent.sync_queue_pane();
+        assert_eq!(remaining(agent), vec![alpha.to_string()]);
+
+        write(&file, &history(&[alpha]), t0);
+        queue(agent, &[alpha, bravo, charlie]);
+        agent.sync_queue_pane();
+        assert_eq!(
+            remaining(agent),
+            vec![bravo.to_string(), charlie.to_string()]
+        );
+
+        // Same length, different modified time.
+        write(&file, &history(&[bravo]), t1);
+        queue(agent, &[alpha, bravo, charlie]);
+        agent.sync_queue_pane();
+        assert_eq!(
+            remaining(agent),
+            vec![alpha.to_string(), charlie.to_string()]
+        );
+
+        // Different length, same modified time.
+        write(&file, &history(&[bravo, charlie]), t1);
+        queue(agent, &[alpha, bravo, charlie]);
+        agent.sync_queue_pane();
+        assert_eq!(remaining(agent), vec![alpha.to_string()]);
+
+        // Different path with the same length and modified time.
+        write(
+            &path(proj.path(), other_sid),
+            &history(&[alpha, charlie]),
+            t1,
+        );
+        agent.session.session_id = Some(other_sid.into());
+        queue(agent, &[alpha, bravo, charlie]);
+        agent.sync_queue_pane();
+        assert_eq!(remaining(agent), vec![bravo.to_string()]);
+
+        // Deleting the file drops the cached texts.
+        agent.session.session_id = Some(sid.into());
+        std::fs::remove_file(&file).unwrap();
+        queue(agent, &[alpha, bravo, charlie]);
+        agent.sync_queue_pane();
+        assert_eq!(
+            remaining(agent),
+            vec![alpha.to_string(), bravo.to_string(), charlie.to_string()]
+        );
+    }
+}

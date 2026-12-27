@@ -580,3 +580,233 @@ fn open_block_viewer_skips_image_viewer_when_no_graphics() {
         "image_viewer modal should not open on terminals without a graphics protocol"
     );
 }
+
+const EXPAND_LONG_PROMPT: &str =
+    "first line of the prompt\nsecond line\nthird line\nfourth hidden line";
+const EXPAND_LONG_IMAGE_PROMPT: &str =
+    "Here.\n\n1. [Image #1]\n2. more of the folded prompt body\n3. still hidden until expand";
+const EXPAND_SHORT_IMAGE_PROMPT: &str = "[Image #1] look at this screenshot\nsecond line of the image prompt\nthird line with hidden ending";
+
+fn press_transcript_key(app: &mut AppView, key: crossterm::event::KeyEvent) {
+    let registry = crate::actions::ActionRegistry::defaults();
+    let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+    let outcome = agent.handle_input(&crossterm::event::Event::Key(key), &registry);
+    if let crate::app::app_view::InputOutcome::Action(action) = outcome {
+        dispatch(action, app);
+    }
+}
+
+fn press_transcript_enter(app: &mut AppView) {
+    press_transcript_key(
+        app,
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ),
+    );
+}
+
+fn app_with_selected_transcript_block(
+    block: RenderBlock,
+    mode: Option<crate::scrollback::types::DisplayMode>,
+    width: u16,
+) -> AppView {
+    let mut app = test_app_with_agent();
+    let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+    agent.scrollback.push_block(block);
+    if let Some(mode) = mode {
+        agent
+            .scrollback
+            .entry_mut(0)
+            .unwrap()
+            .set_display_mode(mode);
+        let id = agent.scrollback.entry(0).unwrap().id;
+        agent.scrollback.mark_structurally_dirty(id);
+    }
+    agent.scrollback.prepare_layout(width, 40);
+    agent.scrollback.set_selected(Some(0));
+    agent.active_pane = ActivePane::Scrollback;
+    app
+}
+
+fn rendered_transcript_entry(agent: &AgentView, width: u16) -> String {
+    let entry = agent.scrollback.entry(0).unwrap();
+    let appearance = crate::appearance::AppearanceConfig::default();
+    let ctx = entry.context(width, &appearance, None);
+    entry
+        .output_uncached(&ctx)
+        .lines
+        .iter()
+        .map(|line| {
+            line.content
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn enter_expands_selected_collapsed_user_prompt() {
+    use crate::scrollback::types::DisplayMode;
+    for mode in [DisplayMode::Collapsed, DisplayMode::Truncated] {
+        let mut app = app_with_selected_transcript_block(
+            RenderBlock::user_prompt(EXPAND_LONG_PROMPT),
+            Some(mode),
+            80,
+        );
+        assert!(
+            app.agents[&AgentId(0)]
+                .scrollback
+                .entry(0)
+                .unwrap()
+                .is_foldable()
+        );
+        press_transcript_enter(&mut app);
+        let agent = &app.agents[&AgentId(0)];
+        assert_eq!(
+            agent.scrollback.entry(0).unwrap().display_mode,
+            DisplayMode::Expanded,
+            "Enter must expand a {mode:?} user prompt"
+        );
+        assert!(agent.block_viewer.is_none());
+        assert!(rendered_transcript_entry(agent, 80).contains("fourth hidden line"));
+
+        // Once expanded, Enter keeps its previous viewer behavior.
+        let registry = crate::actions::ActionRegistry::defaults();
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        let outcome = agent.handle_input(
+            &crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            )),
+            &registry,
+        );
+        assert!(
+            matches!(
+                outcome,
+                crate::app::app_view::InputOutcome::Action(Action::OpenBlockViewer)
+            ),
+            "Enter on an expanded prompt still opens the viewer, got {outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn enter_on_selected_collapsed_image_prompt_expands() {
+    use crate::scrollback::types::DisplayMode;
+    for (text, width, foldable, hidden) in [
+        (
+            EXPAND_LONG_IMAGE_PROMPT,
+            80,
+            true,
+            "still hidden until expand",
+        ),
+        (EXPAND_SHORT_IMAGE_PROMPT, 24, false, "ending"),
+    ] {
+        for mode in [DisplayMode::Collapsed, DisplayMode::Truncated] {
+            let mut app = app_with_selected_transcript_block(
+                RenderBlock::user_prompt(text),
+                Some(mode),
+                width,
+            );
+            let agent = &app.agents[&AgentId(0)];
+            assert_eq!(
+                agent.scrollback.entry(0).unwrap().is_foldable(),
+                foldable,
+                "fixture foldability for {text:?}"
+            );
+            let before = rendered_transcript_entry(agent, width);
+            assert!(before.contains('…'), "fixture must hide content: {before}");
+            assert!(
+                !before.contains(hidden),
+                "fixture must hide content: {before}"
+            );
+
+            press_transcript_enter(&mut app);
+
+            let agent = &app.agents[&AgentId(0)];
+            assert_eq!(
+                agent.scrollback.entry(0).unwrap().display_mode,
+                DisplayMode::Expanded,
+                "Enter must expand the {mode:?} [Image #1] prompt"
+            );
+            assert!(agent.block_viewer.is_none());
+            assert!(agent.toast.is_none(), "Enter must not open an image viewer");
+            let after = rendered_transcript_entry(agent, width);
+            assert!(
+                after.contains(hidden),
+                "expanded prompt shows hidden text: {after}"
+            );
+        }
+    }
+}
+
+#[test]
+fn enter_expands_collapsed_tool_before_opening_its_viewer() {
+    use crate::scrollback::blocks::{SearchFileMatch, SearchLineMatch};
+    use crate::scrollback::types::DisplayMode;
+
+    let mut app = app_with_selected_transcript_block(
+        RenderBlock::search(
+            "fn main",
+            1,
+            vec![SearchFileMatch {
+                path: "src/main.rs".into(),
+                matches: vec![SearchLineMatch {
+                    line_number: 1,
+                    content: "fn main() {}".into(),
+                }],
+            }],
+        ),
+        Some(DisplayMode::Collapsed),
+        80,
+    );
+    press_transcript_enter(&mut app);
+    let agent = &app.agents[&AgentId(0)];
+    assert_eq!(
+        agent.scrollback.entry(0).unwrap().display_mode,
+        DisplayMode::Expanded
+    );
+    assert!(agent.block_viewer.is_none());
+
+    press_transcript_enter(&mut app);
+    assert!(
+        app.agents[&AgentId(0)].block_viewer.is_some(),
+        "a second Enter opens the expanded tool in the viewer"
+    );
+}
+
+#[test]
+fn enter_expands_collapsed_image_tool_instead_of_opening_os_viewer() {
+    use crate::scrollback::types::DisplayMode;
+    use crate::terminal::image::{GraphicsProtocol, set_protocol_for_test};
+
+    let dir = tempfile::tempdir().unwrap();
+    let image_path = dir.path().join("referenced.png");
+    std::fs::write(&image_path, make_test_png(20, 10)).unwrap();
+    let mut app = app_with_selected_transcript_block(
+        RenderBlock::ToolCall(ToolCallBlock::Other(
+            crate::scrollback::blocks::OtherToolCallBlock::new("image_tool", "saved image")
+                .with_output(format!("Saved image: {}", image_path.display())),
+        )),
+        Some(DisplayMode::Collapsed),
+        80,
+    );
+    let _guard = set_protocol_for_test(GraphicsProtocol::Kitty);
+    press_transcript_enter(&mut app);
+    let agent = &app.agents[&AgentId(0)];
+    assert_eq!(
+        agent.scrollback.entry(0).unwrap().display_mode,
+        DisplayMode::Expanded,
+        "Enter must expand the collapsed image tool"
+    );
+    assert!(agent.block_viewer.is_none());
+    assert!(
+        agent.toast.is_none(),
+        "expanding must not open the OS image viewer, got {:?}",
+        agent.toast
+    );
+}

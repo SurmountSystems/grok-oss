@@ -1701,7 +1701,7 @@ async fn planner_runtime_cancelled_pauses_as_planner() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn planner_missing_plan_file_pauses_goal() {
+async fn planner_missing_plan_file_keeps_goal_active() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -1713,7 +1713,11 @@ async fn planner_missing_plan_file_pauses_goal() {
 
             let snap = actor.goal_tracker.lock().snapshot().cloned().unwrap();
             assert!(snap.plan_file.is_none());
-            assert!(snap.status.is_paused());
+            assert_eq!(
+                snap.status,
+                crate::session::goal_tracker::GoalStatus::Active
+            );
+            assert!(snap.pause_message.is_none());
         })
         .await;
 }
@@ -2559,3 +2563,6 @@ mod goal_two_failed_subagents_pause_tests;
 
 #[path = "goal_nix_justfile_lockfile_pause_tests.rs"]
 mod goal_nix_justfile_lockfile_pause_tests;
+
+#[path = "goal_empty_research_pause_tests.rs"]
+mod goal_empty_research_pause_tests;

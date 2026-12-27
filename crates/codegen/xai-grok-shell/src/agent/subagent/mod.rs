@@ -997,6 +997,7 @@ async fn read_parent_sampling_config(
                 pool_token_refresher: ctx.sampling_config.pool_token_refresher.clone(),
                 pool_event_observer: ctx.sampling_config.pool_event_observer.clone(),
                 pool_health_probe: ctx.sampling_config.pool_health_probe.clone(),
+                pool_cooldown_probe: ctx.sampling_config.pool_cooldown_probe.clone(),
                 pool_headroom_order: ctx.sampling_config.pool_headroom_order.clone(),
             };
             let model_id = ctx.model_id.clone();

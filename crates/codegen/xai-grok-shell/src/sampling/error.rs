@@ -105,6 +105,31 @@ pub(crate) fn idle_timeout_user_message(elapsed_secs: u64) -> String {
     format!("The model stopped responding after {elapsed_secs}s.")
 }
 
+/// User-facing copy for an idle timeout, using the timeout carried by the error itself.
+/// Falls back to the session's configured timeout only when the error carries no duration.
+pub(crate) fn idle_timeout_info_user_message(
+    error: &xai_grok_sampler::SamplingErrorInfo,
+    fallback_secs: u64,
+) -> String {
+    fn seconds(value: &str) -> Option<u64> {
+        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        value.parse().ok()
+    }
+    let message = error.message.as_str();
+    let actual = message
+        .strip_prefix("inference idle timeout after ")
+        .and_then(|rest| rest.strip_suffix("s with no chunks"))
+        .or_else(|| {
+            message
+                .strip_prefix("The model stopped responding after ")
+                .and_then(|rest| rest.strip_suffix("s."))
+        })
+        .and_then(seconds);
+    idle_timeout_user_message(actual.unwrap_or(fallback_secs))
+}
+
 /// Map a `SamplingError` to an ACP `Error` for client-facing responses.
 /// This stays in xai-grok-shell because it depends on `agent_client_protocol::v1::schema::Error`.
 pub(crate) fn map_sampling_err_to_acp(err: SamplingError) -> acp::Error {

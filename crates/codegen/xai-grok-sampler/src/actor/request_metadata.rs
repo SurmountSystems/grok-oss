@@ -33,6 +33,7 @@ pub(crate) struct CompletionState {
     tx: Option<oneshot::Sender<CollectedSamplingResult>>,
     doom_loop_signals: Vec<String>,
     doom_loop_recovery_attempts: Vec<DoomLoopRecoveryAttempt>,
+    pub(crate) pool_cooldown_waits: u32,
 }
 
 impl CompletionState {
@@ -41,6 +42,7 @@ impl CompletionState {
             tx,
             doom_loop_signals: Vec::new(),
             doom_loop_recovery_attempts: Vec::new(),
+            pool_cooldown_waits: 0,
         }
     }
 

@@ -1435,6 +1435,22 @@ fn install_pooled_live_failover(
                 })
             })
     })));
+    let cooldown_home = home.to_path_buf();
+    config.pool_cooldown_probe = Some(std::sync::Arc::new(Box::new(move |user_id: &str| {
+        let now = jiff::Timestamp::now();
+        super::SuperGrokPool::open(&cooldown_home)
+            .load_slots()
+            .ok()
+            .and_then(|slots| {
+                slots
+                    .iter()
+                    .find(|slot| slot.user_id == user_id)
+                    .and_then(|slot| slot.reset_time)
+            })
+            .filter(|reset| *reset > now)
+            .and_then(|reset| std::time::Duration::try_from(reset.duration_since(now)).ok())
+            .unwrap_or(std::time::Duration::ZERO)
+    })));
     // Mid-turn failover order: most headroom first, read when it is needed.
     let headroom_home = home.to_path_buf();
     config.pool_headroom_order = Some(std::sync::Arc::new(Box::new(move || {

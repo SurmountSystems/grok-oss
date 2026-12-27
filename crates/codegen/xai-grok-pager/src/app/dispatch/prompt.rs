@@ -813,9 +813,14 @@ fn enqueue_if_interject_dropped(
     effects
 }
 
-/// `/goal clear` while a turn is running: dismiss the card now, enqueue the
-/// shell builtin, and do not interject. Nested work keeps running.
-fn enqueue_goal_clear_without_interject(
+/// Prompt ids for /goal clear sent while another turn is running.
+/// Their responses must not finish or otherwise change the running turn.
+const MID_TURN_GOAL_CLEAR_PROMPT_PREFIX: &str = "mid-turn-goal-clear-";
+
+/// /goal clear while a turn is running: dismiss the card now and send the
+/// shell builtin immediately, without interjecting or cancelling anything.
+/// Nested work keeps running.
+fn send_goal_clear_without_interject(
     app: &mut AppView,
     id: AgentId,
     text: String,
@@ -828,30 +833,67 @@ fn enqueue_goal_clear_without_interject(
     if let Some(g) = agent.goal_state.take() {
         agent.last_cleared_goal_id = Some(g.goal_id);
     }
+    let Some(session_id) = agent.session.session_id.clone() else {
+        // No session can receive the command yet; keep the queued fallback.
+        agent.append_prompt_wal(
+            xai_grok_shell::session::prompt_wal::PromptWalKind::Queue,
+            &text,
+            &[],
+        );
+        agent.start_pending_live_prompt_task(&text);
+        agent.session.enqueue_prompt(text.clone());
+        if consume_input {
+            let (_, images, chip_elements) = agent.prompt.stash().into_submission();
+            let mut untaken = attach_prompt_state_to_last_queued(
+                agent,
+                images,
+                chip_elements,
+                &mut app.pending_image_notices,
+            );
+            crate::prompt_images::drain_and_cleanup(
+                crate::prompt_images::SessionPathPolicy::Preserve,
+                &mut untaken,
+            );
+            agent.prompt.set_text("");
+            agent.clear_sent_human_from_plan_feedback_draft(&text);
+        }
+        persist_pending_prompts(agent);
+        return vec![];
+    };
+
+    let command = "/goal clear".to_string();
+    let prompt_id = format!(
+        "{MID_TURN_GOAL_CLEAR_PROMPT_PREFIX}{}",
+        uuid::Uuid::new_v4()
+    );
     agent.append_prompt_wal(
-        xai_grok_shell::session::prompt_wal::PromptWalKind::Queue,
-        &text,
+        xai_grok_shell::session::prompt_wal::PromptWalKind::Send,
+        &command,
         &[],
     );
-    agent.start_pending_live_prompt_task(&text);
-    agent.session.enqueue_prompt(text.clone());
     if consume_input {
-        let (_, images, chip_elements) = agent.prompt.stash().into_submission();
-        let mut untaken = attach_prompt_state_to_last_queued(
-            agent,
-            images,
-            chip_elements,
-            &mut app.pending_image_notices,
-        );
+        let (_, mut images, _) = agent.prompt.stash().into_submission();
+        if !images.is_empty() {
+            app.pending_image_notices
+                .push(agent.images_dropped_by_command_notice(
+                    images.len(),
+                    crate::app::agent_view::ImagesDroppedBy::SlashAction("goal".into()),
+                ));
+        }
         crate::prompt_images::drain_and_cleanup(
             crate::prompt_images::SessionPathPolicy::Preserve,
-            &mut untaken,
+            &mut images,
         );
         agent.prompt.set_text("");
         agent.clear_sent_human_from_plan_feedback_draft(&text);
     }
-    persist_pending_prompts(agent);
-    vec![]
+    vec![Effect::SendPrompt {
+        agent_id: id,
+        session_id,
+        text: command,
+        prompt_id,
+        skill_token_ranges: Vec::new(),
+    }]
 }
 
 /// Nested specialist finish must not close Isolated Preview. `/plan`
@@ -1124,13 +1166,11 @@ impl crate::app::agent_view::AgentView {
         }
         if include_chat_history && let Some(sid) = self.session.session_id.as_ref() {
             let cwd = self.session.cwd.to_string_lossy();
-            if let Some(blob) =
+            if let Some(history) =
                 xai_grok_shell::session::prompt_wal::chat_history_path(cwd.as_ref(), sid.0.as_ref())
-                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .and_then(Self::cached_chat_history_user_texts)
             {
-                texts.extend(
-                    xai_grok_shell::session::prompt_wal::user_texts_from_chat_history_jsonl(&blob),
-                );
+                texts.extend(history.iter().cloned());
             }
         }
         texts
@@ -1806,15 +1846,15 @@ pub(super) fn dispatch_send_prompt_submission(
                 // Mid-turn Enter: slash PassThrough that is not a named hold
                 // (including `/goal ...`) merges into this turn via
                 // `x.ai/interject`. `/goal clear` is not that path: dismiss
-                // the card immediately and enqueue the shell builtin so it
-                // runs when the actor can, without steering the model.
+                // the card immediately and send the shell builtin now,
+                // without steering the model.
                 // Named `/queue /finish` still waits. Send now of
                 // an already-queued `/goal` row is GoalSet (`SendPromptNow`
                 // in `force_interject_queue_row`), a different path. Idle
                 // `/goal` still enqueues as GoalSet.
                 if consume_input && agent.session.state.is_turn_running() {
                     if crate::slash::queue_schedule::is_goal_clear_slash(&pass_text) {
-                        return enqueue_goal_clear_without_interject(
+                        return send_goal_clear_without_interject(
                             app,
                             id,
                             pass_text,
@@ -1896,7 +1936,7 @@ pub(super) fn dispatch_send_prompt_submission(
         // explicit InterjectPrompt path (`SendInterject`), not cancel-and-send.
         if consume_input && agent.session.state.is_turn_running() {
             if crate::slash::queue_schedule::is_goal_clear_slash(&text) {
-                return enqueue_goal_clear_without_interject(app, id, text, consume_input);
+                return send_goal_clear_without_interject(app, id, text, consume_input);
             }
             let named_live_l2 = matches!(
                 interject::overlay_operator_clarify(agent),
@@ -2432,6 +2472,19 @@ pub(super) fn handle_prompt_response(
     http_status: Option<u16>,
     prompt_id: Option<String>,
 ) -> Vec<Effect> {
+    if prompt_id
+        .as_deref()
+        .is_some_and(|pid| pid.starts_with(MID_TURN_GOAL_CLEAR_PROMPT_PREFIX))
+    {
+        // This side request clears the goal without ending the running turn.
+        if let Err(error) = result
+            && let Some(agent) = app.agents.get_mut(&agent_id)
+        {
+            agent.show_toast(&format!("Could not clear the goal: {error}"));
+        }
+        return vec![];
+    }
+
     // A server-authoritative queued prompt may have drained into the running slot while this turn was still finishing
     // The leader's `running_prompt_id` broadcast can arrive before this `PromptResponse`
     // Take any stashed adoption now; it is applied after `finish_turn` clears `current_prompt_id` below
@@ -2751,6 +2804,16 @@ pub(super) fn handle_prompt_response(
 
         let was_bash_turn = agent.bash_turn;
         finish_turn_view(agent, TurnEnd::Completed);
+        // A failed revision is no longer being revised. Keep plan mode itself.
+        if result.is_err()
+            && pending_adoption.is_none()
+            && matches!(
+                agent.plan_feedback_in_flight,
+                Some(PlanFeedbackInFlight::Revising | PlanFeedbackInFlight::Clarifying)
+            )
+        {
+            agent.plan_feedback_in_flight = None;
+        }
         // Worker threads go idle holding this turn's freed pages, and jemalloc on macOS has no decay thread to return them.
         // Here, not in `finish_turn_view`: that also runs on the animation tick, where purges must wait for the frame to draw.
         crate::memory_release::release_retained_memory("turn-end");
@@ -2875,6 +2938,35 @@ pub(super) fn handle_prompt_response(
 
         // Credit-limit (403 legacy / 402 pool): strip stale error blocks, then do a one-shot subscription re-check
         // If the tier changed (user upgraded mid-session), the stashed prompt is retried automatically; otherwise the upsell is shown
+        if credit_limit_blocked
+            && let Some(pool) =
+                super::billing::pooled_credit_limit(result.as_ref().err().map(String::as_str))
+        {
+            // Pooled mode: report the pool itself. Do not recheck one account's
+            // subscription or offer to buy credits for it.
+            let to_remove: Vec<usize> = super::auth::trailing_session_events(&agent.scrollback)
+                .filter(|(_, ev)| {
+                    matches!(
+                        ev,
+                        SessionEvent::RequestFailed { .. }
+                            | SessionEvent::RetryFailed { .. }
+                            | SessionEvent::TurnFailed { .. }
+                    )
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            for idx in to_remove {
+                agent.scrollback.remove_from(idx);
+            }
+            if let Some(p) = pending_adoption {
+                agent.discard_pending_adoption_updates(&p.prompt_id);
+            }
+            agent.session.credit_limit_blocked = false;
+            super::billing::open_pooled_credit_limit(agent, &pool);
+            let drain = super::queue::maybe_drain_queue(agent, &mut app.pending_image_notices);
+            super::queue::note_peek_page_flip(app, agent_id, drain.page_flip_entry);
+            return drain.effects;
+        }
         if credit_limit_blocked {
             // Strip stale error blocks that were pushed before the credit-limit was detected
             let to_remove: Vec<usize> = super::auth::trailing_session_events(&agent.scrollback)

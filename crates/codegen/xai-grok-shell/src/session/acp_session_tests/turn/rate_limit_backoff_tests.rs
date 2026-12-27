@@ -77,6 +77,17 @@ pub(super) async fn actor_under_test(
     retry_policy: xai_grok_sampler::RetryPolicy,
     transient_retry_enabled: bool,
 ) -> (Arc<SessionActor>, CapturedRetries) {
+    actor_under_test_with_idle_timeout(server, session, retry_policy, transient_retry_enabled, None)
+        .await
+}
+
+pub(super) async fn actor_under_test_with_idle_timeout(
+    server: &MockInferenceServer,
+    session: SessionKind,
+    retry_policy: xai_grok_sampler::RetryPolicy,
+    transient_retry_enabled: bool,
+    idle_timeout: Option<Duration>,
+) -> (Arc<SessionActor>, CapturedRetries) {
     // process_default() SharedRateLimitStore waits SystemTime; paused
     // tests auto-advance the tokio timeout without completing that wait.
     unsafe { std::env::set_var("GROK_DISABLE_SHARED_RATE_LIMIT", "1") };
@@ -114,6 +125,9 @@ pub(super) async fn actor_under_test(
     actor.transient_retry_enabled = transient_retry_enabled;
     // The per-turn config push carries the shell's max_retries; mirror the policy.
     actor.max_retries = sampler_max_retries;
+    if let Some(idle_timeout) = idle_timeout {
+        actor.inference_idle_timeout = idle_timeout;
+    }
 
     let mut cfg = actor
         .chat_state_handle

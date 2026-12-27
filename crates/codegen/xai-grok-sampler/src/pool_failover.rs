@@ -414,6 +414,133 @@ fn fail_over_to_healthy_slot(
     }
 }
 
+/// Longest cooldown a pooled request waits for before giving up.
+pub const SHORT_POOL_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Remaining shared cooldown of a pool slot by user id.
+pub type SharedPoolCooldownProbe = Arc<Box<dyn Fn(&str) -> Duration + Send + Sync>>;
+
+/// Remaining cooldown for one slot, or None when the slot cannot be used again
+/// soon (empty key or a credential recorded as exhausted).
+fn slot_cooldown_remaining(
+    config: &SamplerConfig,
+    entry: &crate::auth::AuthEntry,
+) -> Option<Duration> {
+    let key = entry.api_key.trim();
+    if key.is_empty() || crate::exhausted_identity::is_credential_exhausted(key) {
+        return None;
+    }
+    let mut remaining = crate::limits::store_for_config(config)
+        .remaining(&crate::limits::provider_key_for_secret(config, key));
+    if let Ok(map) = health().lock()
+        && let Some(until) = map.get(&slot_health_key(config, entry))
+    {
+        remaining = remaining.max(until.saturating_duration_since(Instant::now()));
+    }
+    let user = entry.user_id.trim();
+    if !user.is_empty() {
+        if let Some(probe) = config.pool_cooldown_probe.as_ref() {
+            remaining = remaining.max(probe(user));
+        } else if config
+            .pool_health_probe
+            .as_ref()
+            .is_some_and(|probe| probe(user))
+        {
+            // The shared probe only says the slot is out; its reset is unknown.
+            return None;
+        }
+    }
+    Some(remaining)
+}
+
+/// The slot whose cooldown ends first, when that cooldown is short.
+fn earliest_short_cooldown(config: &SamplerConfig) -> Option<(usize, Duration)> {
+    config
+        .auth_pool
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, entry)| {
+            slot_cooldown_remaining(config, entry)
+                .filter(|wait| *wait <= SHORT_POOL_COOLDOWN)
+                .map(|wait| (idx, wait))
+        })
+        .min_by_key(|(_, wait)| *wait)
+}
+
+/// Outcome of waiting for a briefly cooling pool slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PoolCooldownWait {
+    /// The live key is now a pool slot that can take the request.
+    Retry { reason: String },
+    /// No slot becomes available soon.
+    Unavailable,
+    /// The request was cancelled while waiting.
+    Cancelled,
+}
+
+/// After AllSlotsOut, wait for the earliest short cooldown and select that slot.
+/// Long cooldowns (exhausted credits, rejected credentials) are not waited for.
+pub async fn wait_for_short_pool_cooldown(
+    config: &mut SamplerConfig,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> PoolCooldownWait {
+    if config.auth_pool.is_empty() {
+        return PoolCooldownWait::Unavailable;
+    }
+    let Some((_, wait)) = earliest_short_cooldown(config) else {
+        return PoolCooldownWait::Unavailable;
+    };
+    if !wait.is_zero() {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return PoolCooldownWait::Cancelled,
+            _ = tokio::time::sleep(wait + Duration::from_millis(5)) => {}
+        }
+    }
+    if cancel.is_cancelled() {
+        return PoolCooldownWait::Cancelled;
+    }
+    let mut order: Vec<usize> = (0..config.auth_pool.len()).collect();
+    if let Some(headroom) = config.pool_headroom_order.as_ref() {
+        let ranked = headroom();
+        order.sort_by_key(|&idx| {
+            config
+                .auth_pool
+                .get(idx)
+                .and_then(|entry| ranked.iter().position(|id| id == entry.user_id.trim()))
+                .unwrap_or(usize::MAX)
+        });
+    }
+    let Some(idx) = order.into_iter().find(|&idx| {
+        config
+            .auth_pool
+            .get(idx)
+            .is_some_and(|e| is_healthy(config, e))
+    }) else {
+        return PoolCooldownWait::Unavailable;
+    };
+    let Some(entry) = config.auth_pool.get(idx) else {
+        return PoolCooldownWait::Unavailable;
+    };
+    let key = entry.api_key.trim().to_owned();
+    config.failover_api_keys.retain(|k| k.trim() != key);
+    config.api_key = Some(key);
+    clear_bearer_resolver_for_pool_slot(config);
+    emit(
+        config,
+        PoolFailoverEvent {
+            action: "failed_over",
+            from_slot: 0,
+            to_slot: Some(idx + 1),
+            reason: "cooldown_reset",
+            slots: config.auth_pool.len(),
+        },
+    );
+    PoolCooldownWait::Retry {
+        reason: format!("pool cooldown ended; trying pool slot {}", idx + 1),
+    }
+}
+
 /// True when the live key is one of the pool slots in auth_pool.
 pub fn active_key_is_pool_slot(config: &SamplerConfig) -> bool {
     let active = config.api_key.as_deref().unwrap_or("").trim();

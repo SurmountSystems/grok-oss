@@ -274,7 +274,7 @@ pub(crate) async fn apply(
     let _ = is_family_switch;
     let (tx, rx) = oneshot::channel();
     let _ = handle.cmd_tx.send(SessionCommand::SetSessionModel {
-        sampling_config: model_sampling,
+        sampling_config: Box::new(model_sampling),
         use_concise,
         apply_prompt_override,
         skip_prompt_rewrite: did_rebuild || model_unchanged,
