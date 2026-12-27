@@ -529,6 +529,10 @@ fn included_chip_usage_pct(
     if identity != crate::views::credit_bar::SamplingIdentityKind::SuperGrokSession {
         return None;
     }
+    let pooled = xai_grok_shell::auth::pool_usage_snapshot_report(&header_reading_grok_home());
+    if pooled.mode == "pooled" {
+        return pooled.total.used_pct.filter(|pct| pct.is_finite());
+    }
     if !xai_grok_shell::auth::limits_pins::next_request_draws_included_period_limits() {
         return None;
     }
@@ -9511,10 +9515,14 @@ mod status_credits_meter_tests {
     /// paint the 15-minute window, the 24-hour window, business, personal,
     /// SuperGrok period, or behind linear burn.
     #[test]
+    #[serial_test::serial]
     fn status_row_paints_weekly_limits_used_and_hover_shows_percent_remaining() {
         use crate::views::credit_bar::SamplingIdentityKind;
 
         crate::appearance::cache::set_hide_header(false);
+        let home = tempfile::TempDir::new().expect("temp GROK_HOME");
+        let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+        xai_grok_shell::auth::clear_included_billing_cache();
         let mut agent = make_agent();
         agent.sampling_identity = SamplingIdentityKind::SuperGrokSession;
         agent.credit_balance = Some(CreditBalance {
@@ -9692,10 +9700,14 @@ mod status_credits_meter_tests {
     /// as `limits 90%`. It does not paint `limits 10%`. Hover on that
     /// rectangle shows `90% left`.
     #[test]
+    #[serial_test::serial]
     fn status_row_paints_limits_90_percent_remaining_when_included_usage_is_10_percent() {
         use crate::views::credit_bar::SamplingIdentityKind;
 
         crate::appearance::cache::set_hide_header(false);
+        let home = tempfile::TempDir::new().expect("temp GROK_HOME");
+        let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+        xai_grok_shell::auth::clear_included_billing_cache();
         let mut agent = make_agent();
         agent.sampling_identity = SamplingIdentityKind::SuperGrokSession;
         agent.credit_balance = Some(CreditBalance {
@@ -9771,6 +9783,85 @@ mod status_credits_meter_tests {
         );
         forbid(&row, "status row");
         forbid(&hover, "hover");
+    }
+
+    /// Pooled total used percent is 26. The status row paints remaining
+    /// as `limits 74%`. It does not paint `limits 0%`.
+    #[test]
+    #[serial_test::serial]
+    fn status_bar_limits_percent_matches_business_tab_pooled_remaining() {
+        use crate::views::credit_bar::SamplingIdentityKind;
+
+        crate::appearance::cache::set_hide_header(false);
+        let home = tempfile::TempDir::new().expect("temp GROK_HOME");
+        let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+        xai_grok_shell::auth::clear_included_billing_cache();
+        std::fs::write(
+            home.path().join("config.toml"),
+            "[auth]\npreferred_method = \"oidc\"\n",
+        )
+        .expect("preferred oidc");
+        std::fs::write(
+            home.path().join("supergrok_pool.json"),
+            serde_json::json!({
+                "slots": [{
+                    "email": "t3user@example.com",
+                    "user_id": "u-business-t3",
+                    "order": 1,
+                    "sign_in": {
+                        "principal_type": "Team",
+                        "team_id": "team-example-1"
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .expect("pool file");
+        let mut doc = xai_grok_shell::auth::LimitsSnapshotDocument::empty(1_700_000_000_000);
+        doc.identities
+            .push(xai_grok_shell::auth::LimitsSnapshotIdentity {
+                identity_id: "u-business-t3".into(),
+                usage_pct: Some(26.0),
+                period_end: None,
+                period_type: Some("USAGE_PERIOD_TYPE_WEEKLY".into()),
+                dollar_credits_cents: None,
+                grok_build_usage_pct: None,
+                is_unified_billing_user: None,
+                poll_outcome: xai_grok_shell::auth::POLL_OUTCOME_OK.to_owned(),
+            });
+        xai_grok_shell::auth::write_limits_snapshot_file(home.path(), &doc)
+            .expect("pooled snapshot");
+        xai_grok_shell::auth::limits_pins::save_limits_pins(
+            &xai_grok_shell::auth::limits_pins::LimitsPins {
+                stay_supergrok: false,
+                use_console: false,
+                meter_source: Some(xai_grok_shell::auth::limits_pins::MeterSource::Included),
+                supergrok_identity: Some(xai_grok_shell::auth::SupergrokIdentityPin::Business),
+            },
+        )
+        .expect("included business pin");
+
+        let mut agent = make_agent();
+        agent.sampling_identity = SamplingIdentityKind::SuperGrokSession;
+        agent.credit_balance = Some(CreditBalance {
+            usage_pct: 100.0,
+            effective_usage_pct: 100.0,
+            included_usage_known: true,
+            period_type: Some("USAGE_PERIOD_TYPE_WEEKLY".into()),
+            ..CreditBalance::default()
+        });
+
+        let text = draw(&mut agent);
+        let row = text
+            .lines()
+            .find(|line| line.contains("/tmp"))
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            row.contains("limits 74%") && !row.contains("limits 0%"),
+            "status row must paint pooled remaining `limits 74%` when pooled total used percent is 26, not `limits 0%`:\n{row}\nfull:\n{text}"
+        );
+        let _ = home;
     }
 
     /// The header paints percent remaining for the sending session's stored

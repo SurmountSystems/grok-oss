@@ -451,7 +451,7 @@ fn account_from_pool_slot(
         plan,
     );
     let (refresh_health, refresh_blocked_until, refresh_blocked_reason) =
-        refresh_print_from_slot(slot);
+        refresh_print_from_slot(slot, now);
     acct.refresh_health = refresh_health;
     acct.refresh_blocked_until = refresh_blocked_until;
     acct.refresh_blocked_reason = refresh_blocked_reason;
@@ -610,6 +610,7 @@ fn fill_account(
 /// Printout health from the stored refresh block. Does not change `slot_is_dead`.
 fn refresh_print_from_slot(
     slot: &xai_grok_login::PoolSlot,
+    now: Timestamp,
 ) -> (&'static str, Option<Timestamp>, Option<String>) {
     if slot.refresh_blocked_reason.as_deref() == Some("rejected") {
         return (
@@ -617,6 +618,11 @@ fn refresh_print_from_slot(
             slot.refresh_blocked_until,
             slot.refresh_blocked_reason.clone(),
         );
+    }
+    if let Some(until) = slot.refresh_blocked_until {
+        if until <= now {
+            return ("ok", None, None);
+        }
     }
     if slot.refresh_blocked_until.is_some() || slot.refresh_blocked_reason.is_some() {
         return (
@@ -1914,6 +1920,251 @@ mod tests {
                 .and_then(serde_json::Value::as_u64),
             Some(1),
             "total names how many slots need a new sign-in: {total}"
+        );
+    }
+
+    /// Named contract: `bus limits --refresh` treats an expired
+    /// `refresh_blocked_until` as healthy printout. `refresh_health` is
+    /// `"ok"`. That slot counts in `healthy_slots`. A stored `"rejected"`
+    /// reason stays `refresh_rejected`. This is printout evaluation. It
+    /// does not write auth JSON.
+    #[test]
+    fn expired_refresh_blocked_until_is_not_refresh_backed_off() {
+        let now = dt(2026, 12, 26, 16);
+        let expired_until = now - jiff::SignedDuration::from_secs(45 * 60);
+        let expired_until_s = expired_until.to_string();
+        let home = tempfile::TempDir::new().expect("temp");
+        std::fs::write(
+            home.path().join("supergrok_pool.json"),
+            serde_json::json!({
+                "slots": [
+                    {
+                        "email": "user1@example.com",
+                        "user_id": "user-1",
+                        "order": 1,
+                        "refresh_blocked_until": expired_until_s,
+                        "refresh_blocked_reason": "network"
+                    },
+                    {
+                        "email": "user2@example.com",
+                        "user_id": "user-2",
+                        "order": 2,
+                        "refresh_blocked_until": expired_until_s,
+                        "refresh_blocked_reason": "network"
+                    },
+                    {
+                        "email": "user3@example.com",
+                        "user_id": "user-3",
+                        "order": 3,
+                        "refresh_blocked_until": expired_until_s,
+                        "refresh_blocked_reason": "network"
+                    },
+                    {
+                        "email": "user4@example.com",
+                        "user_id": "user-4",
+                        "order": 4,
+                        "refresh_blocked_until": expired_until_s,
+                        "refresh_blocked_reason": "network"
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .expect("pool file");
+        write_snap(
+            home.path(),
+            now,
+            vec![
+                identity(
+                    "user-1",
+                    Some(10.0),
+                    Some("2027-01-02T00:00:00Z"),
+                    Some("USAGE_PERIOD_TYPE_WEEKLY"),
+                    None,
+                ),
+                identity(
+                    "user-2",
+                    Some(20.0),
+                    Some("2027-01-02T00:00:00Z"),
+                    Some("USAGE_PERIOD_TYPE_WEEKLY"),
+                    None,
+                ),
+                identity(
+                    "user-3",
+                    Some(30.0),
+                    Some("2027-01-02T00:00:00Z"),
+                    Some("USAGE_PERIOD_TYPE_WEEKLY"),
+                    None,
+                ),
+                identity(
+                    "user-4",
+                    Some(40.0),
+                    Some("2027-01-02T00:00:00Z"),
+                    Some("USAGE_PERIOD_TYPE_WEEKLY"),
+                    None,
+                ),
+            ],
+        );
+        let report = assemble_pool_usage_report(home.path(), now, OkReading::LivePoll);
+        assert_eq!(report.mode, "pooled");
+        assert_eq!(report.accounts.len(), 4);
+        for acct in &report.accounts {
+            assert_eq!(acct.reading, "live_poll", "live poll readings stay ok");
+            assert_eq!(
+                acct.refresh_health, "ok",
+                "expired refresh_blocked_until is healthy printout, got {}",
+                acct.refresh_health
+            );
+            assert_eq!(acct.refresh_blocked_until, None);
+            assert_eq!(acct.refresh_blocked_reason, None);
+        }
+        assert_eq!(
+            report.total.healthy_slots, 4,
+            "expired backoff counts in healthy_slots"
+        );
+        let json = serde_json::to_value(&report).expect("json");
+        let rows = json
+            .get("accounts")
+            .and_then(serde_json::Value::as_array)
+            .expect("accounts");
+        assert_eq!(rows.len(), 4);
+        for row in rows {
+            assert_eq!(
+                row.get("refresh_health")
+                    .and_then(serde_json::Value::as_str),
+                Some("ok"),
+                "expired until JSON refresh_health is ok: {row}"
+            );
+            assert!(
+                row.get("refresh_blocked_until").is_none(),
+                "expired until JSON omits refresh_blocked_until: {row}"
+            );
+            assert!(
+                row.get("refresh_blocked_reason").is_none(),
+                "expired until JSON omits refresh_blocked_reason: {row}"
+            );
+        }
+        assert_eq!(
+            json.get("total")
+                .and_then(|total| total.get("healthy_slots"))
+                .and_then(serde_json::Value::as_u64),
+            Some(4),
+            "total.healthy_slots is 4: {json}"
+        );
+
+        let future_until = now + jiff::SignedDuration::from_secs(45 * 60);
+        let future_until_s = future_until.to_string();
+        let future_home = tempfile::TempDir::new().expect("temp");
+        std::fs::write(
+            future_home.path().join("supergrok_pool.json"),
+            serde_json::json!({
+                "slots": [{
+                    "email": "user1@example.com",
+                    "user_id": "user-1",
+                    "order": 1,
+                    "refresh_blocked_until": future_until_s,
+                    "refresh_blocked_reason": "network"
+                }]
+            })
+            .to_string(),
+        )
+        .expect("future pool file");
+        write_snap(
+            future_home.path(),
+            now,
+            vec![identity(
+                "user-1",
+                Some(10.0),
+                Some("2027-01-02T00:00:00Z"),
+                Some("USAGE_PERIOD_TYPE_WEEKLY"),
+                None,
+            )],
+        );
+        let future_report =
+            assemble_pool_usage_report(future_home.path(), now, OkReading::LivePoll);
+        assert_eq!(
+            future_report.accounts[0].refresh_health, "refresh_backed_off",
+            "a still-future until still prints refresh_backed_off"
+        );
+        assert_eq!(
+            future_report.accounts[0].refresh_blocked_until,
+            Some(future_until)
+        );
+        assert_eq!(
+            future_report.accounts[0].refresh_blocked_reason.as_deref(),
+            Some("network")
+        );
+        assert_eq!(future_report.total.healthy_slots, 0);
+
+        let rejected_home = tempfile::TempDir::new().expect("temp");
+        std::fs::write(
+            rejected_home.path().join("supergrok_pool.json"),
+            serde_json::json!({
+                "slots": [{
+                    "email": "user1@example.com",
+                    "user_id": "user-1",
+                    "order": 1,
+                    "refresh_blocked_until": expired_until_s,
+                    "refresh_blocked_reason": "rejected"
+                }]
+            })
+            .to_string(),
+        )
+        .expect("rejected pool file");
+        write_snap(
+            rejected_home.path(),
+            now,
+            vec![identity(
+                "user-1",
+                Some(10.0),
+                Some("2027-01-02T00:00:00Z"),
+                Some("USAGE_PERIOD_TYPE_WEEKLY"),
+                None,
+            )],
+        );
+        let rejected_report =
+            assemble_pool_usage_report(rejected_home.path(), now, OkReading::LivePoll);
+        assert_eq!(
+            rejected_report.accounts[0].refresh_health, "refresh_rejected",
+            "a rejected reason stays refresh_rejected after until expires"
+        );
+        assert_eq!(
+            rejected_report.accounts[0].refresh_blocked_until,
+            Some(expired_until)
+        );
+        assert_eq!(
+            rejected_report.accounts[0]
+                .refresh_blocked_reason
+                .as_deref(),
+            Some("rejected")
+        );
+        assert_eq!(
+            rejected_report.total.healthy_slots, 0,
+            "rejected does not count as healthy"
+        );
+        assert_eq!(rejected_report.total.need_sign_in, 1);
+        let rejected_json = serde_json::to_value(&rejected_report).expect("json");
+        let rejected_row = &rejected_json
+            .get("accounts")
+            .and_then(serde_json::Value::as_array)
+            .expect("accounts")[0];
+        assert_eq!(
+            rejected_row
+                .get("refresh_health")
+                .and_then(serde_json::Value::as_str),
+            Some("refresh_rejected")
+        );
+        assert_eq!(
+            rejected_row
+                .get("refresh_blocked_until")
+                .and_then(serde_json::Value::as_str),
+            Some(expired_until_s.as_str())
+        );
+        assert_eq!(
+            rejected_row
+                .get("refresh_blocked_reason")
+                .and_then(serde_json::Value::as_str),
+            Some("rejected")
         );
     }
 

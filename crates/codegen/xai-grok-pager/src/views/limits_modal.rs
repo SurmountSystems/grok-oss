@@ -440,9 +440,29 @@ fn format_pool_account_row(
         _ => String::new(),
     };
     format!(
-        "  {}  {}{current}{plan_bit}  {bar}  {used}  {remaining}{reset_bit}",
+        "  {}  {}{current}{plan_bit} {bar} {used} {remaining}{reset_bit}",
         acct.order, acct.account
     )
+}
+
+/// Business-tab Accounts seat lines. Same `format_pool_account_row` as the
+/// Account pool so the first painted seat keeps used and remaining percent.
+fn pooled_business_seat_rows(
+    report: &xai_grok_shell::auth::PoolUsageReport,
+    now: Timestamp,
+) -> Vec<String> {
+    let accounts: Vec<&xai_grok_shell::auth::PoolAccountUsage> = report
+        .accounts
+        .iter()
+        .filter(|acct| pool_account_belongs_on_tab(acct, true))
+        .collect();
+    let plans: Vec<Option<&str>> = accounts.iter().map(|acct| acct.plan.as_deref()).collect();
+    let include_plan = pool_heading(&plans) == "Account pool:";
+    let header_reset = accounts.iter().filter_map(|acct| acct.next_reset).min();
+    accounts
+        .into_iter()
+        .map(|acct| format_pool_account_row(acct, include_plan, now, header_reset))
+        .collect()
 }
 
 fn format_pool_total_row(total: &xai_grok_shell::auth::PoolTotalUsage) -> String {
@@ -1792,11 +1812,12 @@ pub fn render_limits_modal(
 ) {
     state.supergrok_meter_cell_hits = [None; 4];
     let shortcuts = painted_shortcuts(state);
-    // 0.70 keeps the 57-column not-drawn sentence on one line in a
-    // 100-column terminal. At 0.55 that sentence wraps across the border,
-    // so the card no longer contains it.
+    // Full terminal width (capped at max_width 88) keeps a 68-column live
+    // Account pool row on one line at 80 columns (content width 70).
+    // wrap_plain_line stays for other lines. The 57-column not-drawn
+    // sentence still fits at 100 columns.
     let sizing = ModalSizing {
-        width_pct: 0.70,
+        width_pct: 1.0,
         max_width: 88,
         min_width: 48,
         v_margin: 3,
@@ -1881,8 +1902,21 @@ pub fn render_limits_modal(
     } else {
         None
     };
+    let pooled_credits = on_credits_tab
+        && state
+            .snapshot
+            .pool_usage
+            .as_ref()
+            .is_some_and(|report| report.mode == "pooled");
     let account_lines = if on_credits_tab {
-        super::accounts_tab::accounts_tab_lines_marking_live_account(live_account)
+        match state.snapshot.pool_usage.as_ref() {
+            Some(report) if report.mode == "pooled" => {
+                super::accounts_tab::accounts_tab_lines_from_pool_seats(pooled_business_seat_rows(
+                    report, now,
+                ))
+            }
+            _ => super::accounts_tab::accounts_tab_lines_marking_live_account(live_account),
+        }
     } else {
         super::accounts_tab::accounts_tab_lines_from_home()
     };
@@ -1895,11 +1929,13 @@ pub fn render_limits_modal(
             "Included limits are not being drawn for the next request.".to_string(),
         );
     }
-    body.extend(super_grok_pool_section_lines(
-        &state.snapshot,
-        on_credits_tab,
-        now,
-    ));
+    let mut pool_lines = super_grok_pool_section_lines(&state.snapshot, on_credits_tab, now);
+    if pooled_credits {
+        // Accounts already lists each seat once. Repeating them under
+        // Account pool wraps the same email onto a second painted row.
+        pool_lines.retain(|line| !is_pool_seat_row(line));
+    }
+    body.extend(pool_lines);
     let mut account_display_len = 0usize;
     let mut section_display_len = 0usize;
     for (index, raw) in body.into_iter().enumerate() {
@@ -2140,6 +2176,35 @@ mod tests {
         line.trim_matches(|c: char| {
             c.is_whitespace() || matches!(c, '─' | '│' | '┌' | '┐' | '└' | '┘' | '├' | '┤')
         })
+    }
+
+    /// Painted Accounts heading plus body rows until the next section.
+    fn painted_accounts_section(painted: &str) -> String {
+        let mut out = Vec::new();
+        let mut in_accounts = false;
+        for line in painted.lines() {
+            let inner = inner_card_line(line);
+            if inner == "Accounts" {
+                in_accounts = true;
+                out.push(inner.to_string());
+                continue;
+            }
+            if in_accounts {
+                if inner.is_empty()
+                    || inner.ends_with(':')
+                    || inner.contains(" pool:")
+                    || inner.starts_with("Included")
+                    || inner.starts_with("Business")
+                    || inner.starts_with("Personal")
+                    || inner.starts_with("Live sampling")
+                    || inner.starts_with("Note:")
+                {
+                    break;
+                }
+                out.push(inner.to_string());
+            }
+        }
+        out.join("\n")
     }
 
     fn collapsed_inner_card(card: &str) -> String {
@@ -3088,6 +3153,60 @@ mod tests {
     }
 
     #[test]
+    fn account_pool_rows_fit_one_line_at_93_cols() {
+        let report = four_ok_team_slots_own_percent_report();
+        let now = str::parse::<Timestamp>("2026-08-01T12:00:00Z").unwrap();
+        let header_reset = report
+            .accounts
+            .iter()
+            .filter_map(|acct| acct.next_reset)
+            .min();
+        let owed = "each Account pool row wraps to exactly one line at 93 columns, and each seat occupies one display line on the Business tab at width 93";
+        for acct in &report.accounts {
+            let row = format_pool_account_row(acct, true, now, header_reset);
+            let wrapped = wrap_plain_line(&row, 93);
+            assert_eq!(
+                wrapped.len(),
+                1,
+                "{owed}. wrap_plain_line of format_pool_account_row must be exactly one line at 93: {row:?} -> {wrapped:?}"
+            );
+        }
+        let (snap, now) = snapshot_with_pool(report);
+        let mut state = LimitsModalState::new(snap);
+        let painted = paint_limits_tab_at_size(&mut state, CREDITS_TAB, now, 93, 50);
+        for (account, is_current) in [
+            ("t1...@example.com", true),
+            ("t2...@example.com", false),
+            ("t3...@example.com", false),
+            ("t4...@example.com", false),
+        ] {
+            let hits: Vec<&str> = painted
+                .lines()
+                .filter(|line| {
+                    let inner = inner_card_line(line);
+                    inner.contains(account) && is_pool_seat_row(inner)
+                })
+                .collect();
+            assert_eq!(
+                hits.len(),
+                1,
+                "{owed}. painted seat {account} must occupy one display line:\n{painted}"
+            );
+            let seat = hits[0];
+            assert!(
+                seat.contains("remaining") && has_compact_progress_bar(seat),
+                "{owed}. 93-column seat {account} must keep remaining and the bar on that same line: {seat}\n{painted}"
+            );
+            if is_current {
+                assert!(
+                    seat.contains("(current)"),
+                    "{owed}. 93-column live seat must show (current) on that same line: {seat}\n{painted}"
+                );
+            }
+        }
+    }
+
+    #[test]
     #[serial_test::serial]
     fn business_tab_accounts_current_matches_live_seat() {
         let home = tempfile::TempDir::new().expect("temp GROK_HOME");
@@ -3145,13 +3264,18 @@ mod tests {
         let mut state = LimitsModalState::new(snap);
         let painted = paint_limits_tab(&mut state, CREDITS_TAB, now);
         let owed = "on the Business tab, (current) in the Accounts section names the same account as the live pool seat, the account this session is using now";
+        let accounts = painted_accounts_section(&painted);
         assert!(
-            painted.contains("t3user@example.com - business (current)"),
-            "{owed}. Accounts must mark the live seat t3user@example.com, not the personal pin:\n{painted}"
+            accounts.contains("t3...@example.com") && accounts.contains("(current)"),
+            "{owed}. Accounts must mark the live pool seat t3...@example.com, not a stored-login header:\n{accounts}\n{painted}"
         );
         assert!(
-            !painted.contains("t1user@example.com - personal (current)"),
-            "{owed}. Accounts must not mark the personal pin as current when the live seat is t3:\n{painted}"
+            !accounts.contains("t3user@example.com - business (current)"),
+            "{owed}. Accounts must not pin t3user@example.com - business (current) as the header:\n{accounts}\n{painted}"
+        );
+        assert!(
+            !accounts.contains("t1user@example.com - personal (current)"),
+            "{owed}. Accounts must not mark the personal pin as current when the live seat is t3:\n{accounts}\n{painted}"
         );
         let t3 = painted_seat_text(&painted, "t3...@example.com");
         let t1 = painted_seat_text(&painted, "t1...@example.com");
@@ -3162,6 +3286,90 @@ mod tests {
         assert!(
             !t1.contains("(current)"),
             "{owed}. slot 1 is not the live seat: {t1}\n{painted}"
+        );
+        let _ = home;
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn business_tab_accounts_header_follows_live_pooled_seat() {
+        let home = tempfile::TempDir::new().expect("temp GROK_HOME");
+        let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+        {
+            use xai_grok_shell::auth::limits_pins::{LimitsPins, MeterSource, save_limits_pins};
+            use xai_grok_shell::auth::{
+                AuthMode, GrokAuth, SupergrokIdentityPin, upsert_supergrok_session,
+            };
+            clear_account_billing_cache();
+            let live = str::parse::<Timestamp>("2026-12-01T00:00:00Z").unwrap();
+            let base = "https://auth.x.ai::accounts-pooled-seats";
+            let mut map = std::collections::BTreeMap::new();
+            upsert_supergrok_session(
+                &mut map,
+                base,
+                GrokAuth {
+                    key: "business-token-t3".into(),
+                    auth_mode: AuthMode::Oidc,
+                    user_id: "u-business-t3".into(),
+                    email: Some("t3user@example.com".into()),
+                    principal_type: Some("Team".into()),
+                    team_id: Some(EXAMPLE_BUSINESS_TEAM_ID.into()),
+                    expires_at: Some(live),
+                    ..GrokAuth::default()
+                },
+            );
+            std::fs::write(
+                home.path().join("auth.json"),
+                serde_json::to_vec_pretty(&map).expect("auth.json"),
+            )
+            .expect("write auth.json");
+            save_limits_pins(&LimitsPins {
+                stay_supergrok: false,
+                use_console: false,
+                meter_source: Some(MeterSource::Included),
+                supergrok_identity: Some(SupergrokIdentityPin::Personal),
+            })
+            .expect("personal pin");
+        }
+        let (snap, now) = snapshot_with_pool(four_pooled_slots_current_is_third());
+        let mut state = LimitsModalState::new(snap);
+        let painted = paint_limits_tab(&mut state, CREDITS_TAB, now);
+        let owed = "pooled Business tab Accounts lists each pool seat with the same masked labels as Account pool rows and marks the live seat (current)";
+        let accounts = painted_accounts_section(&painted);
+        assert!(
+            accounts.lines().next() == Some("Accounts"),
+            "{owed}. heading is Accounts:\n{accounts}\n{painted}"
+        );
+        assert!(
+            !accounts.contains("t3user@example.com - business"),
+            "{owed}. must not show a single stored-login line as the whole Accounts body:\n{accounts}\n{painted}"
+        );
+        for account in [
+            "t1...@example.com",
+            "t2...@example.com",
+            "t3...@example.com",
+            "t4...@example.com",
+        ] {
+            assert!(
+                accounts.contains(account),
+                "{owed}. Accounts must list pool seat {account}:\n{accounts}\n{painted}"
+            );
+        }
+        let t3 = accounts
+            .lines()
+            .find(|line| line.contains("t3...@example.com"))
+            .unwrap_or("");
+        let t1 = accounts
+            .lines()
+            .find(|line| line.contains("t1...@example.com"))
+            .unwrap_or("");
+        assert!(
+            t3.contains("(current)"),
+            "{owed}. live pool seat t3 is (current) in Accounts: {t3}\n{accounts}\n{painted}"
+        );
+        assert!(
+            !t1.contains("(current)"),
+            "{owed}. slot 1 is not the live seat in Accounts: {t1}\n{accounts}\n{painted}"
         );
         let _ = home;
     }

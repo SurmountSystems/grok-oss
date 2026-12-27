@@ -18,6 +18,17 @@ pub(crate) fn accounts_tab_lines_from_home() -> Vec<String> {
     xai_grok_shell::auth::accounts_tab_lines(&map, pins.supergrok_identity, pins.use_console)
 }
 
+/// Pooled Business-tab Accounts: heading `Accounts`, then one row per pool
+/// seat. Callers pass the already-formatted seat lines (same masked labels
+/// as Account pool rows, with used percent and `(current)` on the live seat).
+pub(crate) fn accounts_tab_lines_from_pool_seats(
+    seat_rows: impl IntoIterator<Item = String>,
+) -> Vec<String> {
+    let mut lines = vec!["Accounts".to_string()];
+    lines.extend(seat_rows);
+    lines
+}
+
 /// Accounts lines with `(current)` on the live pool account when that stored
 /// login exists. `live_account` is the masked pool label this session is
 /// using now (`live: true`). A pin that names a different login is not

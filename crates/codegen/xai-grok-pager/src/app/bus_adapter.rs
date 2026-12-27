@@ -15,7 +15,7 @@ use xai_grok_shell::session_bus::config::load_bus_config;
 use xai_grok_shell::session_bus::events::{RaiseEventRequest, raise_event};
 
 use super::actions::{Action, Effect};
-use super::agent::{AgentId, InFlightPrompt};
+use super::agent::{AgentCommand, AgentId, AgentState, InFlightPrompt};
 use super::agent_view::AgentView;
 use super::app_view::{
     ActiveView, AppView, InputOutcome, PasteProvenance, PendingAction, esc_double_press_ttl,
@@ -705,6 +705,8 @@ fn parked_live_submit_effect(app: &AppView, captured: &str) -> bool {
 
 /// Composer slash that ran locally (for example `/rebuild`) and parked no
 /// model send. Session stays idle, so do not mint a fake live submit.
+/// `/compact` starts `CommandRunning { Compact }` instead of staying idle;
+/// skip the fake prompt there too so CompactComplete can finish the command.
 fn bus_enter_local_slash_sent_nothing_to_model(app: &AppView, captured: &str) -> bool {
     let trimmed = captured.trim();
     if !trimmed.starts_with('/') {
@@ -716,9 +718,20 @@ fn bus_enter_local_slash_sent_nothing_to_model(app: &AppView, captured: &str) ->
     let Some(agent) = app.active_agent() else {
         return false;
     };
-    agent.session.state.is_idle()
+    if agent.session.state.is_idle()
         && agent.prompt_ack.is_none()
         && agent.session.current_prompt_id.is_none()
+    {
+        return true;
+    }
+    crate::slash::queue_schedule::is_compact_slash(trimmed)
+        && matches!(
+            agent.session.state,
+            AgentState::CommandRunning {
+                command: AgentCommand::Compact,
+                ..
+            }
+        )
 }
 
 fn drop_queued_copies_of(app: &mut AppView, captured: &str) {
