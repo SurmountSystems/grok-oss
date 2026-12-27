@@ -232,6 +232,68 @@ pub enum ModalWindowOutcome {
     Unhandled,
 }
 
+/// Inner wrap width for modal body lines. Same width math as [`compute_modal_dims`].
+pub(crate) fn modal_content_wrap_width(area: Rect, sizing: &ModalSizing) -> usize {
+    let (modal_width, _) = compute_modal_dims(area, sizing);
+    modal_width
+        .saturating_sub(2)
+        .saturating_sub(sizing.h_pad.saturating_mul(2)) as usize
+}
+
+fn tab_bar_rows_needed(tabs: &[&str], inner_width: u16) -> u16 {
+    let left_margin = 2u16;
+    let available = (inner_width as usize).saturating_sub(left_margin as usize);
+    if available == 0 || tabs.is_empty() {
+        return 1;
+    }
+    let sep_w = "  ".width();
+    let mut rows = 1u16;
+    let mut cur_row_w = 0usize;
+    let mut row_empty = true;
+    for label in tabs {
+        let label_w = label.width();
+        let needed = if row_empty {
+            label_w
+        } else {
+            cur_row_w + sep_w + label_w
+        };
+        if needed > available && !row_empty {
+            rows = rows.saturating_add(1);
+            cur_row_w = label_w;
+            row_empty = false;
+        } else {
+            cur_row_w = needed;
+            row_empty = false;
+        }
+    }
+    rows.max(1)
+}
+
+fn content_fitted_modal_height(
+    area: Rect,
+    config: &ModalWindowConfig<'_>,
+    modal_width: u16,
+    content_rows: u16,
+) -> u16 {
+    let sizing = &config.sizing;
+    let inner_width = modal_width.saturating_sub(2);
+    let footer_width = inner_width.saturating_sub(sizing.h_pad.saturating_mul(2));
+    let footer_lines = sizing
+        .footer_lines
+        .max(shortcuts_rows_needed(config.shortcuts, footer_width));
+    let tab_chrome = if let Some(tabs) = config.tabs {
+        tab_bar_rows_needed(tabs, inner_width).saturating_add(1)
+    } else {
+        sizing.v_pad
+    };
+    let chrome = 2u16.saturating_add(tab_chrome).saturating_add(footer_lines);
+    let wanted = content_rows.saturating_add(chrome);
+    let max_h = area
+        .height
+        .saturating_sub(sizing.v_margin.saturating_mul(2));
+    wanted.min(max_h)
+}
+
 /// Render the modal window chrome and return the content area for the caller to render into.
 pub fn render_modal_window(
     buf: &mut Buffer,
@@ -240,14 +302,46 @@ pub fn render_modal_window(
     config: &ModalWindowConfig<'_>,
     theme: &Theme,
 ) -> Option<ModalContentArea> {
+    render_modal_window_inner(buf, area, state, config, theme, None)
+}
+
+/// Same chrome as [`render_modal_window`], sized to `content_rows` plus
+/// borders, tab bar, divider, and footer. Height is clamped to the
+/// terminal minus vertical margin. Does not add a [`ModalSizing`] field.
+pub(crate) fn render_modal_window_for_content(
+    buf: &mut Buffer,
+    area: Rect,
+    state: &mut ModalWindowState,
+    config: &ModalWindowConfig<'_>,
+    theme: &Theme,
+    content_rows: u16,
+) -> Option<ModalContentArea> {
+    render_modal_window_inner(buf, area, state, config, theme, Some(content_rows))
+}
+
+fn render_modal_window_inner(
+    buf: &mut Buffer,
+    area: Rect,
+    state: &mut ModalWindowState,
+    config: &ModalWindowConfig<'_>,
+    theme: &Theme,
+    content_rows: Option<u16>,
+) -> Option<ModalContentArea> {
     let sizing = &config.sizing;
     let is_embedded = embedded();
 
     // Popup rect: embedded (minimal) fills the given area; otherwise a centered popup box
-    let (modal_width, modal_height) = if is_embedded {
+    let (modal_width, default_height) = if is_embedded {
         (area.width, area.height)
     } else {
         compute_modal_dims(area, sizing)
+    };
+    let modal_height = if is_embedded {
+        area.height
+    } else if let Some(rows) = content_rows {
+        content_fitted_modal_height(area, config, modal_width, rows).min(default_height)
+    } else {
+        default_height
     };
 
     if modal_width < 20 || modal_height < 6 {
