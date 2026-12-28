@@ -17,6 +17,9 @@
 //!   [`ContextOverflow`](crate::CompactionSampleError::ContextOverflow) or a
 //!   size-worded message per [`is_context_length_error`], except a rendered
 //!   HTTP 429 — those stay transient so a TPM Retry-After is not re-flagged);
+//!   a token-generation internal error
+//!   ([`is_token_generation_internal_error`]) is overflow-like for this
+//!   input (do not retry the same payload; the host shrinks it);
 //!   otherwise it is transient and retried.
 //!
 //! The loop is *content-neutral*: callers build the prompt, map the structured
@@ -33,7 +36,7 @@ use tracing::warn;
 use crate::prompt::CompactionPrompt;
 use crate::sampler::CompactionSampler;
 
-use super::failure::is_context_length_error;
+use super::failure::{is_context_length_error, is_token_generation_internal_error};
 use super::observer::{FullReplaceAttemptOutcome, FullReplaceObserver};
 use super::summary::is_degenerate_summary;
 
@@ -151,7 +154,8 @@ where
                 // Retry-After is not in Display, so a rendered 429 must not let
                 // size wording re-flag overflow.
                 let context_overflow = e.is_context_overflow()
-                    || (is_context_length_error(&message) && !is_rendered_http_429(&message));
+                    || (is_context_length_error(&message) && !is_rendered_http_429(&message))
+                    || is_token_generation_internal_error(&message);
                 // A context overflow is deterministic for *this* input — retrying
                 // the same payload cannot help.
                 let deterministic = e.is_deterministic() || context_overflow;
@@ -352,6 +356,30 @@ mod tests {
             }
         ));
         assert_eq!(sampler.call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn token_generation_internal_error_is_overflow_like_and_not_retried() {
+        let sampler = MockSampler::scripted(vec![Err(CompactionSampleError::Other(
+            anyhow::anyhow!(
+                "API error (status 500 Internal Server Error): error: Internal error during token generation"
+            ),
+        ))]);
+        let err = run(&sampler, 3).await.expect_err("should fail");
+        assert!(matches!(
+            err,
+            SampleRetryError::Failure {
+                deterministic: true,
+                context_overflow: true,
+                attempts: 1,
+                ..
+            }
+        ));
+        assert_eq!(
+            sampler.call_count(),
+            1,
+            "token-generation internals must not retry the same payload"
+        );
     }
 
     #[tokio::test]

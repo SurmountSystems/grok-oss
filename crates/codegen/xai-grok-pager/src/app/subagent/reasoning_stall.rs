@@ -102,16 +102,19 @@ pub(crate) struct ReasoningStallTick<'a> {
     /// Non-reasoning output length when the child view is already readable.
     pub non_reasoning_output_len: Option<usize>,
     /// True while the child is running a tool, writing a tool call, or
-    /// waiting on a running nested L3. Resets the stall clock and sends no
-    /// nudge or kill.
+    /// waiting on a running nested L3. Before the first nudge this resets
+    /// the stall clock and sends no nudge or kill. After the first nudge
+    /// it does not clear `nudged` and does not restart the kill clock.
     pub busy_with_work: bool,
 }
 
-/// Watchdog step. Real progress is `tool_call_count`, `turn_count`, or
-/// non-reasoning output length before the 10-minute nudge. Reasoning-only
-/// `last_progress_at` is not. After the nudge, trailing idle text and a
-/// turn restart from that `SendInterject` are not progress and must not
-/// reset the 15-minute kill clock. One 10-minute `SendInterject` only; a
+/// Watchdog step. Real progress is `tool_call_count`, `turn_count`,
+/// `busy_with_work`, or non-reasoning output length before the 10-minute
+/// nudge. Reasoning-only `last_progress_at` is not. After the first nudge,
+/// a later tool call, `busy_with_work`, trailing idle text, or a turn
+/// restart from that `SendInterject` must not clear `nudged` and must not
+/// reset the 15-minute kill clock. Kill is 15 minutes from last
+/// **pre-nudge** real progress. One 10-minute `SendInterject` only; a
 /// later 10-minute interval is not another nudge.
 pub(crate) fn tick_reasoning_stall(
     map: &mut ReasoningStallMap,
@@ -140,15 +143,22 @@ pub(crate) fn tick_reasoning_stall(
     let trailing_idle_after_nudge =
         entry.nudged && output_advanced(entry.last_non_reasoning_output_len, output);
     let turn_after_nudge = entry.nudged && count_advanced(entry.last_turn_count, turns);
-    let progressed = tick.busy_with_work
-        || count_advanced(entry.last_tool_call_count, tools)
-        || (!entry.nudged && count_advanced(entry.last_turn_count, turns))
-        || (!entry.nudged && output_advanced(entry.last_non_reasoning_output_len, output));
+    let tool_after_nudge = entry.nudged && count_advanced(entry.last_tool_call_count, tools);
+    // After the first nudge, later tool calls and busy_with_work are not
+    // progress. Kill stays 15 minutes from last pre-nudge real progress.
+    let progressed = !entry.nudged
+        && (tick.busy_with_work
+            || count_advanced(entry.last_tool_call_count, tools)
+            || count_advanced(entry.last_turn_count, turns)
+            || output_advanced(entry.last_non_reasoning_output_len, output));
     if trailing_idle_after_nudge {
         entry.last_non_reasoning_output_len = output;
     }
     if turn_after_nudge {
         entry.last_turn_count = turns;
+    }
+    if tool_after_nudge {
+        entry.last_tool_call_count = tools;
     }
     if progressed {
         entry.last_tool_call_count = tools;

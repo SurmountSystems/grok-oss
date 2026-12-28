@@ -151,7 +151,9 @@ fn drain_acts_for_agent(app: &mut AppView, target: AgentId, session_id: &str) ->
             drained = true;
         }
     }
-    app.active_view = saved;
+    if !matches!(saved, ActiveView::Agent(id) if !app.agents.contains_key(&id)) {
+        app.active_view = saved;
+    }
     drained
 }
 
@@ -163,7 +165,7 @@ fn apply_act(
 ) -> (bool, &'static str) {
     let (applied, effect) = match act.method.as_str() {
         "type" => drain_type(app, &act.text),
-        "quit" => drain_quit(app),
+        "quit" => drain_quit(app, act.text.trim() == "all-tabs"),
         "key" => drain_key(app, &act.text, &act.origin_id, session_id),
         "touch" => drain_touch(app, agent_id, &act.text),
         "scroll" => {
@@ -384,8 +386,15 @@ fn drain_type(app: &mut AppView, text: &str) -> (bool, &'static str) {
     (true, "typed")
 }
 
-/// Quit the TUI the way a confirmed quit key does (issue #312).
-fn drain_quit(app: &mut AppView) -> (bool, &'static str) {
+/// Quit the addressed tab, or the whole TUI when `all_tabs` is set (issue #312).
+fn drain_quit(app: &mut AppView, all_tabs: bool) -> (bool, &'static str) {
+    if !all_tabs && app.agents.len() > 1 {
+        if let ActiveView::Agent(closed_id) = app.active_view {
+            let effects = crate::app::dispatch::dispatch_sessions_confirm_close(app, closed_id);
+            app.pending_effects.extend(effects);
+            return (true, "tab_closed");
+        }
+    }
     dispatch_and_keep_effects(app, Action::Quit);
     (true, "session_exiting")
 }
@@ -400,7 +409,7 @@ fn drain_key(
         return (false, "unknown_key");
     }
     if is_quit_key_name(name) {
-        return drain_quit(app);
+        return drain_quit(app, true);
     }
     crate::app::dispatch::dispatch(Action::FocusPrompt, app);
     if name.eq_ignore_ascii_case("esc") || name.eq_ignore_ascii_case("escape") {

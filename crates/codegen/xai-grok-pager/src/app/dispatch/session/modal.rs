@@ -61,7 +61,7 @@ fn quiesce_session_effect(_session_id: Option<&acp::SessionId>) -> Vec<Effect> {
 /// Close (drop from this pager's in-memory list) the given agent.
 /// Refuse to close the only alive agent (toast "Cannot close the only session -- use /home to exit").
 /// Clear `forked_from` references on surviving agents so dangling parent pointers cannot resurface.
-pub(in crate::app::dispatch) fn dispatch_sessions_confirm_close(
+pub(crate) fn dispatch_sessions_confirm_close(
     app: &mut AppView,
     closed_id: AgentId,
 ) -> Vec<Effect> {

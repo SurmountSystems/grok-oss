@@ -1130,6 +1130,30 @@ pub(crate) fn unknown_socket_method_code() -> &'static str {
     "unknown_method"
 }
 
+/// Composer `/new`, `/fork`, and `/resume` over `type` or key Enter.
+pub(crate) const SLASH_BLOCKED_OVER_BUS: &str = "slash_blocked_over_bus";
+
+fn bus_slash_blocked(text: &str) -> bool {
+    matches!(
+        text.split_whitespace().next(),
+        Some("/new" | "/fork" | "/resume")
+    )
+}
+
+fn composer_text_for_session(app: &AppView, session_id: &str) -> String {
+    app.agents
+        .values()
+        .find(|agent| {
+            agent
+                .session
+                .session_id
+                .as_ref()
+                .is_some_and(|id| id.to_string() == session_id)
+        })
+        .map(|agent| agent.prompt.text().to_string())
+        .unwrap_or_default()
+}
+
 /// Clear the connected-bus chip. Connect arms that session for that client; disconnect drops it.
 pub(crate) fn apply_bus_disconnect(agent: &mut AgentView) {
     agent.bus_arm.disconnect();
@@ -1249,7 +1273,7 @@ pub(crate) fn handle_socket_act(app: &AppView, session_id: &str, pending: Pendin
 
     if !matches!(
         method.as_str(),
-        "type" | "key" | "touch" | "scroll" | "interject" | "queue" | "quit"
+        "type" | "key" | "touch" | "scroll" | "interject" | "queue" | "quit" | "cancel"
     ) {
         let _ = pending.reply_error(unknown_socket_method_code());
         return;
@@ -1309,6 +1333,20 @@ pub(crate) fn handle_socket_act(app: &AppView, session_id: &str, pending: Pendin
         return;
     }
 
+    let composer = composer_text_for_session(app, session_id);
+    if method == "type" {
+        let mut combined = composer.clone();
+        combined.push_str(&text);
+        if bus_slash_blocked(&combined) {
+            let _ = pending.reply_error(SLASH_BLOCKED_OVER_BUS);
+            return;
+        }
+    }
+    if method == "key" && text.eq_ignore_ascii_case("enter") && bus_slash_blocked(&composer) {
+        let _ = pending.reply_error(SLASH_BLOCKED_OVER_BUS);
+        return;
+    }
+
     let request = ActRequest {
         xdg_runtime_dir: &xdg,
         grok_home: &grok_home,
@@ -1327,14 +1365,15 @@ pub(crate) fn handle_socket_act(app: &AppView, session_id: &str, pending: Pendin
         "interject" => act::interject(request),
         "queue" => act::queue(request),
         "quit" => act::quit(request),
+        "cancel" => act::cancel(request),
         _ => {
             let _ = pending.reply_error(unknown_socket_method_code());
             return;
         }
     };
     match result {
-        Ok(_) => {
-            let _ = pending.reply_ok();
+        Ok(accepted) => {
+            let _ = pending.reply_ok_with_status(accepted.effect.as_str(), accepted.applied);
         }
         Err(err) => {
             let _ = pending.reply_error(err.code());

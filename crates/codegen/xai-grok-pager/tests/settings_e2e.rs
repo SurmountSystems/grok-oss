@@ -2325,7 +2325,7 @@ fn defaults_round_trip_through_registry() {
             "token_economy.min_implement_effort" => SettingValue::Int(1),
             "token_economy.desired_implement_effort" => SettingValue::Int(2),
             "token_economy.lock_implement_effort" => SettingValue::Int(0),
-            "auto_compact_threshold_percent" => SettingValue::Enum("95"),
+            "auto_compact_threshold_percent" => SettingValue::Enum("80"),
             "group_tool_verbs" => SettingValue::Bool(true),
             "collapsed_edit_blocks" => SettingValue::Bool(false),
             "respect_manual_folds" => SettingValue::Bool(false),
@@ -8370,10 +8370,10 @@ fn economic_mode_renders_under_agent_category_shell_owned() {
 }
 
 // ---------------------------------------------------------------------------
-// leftover: auto_compact_threshold_percent (Session, default "95")
+// leftover: auto_compact_threshold_percent (Session, default "80")
 // ---------------------------------------------------------------------------
 
-/// Enter on the auto-compact row opens the picker seeded at the default `95`.
+/// Enter on the auto-compact row opens the picker seeded at the default `80`.
 #[test]
 fn enter_on_auto_compact_threshold_row_enters_picking_enum() {
     let mut s = make_state();
@@ -8392,8 +8392,8 @@ fn enter_on_auto_compact_threshold_row_enters_picking_enum() {
             assert_eq!(*key, "auto_compact_threshold_percent");
             assert_eq!(
                 original_value,
-                &SettingValue::Enum("95"),
-                "default dual threshold → original '95'"
+                &SettingValue::Enum("80"),
+                "default dual threshold → original '80'"
             );
         }
         other => panic!("expected PickingEnum mode, got {other:?}"),
@@ -8428,22 +8428,22 @@ fn auto_compact_threshold_picker_nav_does_not_dispatch_preview() {
 }
 
 /// Enter on a focused choice commits via `Action::SetAutoCompactThreshold`.
-/// Seed is `95` (index 2); one Down moves to `98` (index 3).
+/// Seed is `80` (index 0); one Down moves to `85` (index 1).
 #[test]
 fn auto_compact_threshold_picker_enter_dispatches_set_commit() {
     use xai_grok_pager::settings::AutoCompactThresholdChoice;
     let mut s = make_state();
     navigate_to(&mut s, "auto_compact_threshold_percent");
     let _ = handle_settings_key(&mut s, &press(KeyCode::Enter));
-    // Fresh state seeds at "95"; Down moves to "98".
+    // Fresh state seeds at "80"; Down moves to "85".
     let _ = handle_settings_key(&mut s, &press(KeyCode::Down));
     let outcome = handle_settings_key(&mut s, &press(KeyCode::Enter));
     match outcome {
         SettingsKeyOutcome::Action(Action::SetAutoCompactThreshold(choice)) => {
             assert_eq!(
                 choice,
-                AutoCompactThresholdChoice::Percent(98),
-                "Enter must commit 98% → SetAutoCompactThreshold(Percent(98))"
+                AutoCompactThresholdChoice::Percent(85),
+                "Enter must commit 85% → SetAutoCompactThreshold(Percent(85))"
             );
         }
         other => panic!("expected Action::SetAutoCompactThreshold commit, got {other:?}"),
@@ -8465,7 +8465,7 @@ fn auto_compact_threshold_choices_use_canonical_strings() {
     };
     assert_eq!(
         canonicals,
-        vec!["85", "90", "95", "98", "200k", "475k"],
+        vec!["80", "85", "90", "95", "98", "200k", "400k", "475k"],
         "auto_compact_threshold_percent catalog must stay in sync with parse_auto_compact_threshold_canonical",
     );
 }
@@ -8505,7 +8505,7 @@ fn auto_compact_threshold_renders_under_session_category_shell_owned() {
     assert_eq!(meta.owner, SettingOwner::Shell);
     match &meta.kind {
         SettingKind::Enum { default, .. } => {
-            assert_eq!(*default, "95", "default must be 95%")
+            assert_eq!(*default, "80", "default must be 80%")
         }
         other => panic!("expected Enum kind for auto_compact_threshold_percent, got {other:?}"),
     }

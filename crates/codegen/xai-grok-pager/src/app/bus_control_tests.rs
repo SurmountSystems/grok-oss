@@ -26,7 +26,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use xai_grok_shell::session_bus::act::{self, ActError, ActRequest};
 use xai_grok_shell::session_bus::listen::{
-    BindRequest, SessionLayer, SessionListener, bind_session_socket,
+    AcceptedBus, BindRequest, SendActError, SessionLayer, SessionListener, bind_session_socket,
+    send_type,
 };
 
 const CLIENT: &str = "elephant";
@@ -2010,5 +2011,148 @@ fn operator_keystroke_still_preempts_press() {
         err,
         BusControlError::Disabled,
         "Ctrl+Shift+B takeback still preempts bus control"
+    );
+}
+
+fn serve_one_socket_act(listener: &SessionListener, app: &AppView, session_id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match listener.try_accept_bus() {
+            Some(AcceptedBus::Act(pending)) => {
+                act::with_skip_apply_wait(|| {
+                    crate::app::bus_listen::handle_socket_act(app, session_id, pending);
+                });
+                return;
+            }
+            Some(_) => {}
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    panic!("no act frame reached the live socket");
+}
+
+/// Socket `type` of `/new`, `/fork`, and `/resume` replies `error: slash_blocked_over_bus`.
+#[test]
+#[serial(eyes_live_grok_home)]
+fn handle_socket_act_refuses_new_fork_resume_over_bus_type() {
+    let home = TempDir::new("slash-type-home");
+    let runtime = TempDir::new("slash-type-run");
+    let state = TempDir::new("slash-type-state");
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state);
+    write_bus_config(&home, true);
+    let session_id = unique_session_id("st");
+    let listener = bind_l1(&runtime, &home, &session_id);
+    let mut app = test_app_with_agent();
+    arm_app(&mut app, &session_id);
+
+    for slash in ["/new", "/fork", "/resume"] {
+        let runtime_path = runtime.to_path_buf();
+        let sid = session_id.clone();
+        let origin = origin_id(&session_id, "type");
+        let client = std::thread::spawn(move || {
+            send_type(&runtime_path, &sid, "type", CLIENT, &origin, slash)
+        });
+        serve_one_socket_act(&listener, &app, &session_id);
+        match client.join().expect("client thread") {
+            Err(SendActError::Refused { code }) => assert_eq!(
+                code, "slash_blocked_over_bus",
+                "bus type {slash} must reply error: slash_blocked_over_bus"
+            ),
+            other => panic!(
+                "bus type {slash} must be refused with slash_blocked_over_bus, got {other:?}"
+            ),
+        }
+        assert!(
+            !app.composer_text().contains(slash.trim_start_matches('/')),
+            "refused slash must not land in the composer; composer={:?} slash={slash}",
+            app.composer_text()
+        );
+    }
+}
+
+/// Socket `key Enter` while the composer is `/new`, `/fork`, or `/resume` is refused.
+#[test]
+#[serial(eyes_live_grok_home)]
+fn handle_socket_act_refuses_composer_slash_on_key_enter() {
+    let home = TempDir::new("slash-enter-home");
+    let runtime = TempDir::new("slash-enter-run");
+    let state = TempDir::new("slash-enter-state");
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state);
+    write_bus_config(&home, true);
+    let session_id = unique_session_id("se");
+    let listener = bind_l1(&runtime, &home, &session_id);
+    let mut app = test_app_with_agent();
+    arm_app(&mut app, &session_id);
+    let id = active_agent_id(&app);
+
+    for slash in ["/new", "/fork", "/resume"] {
+        app.agents
+            .get_mut(&id)
+            .expect("agent")
+            .prompt
+            .set_text(slash);
+        let runtime_path = runtime.to_path_buf();
+        let sid = session_id.clone();
+        let origin = origin_id(&session_id, "key");
+        let client = std::thread::spawn(move || {
+            send_type(&runtime_path, &sid, "key", CLIENT, &origin, "Enter")
+        });
+        serve_one_socket_act(&listener, &app, &session_id);
+        match client.join().expect("client thread") {
+            Err(SendActError::Refused { code }) => assert_eq!(
+                code, "slash_blocked_over_bus",
+                "key Enter on composer {slash} must reply error: slash_blocked_over_bus"
+            ),
+            other => panic!(
+                "key Enter on composer {slash} must be refused with slash_blocked_over_bus, got {other:?}"
+            ),
+        }
+        assert_eq!(
+            app.composer_text(),
+            slash,
+            "refused Enter must leave the composer slash unsubmitted"
+        );
+        assert!(
+            app.queued_prompts().is_empty(),
+            "refused Enter must not queue the slash; queued={:?}",
+            app.queued_prompts()
+        );
+    }
+}
+
+/// Socket `cancel` is an accepted method and `act::cancel` keeps `request.text`.
+#[test]
+#[serial(eyes_live_grok_home)]
+fn handle_socket_act_accepts_cancel() {
+    let home = TempDir::new("cancel-home");
+    let runtime = TempDir::new("cancel-run");
+    let state = TempDir::new("cancel-state");
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state);
+    write_bus_config(&home, true);
+    let session_id = unique_session_id("cn");
+    let listener = bind_l1(&runtime, &home, &session_id);
+    let mut app = test_app_with_agent();
+    arm_app(&mut app, &session_id);
+    let cancel_text = "l2-child-id";
+    let runtime_path = runtime.to_path_buf();
+    let sid = session_id.clone();
+    let origin = origin_id(&session_id, "cancel");
+    let client = std::thread::spawn(move || {
+        send_type(&runtime_path, &sid, "cancel", CLIENT, &origin, cancel_text)
+    });
+    serve_one_socket_act(&listener, &app, &session_id);
+    client
+        .join()
+        .expect("client thread")
+        .unwrap_or_else(|err| panic!("socket cancel must be accepted, got {err:?}"));
+    assert!(
+        crate::app::bus_adapter::poll(&mut app),
+        "poll must drain the accepted cancel act"
     );
 }

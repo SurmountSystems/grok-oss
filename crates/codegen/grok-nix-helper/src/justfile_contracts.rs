@@ -2224,8 +2224,9 @@ fn grok_oss_remote_skips_check_and_uses_full_remote_codegen() {
     );
     assert!(
         artifacts_remote.contains("CARGO_INCREMENTAL = \"0\"")
-            && artifacts_remote.contains("CARGO_PROFILE_RELEASE_CODEGEN_UNITS = \"80\""),
-        "cargoArtifactsRemote must set CARGO_INCREMENTAL = \"0\" and CARGO_PROFILE_RELEASE_CODEGEN_UNITS = \"80\":\n{artifacts_remote}"
+            && artifacts_remote.contains("CARGO_PROFILE_RELEASE_CODEGEN_UNITS = \"80\"")
+            && artifacts_remote.contains("CARGO_PROFILE_RELEASE_STRIP = \"symbols\""),
+        "cargoArtifactsRemote must set CARGO_INCREMENTAL = \"0\", CARGO_PROFILE_RELEASE_CODEGEN_UNITS = \"80\", and CARGO_PROFILE_RELEASE_STRIP = \"symbols\":\n{artifacts_remote}"
     );
     assert!(
         pkg_remote.contains("CARGO_BUILD_JOBS = \"80\"")
@@ -2262,9 +2263,14 @@ fn grok_oss_remote_skips_check_and_uses_full_remote_codegen() {
             && !artifacts.contains("CARGO_BUILD_JOBS = \"80\""),
         "local grok-oss and local cargoArtifacts must not set CARGO_BUILD_JOBS = \"80\":\npkg:{pkg}\nartifacts:{artifacts}"
     );
+    // Operator-named alignment: both remote blocks must set
+    // CARGO_PROFILE_RELEASE_STRIP = "symbols". The fingerprint log had no
+    // Cargo dirty: lines; rustc -C strip=symbols ran 1345 times on third-party
+    // crates after unpacking cargoArtifactsRemote that lacked STRIP.
     assert!(
-        !artifacts_remote.contains("CARGO_PROFILE_RELEASE_STRIP"),
-        "CARGO_PROFILE_RELEASE_STRIP = \"symbols\" is grok-oss-remote only:\n{artifacts_remote}"
+        artifacts_remote.contains("CARGO_PROFILE_RELEASE_STRIP = \"symbols\"")
+            && pkg_remote.contains("CARGO_PROFILE_RELEASE_STRIP = \"symbols\""),
+        "CARGO_PROFILE_RELEASE_STRIP = \"symbols\" is required on both cargoArtifactsRemote and grok-oss-remote:\nartifacts_remote:{artifacts_remote}\npkg_remote:{pkg_remote}"
     );
     assert!(
         !pkg.contains("CARGO_INCREMENTAL = \"0\"")
@@ -2276,6 +2282,74 @@ fn grok_oss_remote_skips_check_and_uses_full_remote_codegen() {
             && !artifacts.contains("CARGO_PROFILE_RELEASE_STRIP = \"symbols\"")
             && !artifacts.contains("RUSTFLAGS = remoteSpeedRustflags"),
         "remote codegen, strip, and remoteSpeedRustflags stay off local grok-oss and local cargoArtifacts:\npkg:{pkg}\nartifacts:{artifacts}"
+    );
+}
+
+#[test]
+fn cargo_artifacts_remote_and_grok_oss_remote_share_fingerprint_profile_env() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let grok = read(&root, "flake/grok-oss.nix");
+    let artifacts_remote =
+        split_named_block(&grok, "cargoArtifactsRemote = craneLib.buildDepsOnly");
+    let pkg_remote = split_named_block(&grok, "grok-oss-remote = craneLib.buildPackage");
+    let keys = [
+        "CARGO_BUILD_JOBS = \"80\"",
+        "CARGO_INCREMENTAL = \"0\"",
+        "CARGO_PROFILE_RELEASE_CODEGEN_UNITS = \"80\"",
+        "CARGO_PROFILE_RELEASE_LTO = \"off\"",
+        "CARGO_PROFILE_RELEASE_OPT_LEVEL = \"3\"",
+        "CARGO_PROFILE_RELEASE_TRIM_PATHS = \"all\"",
+        "CARGO_PROFILE_RELEASE_STRIP = \"symbols\"",
+        "MOLD_JOBS = \"80\"",
+        "RUSTFLAGS = remoteSpeedRustflags",
+    ];
+    for key in keys {
+        assert!(
+            artifacts_remote.contains(key) && pkg_remote.contains(key),
+            "cargoArtifactsRemote and grok-oss-remote must share fingerprint profile env {key}:\nartifacts_remote:{artifacts_remote}\npkg_remote:{pkg_remote}"
+        );
+    }
+    assert!(
+        artifacts_remote.contains("lib.removeAttrs commonArgs [ \"GROK_GIT_SHA\" ]"),
+        "cargoArtifactsRemote must still drop GROK_GIT_SHA via lib.removeAttrs commonArgs [ \"GROK_GIT_SHA\" ]:\n{artifacts_remote}"
+    );
+}
+
+#[test]
+fn deps_profile_release_strip_matches_package() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let grok = read(&root, "flake/grok-oss.nix");
+    let artifacts_remote =
+        split_named_block(&grok, "cargoArtifactsRemote = craneLib.buildDepsOnly");
+    let pkg_remote = split_named_block(&grok, "grok-oss-remote = craneLib.buildPackage");
+    let strip = "CARGO_PROFILE_RELEASE_STRIP = \"symbols\"";
+    // Operator-named alignment from the fingerprint log (rustc -C strip=symbols
+    // 1345 times on third-party crates; drv-env STRIP mismatch). Not fitting a
+    // test to code.
+    assert!(
+        artifacts_remote.contains(strip) && pkg_remote.contains(strip),
+        "cargoArtifactsRemote STRIP must match grok-oss-remote STRIP ({strip}):\nartifacts_remote:{artifacts_remote}\npkg_remote:{pkg_remote}"
+    );
+}
+
+#[test]
+fn package_profile_release_strip_is_none() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let grok = read(&root, "flake/grok-oss.nix");
+    let pkg = split_named_block(&grok, "grok-oss = craneLib.buildPackage");
+    let artifacts = split_named_block(&grok, "cargoArtifacts = craneLib.buildDepsOnly");
+    // Local grok-oss / cargoArtifacts leave CARGO_PROFILE_RELEASE_STRIP unset
+    // (Cargo default none). Remote STRIP stays on the two remote blocks only.
+    assert!(
+        !pkg.contains("CARGO_PROFILE_RELEASE_STRIP")
+            && !artifacts.contains("CARGO_PROFILE_RELEASE_STRIP"),
+        "local grok-oss and local cargoArtifacts must leave CARGO_PROFILE_RELEASE_STRIP unset (Cargo default none):\npkg:{pkg}\nartifacts:{artifacts}"
     );
 }
 

@@ -11,9 +11,10 @@ use crate::app::agent_view::test_fixtures::{
     make_agent, running_subagent_info, simulate_task_output_wait,
 };
 use crate::app::app_view::tests::test_app_with_agent;
-use crate::app::subagent::SubagentLifecycleState;
+use crate::app::subagent::{SubagentAttemptInfo, SubagentLifecycleState};
 use crate::scrollback::AgentMessageBlock;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const SUBAGENT: &str = "sa-watchdog-parent-report";
 const CHILD: &str = "child-session";
@@ -261,5 +262,301 @@ fn watchdog_ends_stalled_child_with_report_to_parent() {
         parent_finish_is_cancelled_or_blocked(wait_tool_status(&app)),
         "cancelled or blocked wait-tool finish stays for the parent after the quiet tick, got {:?}",
         wait_tool_status(&app)
+    );
+}
+
+fn stall_attempt(now: Instant) -> SubagentAttemptInfo {
+    SubagentAttemptInfo {
+        lifecycle: SubagentLifecycleState::running_legacy_for_test(),
+        persona: None,
+        role: None,
+        model: None,
+        context_source: None,
+        resumed_from: None,
+        capability_mode: None,
+        workflow_run_id: None,
+        context_normalized: false,
+        parent_prompt_id: None,
+        parent_session_id: Some(Arc::from("parent-session")),
+        depth: Some(2),
+        started_at: now,
+        last_progress_at: now,
+        status: None,
+        error: None,
+        duration_ms: None,
+        tool_calls: None,
+        turns: None,
+        turn_count: Some(0),
+        tool_call_count: Some(0),
+        tokens_used: None,
+        tokens_past: 0,
+        context_window_tokens: None,
+        context_usage_pct: None,
+        tools_used: Vec::new(),
+        error_count: None,
+        activity_label: Some("Thinking".into()),
+        is_background: false,
+        pending_kill: false,
+        kill_requested_at: None,
+        scrollback_entry_id: None,
+        terminal_entry_id: None,
+    }
+}
+
+fn stall_tick(
+    map: &mut ReasoningStallMap,
+    now: Instant,
+    info: &mut SubagentAttemptInfo,
+    output_len: Option<usize>,
+    busy_with_work: bool,
+) -> Vec<Effect> {
+    tick_reasoning_stall(
+        map,
+        ReasoningStallTick {
+            now,
+            agent_id: AgentId(0),
+            parent_session_id: parent_sid(),
+            child_session_id: acp::SessionId::new(CHILD),
+            subagent_id: SUBAGENT,
+            info,
+            non_reasoning_output_len: output_len,
+            busy_with_work,
+        },
+    )
+}
+
+/// After the 10-minute nudge, a later `tool_call_count` bump is not real
+/// progress. It must not restart `last_real_progress_at`. Kill stays at
+/// 15 minutes from last **pre-nudge** real progress. No second SendInterject.
+#[test]
+fn reasoning_stall_after_nudge_a_later_tool_call_does_not_reset_the_kill_clock() {
+    let t0 = Instant::now();
+    let mut info = stall_attempt(t0);
+    let mut map = ReasoningStallMap::default();
+    let child = acp::SessionId::new(CHILD);
+    let parent = parent_sid();
+
+    let at_start = stall_tick(&mut map, t0, &mut info, Some(0), false);
+    assert_eq!(send_interject_count(&at_start, &child), 0);
+    assert_eq!(kill_count(&at_start, &parent), 0);
+
+    let t_nudge = t0 + NUDGE_AFTER;
+    info.last_progress_at = t_nudge;
+    let nudged = stall_tick(&mut map, t_nudge, &mut info, Some(0), false);
+    assert_eq!(
+        send_interject_count(&nudged, &child),
+        1,
+        "10-minute nudge stays SendInterject once"
+    );
+    assert_eq!(kill_count(&nudged, &parent), 0);
+    assert!(
+        map.get(SUBAGENT).is_some_and(|entry| entry.nudged),
+        "side map stays nudged after the 10-minute SendInterject"
+    );
+    let progress_at_nudge = map
+        .get(SUBAGENT)
+        .map(|entry| entry.last_real_progress_at)
+        .expect("stall entry after nudge");
+
+    // T+11: tool_call_count +1. Not real progress after the nudge.
+    info.tool_call_count = Some(1);
+    info.last_progress_at = t_nudge + Duration::from_secs(60);
+    let after_tool = stall_tick(
+        &mut map,
+        t_nudge + Duration::from_secs(60),
+        &mut info,
+        Some(0),
+        false,
+    );
+    assert_eq!(
+        send_interject_count(&after_tool, &child),
+        0,
+        "a later tool call after the nudge must not SendInterject again"
+    );
+    assert_eq!(
+        kill_count(&after_tool, &parent),
+        0,
+        "a later tool call after the nudge must not kill early"
+    );
+    assert!(
+        map.get(SUBAGENT).is_some_and(|entry| entry.nudged),
+        "a later tool_call_count must not clear nudged"
+    );
+    assert_eq!(
+        map.get(SUBAGENT)
+            .map(|entry| entry.last_real_progress_at)
+            .expect("stall entry after post-nudge tool call"),
+        progress_at_nudge,
+        "a later tool_call_count must not restart last_real_progress_at"
+    );
+
+    info.activity_label = Some("Thinking".into());
+    let t_idle = t_nudge + Duration::from_secs(90);
+    info.last_progress_at = t_idle;
+    let idle = stall_tick(&mut map, t_idle, &mut info, Some(0), false);
+    assert_eq!(
+        send_interject_count(&idle, &child),
+        0,
+        "idle after a post-nudge tool call must not SendInterject again"
+    );
+    assert_eq!(
+        kill_count(&idle, &parent),
+        0,
+        "idle after a post-nudge tool call must not kill before 15 minutes"
+    );
+    assert!(
+        map.get(SUBAGENT).is_some_and(|entry| entry.nudged),
+        "idle after a post-nudge tool call must not clear nudged"
+    );
+    assert_eq!(
+        map.get(SUBAGENT)
+            .map(|entry| entry.last_real_progress_at)
+            .expect("stall entry after post-nudge idle"),
+        progress_at_nudge,
+        "idle after a post-nudge tool call must not restart last_real_progress_at"
+    );
+
+    let t_kill = t0 + KILL_AFTER;
+    info.last_progress_at = t_kill;
+    let killed = stall_tick(&mut map, t_kill, &mut info, Some(0), false);
+    assert_eq!(
+        send_interject_count(&killed, &child),
+        0,
+        "kill must not send another nudge"
+    );
+    assert_eq!(
+        kill_count(&killed, &parent),
+        1,
+        "kill stays at 15 minutes from last pre-nudge real progress after post-nudge tool then idle, got {killed:?}"
+    );
+    assert!(
+        info.pending_kill,
+        "kill stamps pending_kill like dispatch_kill_subagent"
+    );
+    assert_eq!(info.kill_requested_at, Some(t_kill));
+    assert!(
+        stall_parent_finish_is_cancelled_or_blocked(map.parent_finish(SUBAGENT)),
+        "parent wait-tool finish after kill is cancelled or blocked, got {:?}",
+        map.parent_finish(SUBAGENT)
+    );
+}
+
+/// After the 10-minute nudge, `busy_with_work` must not clear `nudged` and
+/// must not restart `last_real_progress_at`. Kill stays at 15 minutes from
+/// last **pre-nudge** real progress. A child that has never been nudged
+/// still skips nudge/kill while busy (see the never-nudged busy tests).
+#[test]
+fn reasoning_stall_after_nudge_busy_with_work_does_not_clear_nudged() {
+    let t0 = Instant::now();
+    let mut info = stall_attempt(t0);
+    let mut map = ReasoningStallMap::default();
+    let child = acp::SessionId::new(CHILD);
+    let parent = parent_sid();
+
+    let at_start = stall_tick(&mut map, t0, &mut info, Some(0), false);
+    assert_eq!(send_interject_count(&at_start, &child), 0);
+    assert_eq!(kill_count(&at_start, &parent), 0);
+
+    let t_nudge = t0 + NUDGE_AFTER;
+    info.last_progress_at = t_nudge;
+    let nudged = stall_tick(&mut map, t_nudge, &mut info, Some(0), false);
+    assert_eq!(
+        send_interject_count(&nudged, &child),
+        1,
+        "10-minute nudge stays SendInterject once"
+    );
+    assert_eq!(kill_count(&nudged, &parent), 0);
+    assert!(
+        map.get(SUBAGENT).is_some_and(|entry| entry.nudged),
+        "side map stays nudged after the 10-minute SendInterject"
+    );
+    let progress_at_nudge = map
+        .get(SUBAGENT)
+        .map(|entry| entry.last_real_progress_at)
+        .expect("stall entry after nudge");
+
+    info.activity_label = Some("Running: cargo".into());
+    info.last_progress_at = t_nudge + Duration::from_secs(30);
+    let after_busy = stall_tick(
+        &mut map,
+        t_nudge + Duration::from_secs(30),
+        &mut info,
+        Some(0),
+        true,
+    );
+    assert_eq!(
+        send_interject_count(&after_busy, &child),
+        0,
+        "busy_with_work after the nudge must not SendInterject again"
+    );
+    assert_eq!(
+        kill_count(&after_busy, &parent),
+        0,
+        "busy_with_work after the nudge must not kill early"
+    );
+    assert!(
+        map.get(SUBAGENT).is_some_and(|entry| entry.nudged),
+        "busy_with_work after the nudge must not clear nudged"
+    );
+    assert_eq!(
+        map.get(SUBAGENT)
+            .map(|entry| entry.last_real_progress_at)
+            .expect("stall entry after post-nudge busy_with_work"),
+        progress_at_nudge,
+        "busy_with_work after the nudge must not restart last_real_progress_at"
+    );
+
+    info.activity_label = Some("Thinking".into());
+    let after_idle = stall_tick(
+        &mut map,
+        t_nudge + Duration::from_secs(60),
+        &mut info,
+        Some(0),
+        false,
+    );
+    assert_eq!(
+        send_interject_count(&after_idle, &child),
+        0,
+        "idle after busy_with_work must not SendInterject again"
+    );
+    assert_eq!(
+        kill_count(&after_idle, &parent),
+        0,
+        "idle after busy_with_work must not kill early"
+    );
+    assert!(
+        map.get(SUBAGENT).is_some_and(|entry| entry.nudged),
+        "busy_with_work true then false must not clear nudged"
+    );
+    assert_eq!(
+        map.get(SUBAGENT)
+            .map(|entry| entry.last_real_progress_at)
+            .expect("stall entry after post-nudge idle"),
+        progress_at_nudge,
+        "busy_with_work true then false must not restart last_real_progress_at"
+    );
+
+    let t_kill = t0 + KILL_AFTER;
+    info.last_progress_at = t_kill;
+    let killed = stall_tick(&mut map, t_kill, &mut info, Some(0), false);
+    assert_eq!(
+        send_interject_count(&killed, &child),
+        0,
+        "at most one SendInterject; kill is not a second nudge"
+    );
+    assert_eq!(
+        kill_count(&killed, &parent),
+        1,
+        "kill stays at 15 minutes from last pre-nudge real progress even while busy_with_work, got {killed:?}"
+    );
+    assert!(
+        info.pending_kill,
+        "kill stamps pending_kill like dispatch_kill_subagent"
+    );
+    assert_eq!(info.kill_requested_at, Some(t_kill));
+    assert!(
+        stall_parent_finish_is_cancelled_or_blocked(map.parent_finish(SUBAGENT)),
+        "parent wait-tool finish after kill is cancelled or blocked, got {:?}",
+        map.parent_finish(SUBAGENT)
     );
 }

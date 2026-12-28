@@ -9,8 +9,8 @@
 
 /// Default auto-compact threshold (% of context window) when no other source
 /// (env var, user config, remote per-model/global flags) sets it. Shared by
-/// grok-build and Grok chat (~95% trigger on both sides).
-pub const DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT: u8 = 95;
+/// grok-build and Grok chat (~80% trigger on both sides).
+pub const DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT: u8 = 80;
 
 // ---------------------------------------------------------------------------
 // Grok 4.5 model-card reference (docs.x.ai, mid-2026).
@@ -80,7 +80,7 @@ pub fn session_catalog_window(catalog: u64, is_nested: bool) -> u64 {
 ///
 /// L1 uses the catalog window. Nested L2/L3 live sampling is
 /// [`nested_live_sampling_window`]: always the 200k nested catalog cap.
-/// Ordinary L2 still AUTO compact at 95% of that live window (190k).
+/// Ordinary L2 still AUTO compact at 80% of that live window (160k).
 /// L3 never compact-and-continue.
 pub fn session_sampling_window(catalog: u64, is_nested: bool) -> u64 {
     if is_nested {
@@ -90,8 +90,9 @@ pub fn session_sampling_window(catalog: u64, is_nested: bool) -> u64 {
     }
 }
 
-/// 95% of [`GROK_45_CONTEXT_WINDOW_TOKENS`], the token equivalent of the
-/// default percent threshold on the Grok 4.5 card.
+/// Token equivalent of [`DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT`] on the
+/// Grok 4.5 500k card (80% → 400k). Settings still offer 475k (95% of 500k)
+/// as a late absolute token-budget choice.
 pub const GROK_45_DEFAULT_AUTO_COMPACT_TOKENS: u64 =
     GROK_45_CONTEXT_WINDOW_TOKENS * (DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT as u64) / 100;
 
@@ -105,7 +106,7 @@ pub enum AutoCompactThreshold {
 }
 
 impl AutoCompactThreshold {
-    /// Built-in default: 95% of the context window.
+    /// Built-in default: 80% of the context window.
     pub const fn default_percent() -> Self {
         Self::Percent(DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT)
     }
@@ -185,24 +186,28 @@ impl Default for FullReplaceConfig {
 mod auto_compact_threshold_tests {
     use super::*;
 
-    /// Product contract: the built-in default is 95% of the context window.
+    /// Product contract: the built-in default is 80% of the context window.
     #[test]
-    fn default_auto_compact_threshold_is_95_percent() {
-        assert_eq!(DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT, 95);
+    fn default_auto_compact_threshold_is_80_percent() {
+        assert_eq!(DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT, 80);
         assert_eq!(
             AutoCompactThreshold::default(),
-            AutoCompactThreshold::Percent(95)
+            AutoCompactThreshold::Percent(80)
         );
         assert_eq!(
             AutoCompactThreshold::default_percent(),
-            AutoCompactThreshold::Percent(95)
+            AutoCompactThreshold::Percent(80)
         );
-        // Grok 4.5 card: 95% of 500k = 475k tokens.
+        // Grok 4.5 card: 80% of 500k = 400k tokens.
         assert_eq!(GROK_45_CONTEXT_WINDOW_TOKENS, 500_000);
-        assert_eq!(GROK_45_DEFAULT_AUTO_COMPACT_TOKENS, 475_000);
+        assert_eq!(GROK_45_DEFAULT_AUTO_COMPACT_TOKENS, 400_000);
+        assert_eq!(
+            AutoCompactThreshold::Percent(80).absolute_tokens(GROK_45_CONTEXT_WINDOW_TOKENS),
+            GROK_45_DEFAULT_AUTO_COMPACT_TOKENS
+        );
         assert_eq!(
             AutoCompactThreshold::Percent(95).absolute_tokens(GROK_45_CONTEXT_WINDOW_TOKENS),
-            GROK_45_DEFAULT_AUTO_COMPACT_TOKENS
+            475_000
         );
     }
 
@@ -349,9 +354,15 @@ mod auto_compact_threshold_tests {
         let nested_live = session_sampling_window(200_000, true);
         assert_eq!(nested_live, 200_000);
         assert_eq!(
+            AutoCompactThreshold::Percent(DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT)
+                .absolute_tokens(nested_live),
+            160_000,
+            "ordinary L2 AUTO compact default is 80% of nested live sampling"
+        );
+        assert_eq!(
             AutoCompactThreshold::Percent(95).absolute_tokens(nested_live),
             190_000,
-            "ordinary L2 must still AUTO compact at 95% of nested live sampling"
+            "95% remains a late picker choice at 190k of nested 200k"
         );
     }
 
@@ -362,17 +373,25 @@ mod auto_compact_threshold_tests {
         assert_eq!(session_attention_target_tokens(200_000), 80_000);
     }
 
-    /// AUTO compact on L1 is 95% of 500k (475k), not the old 200k nested cap.
+    /// AUTO compact on L1 defaults to 80% of 500k (400k), not the old 200k
+    /// nested cap. 95% (475k) remains a late picker choice.
     #[test]
     fn main_session_auto_compact_knee_is_not_the_old_200k_l1_cap() {
         let window = session_sampling_window(500_000, false);
         assert_eq!(window, 500_000);
         assert_eq!(
+            AutoCompactThreshold::Percent(DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT)
+                .absolute_tokens(window),
+            400_000
+        );
+        assert_eq!(
             AutoCompactThreshold::Percent(95).absolute_tokens(window),
             475_000
         );
         assert!(
-            AutoCompactThreshold::Percent(95).absolute_tokens(window) > 200_000,
+            AutoCompactThreshold::Percent(DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT)
+                .absolute_tokens(window)
+                > 200_000,
             "L1 auto-compact must not fire at the old 200k nested cap"
         );
         let nested = session_sampling_window(500_000, true);

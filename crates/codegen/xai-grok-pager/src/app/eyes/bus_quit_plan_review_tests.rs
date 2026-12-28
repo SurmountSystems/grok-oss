@@ -20,12 +20,16 @@ use xai_grok_shell::session_bus::listen::{
     bind_session_socket, send_type,
 };
 
+use crate::acp::model_state::ModelState;
+use crate::acp::tracker::AcpUpdateTracker;
 use crate::app::actions::Effect;
-use crate::app::agent::AgentId;
+use crate::app::agent::{AgentId, AgentSession, AgentState};
 use crate::app::agent_view::ActivePane;
+use crate::app::agent_view::AgentView;
 use crate::app::agent_view::test_fixtures::make_plan_approval_view_state;
 use crate::app::app_view::tests::test_app_with_agent;
 use crate::app::app_view::{ActiveView, AppView};
+use crate::scrollback::state::ScrollbackState;
 use crate::views::plan_approval_view::{PlanApprovalFocus, PlanPromptIntent};
 
 const CLIENT: &str = "elephant";
@@ -252,6 +256,56 @@ fn open_plan_review(app: &mut AppView) {
     );
 }
 
+fn insert_second_tab(app: &mut AppView) -> AgentId {
+    let other_id = AgentId(1);
+    let mut other = AgentView::new(
+        AgentSession {
+            id: other_id,
+            acp_tx: app.acp_tx.clone(),
+            session_id: Some("other-session".into()),
+            models: ModelState::default(),
+            state: AgentState::Idle,
+            tracker: AcpUpdateTracker::new(),
+            cwd: std::path::PathBuf::from("/tmp"),
+            is_worktree: false,
+            forked_from: None,
+            pending_prompts: std::collections::VecDeque::new(),
+            next_queue_id: 0,
+            yolo_mode: false,
+            auto_mode: false,
+            prompt_history: Vec::new(),
+            prompt_history_loading: false,
+            loading_replay: false,
+            restore_degree: None,
+            rate_limited: false,
+            model_incompatible: false,
+            credit_limit_blocked: false,
+            free_usage_blocked: false,
+            available_commands: Vec::new(),
+            available_commands_generation: 0,
+            available_tools: None,
+            model_switch_pending: false,
+            hook_block_hold: false,
+            blocked_prompt: None,
+            user_model_preference: None,
+            deferred_model_switch: None,
+            bg_tasks: std::collections::BTreeMap::new(),
+            bg_tool_call_to_task: std::collections::HashMap::new(),
+            scheduled_tasks: std::collections::HashMap::new(),
+            in_flight_prompt: None,
+            compact_held_prompt: None,
+            current_prompt_id: None,
+            last_prompt_id: None,
+            created_via_new: false,
+            session_notes: crate::app::agent::SessionNotes::default(),
+        },
+        ScrollbackState::new(),
+    );
+    other.active_pane = ActivePane::Prompt;
+    app.agents.insert(other_id, other);
+    other_id
+}
+
 /// #312: `bus quit` quits the live L1 the same way the pager's own quit does,
 /// and the reply names the effect `session_exiting`.
 #[test]
@@ -270,6 +324,85 @@ fn bus_quit_reports_session_exiting_and_quits_the_tui() {
             &session_id,
             &origin,
             "",
+        ))
+    })
+    .unwrap_or_else(|err| panic!("{CONTRACT} quit must be accepted: {err}"));
+    assert!(
+        accepted.applied,
+        "{CONTRACT} applied=false effect={}",
+        accepted.effect.as_str()
+    );
+    assert_eq!(accepted.effect.as_str(), "session_exiting", "{CONTRACT}");
+    assert!(
+        has_quit_effect(&fx.app),
+        "{CONTRACT} effects={:?}",
+        fx.app.pending_effects
+    );
+}
+
+/// #312: with two tabs, `bus quit` closes only the addressed tab.
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_quit_with_two_tabs_closes_only_the_addressed_tab() {
+    const CONTRACT: &str =
+        "bus quit with two tabs closes only the addressed tab and replies tab_closed.";
+    let mut fx = live_act_fixture("qt");
+    let addressed = active_agent_id(&fx.app);
+    let other = insert_second_tab(&mut fx.app);
+    assert_eq!(fx.app.agents.len(), 2);
+    let (runtime, home, state, session_id) = cloned_paths(&fx);
+    let origin = origin_id(&session_id, "quit");
+    let accepted = wait_act(&mut fx.app, || {
+        act::quit(act_request(
+            &runtime,
+            &home,
+            &state,
+            &session_id,
+            &origin,
+            "",
+        ))
+    })
+    .unwrap_or_else(|err| panic!("{CONTRACT} quit must be accepted: {err}"));
+    assert!(
+        accepted.applied,
+        "{CONTRACT} applied=false effect={}",
+        accepted.effect.as_str()
+    );
+    assert_eq!(accepted.effect.as_str(), "tab_closed", "{CONTRACT}");
+    assert!(
+        !has_quit_effect(&fx.app),
+        "{CONTRACT} closing one tab must not quit the TUI; effects={:?}",
+        fx.app.pending_effects
+    );
+    assert!(
+        !fx.app.agents.contains_key(&addressed),
+        "{CONTRACT} addressed tab must be gone"
+    );
+    assert!(
+        fx.app.agents.contains_key(&other),
+        "{CONTRACT} the other tab must remain"
+    );
+    assert_eq!(fx.app.agents.len(), 1, "{CONTRACT}");
+}
+
+/// #312: `bus quit` with all-tabs quits the whole TUI even when two tabs are open.
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_quit_all_tabs_exits_the_process() {
+    const CONTRACT: &str = "bus quit with all-tabs exits the process and replies session_exiting.";
+    let mut fx = live_act_fixture("qa");
+    let _other = insert_second_tab(&mut fx.app);
+    assert_eq!(fx.app.agents.len(), 2);
+    let (runtime, home, state, session_id) = cloned_paths(&fx);
+    let origin = origin_id(&session_id, "quit");
+    let accepted = wait_act(&mut fx.app, || {
+        act::quit(act_request(
+            &runtime,
+            &home,
+            &state,
+            &session_id,
+            &origin,
+            "all-tabs",
         ))
     })
     .unwrap_or_else(|err| panic!("{CONTRACT} quit must be accepted: {err}"));

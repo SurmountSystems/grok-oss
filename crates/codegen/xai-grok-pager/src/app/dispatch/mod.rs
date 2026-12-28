@@ -82,6 +82,7 @@ pub(crate) use router::{dispatch, flush_image_notices};
 pub(crate) use session::lifecycle::{
     abandon_unused_home_session, finish_session_start_on_response_ready, maybe_create_home_session,
 };
+pub(crate) use session::modal::dispatch_sessions_confirm_close;
 pub(crate) use settings::ui::refresh_open_settings_modals;
 #[cfg(test)]
 pub(crate) use settings::ui::{ROLLBACK_NO_ARM_TOAST, build_pager_snapshot};

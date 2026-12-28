@@ -358,7 +358,7 @@ pub struct PagerLocalSnapshot {
     pub auto_update: Option<bool>,
 
     /// `[session].auto_compact_threshold_percent` mirror.
-    /// `None` = no TOML override → default 95 (unless tokens are set).
+    /// `None` = no TOML override → default 80 (unless tokens are set).
     pub auto_compact_threshold_percent: Option<u8>,
     /// `[session].auto_compact_threshold_tokens` mirror.
     /// When `Some`, absolute-token mode wins over percent for the session tier.
@@ -459,42 +459,49 @@ impl AutoCompactThresholdChoice {
     }
 }
 
-/// Map a numeric percent onto a modal enum canonical (`"85"`…`"98"`).
+/// Map a numeric percent onto a modal enum canonical (`"80"`…`"98"`).
 ///
 /// Exact matches pass through; any other value snaps to the nearest percent
 /// choice so the picker always has a selected row.
 pub fn canonical_auto_compact_threshold_percent(percent: u8) -> &'static str {
     match percent {
+        80 => "80",
         85 => "85",
         90 => "90",
         95 => "95",
         98 => "98",
         other => {
-            const CHOICES: &[(u8, &str)] = &[(85, "85"), (90, "90"), (95, "95"), (98, "98")];
+            const CHOICES: &[(u8, &str)] =
+                &[(80, "80"), (85, "85"), (90, "90"), (95, "95"), (98, "98")];
             CHOICES
                 .iter()
                 .min_by_key(|(c, _)| c.abs_diff(other))
                 .map(|(_, s)| *s)
-                .unwrap_or("95")
+                .unwrap_or("80")
         }
     }
 }
 
-/// Map an absolute token count onto a modal enum canonical (`"200k"` / `"475k"`).
+/// Map an absolute token count onto a modal enum canonical (`"200k"` / `"400k"` / `"475k"`).
 ///
 /// Exact Grok 4.5 card presets pass through; other values snap to the nearest
-/// token preset so the picker has a selected row.
+/// token preset so the picker has a selected row. 400k is
+/// `GROK_45_DEFAULT_AUTO_COMPACT_TOKENS` (80% of the 500k catalog). 475k is
+/// 95% of 500k as a late absolute budget.
 pub fn canonical_auto_compact_threshold_tokens(tokens: u64) -> &'static str {
     use xai_grok_shell::util::config::{
         GROK_45_DEFAULT_AUTO_COMPACT_TOKENS, GROK_45_LONG_CONTEXT_PRICE_THRESHOLD_TOKENS,
     };
+    const GROK_45_NINETY_FIVE_PERCENT_TOKENS: u64 = 475_000;
     match tokens {
         t if t == GROK_45_LONG_CONTEXT_PRICE_THRESHOLD_TOKENS => "200k",
-        t if t == GROK_45_DEFAULT_AUTO_COMPACT_TOKENS => "475k",
+        t if t == GROK_45_DEFAULT_AUTO_COMPACT_TOKENS => "400k",
+        t if t == GROK_45_NINETY_FIVE_PERCENT_TOKENS => "475k",
         other => {
             const CHOICES: &[(u64, &str)] = &[
                 (GROK_45_LONG_CONTEXT_PRICE_THRESHOLD_TOKENS, "200k"),
-                (GROK_45_DEFAULT_AUTO_COMPACT_TOKENS, "475k"),
+                (GROK_45_DEFAULT_AUTO_COMPACT_TOKENS, "400k"),
+                (GROK_45_NINETY_FIVE_PERCENT_TOKENS, "475k"),
             ];
             CHOICES
                 .iter()
@@ -519,29 +526,33 @@ pub fn canonical_auto_compact_threshold(percent: Option<u8>, tokens: Option<u64>
 
 /// Parse a modal enum canonical into percent or absolute tokens.
 ///
-/// Accepts `"85"`…`"98"` (percent) and `"200k"` / `"475k"` (Grok 4.5 card).
+/// Accepts `"80"`…`"98"` (percent) and `"200k"` / `"400k"` / `"475k"` (Grok 4.5 card).
 pub fn parse_auto_compact_threshold_canonical(
     canonical: &str,
 ) -> Option<AutoCompactThresholdChoice> {
     use xai_grok_shell::util::config::{
         GROK_45_DEFAULT_AUTO_COMPACT_TOKENS, GROK_45_LONG_CONTEXT_PRICE_THRESHOLD_TOKENS,
     };
+    const GROK_45_NINETY_FIVE_PERCENT_TOKENS: u64 = 475_000;
     let s = canonical.trim();
     match s {
         "200k" | "200K" => Some(AutoCompactThresholdChoice::Tokens(
             GROK_45_LONG_CONTEXT_PRICE_THRESHOLD_TOKENS,
         )),
-        "475k" | "475K" => Some(AutoCompactThresholdChoice::Tokens(
+        "400k" | "400K" => Some(AutoCompactThresholdChoice::Tokens(
             GROK_45_DEFAULT_AUTO_COMPACT_TOKENS,
+        )),
+        "475k" | "475K" => Some(AutoCompactThresholdChoice::Tokens(
+            GROK_45_NINETY_FIVE_PERCENT_TOKENS,
         )),
         other => {
             let n: u8 = other.parse().ok()?;
-            matches!(n, 85 | 90 | 95 | 98).then_some(AutoCompactThresholdChoice::Percent(n))
+            matches!(n, 80 | 85 | 90 | 95 | 98).then_some(AutoCompactThresholdChoice::Percent(n))
         }
     }
 }
 
-/// Backward-compatible alias: percent-only canonicalize (nearest of 85/90/95/98).
+/// Backward-compatible alias: percent-only canonicalize (nearest of 80/85/90/95/98).
 #[inline]
 pub fn canonical_auto_compact_threshold_from_percent(percent: u8) -> &'static str {
     canonical_auto_compact_threshold_percent(percent)
@@ -1362,17 +1373,22 @@ mod tests {
                 }
 
                 // Session auto-compact: no UiConfig field; default pinned to
-                // the shell/compaction crate constant (95).
+                // the shell/compaction crate constant (80).
                 ("auto_compact_threshold_percent", SettingKind::Enum { default, .. }) => {
                     assert_eq!(
                         *default,
                         crate::settings::defs::AUTO_COMPACT_THRESHOLD_DEFAULT_CANONICAL,
-                        "auto_compact_threshold_percent registry default must be \"95\""
+                        "auto_compact_threshold_percent registry default must be \"80\""
                     );
                     assert_eq!(
                         xai_grok_shell::util::config::DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
-                        95,
-                        "shell DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT drifted from 95"
+                        80,
+                        "shell DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT drifted from 80"
+                    );
+                    assert_eq!(
+                        xai_grok_shell::util::config::GROK_45_DEFAULT_AUTO_COMPACT_TOKENS,
+                        400_000,
+                        "80% of the Grok 4.5 500k catalog is 400k"
                     );
                 }
                 // vim_mode: Option<bool>; None → false.
@@ -1898,16 +1914,23 @@ mod tests {
 
     #[test]
     fn canonical_auto_compact_threshold_exact_and_nearest() {
+        assert_eq!(canonical_auto_compact_threshold_percent(80), "80");
         assert_eq!(canonical_auto_compact_threshold_percent(85), "85");
         assert_eq!(canonical_auto_compact_threshold_percent(90), "90");
         assert_eq!(canonical_auto_compact_threshold_percent(95), "95");
         assert_eq!(canonical_auto_compact_threshold_percent(98), "98");
         // Midpoints / off-catalog snap to nearest discrete choice.
+        assert_eq!(canonical_auto_compact_threshold_percent(82), "80");
+        assert_eq!(canonical_auto_compact_threshold_percent(83), "85");
         assert_eq!(canonical_auto_compact_threshold_percent(87), "85");
         assert_eq!(canonical_auto_compact_threshold_percent(88), "90");
         assert_eq!(canonical_auto_compact_threshold_percent(93), "95");
         assert_eq!(canonical_auto_compact_threshold_percent(100), "98");
-        assert_eq!(canonical_auto_compact_threshold_percent(0), "85");
+        assert_eq!(canonical_auto_compact_threshold_percent(0), "80");
+        assert_eq!(
+            parse_auto_compact_threshold_canonical("80"),
+            Some(AutoCompactThresholdChoice::Percent(80))
+        );
         assert_eq!(
             parse_auto_compact_threshold_canonical("98"),
             Some(AutoCompactThresholdChoice::Percent(98))
@@ -1917,28 +1940,46 @@ mod tests {
             Some(AutoCompactThresholdChoice::Tokens(200_000))
         );
         assert_eq!(
+            parse_auto_compact_threshold_canonical("400k"),
+            Some(AutoCompactThresholdChoice::Tokens(
+                xai_grok_shell::util::config::GROK_45_DEFAULT_AUTO_COMPACT_TOKENS
+            ))
+        );
+        assert_eq!(
             parse_auto_compact_threshold_canonical("475k"),
             Some(AutoCompactThresholdChoice::Tokens(475_000))
         );
         assert_eq!(canonical_auto_compact_threshold_tokens(200_000), "200k");
+        assert_eq!(canonical_auto_compact_threshold_tokens(400_000), "400k");
+        assert_eq!(
+            canonical_auto_compact_threshold_tokens(
+                xai_grok_shell::util::config::GROK_45_DEFAULT_AUTO_COMPACT_TOKENS
+            ),
+            "400k"
+        );
         assert_eq!(canonical_auto_compact_threshold_tokens(475_000), "475k");
         assert_eq!(parse_auto_compact_threshold_canonical("91"), None);
         assert_eq!(parse_auto_compact_threshold_canonical("bogus"), None);
     }
 
-    /// Product contract: unset mirrors resolve to the 95% default choice.
+    /// Product contract: unset mirrors resolve to the 80% default choice.
     #[test]
-    fn auto_compact_threshold_current_value_defaults_to_95() {
+    fn auto_compact_threshold_current_value_defaults_to_80() {
         let pager = PagerLocalSnapshot::default();
         let ui = UiConfig::default();
         assert_eq!(
             current_value_for("auto_compact_threshold_percent", &ui, &pager),
-            Some(SettingValue::Enum("95")),
+            Some(SettingValue::Enum("80")),
         );
         assert_eq!(
             canonical_auto_compact_threshold(None, None),
-            "95",
-            "default auto-compact preference must be 95%"
+            "80",
+            "default auto-compact preference must be 80%"
+        );
+        assert_eq!(
+            xai_grok_shell::util::config::GROK_45_DEFAULT_AUTO_COMPACT_TOKENS,
+            400_000,
+            "80% of the Grok 4.5 500k catalog is 400k"
         );
         let pager = PagerLocalSnapshot {
             auto_compact_threshold_percent: Some(98),
@@ -1958,14 +1999,25 @@ mod tests {
             current_value_for("auto_compact_threshold_percent", &ui, &pager),
             Some(SettingValue::Enum("200k")),
         );
+        let pager = PagerLocalSnapshot {
+            auto_compact_threshold_tokens: Some(
+                xai_grok_shell::util::config::GROK_45_DEFAULT_AUTO_COMPACT_TOKENS,
+            ),
+            ..Default::default()
+        };
+        assert_eq!(
+            current_value_for("auto_compact_threshold_percent", &ui, &pager),
+            Some(SettingValue::Enum("400k")),
+        );
         // Off-catalog numeric still snaps for the picker row.
+        // 70 is nearer 80 than 85 now that 80 is the default catalog choice.
         let pager = PagerLocalSnapshot {
             auto_compact_threshold_percent: Some(70),
             ..Default::default()
         };
         assert_eq!(
             current_value_for("auto_compact_threshold_percent", &ui, &pager),
-            Some(SettingValue::Enum("85")),
+            Some(SettingValue::Enum("80")),
         );
     }
 

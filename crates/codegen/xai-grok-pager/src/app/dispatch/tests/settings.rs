@@ -1,19 +1,19 @@
 //! Tests for settings setters, toggles, resets, and rollback.
 use super::*;
-/// Product contract: built-in default preference is 95 percent, not a token preset.
+/// Product contract: built-in default preference is 80 percent, not a token preset.
 #[test]
-fn auto_compact_threshold_default_is_95_percent() {
+fn auto_compact_threshold_default_is_80_percent() {
     use crate::settings::{
         AutoCompactThresholdChoice, SettingValue, canonical_auto_compact_threshold,
     };
     assert_eq!(
         xai_grok_shell::util::config::DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
-        95
+        80
     );
-    assert_eq!(canonical_auto_compact_threshold(None, None), "95");
+    assert_eq!(canonical_auto_compact_threshold(None, None), "80");
     assert_eq!(
         crate::settings::defs::AUTO_COMPACT_THRESHOLD_DEFAULT_CANONICAL,
-        "95"
+        "80"
     );
     let mut app = test_app_with_agent();
     let _ = dispatch(

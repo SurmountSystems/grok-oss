@@ -184,7 +184,7 @@ impl SessionActor {
 
     /// Ordinary L2 coordinator: a subagent at depth 1 that is not a once-run
     /// nested role. This is not [`Self::never_auto_compact`]. An ordinary L2
-    /// still AUTO compacts itself at 95 percent of the nested 200k window.
+    /// still AUTO compacts itself at 80 percent of the nested 200k window.
     pub(crate) fn is_ordinary_l2_coordinator(&self) -> bool {
         self.startup_hints.is_subagent
             && !self.startup_hints.once_run
@@ -198,7 +198,7 @@ impl SessionActor {
     }
 
     /// L3 specialists and once-run nested roles never AUTO compact.
-    /// Ordinary L2 still AUTO compacts at 95% of the nested 200k window
+    /// Ordinary L2 still AUTO compacts at 80% of the nested 200k window
     /// once the session is old enough. See [`Self::blocks_auto_compact_entry`].
     pub(crate) fn never_auto_compact(&self) -> bool {
         self.is_l3_session() || self.is_once_run_nested()
@@ -1436,7 +1436,9 @@ impl SessionActor {
                     {
                         return self.emit_compact_cancelled(auto_trigger).await;
                     }
-                    if context_overflow {
+                    if context_overflow
+                        || xai_grok_compaction::is_token_generation_internal_error(&message)
+                    {
                         let next_stage = match input_stage {
                             CompactInputStage::Verbatim => Some(CompactInputStage::VerbatimFitted),
                             CompactInputStage::VerbatimFitted => Some(CompactInputStage::Lossy),
@@ -2366,7 +2368,9 @@ impl SessionActor {
         Ok(())
     }
     /// While L1 waits on nested agents, auto-compact starts at 90% of the
-    /// sampling window so it does not wait until the configured 95% or 100%.
+    /// sampling window so a configured 95 or 98 does not wait until that
+    /// late percent. When the configured default is already 80, this min
+    /// does not raise the gate.
     const WAITING_ON_SUBAGENTS_AUTO_COMPACT_PERCENT: u8 = 90;
     fn auto_compact_threshold_percent(&self) -> u8 {
         let configured = self.compaction.threshold_percent.get();

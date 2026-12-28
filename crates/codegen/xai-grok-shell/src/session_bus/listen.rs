@@ -302,6 +302,12 @@ impl PendingSocketAct {
         self.reply_bytes(&bytes)
     }
 
+    /// Typed-act success with `effect:` and `complete:` (drain finished or not).
+    pub fn reply_ok_with_status(self, effect: &str, complete: bool) -> io::Result<()> {
+        let bytes = super::frames::encode_act_ok_frame_with_status(&self.method, effect, complete);
+        self.reply_bytes(&bytes)
+    }
+
     pub fn reply_error(self, code: &str) -> io::Result<()> {
         let bytes = super::frames::encode_act_error_frame(code);
         self.reply_bytes(&bytes)

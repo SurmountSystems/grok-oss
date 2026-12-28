@@ -65,6 +65,8 @@ pub enum ActEffect {
     UnknownKey,
     /// The bus asked the TUI to quit; the session is exiting.
     SessionExiting,
+    /// Multi-tab `bus quit` closed only the addressed tab.
+    TabClosed,
     /// The plan review screen has focus; typed text was refused.
     PlanReviewOpen,
     NotAppliedTimeout,
@@ -84,6 +86,7 @@ impl ActEffect {
             Self::Interjected => "interjected",
             Self::UnknownKey => "unknown_key",
             Self::SessionExiting => "session_exiting",
+            Self::TabClosed => "tab_closed",
             Self::PlanReviewOpen => "plan_review_open",
             Self::NotAppliedTimeout => "not_applied_timeout",
         }
@@ -101,6 +104,7 @@ impl ActEffect {
             "interjected" => Self::Interjected,
             "unknown_key" => Self::UnknownKey,
             "session_exiting" => Self::SessionExiting,
+            "tab_closed" => Self::TabClosed,
             "plan_review_open" => Self::PlanReviewOpen,
             _ => Self::NotAppliedTimeout,
         }
@@ -224,7 +228,8 @@ fn predicted_effect(method: &str, text: &str) -> ActEffect {
         "type" => ActEffect::Typed,
         "key" if is_escape_key(text) => ActEffect::CancelNeedsSecondPress,
         "key" if is_quit_key_name(text) => ActEffect::SessionExiting,
-        "quit" => ActEffect::SessionExiting,
+        "quit" if text.trim() == "all-tabs" => ActEffect::SessionExiting,
+        "quit" => ActEffect::TabClosed,
         "key" | "press" | "pause" | "soft-stop" | "soft_stop" | "touch" | "scroll" => {
             ActEffect::KeySent
         }
@@ -329,7 +334,8 @@ pub fn key(request: ActRequest<'_>) -> Result<ActAccepted, ActError> {
 
 /// Quit the live L1 gracefully, the same as the pager's own quit (issue #312).
 /// Gated like every act: `[bus] allow_act`, `[bus] readonly`, and the
-/// connected client. The reply effect is `session_exiting`.
+/// connected client. One tab replies `tab_closed`. `--all-tabs` (act text
+/// `all-tabs`) replies `session_exiting`. Skip-wait must not hide `tab_closed`.
 pub fn quit(request: ActRequest<'_>) -> Result<ActAccepted, ActError> {
     accept(request, "quit", false)
 }

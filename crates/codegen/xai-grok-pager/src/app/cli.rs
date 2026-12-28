@@ -112,9 +112,13 @@ See ~/.grok/README.md for more information.
     Eyes(Box<EyesArgs>),
     /// Session bus client: sessions, look, connect, disconnect, type, key, touch, scroll, expect, resolve, subagents, transcript, owns, score, subscribe, events-since, approve, deny, limits, cancel, queue-list, queue-cancel, queue-edit, queue-send-now, queue-move, queue-clear, pause, soft-stop, controls, press, quit.
     ///
-    /// `bus quit` and the quit keys ctrl+c, ctrl+shift+c and ctrl+q quit the session and
-    /// reply `effect: session_exiting`. `bus type` while the plan review screen has the
-    /// plan focused replies `error: plan_review_open`; use `bus touch approve|revise|comment`.
+    /// `bus quit` on one tab replies `effect: session_exiting`. Closing one tab
+    /// while several tabs are open replies `effect: tab_closed`. `bus quit --all-tabs` and the
+    /// quit keys ctrl+c, ctrl+shift+c and ctrl+q quit the session and reply
+    /// `effect: session_exiting`. Composer `/new`, `/fork`, and `/resume` over type or
+    /// key Enter reply `error: slash_blocked_over_bus`. `bus type` while the plan
+    /// review screen has the plan focused replies `error: plan_review_open`; use
+    /// `bus touch approve|revise|comment`.
     Bus(Box<BusArgs>),
     /// Stdio MCP serve over the live L1 session bus.
     #[command(name = "mcp-serve")]
@@ -372,7 +376,10 @@ pub enum BusCommand {
     /// While the plan review screen has the plan focused, type is refused with
     /// `error: plan_review_open` and `--submit` does not press Enter. Use
     /// `bus touch approve|revise|comment`. Revise and comment focus the plan text
-    /// box, and then type works.
+    /// box, and then type works. Composer `/new`, `/fork`, and `/resume` over type
+    /// or key Enter reply `error: slash_blocked_over_bus`. `--submit` refuses when
+    /// a sibling workspace already has a live turn unless
+    /// `--allow-concurrent-workspace`.
     Type {
         /// Live L1 name or session id.
         session: String,
@@ -385,6 +392,9 @@ pub enum BusCommand {
         /// Send key Enter after type.
         #[arg(long)]
         submit: bool,
+        /// Send `--submit` even when a sibling workspace already has a live turn.
+        #[arg(long)]
+        allow_concurrent_workspace: bool,
         /// Text to insert. `enter` is the five letters e-n-t-e-r and does not submit.
         /// Not a trailing vararg: `--client` after the text must stay a flag.
         #[arg(
@@ -421,19 +431,25 @@ pub enum BusCommand {
     /// Quit the live L1 gracefully, the same as the pager's own quit.
     ///
     /// Gated like every act: `[bus] allow_act`, `[bus] readonly`, and the connected
-    /// client. Replies `ok: quit` with `effect: session_exiting`. The session then
-    /// exits and its socket goes away.
+    /// client. One tab replies `ok: quit` with `effect: session_exiting`. Closing
+    /// one tab while several tabs are open replies `effect: tab_closed`. `--all-tabs`
+    /// replies `effect: session_exiting`, then the process exits and its socket
+    /// goes away.
     Quit {
         /// Live L1 name or session id.
         session: String,
         /// Client name. Falls back to `GROK_BUS_CLIENT`.
         #[arg(long, env = "GROK_BUS_CLIENT")]
         client: String,
+        /// Close every tab and exit the process (`text: all-tabs`, `effect: session_exiting`).
+        #[arg(long = "all-tabs")]
+        all_tabs: bool,
     },
     /// Send one named key. Enter submits.
     ///
-    /// Quit keys: ctrl+c, ctrl+shift+c and ctrl+q quit the session like `bus quit`
-    /// and reply `effect: session_exiting`.
+    /// Quit keys: ctrl+c, ctrl+shift+c and ctrl+q quit the session like
+    /// `bus quit --all-tabs` and reply `effect: session_exiting`. Composer `/new`,
+    /// `/fork`, and `/resume` on key Enter reply `error: slash_blocked_over_bus`.
     Key {
         /// Live L1 name or session id.
         session: String,
@@ -3094,14 +3110,69 @@ mod tests {
             Some(BusArgs {
                 command:
                     BusCommand::Type {
-                        session, client, ..
+                        session,
+                        client,
+                        allow_concurrent_workspace,
+                        ..
                     },
                 ..
             }) => {
                 assert_eq!(session, "sess");
                 assert_eq!(client, "e2e");
+                assert!(
+                    !allow_concurrent_workspace,
+                    "type without --allow-concurrent-workspace keeps the flag false"
+                );
             }
             other => panic!("expected bus type, got {other:?}"),
+        }
+
+        let concurrent_matches = bus_arg_matches(&[
+            "grok-oss",
+            "bus",
+            "type",
+            "sess",
+            "hello",
+            "--submit",
+            "--allow-concurrent-workspace",
+            "--client",
+            "e2e",
+        ]);
+        let (concurrent_verb, concurrent_verb_matches) = bus_verb(&concurrent_matches);
+        assert_eq!(concurrent_verb, "type");
+        assert!(
+            concurrent_verb_matches.get_flag("allow_concurrent_workspace"),
+            "type --allow-concurrent-workspace must set the clap flag"
+        );
+        let concurrent = PagerArgs::try_parse_from([
+            "grok-oss",
+            "bus",
+            "type",
+            "sess",
+            "hello",
+            "--submit",
+            "--allow-concurrent-workspace",
+            "--client",
+            "e2e",
+        ])
+        .expect("type --allow-concurrent-workspace must parse");
+        match concurrent.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
+                command:
+                    BusCommand::Type {
+                        allow_concurrent_workspace,
+                        submit,
+                        ..
+                    },
+                ..
+            }) => {
+                assert!(submit, "type --submit stays set with the workspace flag");
+                assert!(
+                    allow_concurrent_workspace,
+                    "type --allow-concurrent-workspace sets BusCommand::Type"
+                );
+            }
+            other => panic!("expected bus type with workspace flag, got {other:?}"),
         }
     }
 
@@ -3114,18 +3185,24 @@ mod tests {
                 .expect("bus quit must parse");
         match parsed.command.and_then(Command::into_bus_args) {
             Some(BusArgs {
-                command: BusCommand::Quit { session, client },
+                command:
+                    BusCommand::Quit {
+                        session,
+                        client,
+                        all_tabs,
+                    },
                 ..
             }) => {
                 assert_eq!(session, "sess");
                 assert_eq!(client, "e2e");
+                assert!(!all_tabs, "bare bus quit must not set --all-tabs");
             }
             other => panic!("expected bus quit, got {other:?}"),
         }
         let quit_help = bus_verb_long_help("quit");
         assert!(
-            quit_help.contains("session_exiting"),
-            "bus quit --help must say the reply is session_exiting, got {quit_help}"
+            quit_help.contains("tab_closed") && quit_help.contains("session_exiting"),
+            "bus quit --help must name tab_closed and session_exiting, got {quit_help}"
         );
         let key_help = bus_verb_long_help("key");
         for key in ["ctrl+c", "ctrl+shift+c", "ctrl+q"] {
@@ -3136,8 +3213,10 @@ mod tests {
         }
         let type_help = bus_verb_long_help("type");
         assert!(
-            type_help.contains("plan_review_open") && type_help.contains("touch"),
-            "bus type --help must document plan_review_open and point at bus touch, got {type_help}"
+            type_help.contains("plan_review_open")
+                && type_help.contains("touch")
+                && type_help.contains("slash_blocked_over_bus"),
+            "bus type --help must document plan_review_open, slash_blocked_over_bus, and bus touch, got {type_help}"
         );
         let bus_help = {
             use clap::CommandFactory;
@@ -3148,8 +3227,101 @@ mod tests {
             String::from_utf8(help).expect("utf8 help")
         };
         assert!(
-            bus_help.contains("quit") && bus_help.contains("plan_review_open"),
-            "bus --help must list quit and document plan_review_open, got {bus_help}"
+            bus_help.contains("quit")
+                && bus_help.contains("plan_review_open")
+                && bus_help.contains("tab_closed")
+                && bus_help.contains("session_exiting")
+                && bus_help.contains("slash_blocked_over_bus"),
+            "bus --help must list quit and document tab_closed, session_exiting, slash_blocked_over_bus, and plan_review_open, got {bus_help}"
+        );
+    }
+
+    #[test]
+    fn bus_quit_parses_all_tabs_flag() {
+        let parsed = PagerArgs::try_parse_from([
+            "grok-oss",
+            "bus",
+            "quit",
+            "sess",
+            "--client",
+            "e2e",
+            "--all-tabs",
+        ])
+        .expect("bus quit --all-tabs must parse");
+        match parsed.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
+                command:
+                    BusCommand::Quit {
+                        session,
+                        client,
+                        all_tabs,
+                    },
+                ..
+            }) => {
+                assert_eq!(session, "sess");
+                assert_eq!(client, "e2e");
+                assert!(all_tabs, "quit --all-tabs must set all_tabs");
+            }
+            other => panic!("expected bus quit --all-tabs, got {other:?}"),
+        }
+        let bare =
+            PagerArgs::try_parse_from(["grok-oss", "bus", "quit", "sess", "--client", "e2e"])
+                .expect("bus quit without --all-tabs must parse");
+        match bare.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
+                command: BusCommand::Quit { all_tabs, .. },
+                ..
+            }) => {
+                assert!(
+                    !all_tabs,
+                    "quit without --all-tabs must leave all_tabs false"
+                );
+            }
+            other => panic!("expected bus quit, got {other:?}"),
+        }
+        let flag_before_client = PagerArgs::try_parse_from([
+            "grok-oss",
+            "bus",
+            "quit",
+            "sess",
+            "--all-tabs",
+            "--client",
+            "e2e",
+        ])
+        .expect("bus quit --all-tabs before --client must parse");
+        match flag_before_client.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
+                command: BusCommand::Quit { all_tabs, .. },
+                ..
+            }) => {
+                assert!(
+                    all_tabs,
+                    "quit --all-tabs before --client must set all_tabs"
+                );
+            }
+            other => panic!("expected bus quit --all-tabs, got {other:?}"),
+        }
+        let matches = bus_arg_matches(&[
+            "grok-oss",
+            "bus",
+            "quit",
+            "sess",
+            "--client",
+            "e2e",
+            "--all-tabs",
+        ]);
+        let (verb, verb_matches) = bus_verb(&matches);
+        assert_eq!(verb, "quit");
+        assert!(
+            verb_matches.get_flag("all_tabs"),
+            "quit --all-tabs must set the all_tabs flag"
+        );
+        let quit_help = bus_verb_long_help("quit");
+        assert!(
+            quit_help.contains("--all-tabs")
+                && quit_help.contains("tab_closed")
+                && quit_help.contains("session_exiting"),
+            "bus quit --help must document --all-tabs, tab_closed, and session_exiting, got {quit_help}"
         );
     }
 

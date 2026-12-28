@@ -208,10 +208,13 @@ let
   # derivations override it. surmount-remote pins them to the remote builder.
   # Incremental off, 80 codegen units, LTO off, opt-level 3, trim-paths all,
   # and mold --threads=80 are on both remote drvs.
-  # Skip crane checkPhase and strip symbols only on grok-oss-remote. Local
-  # grok-oss stays default check. CARGO_BUILD_JOBS=80 is at least half of
-  # 80 cores; codegen-units, mold threads, and enableParallelBuilding also
-  # fan out. One-core utilization on this builder is a failure mode.
+  # Skip crane checkPhase only on grok-oss-remote. Strip symbols on both
+  # remote drvs so cargoArtifactsRemote fingerprints match grok-oss-remote
+  # (fingerprint log: rustc -C strip=symbols 1345 times on third-party
+  # crates after unpacking deps that lacked STRIP). Local grok-oss stays
+  # default check and default strip (none). CARGO_BUILD_JOBS=80 is at least
+  # half of 80 cores; codegen-units, mold threads, and enableParallelBuilding
+  # also fan out. One-core utilization on this builder is a failure mode.
   cargoArtifactsRemote = craneLib.buildDepsOnly (
     (lib.removeAttrs commonArgs [ "GROK_GIT_SHA" ])
     // {
@@ -230,6 +233,7 @@ let
       CARGO_PROFILE_RELEASE_OPT_LEVEL = "3";
       CARGO_PROFILE_RELEASE_INCREMENTAL = "false";
       CARGO_PROFILE_RELEASE_TRIM_PATHS = "all";
+      CARGO_PROFILE_RELEASE_STRIP = "symbols";
       MOLD_JOBS = "80";
       RUSTFLAGS = remoteSpeedRustflags;
     }

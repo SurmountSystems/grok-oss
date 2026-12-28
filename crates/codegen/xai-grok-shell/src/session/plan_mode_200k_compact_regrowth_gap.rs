@@ -1,6 +1,6 @@
 //! Group 1 contracts for plan-mode 200K+ compact remainder and the 60-minute
 //! auto-compact regrowth gap. Window 256000. Sixty percent is 153600. Fire
-//! threshold stays [`DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT`] (95). D8's 20%
+//! threshold stays [`DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT`] (80). D8's 20%
 //! add-on on an 88K floor does not block 95/98 and is not a looser fire
 //! threshold. Fixture occupancy starts at 250900, not 16384 packed-start.
 //! Production prune is `elide_plan_args` only (`elide_old_reasoning` is
@@ -24,7 +24,7 @@ const CONTEXT_WINDOW: u64 = 256_000;
 const SIXTY_PERCENT_TOKENS: u64 = 153_600;
 const START_TOKENS: u64 = 250_900;
 const HARD_OVERFLOW_TOKENS: u64 = 256_001;
-const EXPECTED_THRESHOLD_PERCENT: u8 = 95;
+const EXPECTED_THRESHOLD_PERCENT: u8 = 80;
 const REGROWTH_GAP: Duration = Duration::from_secs(60 * 60);
 const USER_INFO_BYTES: usize = 207_381;
 const LAST_USER_QUERY: &str = "Revise the plan for 200k compact remainder";
@@ -234,7 +234,7 @@ async fn auto_compact_does_not_retrigger_inside_regrowth_gap() {
             assert_eq!(occupancy, START_TOKENS);
             assert!(
                 occupancy * 100 / CONTEXT_WINDOW >= u64::from(EXPECTED_THRESHOLD_PERCENT),
-                "regrown occupancy {occupancy} must sit at or above the 95% fire line"
+                "regrown occupancy {occupancy} must sit at or above the 80% fire line"
             );
             assert!(!actor.compaction.is_suppressed());
             assert!(!actor.compaction.cancel.is_compact_in_progress());
