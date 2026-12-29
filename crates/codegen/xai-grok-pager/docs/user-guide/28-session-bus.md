@@ -1106,6 +1106,7 @@ error: not_found
 | `bad_frame` | The socket frame was not TOON `v: 1`, was malformed, or exceeded 64 KiB. |
 | `text_too_large` | `type`, `interject`, or `queue` text exceeded 64 KiB after encoding. The CLI prints this code and does not send. |
 | `transcript_too_large` | The transcript reply would exceed 64 KiB. `bus transcript` prints this code instead of `n: 0`. |
+| `look_too_large` | The look reply still could not fit under 64 KiB. `bus look` prints this code and does not fall back to a disk look. |
 | `unknown_turn` | `bus transcript --since` named a turn id that is not in the live transcript. The CLI prints this code instead of `n: 0`. |
 | `no_session` | No live session bus for that id. `bus transcript` prints this code instead of `n: 0`. |
 | `no_transcript` | The live session has no transcript. `bus transcript` prints this code instead of `n: 0`. |

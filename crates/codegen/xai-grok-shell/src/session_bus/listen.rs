@@ -154,6 +154,8 @@ pub struct SessionLookState {
     pub dirty_files: Vec<String>,
     pub descendants: Vec<DescendantRow>,
     pub bg_commands: Vec<BgCommandRow>,
+    /// True when look.ok was fitted under `MAX_MESSAGE_BYTES`.
+    pub truncated: bool,
 }
 
 impl Default for SessionLookState {
@@ -171,6 +173,7 @@ impl Default for SessionLookState {
             dirty_files: Vec::new(),
             descendants: Vec::new(),
             bg_commands: Vec::new(),
+            truncated: false,
         }
     }
 }
@@ -814,6 +817,9 @@ pub fn encode_look_ok_payload(look: Option<&SessionLookState>) -> String {
         payload.push_str("state: idle\nn: 0\n");
         return payload;
     };
+    if state.truncated {
+        payload.push_str("truncated: true\n");
+    }
     let turns = last_three_look_turns(&state.turns);
     let escape = summaries_need_wire_escape(&turns);
     if escape {
@@ -875,6 +881,139 @@ pub fn encode_look_ok_payload(look: Option<&SessionLookState>) -> String {
     append_indexed_descendants(&mut payload, "sa_n", "sa_", &state.descendants);
     append_bg_command_rows(&mut payload, &state.bg_commands);
     payload
+}
+
+fn shorten_utf8_bytes(s: &mut String, max_bytes: usize) -> bool {
+    if s.len() <= max_bytes {
+        return false;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    true
+}
+
+fn shorten_opt_utf8_bytes(value: &mut Option<String>, max_bytes: usize) -> bool {
+    match value {
+        Some(s) => shorten_utf8_bytes(s, max_bytes),
+        None => false,
+    }
+}
+
+fn shorten_oversized_look_strings(state: &mut SessionLookState) -> bool {
+    let cap = super::frames::MAX_MESSAGE_BYTES;
+    let mut changed = false;
+    changed |= shorten_opt_utf8_bytes(&mut state.goal, cap);
+    changed |= shorten_opt_utf8_bytes(&mut state.plan, cap);
+    changed |= shorten_opt_utf8_bytes(&mut state.pending_approval, cap);
+    changed |= shorten_opt_utf8_bytes(&mut state.pool_limits, cap);
+    for turn in &mut state.turns {
+        changed |= shorten_utf8_bytes(&mut turn.id, cap);
+        changed |= shorten_utf8_bytes(&mut turn.summary, cap);
+        changed |= shorten_opt_utf8_bytes(&mut turn.started_at, cap);
+    }
+    for todo in &mut state.todos {
+        changed |= shorten_utf8_bytes(todo, cap);
+    }
+    for dirty in &mut state.dirty_files {
+        changed |= shorten_utf8_bytes(dirty, cap);
+    }
+    for row in &mut state.descendants {
+        changed |= shorten_utf8_bytes(&mut row.id, cap);
+        changed |= shorten_utf8_bytes(&mut row.layer, cap);
+        changed |= shorten_utf8_bytes(&mut row.parent, cap);
+        changed |= shorten_utf8_bytes(&mut row.state, cap);
+        changed |= shorten_utf8_bytes(&mut row.tool, cap);
+        changed |= shorten_utf8_bytes(&mut row.last_line, cap);
+    }
+    for row in &mut state.bg_commands {
+        changed |= shorten_utf8_bytes(&mut row.owner, cap);
+        changed |= shorten_utf8_bytes(&mut row.command, cap);
+    }
+    changed
+}
+
+fn drop_one_look_list_row_from_end(state: &mut SessionLookState) -> bool {
+    if state.bg_commands.pop().is_some() {
+        return true;
+    }
+    if state.dirty_files.pop().is_some() {
+        return true;
+    }
+    if state.todos.pop().is_some() {
+        return true;
+    }
+    if state.descendants.pop().is_some() {
+        return true;
+    }
+    false
+}
+
+/// Fit look.ok under `MAX_MESSAGE_BYTES`. `Err(())` means `error: look_too_large`.
+fn encode_fitted_look_ok_payload(look: Option<&SessionLookState>) -> Result<String, ()> {
+    let Some(src) = look else {
+        return Ok(encode_look_ok_payload(None));
+    };
+    let mut fitted = src.clone();
+    fitted.turns = last_three_look_turns(&fitted.turns);
+    fitted.truncated = false;
+    let mut payload = encode_look_ok_payload(Some(&fitted));
+    if payload.len() <= super::frames::MAX_MESSAGE_BYTES {
+        return Ok(payload);
+    }
+    if shorten_oversized_look_strings(&mut fitted) {
+        fitted.truncated = true;
+        payload = encode_look_ok_payload(Some(&fitted));
+        if payload.len() <= super::frames::MAX_MESSAGE_BYTES {
+            return Ok(payload);
+        }
+    }
+    while payload.len() > super::frames::MAX_MESSAGE_BYTES {
+        if !drop_one_look_list_row_from_end(&mut fitted) {
+            break;
+        }
+        fitted.truncated = true;
+        payload = encode_look_ok_payload(Some(&fitted));
+    }
+    if payload.len() <= super::frames::MAX_MESSAGE_BYTES {
+        return Ok(payload);
+    }
+    while payload.len() > super::frames::MAX_MESSAGE_BYTES && !fitted.turns.is_empty() {
+        fitted.turns.remove(0);
+        fitted.truncated = true;
+        payload = encode_look_ok_payload(Some(&fitted));
+    }
+    if payload.len() <= super::frames::MAX_MESSAGE_BYTES {
+        return Ok(payload);
+    }
+    if fitted.pending_approval.take().is_some() {
+        fitted.truncated = true;
+        payload = encode_look_ok_payload(Some(&fitted));
+        if payload.len() <= super::frames::MAX_MESSAGE_BYTES {
+            return Ok(payload);
+        }
+    }
+    if fitted.plan.take().is_some() {
+        fitted.truncated = true;
+        payload = encode_look_ok_payload(Some(&fitted));
+        if payload.len() <= super::frames::MAX_MESSAGE_BYTES {
+            return Ok(payload);
+        }
+    }
+    if fitted.goal.take().is_some() {
+        fitted.truncated = true;
+        payload = encode_look_ok_payload(Some(&fitted));
+        if payload.len() <= super::frames::MAX_MESSAGE_BYTES {
+            return Ok(payload);
+        }
+    }
+    if payload.len() <= super::frames::MAX_MESSAGE_BYTES {
+        Ok(payload)
+    } else {
+        Err(())
+    }
 }
 
 fn encode_subagents_ok_payload(look: Option<&SessionLookState>) -> String {
@@ -945,6 +1084,7 @@ pub fn look_state_from_ok_frame(bytes: &[u8]) -> Option<SessionLookState> {
         dirty_files,
         descendants,
         bg_commands,
+        truncated: fields.get("truncated").map(String::as_str) == Some("true"),
     })
 }
 
@@ -1417,8 +1557,19 @@ pub fn send_look(xdg_runtime_dir: &Path, session_id: &str) -> io::Result<Session
                     if super::frames::is_look_ok_frame(&buf) {
                         return Ok(look_state_from_ok_frame(&buf).unwrap_or_default());
                     }
+                    if super::frames::act_error_code_from_frame(&buf).as_deref()
+                        == Some("look_too_large")
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::FileTooLarge,
+                            "look_too_large",
+                        ));
+                    }
                     if buf.len() > super::frames::MAX_MESSAGE_BYTES.saturating_add(4) {
-                        break;
+                        return Err(io::Error::new(
+                            io::ErrorKind::FileTooLarge,
+                            "look_too_large",
+                        ));
                     }
                 }
                 Err(err)
@@ -1433,6 +1584,18 @@ pub fn send_look(xdg_runtime_dir: &Path, session_id: &str) -> io::Result<Session
         }
         if super::frames::is_look_ok_frame(&buf) {
             return Ok(look_state_from_ok_frame(&buf).unwrap_or_default());
+        }
+        if super::frames::act_error_code_from_frame(&buf).as_deref() == Some("look_too_large") {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "look_too_large",
+            ));
+        }
+        if buf.len() > super::frames::MAX_MESSAGE_BYTES.saturating_add(4) {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "look_too_large",
+            ));
         }
         Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1798,7 +1961,10 @@ fn write_length_prefixed(stream: &mut std::os::unix::net::UnixStream, payload: &
 
 #[cfg(unix)]
 fn write_look_ok(stream: &mut std::os::unix::net::UnixStream, look: Option<&SessionLookState>) {
-    write_length_prefixed(stream, &encode_look_ok_payload(look));
+    match encode_fitted_look_ok_payload(look) {
+        Ok(payload) => write_length_prefixed(stream, &payload),
+        Err(()) => write_bus_error(stream, "look_too_large"),
+    }
 }
 
 #[cfg(unix)]

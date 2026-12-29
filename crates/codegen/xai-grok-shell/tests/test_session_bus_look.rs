@@ -7,12 +7,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::time::Duration;
 
 use tempfile::TempDir;
-use xai_grok_shell::session_bus::frames::MAX_MESSAGE_BYTES;
+use xai_grok_shell::session_bus::frames::{MAX_MESSAGE_BYTES, encode_act_error_frame};
 use xai_grok_shell::session_bus::listen::{
     BgCommandRow, BindRequest, DescendantRow, SessionLayer, SessionListener, SubagentsSnapshot,
     bind_session_socket, encode_look_ok_payload, grok_oss_dir, look_state_from_ok_frame,
@@ -651,4 +651,205 @@ fn old_look_frame_without_enc_header_decodes_as_before() {
         decoded.turns[0].summary, "a\\nb",
         "a typed literal backslash-n in a frame without enc: esc1 is never unescaped"
     );
+}
+
+fn huge_look_state() -> SessionLookState {
+    let blob = "x".repeat(2048);
+    let turns = (0..5)
+        .map(|i| TurnSummary {
+            id: format!("turn-{i}"),
+            summary: format!("{blob}-{i}"),
+            ..TurnSummary::default()
+        })
+        .collect();
+    let todos = (0..40)
+        .map(|i| format!("todo-{i}-{blob}"))
+        .collect::<Vec<_>>();
+    let dirty_files = (0..40)
+        .map(|i| format!("dirty-{i}-{blob}"))
+        .collect::<Vec<_>>();
+    let descendants = (0..20)
+        .map(|i| DescendantRow {
+            id: format!("sa-{i}"),
+            layer: "L2".into(),
+            parent: "l1".into(),
+            state: "thinking".into(),
+            tool: blob.clone(),
+            elapsed_secs: i as u64,
+            last_line: blob.clone(),
+            ..DescendantRow::default()
+        })
+        .collect();
+    let bg_commands = (0..20)
+        .map(|i| BgCommandRow {
+            owner: format!("owner-{i}"),
+            command: blob.clone(),
+            elapsed_secs: i as u64,
+        })
+        .collect();
+    SessionLookState {
+        turns,
+        goal: Some(blob.clone()),
+        plan: Some(blob.clone()),
+        pending_approval: Some(blob),
+        todos,
+        dirty_files,
+        descendants,
+        bg_commands,
+        ..SessionLookState::default()
+    }
+}
+
+/// Read a look reply even when the length prefix is over `MAX_MESSAGE_BYTES`.
+fn read_raw_look_reply(xdg: &Path, session_id: &str) -> Vec<u8> {
+    let path = socket_path(xdg, session_id);
+    let mut stream = UnixStream::connect(&path).expect("connect session bus");
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let payload = "v: 1\nkind: look\n";
+    let mut frame = Vec::with_capacity(4 + payload.len());
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(payload.as_bytes());
+    stream.write_all(&frame).expect("write look");
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                let Some(chunk) = tmp.get(..n) else {
+                    break;
+                };
+                buf.extend_from_slice(chunk);
+                if buf.len() >= 4 {
+                    let prefix: [u8; 4] = buf[..4].try_into().expect("length prefix");
+                    let len = u32::from_be_bytes(prefix) as usize;
+                    if buf.len() >= 4 + len {
+                        break;
+                    }
+                }
+                if buf.len() > MAX_MESSAGE_BYTES.saturating_mul(4) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    buf
+}
+
+fn look_kind_and_payload_len(buf: &[u8]) -> (String, usize) {
+    let prefix: [u8; 4] = buf
+        .get(..4)
+        .and_then(|bytes| bytes.try_into().ok())
+        .expect("length prefix");
+    let len = u32::from_be_bytes(prefix) as usize;
+    let bytes = buf.get(4..4 + len).expect("payload bytes");
+    let text = std::str::from_utf8(bytes).expect("utf8 look payload");
+    let mut kind = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some((key, value)) = line.split_once(':') {
+            if key.trim() == "kind" {
+                kind = Some(value.trim().to_owned());
+                break;
+            }
+        }
+    }
+    (kind.expect("kind field"), len)
+}
+
+#[test]
+fn look_ok_reply_stays_within_max_message_bytes_when_session_state_is_huge() {
+    let session_id = unique_session("look-huge");
+    let (xdg, mut listener) = bind_l1(&session_id);
+    let huge = huge_look_state();
+    let unbounded = encode_look_ok_payload(Some(&huge));
+    assert!(
+        unbounded.len() > MAX_MESSAGE_BYTES,
+        "fixture must exceed the look.ok cap before fitting; got {}",
+        unbounded.len()
+    );
+    listener.set_look_state(huge);
+
+    let raw = read_raw_look_reply(xdg.path(), &session_id);
+    let (kind, payload_len) = look_kind_and_payload_len(&raw);
+    assert_eq!(
+        kind, "look.ok",
+        "huge session look must still reply look.ok"
+    );
+    assert!(
+        payload_len <= MAX_MESSAGE_BYTES,
+        "look.ok payload {payload_len} must be <= {MAX_MESSAGE_BYTES}"
+    );
+    let payload = std::str::from_utf8(&raw[4..4 + payload_len]).expect("utf8 look.ok");
+    let fields = toon_fields(payload);
+    assert_eq!(
+        fields.get("truncated").map(String::as_str),
+        Some("true"),
+        "fitted look.ok must set truncated: true"
+    );
+    let decoded = look_state_from_ok_frame(&raw).expect("decode fitted look.ok");
+    assert!(decoded.truncated, "decoded look.ok must set truncated");
+    let n = field_count(&fields, "n");
+    let tn = field_count(&fields, "tn");
+    let dn = field_count(&fields, "dn");
+    let sa_n = field_count(&fields, "sa_n");
+    let bg_n = field_count(&fields, "bg_n");
+    assert_eq!(decoded.turns.len(), n, "n must match remaining turns");
+    assert_eq!(decoded.todos.len(), tn, "tn must match remaining todos");
+    assert_eq!(
+        decoded.dirty_files.len(),
+        dn,
+        "dn must match remaining dirty files"
+    );
+    assert_eq!(
+        decoded.descendants.len(),
+        sa_n,
+        "sa_n must match remaining descendants"
+    );
+    assert_eq!(
+        decoded.bg_commands.len(),
+        bg_n,
+        "bg_n must match remaining bg_commands"
+    );
+    drop(listener);
+}
+
+fn field_count(fields: &std::collections::BTreeMap<String, String>, key: &str) -> usize {
+    fields
+        .get(key)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0)
+}
+
+#[test]
+fn send_look_returns_file_too_large_when_the_live_reply_exceeds_max_message_bytes() {
+    let session_id = unique_session("look-big");
+    let xdg = TempDir::new().expect("xdg runtime dir");
+    let dir = grok_oss_dir(xdg.path());
+    fs::create_dir_all(&dir).expect("mkdir grok-oss");
+    chmod_0700(&dir);
+    let path = socket_path(xdg.path(), &session_id);
+    let listener = UnixListener::bind(&path).expect("bind look-too-large socket");
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept look");
+        let mut tmp = [0u8; 512];
+        let _ = stream.read(&mut tmp);
+        let frame = encode_act_error_frame("look_too_large");
+        stream.write_all(&frame).expect("write look_too_large");
+    });
+    let err = send_look(xdg.path(), &session_id).expect_err("over-cap look must fail");
+    assert_eq!(
+        err.kind(),
+        std::io::ErrorKind::FileTooLarge,
+        "send_look must map look_too_large to FileTooLarge, got {:?}",
+        err.kind()
+    );
+    assert!(
+        err.to_string().contains("look_too_large"),
+        "send_look error must name look_too_large, got {err}"
+    );
+    handle.join().expect("look-too-large acceptor");
 }

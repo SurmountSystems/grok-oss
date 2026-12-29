@@ -2031,6 +2031,34 @@ fn serve_one_socket_act(listener: &SessionListener, app: &AppView, session_id: &
     panic!("no act frame reached the live socket");
 }
 
+fn send_socket_cancel(
+    listener: &SessionListener,
+    app: &AppView,
+    runtime: &Path,
+    session_id: &str,
+    child: &str,
+) -> Result<(), SendActError> {
+    let runtime_path = runtime.to_path_buf();
+    let sid = session_id.to_string();
+    let origin = origin_id(session_id, "cancel");
+    let child = child.to_string();
+    let client = std::thread::spawn(move || {
+        send_type(&runtime_path, &sid, "cancel", CLIENT, &origin, &child)
+    });
+    serve_one_socket_act(listener, app, session_id);
+    client.join().expect("client thread")
+}
+
+fn assert_cancel_replies_not_found(result: Result<(), SendActError>, child: &str) {
+    match result {
+        Err(SendActError::Refused { code }) => assert_eq!(
+            code, "not_found",
+            "cancel of {child} must reply error: not_found"
+        ),
+        other => panic!("cancel of {child} must be refused with not_found, got {other:?}"),
+    }
+}
+
 /// Socket `type` of `/new`, `/fork`, and `/resume` replies `error: slash_blocked_over_bus`.
 #[test]
 #[serial(eyes_live_grok_home)]
@@ -2140,6 +2168,15 @@ fn handle_socket_act_accepts_cancel() {
     let mut app = test_app_with_agent();
     arm_app(&mut app, &session_id);
     let cancel_text = "l2-child-id";
+    let id = active_agent_id(&app);
+    app.agents
+        .get_mut(&id)
+        .expect("agent")
+        .subagent_sessions
+        .insert(
+            cancel_text.to_string(),
+            crate::app::agent_view::test_fixtures::running_subagent_info(cancel_text),
+        );
     let runtime_path = runtime.to_path_buf();
     let sid = session_id.clone();
     let origin = origin_id(&session_id, "cancel");
@@ -2154,5 +2191,58 @@ fn handle_socket_act_accepts_cancel() {
     assert!(
         crate::app::bus_adapter::poll(&mut app),
         "poll must drain the accepted cancel act"
+    );
+}
+
+/// Socket `cancel` of a child that is unknown, finished, or owned by another parent replies `error: not_found`.
+/// Skip-wait `turn_cancelled` must not look like success for those ids.
+#[test]
+#[serial(eyes_live_grok_home)]
+fn handle_socket_act_unknown_child_replies_not_found() {
+    let home = TempDir::new("cancel-nf-home");
+    let runtime = TempDir::new("cancel-nf-run");
+    let state = TempDir::new("cancel-nf-state");
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state);
+    write_bus_config(&home, true);
+    let session_id = unique_session_id("cnf");
+    let listener = bind_l1(&runtime, &home, &session_id);
+    let mut app = test_app_with_agent();
+    arm_app(&mut app, &session_id);
+    let id = active_agent_id(&app);
+
+    assert_cancel_replies_not_found(
+        send_socket_cancel(&listener, &app, &runtime, &session_id, "unknown-child-id"),
+        "unknown-child-id",
+    );
+
+    let finished_id = "finished-child-id";
+    let mut finished = crate::app::agent_view::test_fixtures::running_subagent_info(finished_id);
+    finished.finished = true;
+    app.agents
+        .get_mut(&id)
+        .expect("agent")
+        .subagent_sessions
+        .insert(finished_id.to_string(), finished);
+    assert_cancel_replies_not_found(
+        send_socket_cancel(&listener, &app, &runtime, &session_id, finished_id),
+        finished_id,
+    );
+
+    let other_child = "other-parent-child";
+    let other = insert_unfocused_agent(&mut app);
+    arm_named_agent(&mut app, other, "other-l1-session");
+    app.agents
+        .get_mut(&other)
+        .expect("other parent")
+        .subagent_sessions
+        .insert(
+            other_child.to_string(),
+            crate::app::agent_view::test_fixtures::running_subagent_info(other_child),
+        );
+    assert_cancel_replies_not_found(
+        send_socket_cancel(&listener, &app, &runtime, &session_id, other_child),
+        other_child,
     );
 }

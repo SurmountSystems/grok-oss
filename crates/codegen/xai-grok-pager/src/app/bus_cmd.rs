@@ -801,6 +801,7 @@ fn look_reply_fields(session_id: &str, snap: &SessionLookState) -> Value {
         "bg_commands": snap.bg_commands.iter().map(bg_command_value).collect::<Vec<_>>(),
         "todos": snap.todos,
         "dirty_files": snap.dirty_files,
+        "truncated": snap.truncated,
     })
 }
 
@@ -1556,6 +1557,15 @@ fn civil_from_unix_epoch_days(days_since_epoch: i64) -> (i32, u32, u32) {
     (y as i32, m, d)
 }
 
+/// Maps `send_look` errors the CLI prints without calling `look()`.
+pub(crate) fn look_cli_error_code(err: &io::Error) -> Option<&'static str> {
+    if err.kind() == io::ErrorKind::FileTooLarge && err.to_string().contains("look_too_large") {
+        Some("look_too_large")
+    } else {
+        None
+    }
+}
+
 fn run_look(session: Option<&str>, depth: u32) -> Result<()> {
     let (xdg, grok_home) = runtime_paths()?;
     let session_id = match session {
@@ -1575,16 +1585,21 @@ fn run_look(session: Option<&str>, depth: u32) -> Result<()> {
     };
     let snap = match send_look(&xdg, &session_id) {
         Ok(snap) => snap,
-        Err(_) => match look(LookRequest {
-            xdg_runtime_dir: &xdg,
-            grok_home: &grok_home,
-            session_id: &session_id,
-        }) {
-            Ok(snap) => snap,
-            Err(_) => {
-                return print_err("no_session");
+        Err(err) => {
+            if let Some(code) = look_cli_error_code(&err) {
+                return print_err(code);
             }
-        },
+            match look(LookRequest {
+                xdg_runtime_dir: &xdg,
+                grok_home: &grok_home,
+                session_id: &session_id,
+            }) {
+                Ok(snap) => snap,
+                Err(_) => {
+                    return print_err("no_session");
+                }
+            }
+        }
     };
     print_ok_fields("look", look_reply_fields(&session_id, &snap), depth)
 }
@@ -4237,3 +4252,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "bus_look_cli_tests.rs"]
+mod bus_look_cli_tests;

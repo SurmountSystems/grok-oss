@@ -182,16 +182,33 @@ fn apply_act(
         "queue-cancel" | "queue-edit" | "queue-send-now" | "queue-move" | "queue-clear" => {
             drain_f1_queue_act(app, agent_id, act.method.as_str(), &act.text)
         }
-        "cancel" => {
-            dispatch_and_keep_effects(app, Action::CancelTurn);
-            (true, "turn_cancelled")
-        }
+        "cancel" => drain_cancel(app, agent_id, &act.text),
         _ => (false, "not_applied_timeout"),
     };
     if applied {
         note_bus_activity(app);
     }
     (applied, effect)
+}
+
+/// Empty `text` is the L1 turn. Any other bytes look up `child_session_id` on
+/// the addressed parent (no trim). Missing name is not an L1 cancel.
+fn drain_cancel(app: &mut AppView, agent_id: AgentId, text: &str) -> (bool, &'static str) {
+    if text.is_empty() {
+        dispatch_and_keep_effects(app, Action::CancelTurn);
+        return (true, "turn_cancelled");
+    }
+    let Some(subagent_id) = app.agents.get(&agent_id).and_then(|agent| {
+        agent
+            .subagent_sessions
+            .values()
+            .find(|info| info.child_session_id.as_ref() == text)
+            .map(|info| info.subagent_id.to_string())
+    }) else {
+        return (false, "not_found");
+    };
+    dispatch_and_keep_effects(app, Action::KillSubagent(subagent_id));
+    (true, "turn_cancelled")
 }
 
 fn drain_queue_act(app: &mut AppView, agent_id: AgentId, text: &str) -> (bool, &'static str) {
@@ -957,3 +974,7 @@ fn live_bus_home() -> std::path::PathBuf {
 #[cfg(test)]
 #[path = "bus_mid_text_goal_tests.rs"]
 mod bus_mid_text_goal_tests;
+
+#[cfg(test)]
+#[path = "bus_adapter_cancel_tests.rs"]
+mod bus_adapter_cancel_tests;

@@ -334,8 +334,9 @@ pub fn key(request: ActRequest<'_>) -> Result<ActAccepted, ActError> {
 
 /// Quit the live L1 gracefully, the same as the pager's own quit (issue #312).
 /// Gated like every act: `[bus] allow_act`, `[bus] readonly`, and the
-/// connected client. One tab replies `tab_closed`. `--all-tabs` (act text
-/// `all-tabs`) replies `session_exiting`. Skip-wait must not hide `tab_closed`.
+/// connected client. The last tab replies `session_exiting`. One of several
+/// replies `tab_closed`. `--all-tabs` (act text `all-tabs`) replies
+/// `session_exiting`. Skip-wait must not hide `tab_closed`.
 pub fn quit(request: ActRequest<'_>) -> Result<ActAccepted, ActError> {
     accept(request, "quit", false)
 }
@@ -412,3 +413,60 @@ pub fn queue_clear(request: ActRequest<'_>) -> Result<ActAccepted, ActError> {
 }
 
 pub use super::approve::{approve, deny};
+
+#[cfg(test)]
+mod tests {
+    /// Consecutive `///` lines immediately above `pub fn quit`.
+    fn rustdoc_immediately_above_quit(src: &str) -> String {
+        let idx = src
+            .find("\npub fn quit")
+            .expect("act.rs must define pub fn quit");
+        let mut docs: Vec<&str> = Vec::new();
+        for line in src[..idx].lines().rev() {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix("///") {
+                docs.push(rest.trim());
+                continue;
+            }
+            if trimmed.is_empty() && docs.is_empty() {
+                continue;
+            }
+            break;
+        }
+        docs.reverse();
+        docs.join(" ")
+    }
+
+    fn sentence_states(docs: &str, subject: &str, effect: &str) -> bool {
+        let normalized = docs.replace('`', "");
+        let subject = subject.to_ascii_lowercase();
+        let effect = effect.to_ascii_lowercase();
+        normalized.split('.').any(|sentence| {
+            let sentence = sentence.to_ascii_lowercase();
+            sentence.contains(&subject) && sentence.contains(&effect)
+        })
+    }
+
+    #[test]
+    fn act_rs_quit_rustdoc_covers_last_tab_one_of_several_and_all_tabs() {
+        const SRC: &str = include_str!("act.rs");
+        let docs = rustdoc_immediately_above_quit(SRC);
+        assert!(
+            sentence_states(&docs, "last tab", "session_exiting"),
+            "quit rustdoc must state last tab session_exiting, got {docs:?}"
+        );
+        assert!(
+            sentence_states(&docs, "one of several", "tab_closed"),
+            "quit rustdoc must state one of several tab_closed, got {docs:?}"
+        );
+        assert!(
+            sentence_states(&docs, "--all-tabs", "session_exiting"),
+            "quit rustdoc must state --all-tabs session_exiting, got {docs:?}"
+        );
+        let no_ticks = docs.replace('`', "").to_ascii_lowercase();
+        assert!(
+            !no_ticks.contains("one tab replies tab_closed"),
+            "quit rustdoc must not say that one tab replies tab_closed as the only one-tab case, got {docs:?}"
+        );
+    }
+}

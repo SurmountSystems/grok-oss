@@ -1347,6 +1347,26 @@ pub(crate) fn handle_socket_act(app: &AppView, session_id: &str, pending: Pendin
         return;
     }
 
+    // Named-child cancel: empty text is `is_empty()`, not trim. Unknown, finished,
+    // or another parent's child replies not_found before enqueue.
+    if method == "cancel" && !text.is_empty() {
+        let live = app.agents.values().any(|agent| {
+            agent
+                .session
+                .session_id
+                .as_ref()
+                .is_some_and(|id| id.to_string() == session_id)
+                && agent
+                    .subagent_sessions
+                    .values()
+                    .any(|info| info.child_session_id.as_ref() == text && !info.finished)
+        });
+        if !live {
+            let _ = pending.reply_error("not_found");
+            return;
+        }
+    }
+
     let request = ActRequest {
         xdg_runtime_dir: &xdg,
         grok_home: &grok_home,

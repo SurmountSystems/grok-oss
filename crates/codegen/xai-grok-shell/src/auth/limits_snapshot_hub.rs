@@ -552,6 +552,20 @@ fn live_ask_socket() -> &'static std::sync::Mutex<Option<LiveAskSocket>> {
     SLOT.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+fn limits_billing_ask_socket_path(home: &Path) -> PathBuf {
+    home.join("limits_billing_ask.sock")
+}
+
+/// True when this process already published `limits_billing_ask.sock` for `home`.
+/// The leader must not ask itself.
+fn this_process_owns_live_ask_socket(home: &Path) -> bool {
+    let path = limits_billing_ask_socket_path(home);
+    live_ask_socket()
+        .lock()
+        .map(|slot| slot.as_ref().is_some_and(|live| live.path == path))
+        .unwrap_or(true)
+}
+
 type LimitsPoolAskHandler = std::sync::Arc<dyn Fn(bool) -> Vec<u8> + Send + Sync>;
 
 fn limits_pool_ask_handler() -> &'static std::sync::Mutex<Option<LimitsPoolAskHandler>> {
@@ -576,6 +590,15 @@ pub fn install_limits_pool_ask_handler(
 /// Old binaries connect and read with no body. A long read would hang them.
 const LIMITS_ASK_READ_TIMEOUT: Duration = Duration::from_millis(100);
 const LIMITS_ASK_READ_MAX: usize = 4096;
+
+/// Follower write timeout when asking `$GROK_HOME/limits_billing_ask.sock`.
+const LIMITS_FOLLOWER_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Follower read timeout. Tests use a short bound so they cannot hang.
+const LIMITS_FOLLOWER_READ_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    Duration::from_secs(32)
+};
 
 fn read_limits_ask_request(stream: &mut std::os::unix::net::UnixStream) -> Vec<u8> {
     let _ = stream.set_read_timeout(Some(LIMITS_ASK_READ_TIMEOUT));
@@ -626,6 +649,11 @@ fn snapshot_doc_bytes(doc: &std::sync::Mutex<LimitsSnapshotDocument>) -> Vec<u8>
         .unwrap_or_else(|| b"{}".to_vec())
 }
 
+/// First ForceRefresh / pool-usage reply when no handler is installed.
+/// `schema_version` is a string so this body is not a [`LimitsSnapshotDocument`].
+const DEFAULT_POOL_USAGE_ASK_REPLY: &[u8] =
+    br#"{"kind":"supergrok_pool_usage","schema_version":"1"}"#;
+
 fn reply_for_limits_ask(req: &[u8], doc: &std::sync::Mutex<LimitsSnapshotDocument>) -> Vec<u8> {
     let Some(refresh) = limits_ask_refresh_flag(req) else {
         return snapshot_doc_bytes(doc);
@@ -638,13 +666,41 @@ fn reply_for_limits_ask(req: &[u8], doc: &std::sync::Mutex<LimitsSnapshotDocumen
         Some(handler) => {
             let bytes = handler(refresh);
             if bytes.is_empty() {
-                snapshot_doc_bytes(doc)
+                DEFAULT_POOL_USAGE_ASK_REPLY.to_vec()
             } else {
                 bytes
             }
         }
-        None => snapshot_doc_bytes(doc),
+        None => DEFAULT_POOL_USAGE_ASK_REPLY.to_vec(),
     }
+}
+
+/// Bind `$GROK_HOME/limits_billing_ask.sock`.
+///
+/// A leftover regular file or a unix socket that does not accept is not a live
+/// leader: remove it and bind. A path that accepts is a live leader: do not
+/// steal it.
+fn bind_limits_billing_ask_listener(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let is_socket = fs::metadata(path)
+        .map(|meta| meta.file_type().is_socket())
+        .unwrap_or(false);
+    if is_socket {
+        if UnixStream::connect(path).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "limits billing ask socket already has a live leader",
+            ));
+        }
+        let _ = fs::remove_file(path);
+    } else if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    let listener = UnixListener::bind(path)?;
+    listener.set_nonblocking(false)?;
+    Ok(listener)
 }
 
 /// Bind `$GROK_HOME/limits_billing_ask.sock` when this process is the limits
@@ -660,14 +716,15 @@ pub fn ensure_limits_billing_ask_socket(home: &Path) -> io::Result<()> {
 ///
 /// Not `leader.sock`. The listener stays up after this call returns so another
 /// process can ask. `{"refresh":true}` and `{"get":"pool_usage"}` call the
-/// installed pool handler. Empty or unparsed bodies write this snapshot
-/// document so old binaries still parse identities.
+/// installed pool handler, or a `supergrok_pool_usage` stub when none is
+/// installed. Empty or unparsed bodies write this snapshot document so old
+/// binaries still parse identities.
 fn publish_limits_billing_ask_socket(home: &Path, doc: &LimitsSnapshotDocument) -> io::Result<()> {
     use std::io::Write;
-    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::os::unix::net::UnixStream;
     use std::sync::atomic::Ordering;
 
-    let path = home.join("limits_billing_ask.sock");
+    let path = limits_billing_ask_socket_path(home);
     let mut slot = live_ask_socket()
         .lock()
         .map_err(|err| io::Error::other(err.to_string()))?;
@@ -686,18 +743,7 @@ fn publish_limits_billing_ask_socket(home: &Path, doc: &LimitsSnapshotDocument) 
         live.stop.store(true, Ordering::SeqCst);
         let _ = UnixStream::connect(&live.path);
     }
-    let listener = match UnixListener::bind(&path) {
-        Ok(listener) => listener,
-        Err(bind_err) => {
-            // A path that does not accept is a leftover file, not a live leader.
-            if UnixStream::connect(&path).is_ok() {
-                return Err(bind_err);
-            }
-            let _ = std::fs::remove_file(&path);
-            UnixListener::bind(&path)?
-        }
-    };
-    listener.set_nonblocking(true)?;
+    let listener = bind_limits_billing_ask_listener(&path)?;
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
@@ -719,7 +765,14 @@ fn publish_limits_billing_ask_socket(home: &Path, doc: &LimitsSnapshotDocument) 
                     let bytes = reply_for_limits_ask(&req, &doc_thread);
                     let _ = stream.write_all(&bytes);
                 }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                            | io::ErrorKind::TimedOut
+                    ) =>
+                {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 Err(_) => break,
@@ -849,6 +902,126 @@ fn serve_last_snapshot_after_lock_timeout(
     }
 }
 
+fn map_limits_ask_timeout(err: io::Error) -> io::Error {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ) {
+        io::Error::new(io::ErrorKind::TimedOut, "limits ask socket timed out")
+    } else {
+        err
+    }
+}
+
+fn transact_limits_billing_ask(
+    mut stream: std::os::unix::net::UnixStream,
+    request: Option<&[u8]>,
+) -> io::Result<Vec<u8>> {
+    stream.set_write_timeout(Some(LIMITS_FOLLOWER_WRITE_TIMEOUT))?;
+    stream.set_read_timeout(Some(LIMITS_FOLLOWER_READ_TIMEOUT))?;
+    if let Some(bytes) = request {
+        stream.write_all(bytes).map_err(map_limits_ask_timeout)?;
+    }
+    stream
+        .shutdown(std::net::Shutdown::Write)
+        .map_err(map_limits_ask_timeout)?;
+    let mut buf = Vec::new();
+    stream
+        .read_to_end(&mut buf)
+        .map_err(map_limits_ask_timeout)?;
+    if buf.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "limits ask socket returned an empty reply",
+        ));
+    }
+    Ok(buf)
+}
+
+fn parse_ask_pool_usage_kind(buf: &[u8]) -> io::Result<()> {
+    let value: serde_json::Value = serde_json::from_slice(buf).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("limits ask first reply is unreadable: {err}"),
+        )
+    })?;
+    match value.get("kind").and_then(|v| v.as_str()) {
+        Some("supergrok_pool_usage") => Ok(()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "limits ask first reply is not supergrok_pool_usage",
+        )),
+    }
+}
+
+fn parse_ask_snapshot(buf: &[u8]) -> io::Result<LimitsSnapshotDocument> {
+    serde_json::from_slice(buf).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("limits ask snapshot reply is unreadable: {err}"),
+        )
+    })
+}
+
+/// Ask a live `$GROK_HOME/limits_billing_ask.sock`. `Ok(None)` means connect
+/// failed, so the caller keeps lock/fetch/publish. Timeout or an unreadable
+/// reply is `Err` and must not fetch.
+fn ask_live_ask_socket(
+    home: &Path,
+    mode: LimitsSnapshotMode,
+) -> io::Result<Option<LimitsSnapshotDocument>> {
+    use std::os::unix::net::UnixStream;
+
+    let path = limits_billing_ask_socket_path(home);
+    let first = match UnixStream::connect(&path) {
+        Ok(stream) => stream,
+        Err(_) => return Ok(None),
+    };
+    match mode {
+        LimitsSnapshotMode::HonorTtl => {
+            let buf = transact_limits_billing_ask(first, None)?;
+            Ok(Some(parse_ask_snapshot(&buf)?))
+        }
+        LimitsSnapshotMode::ForceRefresh
+        | LimitsSnapshotMode::LoginImmediateIncludedPeriodLimitsRefresh => {
+            let buf = transact_limits_billing_ask(first, Some(b"{\"refresh\":true}\n"))?;
+            parse_ask_pool_usage_kind(&buf)?;
+            let second = UnixStream::connect(&path).map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!("limits ask second connection failed: {err}"),
+                )
+            })?;
+            let buf = transact_limits_billing_ask(second, None)?;
+            Ok(Some(parse_ask_snapshot(&buf)?))
+        }
+    }
+}
+
+/// Ask a live leader. `Ok(None)` means connect failed or this process owns the
+/// socket. Timeout or an unreadable reply is `Err`.
+async fn follow_live_ask_socket_if_present(
+    home: &Path,
+    mode: LimitsSnapshotMode,
+    generation: u64,
+) -> io::Result<Option<LimitsSnapshotDocument>> {
+    if this_process_owns_live_ask_socket(home) {
+        return Ok(None);
+    }
+    let home_owned = home.to_path_buf();
+    let asked = tokio::task::spawn_blocking(move || ask_live_ask_socket(&home_owned, mode))
+        .await
+        .map_err(|join| io::Error::other(join.to_string()))?;
+    match asked {
+        Ok(Some(doc)) => {
+            apply_read_snapshot_if_current(generation, &doc)?;
+            Ok(Some(doc))
+        }
+        Ok(None) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 /// Coordinate: only the exclusive-file-lock holder may invoke `fetch`.
 ///
 /// `fetch` must not include JWTs or API keys in the returned document.
@@ -877,6 +1050,14 @@ where
 
     fs::create_dir_all(home)?;
     let (snap_path, lock_path) = snapshot_paths(home);
+
+    // Ask a live leader before taking the snapshot file lock. The process that
+    // owns this home's ask socket keeps fetch/publish and does not connect to
+    // itself. Connect fail falls through to lock/fetch/publish.
+    if let Some(doc) = follow_live_ask_socket_if_present(home, mode, generation).await? {
+        return Ok((LimitsSnapshotRole::FollowerRead, doc));
+    }
+
     let wait = snapshot_lock_wait();
     let deadline = tokio::time::Instant::now() + wait;
 
@@ -920,6 +1101,12 @@ where
                         "limits snapshot: file lock still held by another process; serving the last snapshot"
                     );
                     return serve_last_snapshot_after_lock_timeout(generation, &snap_path);
+                }
+                // Successor may have published while we waited. Ask it instead
+                // of binding after the lock.
+                if let Some(doc) = follow_live_ask_socket_if_present(home, mode, generation).await?
+                {
+                    return Ok((LimitsSnapshotRole::FollowerRead, doc));
                 }
                 let step = SNAPSHOT_LOCK_RETRY_STEP.min(deadline - now);
                 tokio::time::sleep(step).await;
@@ -1989,6 +2176,106 @@ mod tests {
         assert!(
             !raw.contains("stale-id@example.com"),
             "stale id must not remain in the snapshot JSON: {raw}"
+        );
+    }
+
+    /// Standalone `grok-oss limits` (ForceRefresh) must ask a live
+    /// `limits_billing_ask.sock` instead of binding that path.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn standalone_limits_collect_follows_live_ask_socket_when_bind_returns_address_already_in_use()
+     {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path().to_path_buf();
+        let _env = SharedSnapshotEnvGuard::acquire(&home);
+        clear_included_billing_cache();
+
+        let sock = home.join("limits_billing_ask.sock");
+        let listener = UnixListener::bind(&sock).expect("fake live ask socket");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking fake live ask socket");
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut served = 0usize;
+            while served < 2 && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                        let mut req = Vec::new();
+                        let _ = stream.read_to_end(&mut req);
+                        let body = String::from_utf8_lossy(&req);
+                        if body.contains("\"refresh\":true") {
+                            // snake_case pool-usage JSON. schema_version is a
+                            // string so this body must not parse as
+                            // LimitsSnapshotDocument.
+                            let reply = br#"{"schema_version":"1","kind":"supergrok_pool_usage"}"#;
+                            let _ = stream.write_all(reply);
+                        } else {
+                            let reply = br#"{"schemaVersion":1,"fetchedAtUnixMs":1700000000000,"identities":[{"identityId":"leader-fixture-identity","usagePct":13.0}]}"#;
+                            let _ = stream.write_all(reply);
+                        }
+                        served += 1;
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        });
+
+        let fetch = Arc::new(AtomicU32::new(0));
+        let fetch_cb = Arc::clone(&fetch);
+        let result = coordinate_limits_snapshot(
+            &home,
+            LimitsSnapshotMode::ForceRefresh,
+            1_700_000_000_000,
+            move || {
+                let fetch_cb = Arc::clone(&fetch_cb);
+                async move {
+                    fetch_cb.fetch_add(1, Ordering::SeqCst);
+                    sample_doc(1_700_000_000_000, 99.0)
+                }
+            },
+        )
+        .await;
+
+        // Unblock the fixture listener if coordinate did not take both connections.
+        for _ in 0..2 {
+            if let Ok(stream) =
+                std::os::unix::net::UnixStream::connect(home.join("limits_billing_ask.sock"))
+            {
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        }
+        let _ = server.join();
+
+        assert!(
+            result.is_ok(),
+            "standalone limits must follow the live ask socket, not bind: {result:?}"
+        );
+        let doc = result.expect("ok after follow").1;
+        assert_eq!(
+            doc.identities[0].identity_id, "leader-fixture-identity",
+            "ForceRefresh must apply the leader snapshot identities[0].identityId"
+        );
+        assert_eq!(
+            doc.identities[0].usage_pct,
+            Some(13.0),
+            "ForceRefresh must apply the leader snapshot identities[0].usagePct"
+        );
+        assert_eq!(
+            fetch.load(Ordering::SeqCst),
+            0,
+            "a follower must not call fetch"
+        );
+        assert!(
+            !home.join(SNAPSHOT_FILE_NAME).exists(),
+            "a follower must not write limits_snapshot.json"
         );
     }
 }
