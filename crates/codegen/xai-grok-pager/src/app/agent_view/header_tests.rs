@@ -1,4 +1,4 @@
-//! The session header row: `branch worktree path` on the left, `◆ N │ 421K / 1.0M │ ‹ i/n › │ [Dashboard]` on the right.
+//! The session header row: `branch worktree path` on the left, `◆ N │ 421K / 1.0M │ ‹ i/n › │ [L1]` on the right.
 //! Inside the dashboard overlay the agent's title leads the row (`title │ branch …`); there is no separate title band.
 use super::{
     AgentPane, AgentView, AppRenderParams, BannerSlotParams, OverlayHeader, test_fixtures,
@@ -16,7 +16,7 @@ const PATH: &str = "/grok-header-marker";
 /// so a leftover file-manager test slot cannot satisfy `last_opened_path_for_test`.
 const PATH_CLICK_CWD: &str = "/hdr-cwd-click";
 const TASKS_CHIP: &str = "tasks 1/1";
-/// `/dashboard` is pinned visible so the plain-session `[Dashboard]` gate does not read `GROK_AGENT_DASHBOARD` or the
+/// `/dashboard` is pinned visible so the plain-session `[L1]` chip gate does not read `GROK_AGENT_DASHBOARD` or the
 /// developer's config. `draw` re-measures the terminal from its area, so the width lives only in `last_terminal_size`.
 fn agent_at(width: u16) -> AgentView {
     let mut agent = test_fixtures::make_agent();
@@ -68,12 +68,13 @@ fn row_text(buf: &Buffer, y: u16) -> String {
         .filter_map(|x| buf.cell((x, y)).map(|c| c.symbol().to_string()))
         .collect()
 }
-/// The header row's text, from the `[Dashboard]` rect's row.
+/// The header row's text, from the `[L1]` rect's row.
 fn header_row(agent: &AgentView, buf: &Buffer) -> String {
-    let y =
-        agent.hit_dashboard.rect.map(|r| r.y).expect(
-            "[Dashboard] is painted in the overlay and whenever the dashboard feature is on",
-        );
+    let y = agent
+        .hit_dashboard
+        .rect
+        .map(|r| r.y)
+        .expect("[L1] is painted in the overlay and whenever the dashboard feature is on");
     row_text(buf, y)
 }
 fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
@@ -128,8 +129,8 @@ fn session_header_always_shortens_deep_cwd() {
         "a wide row does not shorten while columns remain, row = {row:?}"
     );
 }
-/// Frame 5: a plain session shows `path … [Dashboard]` on one row with no title and no switcher, the path in `text_secondary`.
-/// `[Dashboard]` opens the dashboard on click.
+/// Frame 5: a plain session shows `path … [L1]` on one row with no title and no switcher, the path in `text_secondary`.
+/// `[L1]` opens the dashboard on click.
 #[test]
 fn plain_session_header_has_path_and_dashboard_button_only() {
     let _theme = crate::theme::cache::pin_theme();
@@ -140,7 +141,7 @@ fn plain_session_header_has_path_and_dashboard_button_only() {
     let row = header_row(&agent, &buf);
     let y = agent.hit_dashboard.rect.unwrap().y;
     assert!(row.contains(PATH), "row = {row:?}");
-    assert!(row.contains("[L0]"), "row = {row:?}");
+    assert!(row.contains("[L1]"), "row = {row:?}");
     assert!(
         !row.contains(crate::glyphs::chevron_left()) && !row.contains(crate::glyphs::chevron()),
         "no switcher in a plain session, row = {row:?}"
@@ -154,7 +155,7 @@ fn plain_session_header_has_path_and_dashboard_button_only() {
         InputOutcome::Action(Action::OpenDashboard)
     ));
 }
-/// Outside the overlay `[Dashboard]` follows the `/dashboard` feature gate: a disabled dashboard paints no dead button. Inside
+/// Outside the overlay `[L1]` follows the `/dashboard` feature gate: a disabled dashboard paints no dead button. Inside
 /// the overlay the button is the way back, so it stays regardless.
 #[test]
 fn dashboard_button_follows_the_feature_gate_outside_the_overlay() {
@@ -166,7 +167,7 @@ fn dashboard_button_follows_the_feature_gate_outside_the_overlay() {
     assert!(agent.hit_dashboard.rect.is_none());
     let screen: String = (0..buf.area.height).map(|y| row_text(&buf, y)).collect();
     assert!(
-        screen.contains(PATH) && !screen.contains("[L0]"),
+        screen.contains(PATH) && !screen.contains("[L1]") && !screen.contains("[L0]"),
         "the header row is painted, without the button"
     );
     draw(&mut agent, &registry, true, OverlayHeader::default());
@@ -176,7 +177,7 @@ fn dashboard_button_follows_the_feature_gate_outside_the_overlay() {
     );
 }
 /// Frame 7: inside the dashboard overlay the title leads (`title │ …`), the path steps back to the dim tier, and the switcher
-/// `‹ i/n ›` sits before `[Dashboard]`. Its chevrons are the prev/next click targets and `[Dashboard]` returns to the dashboard.
+/// `‹ i/n ›` sits before `[L1]`. Its chevrons are the prev/next click targets and `[L1]` returns to the dashboard.
 #[test]
 fn overlay_header_leads_with_title_and_paints_switcher() {
     let _theme = crate::theme::cache::pin_theme();
@@ -257,7 +258,7 @@ fn overlay_header_omits_title_when_unnamed_and_switcher_when_alone() {
     assert!(agent.hit_dashboard.rect.is_some());
 }
 /// On a narrow terminal the title yields first (it is capped at half the left budget), so the location survives; the right-hand
-/// group — switcher and `[Dashboard]` — stays present and clickable.
+/// group — switcher and `[L1]` — stays present and clickable.
 #[test]
 fn narrow_overlay_header_caps_title_and_keeps_location_and_buttons() {
     let _theme = crate::theme::cache::pin_theme();
@@ -318,7 +319,7 @@ fn long_title_and_long_branch_leave_the_path_visible() {
         "the hit rect starts where the path is painted"
     );
 }
-/// Hover brightens exactly the affordance under the pointer: `›` to `text_primary` while `‹` stays faint, and `[Dashboard]` from
+/// Hover brightens exactly the affordance under the pointer: `›` to `text_primary` while `‹` stays faint, and `[L1]` from
 /// `gray` to `text_primary`.
 #[test]
 fn hover_brightens_only_the_pointed_affordance() {
@@ -336,7 +337,7 @@ fn hover_brightens_only_the_pointed_affordance() {
     let dash = agent.hit_dashboard.rect.unwrap();
     let faint_fg = theme.faint().fg.expect("pinned theme blends");
     assert_eq!(fg(&buf, next.x, next.y), faint_fg, "resting ›");
-    assert_eq!(fg(&buf, dash.x, dash.y), theme.gray, "resting [Dashboard]");
+    assert_eq!(fg(&buf, dash.x, dash.y), theme.gray, "resting [L1]");
     assert!(matches!(
         agent.handle_input(&mouse(MouseEventKind::Moved, next.x, next.y), &registry),
         InputOutcome::Changed
@@ -346,15 +347,11 @@ fn hover_brightens_only_the_pointed_affordance() {
     assert_eq!(fg(&buf, prev.x, prev.y), faint_fg, "‹ untouched");
     agent.handle_input(&mouse(MouseEventKind::Moved, dash.x, dash.y), &registry);
     let buf = draw(&mut agent, &registry, true, header);
-    assert_eq!(
-        fg(&buf, dash.x, dash.y),
-        theme.text_primary,
-        "hovered [Dashboard]"
-    );
+    assert_eq!(fg(&buf, dash.x, dash.y), theme.text_primary, "hovered [L1]");
     assert_eq!(fg(&buf, next.x, next.y), faint_fg, "› released");
 }
 /// The link preview is sized to what the other chips leave, so a long URL under navigation shortens instead of pushing
-/// `‹ i/n ›` and `[Dashboard]` off the row, and it leaves the location its floor. Too narrow for a readable URL, the
+/// `‹ i/n ›` and `[L1]` off the row, and it leaves the location its floor. Too narrow for a readable URL, the
 /// preview is skipped rather than painted as a bare `…`.
 #[test]
 fn long_link_preview_yields_to_the_switcher_and_dashboard_button() {
@@ -383,10 +380,7 @@ fn long_link_preview_yields_to_the_switcher_and_dashboard_button() {
     let mut agent = agent_at(100);
     highlight(&mut agent);
     let buf = draw(&mut agent, &registry, true, header);
-    let dash = agent
-        .hit_dashboard
-        .rect
-        .expect("[Dashboard] stays on the row");
+    let dash = agent.hit_dashboard.rect.expect("[L1] stays on the row");
     let next = agent.hit_overlay_next.rect.expect("› stays on the row");
     assert!(dash.x + dash.width <= 100 && next.x < dash.x);
     let row = header_row(&agent, &buf);
@@ -398,7 +392,7 @@ fn long_link_preview_yields_to_the_switcher_and_dashboard_button() {
         row.contains(PATH),
         "the location keeps its floor next to the preview, row = {row:?}"
     );
-    assert_eq!(text_at(&buf, dash), "[L0]");
+    assert_eq!(text_at(&buf, dash), "[L1]");
     let mut agent = agent_at(60);
     highlight(&mut agent);
     let buf = draw(&mut agent, &registry, true, header);
@@ -437,7 +431,7 @@ fn open_dropdown_disarms_the_navigation_targets_until_it_closes() {
             agent.handle_input(&click(dash.x, dash.y), &registry),
             InputOutcome::Action(Action::DashboardOverlayExit)
         ),
-        "a click where [Dashboard] was must not navigate"
+        "a click where [L1] was must not navigate"
     );
     assert!(!matches!(
         agent.handle_input(&click(next.x, next.y), &registry),
@@ -473,7 +467,7 @@ fn subagent_takeover_drops_the_header_hits() {
     assert!(agent.hit_overlay_next.rect.is_none());
 }
 /// A subagent opened from a session in the dashboard overlay inherits the overlay chrome: the takeover row keeps the
-/// parent's title and `‹ i/n ›`, its `›` cycles, and its `[Dashboard]` goes back to the dashboard (`DashboardOverlayExit`)
+/// parent's title and `‹ i/n ›`, its `›` cycles, and its `[L1]` goes back to the dashboard (`DashboardOverlayExit`)
 /// rather than re-opening it from scratch.
 #[test]
 fn nested_subagent_keeps_the_parent_header_and_routes_like_it() {
@@ -492,10 +486,7 @@ fn nested_subagent_keeps_the_parent_header_and_routes_like_it() {
         .subagent_views
         .get(&child_sid)
         .expect("child view installed");
-    let dash = child
-        .hit_dashboard
-        .rect
-        .expect("the child paints [Dashboard]");
+    let dash = child.hit_dashboard.rect.expect("the child paints [L1]");
     let next = child
         .hit_overlay_next
         .rect
@@ -515,10 +506,27 @@ fn nested_subagent_keeps_the_parent_header_and_routes_like_it() {
         InputOutcome::Action(Action::DashboardOverlayExit)
     ));
 }
-/// The existing dashboard control paints `[L0]`, not `[Dashboard]`.
+/// The top-level L1 session header paints `[L1]` and does not paint `[L0]`.
+#[test]
+fn top_level_session_header_shows_l1() {
+    let _theme = crate::theme::cache::pin_theme();
+    let registry = ActionRegistry::defaults();
+    let mut agent = agent_at(120);
+    let buf = draw(&mut agent, &registry, false, OverlayHeader::default());
+    let row = header_row(&agent, &buf);
+    assert!(
+        row.contains("[L1]"),
+        "owed: the top-level L1 header paints `[L1]`. row = {row:?}"
+    );
+    assert!(
+        !row.contains("[L0]"),
+        "owed: the top-level L1 header does not paint `[L0]`. row = {row:?}"
+    );
+}
+/// The existing dashboard control paints `[L1]`, not `[Dashboard]`.
 /// The same click still opens the dashboard.
 #[test]
-fn l0_header_control_is_labeled_l0() {
+fn l1_header_control_is_labeled_l1() {
     let _theme = crate::theme::cache::pin_theme();
     let registry = ActionRegistry::defaults();
     let mut agent = agent_at(120);
@@ -530,13 +538,13 @@ fn l0_header_control_is_labeled_l0() {
     let label = text_at(&buf, dash);
     let row = header_row(&agent, &buf);
     assert_eq!(
-        label, "[L0]",
-        "owed: the existing dashboard control paints `[L0]`, not `[Dashboard]`. \
+        label, "[L1]",
+        "owed: the existing dashboard control paints `[L1]`, not `[Dashboard]`. \
          painted {label:?} on row {row:?}"
     );
     assert!(
         !row.contains("[Dashboard]"),
-        "owed: the header control is `[L0]`, not `[Dashboard]`. row = {row:?}"
+        "owed: the header control is `[L1]`, not `[Dashboard]`. row = {row:?}"
     );
     assert!(
         matches!(
@@ -695,7 +703,7 @@ fn header_y(agent: &AgentView) -> u16 {
     agent
         .hit_dashboard
         .rect
-        .expect("header row: [L0] stays painted so the path and tasks chip have a row")
+        .expect("header row: [L1] stays painted so the path and tasks chip have a row")
         .y
 }
 

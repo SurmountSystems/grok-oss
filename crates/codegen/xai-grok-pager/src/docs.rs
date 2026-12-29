@@ -1397,7 +1397,7 @@ mod tests {
     /// nested implementers. Isolated Preview stays until Esc, Exit, or Approve.
     /// Isolated Preview is not a Plan Exit timer. `--soft` is not the queue hold
     /// token. Empty Enter never Approves. Clickable Approve only (GitHub #122).
-    /// This diverges from upstream xAI because FORK.md and catalog `/plan --soft`
+    /// Grok OSS: This diverges from upstream xAI because FORK.md and catalog `/plan --soft`
     /// pin Isolated Preview, not exclusive `/plan`.
     #[test]
     fn user_guide_plan_soft_docks_isolated_preview() {
@@ -1581,6 +1581,74 @@ mod tests {
             "user-guide must say `/plan` with extra Operator text submits a plan-update turn \
              and does not only dock leftover Isolated Preview"
         );
+    }
+
+    fn comment_immediately_above(src: &str, fn_name: &str) -> String {
+        let needle = format!("fn {fn_name}(");
+        let lines: Vec<&str> = src.lines().collect();
+        let fn_idx = lines
+            .iter()
+            .position(|line| line.trim_start().starts_with(&needle))
+            .unwrap_or_else(|| panic!("expected `{needle}` in source"));
+
+        let mut last_comment = fn_idx;
+        while last_comment > 0 {
+            last_comment -= 1;
+            let trimmed = lines[last_comment].trim();
+            if trimmed.is_empty() || trimmed.starts_with("#[") {
+                continue;
+            }
+            break;
+        }
+        assert!(
+            lines[last_comment].trim_start().starts_with("//"),
+            "expected a comment immediately above `{needle}`, found: {}",
+            lines[last_comment].trim()
+        );
+
+        let mut first_comment = last_comment;
+        while first_comment > 0 {
+            let prev = lines[first_comment - 1].trim_start();
+            if prev.starts_with("//") {
+                first_comment -= 1;
+                continue;
+            }
+            break;
+        }
+        lines[first_comment..=last_comment].join("\n")
+    }
+
+    /// Grok OSS Named contract: comments immediately above the three named
+    /// functions include `Grok OSS`.
+    #[test]
+    fn named_diverges_from_upstream_comments_are_labeled_grok_oss() {
+        const DOCS_RS: &str = include_str!("docs.rs");
+        const PLAN_APPROVE_LOST_PROMPT: &str =
+            include_str!("app/acp_handler/tests/plan_approve_lost_prompt.rs");
+        let sites = [
+            (
+                "docs.rs",
+                DOCS_RS,
+                "user_guide_plan_soft_docks_isolated_preview",
+            ),
+            (
+                "plan_approve_lost_prompt.rs",
+                PLAN_APPROVE_LOST_PROMPT,
+                "isolated_present_preview_typed_after_present_click_approve_sends_human_box_prompt",
+            ),
+            (
+                "plan_approve_lost_prompt.rs",
+                PLAN_APPROVE_LOST_PROMPT,
+                "isolated_preview_idle_non_empty_operator_paste_enter_approves_with_notes_not_plan_exit",
+            ),
+        ];
+        for (file, src, fn_name) in sites {
+            let comment = comment_immediately_above(src, fn_name);
+            assert!(
+                comment.contains("Grok OSS"),
+                "{file} comment immediately above {fn_name} must include Grok OSS; got:\n{comment}"
+            );
+        }
     }
 
     /// Operator: "/plan never submits, it just pulls up the stale plan."

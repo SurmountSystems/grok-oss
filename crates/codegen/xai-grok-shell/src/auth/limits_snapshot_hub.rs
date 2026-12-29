@@ -1919,7 +1919,7 @@ mod tests {
     }
 
     #[test]
-    // Grok OSS: #302. Two overlapping limits polls in one process must not deadlock on the snapshot file lock. This diverges from upstream xAI because the snapshot hub shares one file lock across every process and session.
+    // Grok OSS: #302. Two overlapping limits polls in one process must not deadlock on the snapshot file lock. This diverges from upstream xAI because the snapshot hub shares one file lock across every process and session. Live-ask-before-lock means one overlapping caller may follow a live leader. tokio::join! poll order does not pick which caller is LeaderFetched.
     #[serial_test::serial]
     fn coordinate_limits_snapshot_twice_in_one_process_does_not_deadlock() {
         let tmp = tempfile::TempDir::new().expect("temp home");
@@ -1962,7 +1962,9 @@ mod tests {
                 );
                 let (first, second) = tokio::join!(first, second);
                 (
-                    first.map(|(role, _)| role).map_err(|e| e.to_string()),
+                    first
+                        .map(|(role, doc)| (role, doc.identities[0].usage_pct))
+                        .map_err(|e| e.to_string()),
                     second
                         .map(|(role, doc)| (role, doc.identities[0].usage_pct))
                         .map_err(|e| e.to_string()),
@@ -1972,25 +1974,54 @@ mod tests {
         let (first, second) = outcome.expect(
             "two overlapping coordinate_limits_snapshot calls in one process must finish, not deadlock on the snapshot file lock",
         );
-        assert_eq!(
-            first.expect("first call"),
-            LimitsSnapshotRole::LeaderFetched
+        let (first_role, first_pct) = first.expect("first call");
+        let (second_role, second_pct) = second.expect("second call");
+        assert!(
+            matches!(
+                first_role,
+                LimitsSnapshotRole::LeaderFetched | LimitsSnapshotRole::FollowerRead
+            ),
+            "first overlapping caller finished as leader or follower, not uncoordinated: {first_role:?}"
         );
-        // The second call was issued (newer generation) while the first
-        // held the lock, so the first call's commit is dropped as stale and
-        // the second call fetches and commits its own, newer reading. The
-        // contract here is that both finish instead of deadlocking.
-        let (role, pct) = second.expect("second call");
-        assert_eq!(role, LimitsSnapshotRole::LeaderFetched);
-        assert_eq!(pct, Some(99.0), "the newest call's reading wins");
-        assert_eq!(
-            http.load(Ordering::SeqCst),
-            2,
-            "one fetch per call, in turn"
+        assert!(
+            matches!(
+                second_role,
+                LimitsSnapshotRole::LeaderFetched | LimitsSnapshotRole::FollowerRead
+            ),
+            "second overlapping caller finished as leader or follower, not uncoordinated: {second_role:?}"
         );
+        assert!(
+            first_role == LimitsSnapshotRole::LeaderFetched
+                || second_role == LimitsSnapshotRole::LeaderFetched,
+            "at least one overlapping caller must fetch; tokio::join! poll order does not pick which one is LeaderFetched"
+        );
+        let hits = http.load(Ordering::SeqCst);
+        if first_role == LimitsSnapshotRole::FollowerRead
+            || second_role == LimitsSnapshotRole::FollowerRead
+        {
+            assert_eq!(
+                hits, 1,
+                "a follower that read the live leader must not force a second HTTP fetch"
+            );
+        } else {
+            assert_eq!(
+                hits, 2,
+                "when neither overlapping caller followed, each fetch runs in turn"
+            );
+        }
         let (snap_path, _) = snapshot_paths(tmp.path());
         let on_disk = read_snapshot_at(&snap_path).expect("snapshot on disk");
-        assert_eq!(on_disk.identities[0].usage_pct, Some(99.0));
+        let disk_pct = on_disk.identities[0].usage_pct;
+        if first_role == LimitsSnapshotRole::FollowerRead {
+            assert_eq!(first_pct, disk_pct, "follower read the published snapshot");
+        }
+        if second_role == LimitsSnapshotRole::FollowerRead {
+            assert_eq!(second_pct, disk_pct, "follower read the published snapshot");
+        }
+        assert!(
+            disk_pct == Some(12.0) || disk_pct == Some(99.0),
+            "the committed snapshot is one of the overlapping fetch readings, not a third value: {disk_pct:?}"
+        );
     }
 
     #[test]

@@ -2433,8 +2433,12 @@ fn operator_hello_are_you_stuck_with_leftover_revising_does_not_freeze_or_paint_
         painted.contains("Plan ready. Side panel open"),
         "leftover Revising plus Hello? must not freeze the present; got:\n{painted}"
     );
+    let idle_footer = painted.lines().any(|line| {
+        let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        collapsed.contains("Approve Comment Revise Exit") && !line.contains('|')
+    });
     assert!(
-        painted.contains("approve | comment | revise | exit"),
+        idle_footer,
         "idle Approve / Comment / Revise / Exit must stay live; Exit must not be the only chrome:\n{painted}"
     );
     assert!(

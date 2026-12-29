@@ -336,8 +336,8 @@ fn takeover_draw_forwards_pending_hint_and_child_cursor() {
             .height
     );
 }
-/// A child view paints no `[L0]` button, even when its own registry could dispatch `/dashboard`.
-/// Inside the dashboard overlay the button stays as the way back.
+/// A nested child view paints no `[L0]` and no `[L1]`, even when its own registry could dispatch `/dashboard`.
+/// Inside the dashboard overlay the button stays as the way back and paints `[L1]`.
 #[test]
 fn takeover_shows_dashboard_button_only_inside_the_overlay() {
     let registry = ActionRegistry::defaults();
@@ -367,8 +367,12 @@ fn takeover_shows_dashboard_button_only_inside_the_overlay() {
         let text = buffer_text(&buf, area);
         assert_eq!(
             expect_button,
-            text.contains("[L0]"),
-            "in_overlay={in_overlay}: {text}"
+            text.contains("[L1]"),
+            "in_overlay={in_overlay}: overlay interior paints [L1]; nested child view paints no [L0] and no [L1]. {text}"
+        );
+        assert!(
+            !text.contains("[L0]"),
+            "in_overlay={in_overlay}: nested child view paints no [L0]. {text}"
         );
         let child = parent.subagent_view("child").expect("child view");
         assert_eq!(

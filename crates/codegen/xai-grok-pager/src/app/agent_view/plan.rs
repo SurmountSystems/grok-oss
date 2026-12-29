@@ -5218,10 +5218,10 @@ mod plan_approval_optimistic_mode_tests {
         assert!(agent.line_viewer.is_some(), "view-plan pane stays open");
     }
 
-    /// Plan Exit leaves the side pane up. The footer is
-    /// `approve | comment | revise | exit` and the review is gone.
-    /// A left click on the painted word `approve` approves the plan.
-    /// Comment, revise, and exit stay their own actions.
+    /// Plan Exit leaves the side pane up. The footer paints
+    /// `Approve  Comment  Revise  Exit` and the review is gone.
+    /// A left click on the painted word `Approve` approves the plan.
+    /// Comment, Revise, and Exit stay their own actions.
     #[test]
     fn clicking_approve_in_the_plan_footer_approves_the_plan() {
         let _pin = crate::theme::cache::pin_theme();
@@ -5230,7 +5230,7 @@ mod plan_approval_optimistic_mode_tests {
 
         let mut agent = plan_footer_after_exit(body);
         let buf = draw_agent_hits(&mut agent, 100, 40);
-        let (col, row) = painted_footer_word(&buf, "approve").expect("painted approve");
+        let (col, row) = painted_footer_word(&buf, "Approve").expect("painted Approve");
         let hit = agent
             .line_viewer
             .as_ref()
@@ -5265,7 +5265,7 @@ mod plan_approval_optimistic_mode_tests {
 
         let mut exit_agent = plan_footer_after_exit(body);
         let exit_buf = draw_agent_hits(&mut exit_agent, 100, 40);
-        let (exit_col, exit_row) = painted_footer_word(&exit_buf, "exit").expect("painted exit");
+        let (exit_col, exit_row) = painted_footer_word(&exit_buf, "Exit").expect("painted Exit");
         let exit_hit = exit_agent
             .line_viewer
             .as_ref()
@@ -5289,7 +5289,7 @@ mod plan_approval_optimistic_mode_tests {
         let mut comment_agent = plan_footer_after_exit(body);
         let comment_buf = draw_agent_hits(&mut comment_agent, 100, 40);
         let (comment_col, comment_row) =
-            painted_footer_word(&comment_buf, "comment").expect("painted comment");
+            painted_footer_word(&comment_buf, "Comment").expect("painted Comment");
         let comment_outcome = left_click(&mut comment_agent, comment_col, comment_row);
         assert!(!comment_agent.plan_approved_implement);
         assert!(!sends_implement(&comment_outcome));
@@ -5297,7 +5297,7 @@ mod plan_approval_optimistic_mode_tests {
         let mut revise_agent = plan_footer_after_exit(body);
         let revise_buf = draw_agent_hits(&mut revise_agent, 100, 40);
         let (revise_col, revise_row) =
-            painted_footer_word(&revise_buf, "revise").expect("painted revise");
+            painted_footer_word(&revise_buf, "Revise").expect("painted Revise");
         let revise_outcome = left_click(&mut revise_agent, revise_col, revise_row);
         assert!(!revise_agent.plan_approved_implement);
         assert!(!sends_implement(&revise_outcome));

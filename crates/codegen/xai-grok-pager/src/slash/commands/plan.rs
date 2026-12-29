@@ -613,16 +613,20 @@ fn thoughtful_title(prompt: &str) -> String {
 /// what the Operator will see, and which test proves it.
 /// A `/limits` menu with no use-limits row plans that menu. A different
 /// short request, such as "add feature", is not rewritten into that plan.
+/// When the request names a source path, that path is the files sentence.
+/// When it does not, the files are the Isolated Preview session plan and
+/// `crates/codegen/xai-grok-pager/`, not `slash/commands/plan.rs`.
 fn compose_soft_feature_plan(operator_prompt: &str) -> String {
     if prompt_is_limits_menu_missing_use_limits_row(operator_prompt) {
         return compose_limits_menu_feature_plan(operator_prompt);
     }
     let title = thoughtful_title(operator_prompt);
     let topic_words = thoughtful_words(operator_prompt);
-    let topic = if topic_words.is_empty() {
+    let display_words = skip_leading_add(&topic_words);
+    let topic = if display_words.is_empty() {
         "this feature".to_string()
     } else {
-        topic_words.join(" ")
+        display_words.join(" ")
     };
     let prompt = operator_prompt.trim();
     let request_sentence =
@@ -631,14 +635,55 @@ fn compose_soft_feature_plan(operator_prompt: &str) -> String {
         } else {
             String::new()
         };
+    let files = named_source_path(prompt).unwrap_or_else(|| {
+        "the Isolated Preview session plan and crates/codegen/xai-grok-pager/".to_string()
+    });
+    let proof = proof_test_name(&display_words);
     format!(
         "# {title}\n\n\
-         What is wrong is that a soft plan would store the Operator prompt or a status recap and would not plan {topic}.\n\n\
-         What will change is that the product writes this plan in the session file and starts the named work only after Approve.{request_sentence}\n\n\
-         The files that change are the session plan file and crates/codegen/xai-grok-pager/src/slash/commands/plan.rs.\n\n\
-         The Operator will see the session plan in Isolated Preview and will see this plan, not a status recap.\n\n\
-         The test soft_plan_does_not_write_a_file_under_docs_features proves it.\n"
+         What is wrong is that {topic} is missing.\n\n\
+         What will change is that the product adds {topic} and starts the named work only after Approve.{request_sentence}\n\n\
+         The files that change are {files}.\n\n\
+         The Operator will see {topic} in Isolated Preview.\n\n\
+         The test {proof} proves it.\n"
     )
+}
+
+fn skip_leading_add(words: &[String]) -> Vec<String> {
+    if words.first().is_some_and(|word| word == "add") {
+        words[1..].to_vec()
+    } else {
+        words.to_vec()
+    }
+}
+
+fn proof_test_name(display_words: &[String]) -> String {
+    let slug = if display_words.is_empty() {
+        "this_feature".to_string()
+    } else {
+        display_words.join("_")
+    };
+    format!("soft_plan_for_{slug}_plans_that_work_and_does_not_repeat_the_canned_template")
+}
+
+fn named_source_path(prompt: &str) -> Option<String> {
+    prompt.split_whitespace().find_map(|raw| {
+        let token = raw.trim_matches(|c: char| {
+            !(c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
+        });
+        if token.is_empty() {
+            return None;
+        }
+        let lower = token.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            return None;
+        }
+        if token.contains('/') || token.ends_with(".rs") {
+            Some(token.to_string())
+        } else {
+            None
+        }
+    })
 }
 
 fn prompt_is_limits_menu_missing_use_limits_row(prompt: &str) -> bool {

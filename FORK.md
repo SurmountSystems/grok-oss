@@ -161,6 +161,17 @@ identifier that has no matching `fn`.
 
 ### Product
 
+- [x] **Pooled SuperGrok 402 failover, limits pinning, and active-session orphan skip.** The pooled SuperGrok 402 failover, limits pinning, and active-session orphan skip live as `pooled_http_402_on_non_pool_key_fails_over_to_healthy_pool_slot`, `apply_limits_pins_to_sampler_config`, and `failover_skips_a_slot_another_session_marked_unhealthy` in `xai-grok-sampler`.
+- [x] **Refusing agent writes to project-root `.grok/`.** The project-root `.grok/` refuse covers bash, search_replace, apply_patch, hashline edit, and opencode edit/write via `refuse_write_if_workspace_dot_grok` and `try_parse_workspace_dot_grok_refuse` in `xai-grok-tools`.
+- [x] **`/limits` modal redesign.** The `/limits` Personal/Business tabs, pace indicator, aligned seats, and content-fitted height live as `open_limits_card_shows_personal_and_business_tabs_with_limits_and_credits_sections`, `business_overview_shows_pace_line_elapsed_percent_and_20_cell_tick`, `pool_seat_bars_align_with_active_marker_and_trailing_current`, and `limits_modal_height_fits_content_on_a_tall_terminal` in `xai-grok-pager`.
+- [x] **Remote Nix dependency cache alignment.** Remote Nix dependency cache alignment sets `CARGO_PROFILE_RELEASE_STRIP` in `flake/grok-oss.nix` for both `cargoArtifactsRemote` and `grok-oss-remote`, proven by `grok_oss_remote_skips_check_and_uses_full_remote_codegen` and `cargo_artifacts_remote_and_grok_oss_remote_share_fingerprint_profile_env` in `grok-nix-helper`.
+- [x] **Session Bus safety guards.** Session Bus safety guards include tab-scoped bus quit (`bus_quit_with_two_tabs_closes_only_the_addressed_tab` in `xai-grok-pager`), blocking `/new` `/fork` `/resume` over bus (`handle_socket_act_refuses_new_fork_resume_over_bus_type` in `xai-grok-pager`), sibling workspace concurrency guard (`bus_type_submit_refuses_when_sibling_workspace_has_live_turn` in `xai-grok-pager`), bus cancel targeting named children (`bus_cancel_kills_named_child_through_l1_socket` in `xai-grok-shell`), and bus look frame diagnostics (`look_frame_round_trips_with_and_without_started_at` and `encode_look_frame` in `xai-grok-shell`).
+- [x] **Newly added pool account immediate polling.** The newly added pool account polling, failure logging, and failed-save cooldown live as `newly_added_pool_account_is_polled_and_shown_while_snapshot_is_fresh`, `unpolled_account_poll_path_and_last_attempt_write_log_failures`, and `last_poll_attempt_recorded_when_snapshot_save_fails` in `xai-grok-shell`.
+- [x] **Reasoning-stall watchdog and 80% auto-compact threshold.** The reasoning-stall watchdog and 80% auto-compact threshold live as `auto_compact_threshold_default_is_80_percent`, `reasoning_stall_does_not_nudge_or_kill_while_a_tool_is_running`, and `reasoning_stall_after_nudge_a_later_tool_call_does_not_reset_the_kill_clock` in `xai-grok-pager`.
+- [x] **Top-level L1 header tag `[L1]` per Spec 0016.** The top-level L1 header tag `[L1]` per Spec 0016, with L0 reserved for the separate Surmount app (GitHub #292), lives as `top_level_session_header_shows_l1` in `xai-grok-pager`.
+- [x] **Capitalized Plan panel CTA buttons without pipe separators.** The capitalized `Approve` `Comment` `Revise` `Exit` buttons without pipes (GitHub #270) live as `plan_panel_idle_ctas_are_capitalized_buttons_without_pipes` and `plan_panel_idle_ctas_do_not_include_clarify` in `xai-grok-pager`.
+- [x] **Isolated Preview `/plan --soft` plans the requested work.** Isolated Preview `/plan --soft` plans the requested work (GitHub #163), guarded by `soft_plan_for_a_dark_theme_toggle_plans_that_work_and_does_not_repeat_the_canned_template`. Surmount chose this so Isolated Preview is a plan of the named feature, and work still starts only after Approve.
+- [x] **Named `This diverges from upstream xAI` comments are labeled Grok OSS.** Remaining named `This diverges from upstream xAI` comments are labeled Grok OSS (GitHub #86), guarded by `named_diverges_from_upstream_comments_are_labeled_grok_oss`. Surmount chose this so a later upstream merge keeps those comments labeled as Grok OSS contracts, and the because-reason already written stays.
 - [x] **UDAX JSON→TOON (T0-T6)**: model-facing structured JSON densifies via
   shared `util/toon` (`GROK_TOOL_RESULT_FORMAT=toon|json|auto`; unset default
   is **toon**; `auto` stays an explicit token). Not a land class. Catalog
@@ -2974,8 +2985,8 @@ to match the code. SuperGrok is paid.
   Named test:
   `every_prompt_handles_shift_enter_arrows_and_ctrl_backspace_like_the_main_composer`.
 - The plan prompt, plan approval, Ask, and comment use the main composer key handler, including Ctrl-A and Ctrl-E.
-- The approval header shows `[✗]` while the footer is
-  `approve | comment | revise | exit`. Named test:
+- The approval header shows `[✗]` while the persist idle CTA footer is
+  capitalized `Approve` `Comment` `Revise` `Exit` with no pipes. Named test:
   `plan_approval_header_shows_the_close_control`.
 - That approval prompt's stroke is white on every side. Named test:
   `plan_approval_prompt_stroke_is_white_on_every_side`.

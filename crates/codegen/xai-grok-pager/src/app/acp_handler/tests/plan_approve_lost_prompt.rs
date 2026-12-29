@@ -347,8 +347,8 @@ fn isolated_present_preview_click_approve_does_not_drop_human_box_prompt() {
 /// Grok OSS / Surmount fork (ours). Named tests are contracts.
 /// Case B: composer empty at present, then type in isolated Preview, then
 /// click Approve. Stash does not match. The typed string must still go on
-/// the implement turn. Leftover composer without Interject is a miss. This
-/// diverges from upstream xAI because FORK.md lost-prompt extra and the catalog
+/// the implement turn. Leftover composer without Interject is a miss.
+/// Grok OSS: This diverges from upstream xAI because FORK.md lost-prompt extra and the catalog
 /// Clickable Approve table.
 #[test]
 fn isolated_present_preview_typed_after_present_click_approve_sends_human_box_prompt() {
@@ -497,7 +497,8 @@ fn isolated_present_click_approve_dispatches_interject_with_prompt_text() {
 
 /// Isolated Preview idle plus a non-empty Operator paste plus Enter
 /// Approves with those notes. It does not Plan-Exit and leave the paste.
-/// Empty Enter never Approves. This diverges from upstream xAI because
+/// Empty Enter never Approves.
+/// Grok OSS: This diverges from upstream xAI because
 /// FORK.md lost-prompt extra and the catalog Clickable Approve table.
 #[test]
 fn isolated_preview_idle_non_empty_operator_paste_enter_approves_with_notes_not_plan_exit() {

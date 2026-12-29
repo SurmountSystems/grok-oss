@@ -2232,7 +2232,7 @@ impl AgentView {
                 status.push(
                     "dashboard",
                     Line::from(Span::styled(
-                        "[L0]",
+                        "[L1]",
                         hover_or(self.hit_dashboard.hovered, bg.fg(theme.gray)),
                     )),
                 );
@@ -2242,7 +2242,7 @@ impl AgentView {
             const LOCATION_FLOOR: u16 = 24;
             // A shortened preview must still keep `https://example.com/segment/`
             // (28 columns) plus the ellipsis column. Narrower than that, skip
-            // the preview so the location, switcher, and `[L0]` stay put.
+            // the preview so the location, switcher, and `[L1]` stay put.
             const LINK_MIN: u16 = 29;
             let max_len = status
                 .room_for_front(layout.status_bar.width)
@@ -2388,7 +2388,7 @@ impl AgentView {
                 fork_prefix.push(Span::styled(" ", gap));
                 fork_width += 1;
             }
-            let dash = "[L0]";
+            let dash = "[L1]";
             let dash_w = dash.width() as u16;
             header_dash_x = Some((fork_width, dash_w));
             fork_prefix.push(Span::styled(dash, chip(self.hit_header_dashboard.hovered)));
@@ -7313,7 +7313,7 @@ mod plan_approval_draw_contract_tests {
     }
 
     /// Plan-approval screen from the 11:16 shot (`Plan ready. Side panel open`).
-    /// Footer text is `approve | comment | revise | exit`. Every side of the
+    /// Footer text is `Approve  Comment  Revise  Exit`. Every side of the
     /// prompt stroke is `Rgb(255, 255, 255)`. Left, top, and right are already
     /// white. The bottom rule does not meet the bottom-right corner because
     /// the status row sits on it.
@@ -7361,17 +7361,14 @@ mod plan_approval_draw_contract_tests {
         );
 
         let (buf, text) = draw_buf(&mut agent);
-        let lower = text.to_ascii_lowercase();
         assert!(
             text.contains("Plan ready. Side panel open"),
             "this is the side-panel approval screen:\n{text}"
         );
-        for needle in ["approve", "comment", "revise", "exit"] {
-            assert!(
-                lower.contains(needle),
-                "footer must read approve | comment | revise | exit; missing {needle}:\n{text}"
-            );
-        }
+        assert!(
+            text.contains("Approve  Comment  Revise  Exit"),
+            "footer must read Approve  Comment  Revise  Exit:\n{text}"
+        );
 
         assert!(
             agent
@@ -7474,17 +7471,14 @@ mod plan_approval_draw_contract_tests {
         );
 
         let (_buf, text) = draw_buf(&mut agent);
-        let lower = text.to_ascii_lowercase();
         assert!(
             text.contains("Plan ready. Side panel open"),
             "this is the side-panel approval screen:\n{text}"
         );
-        for needle in ["approve", "comment", "revise", "exit"] {
-            assert!(
-                lower.contains(needle),
-                "footer must read approve | comment | revise | exit; missing {needle}:\n{text}"
-            );
-        }
+        assert!(
+            text.contains("Approve  Comment  Revise  Exit"),
+            "footer must read Approve  Comment  Revise  Exit:\n{text}"
+        );
         assert!(
             text.contains("Grok OSS"),
             "idle Preview paints the titled Grok OSS composer:\n{text}"
@@ -11037,7 +11031,7 @@ mod header_tasks_match_live_subagents_list {
 
     fn header_line(text: &str) -> &str {
         text.lines()
-            .find(|line| line.contains("tasks ") || line.contains("[L0]"))
+            .find(|line| line.contains("tasks ") || line.contains("[L1]"))
             .unwrap_or(text)
     }
 
@@ -11574,7 +11568,7 @@ mod forked_session_status_header_tests {
             .find(|line| line.chars().any(|c| !c.is_whitespace()))
             .unwrap_or("");
         assert!(
-            header.contains("[L0]"),
+            header.contains("[L1]"),
             "forked-session status header must paint the dashboard control; \
              the 11:10 screenshot only had git plus cwd:\n{header}\nfull:\n{text}"
         );
@@ -11628,7 +11622,7 @@ mod forked_session_status_header_tests {
                 agent.handle_mouse(&click(dash.x, dash.y)),
                 InputOutcome::Action(Action::OpenDashboard)
             ),
-            "clicking [Dashboard] must open the dashboard"
+            "clicking [L1] must open the dashboard"
         );
         assert!(
             matches!(
@@ -11646,7 +11640,7 @@ mod forked_session_status_header_tests {
         );
     }
 
-    /// A lone fork (parent gone, no siblings) still paints `[L0]`
+    /// A lone fork (parent gone, no siblings) still paints `[L1]`
     /// on the upper-left status header. Cycle chips are only for a family
     /// of more than one.
     #[test]
@@ -11660,7 +11654,7 @@ mod forked_session_status_header_tests {
             .find(|line| line.chars().any(|c| !c.is_whitespace()))
             .unwrap_or("");
         assert!(
-            header.contains("[L0]"),
+            header.contains("[L1]"),
             "a lone fork must still paint the dashboard control on the status header:\n{header}\nfull:\n{text}"
         );
         assert!(
@@ -12577,8 +12571,8 @@ mod plan_turn_row_revising_copy_tests {
             "Revise sentence QueEmpTh stays once. painted in both the plan box and the bottom composer"
         );
         assert!(
-            painted.contains("approve | comment | revise | exit"),
-            "footer approve | comment | revise | exit missing:\n{painted}"
+            painted.contains("Approve  Comment  Revise  Exit"),
+            "footer Approve  Comment  Revise  Exit missing:\n{painted}"
         );
         let _ = agent.approve_plan();
         let mut after = ratatui::buffer::Buffer::empty(area);
@@ -12669,7 +12663,7 @@ mod plan_turn_row_revising_copy_tests {
             "Approve must drop Plan ready. Side panel open:\n{text}"
         );
         assert!(
-            !text.contains("approve | comment | revise | exit"),
+            !text.contains("Approve  Comment  Revise  Exit"),
             "Approve must drop the plan footer CTAs:\n{text}"
         );
         assert!(
@@ -12812,7 +12806,7 @@ mod plan_turn_row_revising_copy_tests {
             "first present must not keep rewriting-wait heading:\n{text}"
         );
         assert!(
-            text.contains("approve | comment | revise | exit"),
+            text.contains("Approve  Comment  Revise  Exit"),
             "idle CTAs stay review, not Approve-as-done:\n{text}"
         );
 
@@ -12830,7 +12824,7 @@ mod plan_turn_row_revising_copy_tests {
             "paint-precedence leftover Revising must still be Plan ready. Side panel open:\n{leftover}"
         );
         assert!(
-            leftover.contains("approve | comment | revise | exit"),
+            leftover.contains("Approve  Comment  Revise  Exit"),
             "paint-precedence leftover Revising must keep idle review CTAs:\n{leftover}"
         );
         assert!(
@@ -12886,7 +12880,7 @@ mod plan_turn_row_revising_copy_tests {
             "present replaces Revising with the plan panel:\n{presented}"
         );
         assert!(
-            presented.contains("approve | comment | revise | exit"),
+            presented.contains("Approve  Comment  Revise  Exit"),
             "idle Approve / Comment / Revise / Exit replace Revising after present:\n{presented}"
         );
     }
@@ -13625,7 +13619,7 @@ mod red_status_corners_tests {
     /// must start immediately to the right of the context rect, and the
     /// tasks rect must start immediately to the right of credits. The only
     /// gap is the three-column status separator. Today the push order is
-    /// context, then tasks, then the switcher, then `[Dashboard]`, then credits.
+    /// context, then tasks, then the switcher, then `[L1]`, then credits.
     #[test]
     fn l1_status_row_puts_the_credits_chip_between_the_context_figure_and_tasks() {
         let _theme = crate::theme::cache::pin_theme();
@@ -13671,7 +13665,7 @@ mod red_status_corners_tests {
             "owed: the credits rect starts immediately to the right of the context rect, \
              with only the three-column status separator between them. \
              Today the push order is context, then tasks, then the switcher, \
-             then [Dashboard], then credits. \
+             then [L1], then credits. \
              context.x={} context.width={} credits.x={} tasks_x={tasks_x} sep={sep}",
             context.x,
             context.width,

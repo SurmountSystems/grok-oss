@@ -3385,6 +3385,108 @@ fn soft_plan_for_the_limits_menu_plans_use_limits_and_does_not_repeat_the_canned
     );
 }
 
+/// `/plan --soft add a dark theme toggle` is the Operator prompt. The
+/// session plan plans a dark theme toggle. It does not repeat the canned
+/// sentence. It does not name `slash/commands/plan.rs`. It does not write
+/// `docs/features`. Work starts only after Approve.
+#[test]
+#[serial_test::serial(GROK_HOME)]
+fn soft_plan_for_a_dark_theme_toggle_plans_that_work_and_does_not_repeat_the_canned_template() {
+    let grok_home = tempfile::tempdir().expect("home");
+    let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", grok_home.path());
+    let proj = tempfile::tempdir().expect("cwd");
+    let cwd = proj.path().to_path_buf();
+    let sid = "plan-soft-dark-theme-toggle";
+    let operator_prompt = "add a dark theme toggle";
+    let mut app = make_app_with_agent(sid);
+    bind_session_home(&mut app, cwd.clone(), sid);
+    let dock_effects = crate::app::dispatch::dispatch(
+        Action::SendPrompt(format!("/plan --soft {operator_prompt}")),
+        &mut app,
+    );
+    assert!(
+        !dock_effects.iter().any(|effect| match effect {
+            Effect::SendPrompt { text, .. } | Effect::SendInterject { text, .. } => {
+                text.contains(PLAN_APPROVED_IMPLEMENT_MESSAGE)
+            }
+            Effect::SendPromptNow { blocks, .. } => blocks.iter().any(|block| match block {
+                acp::ContentBlock::Text(text) => {
+                    text.text.contains(PLAN_APPROVED_IMPLEMENT_MESSAGE)
+                }
+                _ => false,
+            }),
+            _ => false,
+        }),
+        "work starts only after Approve; effects={dock_effects:?}"
+    );
+    assert!(
+        feature_markdown_names(&cwd.join("docs").join("features")).is_empty(),
+        "a soft plan must not create a file under docs/features"
+    );
+    assert_no_secondary_plan_md(&cwd, sid);
+    let files = concurrent_ulid_plan_files(&cwd, sid);
+    assert_eq!(
+        files.len(),
+        1,
+        "the session plan must be one Isolated Preview file; got {files:?}"
+    );
+    let (name, bytes) = &files[0];
+    assert_soft_plan_words_plus_ulid(name, "add-a-dark-theme-toggle");
+    assert_eq!(
+        docked_preview_title(&app).as_deref(),
+        Some(name.as_str()),
+        "the preview must show the minted session plan file"
+    );
+    assert!(
+        !bytes.contains("a soft plan would store the Operator prompt or a status recap"),
+        "compose_soft_feature_plan must not write the canned sentence; got {bytes:?}"
+    );
+    assert!(
+        !bytes.contains("slash/commands/plan.rs"),
+        "a dark theme toggle plan must not name slash/commands/plan.rs; got {bytes:?}"
+    );
+    assert!(
+        !bytes.contains("soft_plan_does_not_write_a_file_under_docs_features"),
+        "a dark theme toggle plan must not cite the docs/features test as its proof; got {bytes:?}"
+    );
+    assert_ne!(
+        bytes.trim(),
+        operator_prompt,
+        "the document must not be the Operator prompt; got {bytes:?}"
+    );
+    assert!(
+        !body_is_only_status_recap(bytes),
+        "the document must not be a Job/State/Operator status recap; got {bytes:?}"
+    );
+    assert!(
+        bytes.to_ascii_lowercase().contains("dark theme toggle"),
+        "the session plan must plan a dark theme toggle; got {bytes:?}"
+    );
+    assert!(
+        bytes.contains("Isolated Preview") && bytes.contains("crates/codegen/xai-grok-pager/"),
+        "a request that does not name a path must name the Isolated Preview session plan and crates/codegen/xai-grok-pager/; got {bytes:?}"
+    );
+    assert!(
+        bytes.contains(
+            "soft_plan_for_a_dark_theme_toggle_plans_that_work_and_does_not_repeat_the_canned_template"
+        ),
+        "the session plan must name the test that proves a dark theme toggle; got {bytes:?}"
+    );
+    let painted = leftover_isolated_preview_body(&app)
+        .expect("the dark theme toggle soft plan must paint Isolated Preview");
+    assert!(
+        painted.to_ascii_lowercase().contains("dark theme toggle"),
+        "Isolated Preview must show the dark theme toggle plan; got {painted:?}"
+    );
+    let agent = app.agents.get(&AgentId(0)).unwrap();
+    assert!(
+        agent.session.pending_prompts.is_empty() && !agent.plan_decision_resolved,
+        "work starts only after Approve; pending={:?} resolved={}",
+        agent.session.pending_prompts,
+        agent.plan_decision_resolved
+    );
+}
+
 /// A non-empty Operator prompt is quoted. It is not `> (empty)`.
 /// After the plan file exists, Isolated Preview shows that body.
 /// Approve, Comment, Revise, and Exit are armed. Empty Enter does not
