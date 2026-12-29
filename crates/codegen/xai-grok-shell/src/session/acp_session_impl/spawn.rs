@@ -75,6 +75,11 @@ pub(super) fn loop_fire_mode_from_env() -> xai_grok_tools::implementations::grok
     }
 }
 
+/// Nested spawn follows configuration only. Do not AND `!is_subagent`.
+pub(crate) fn spawn_transient_retry_enabled(remote_turn_transient_retry: Option<bool>) -> bool {
+    crate::util::config::resolve_turn_transient_retry(remote_turn_transient_retry)
+}
+
 fn drop_cli_catchall_allows(
     rules: Vec<xai_grok_workspace::permission::types::PermissionRule>,
     policy_block: Option<&'static str>,
@@ -1845,14 +1850,14 @@ pub(crate) async fn spawn_session_actor(
     let session = Arc::new_cyclic(|weak: &std::sync::Weak<SessionActor>| SessionActor {
         status_wake: Default::default(),
         session_info: session_info.clone(),
-        transient_retry_enabled: !startup_hints.is_subagent
-            && crate::util::config::resolve_turn_transient_retry(
-                remote_settings
-                    .as_ref()
-                    .and_then(|r| r.turn_transient_retry),
-            ),
+        transient_retry_enabled: spawn_transient_retry_enabled(
+            remote_settings
+                .as_ref()
+                .and_then(|r| r.turn_transient_retry),
+        ),
         transient_retries_prompt_total: std::cell::Cell::new(0),
         transient_episode_start: std::cell::Cell::new(None),
+        soft_plan_identity: std::cell::RefCell::new(None),
         auth_method_id,
         model_auth_memo: std::cell::RefCell::new(None),
         attribution_callback,

@@ -31,6 +31,16 @@ pub fn first_token_wait(idle_timeout: Duration) -> Duration {
     idle_timeout.min(crate::client::stream_headers_timeout())
 }
 
+/// After reasoning-only tokens, cap idle so a main L1 thinking stall
+/// ends before sixteen minutes. Text and tool output keep the configured
+/// inference idle (3600s in the session idle tests). Nested 10-minute
+/// nudge and 15-minute kill for `subagent_sessions` stay in the pager.
+pub const SILENT_REASONING_IDLE: Duration = Duration::from_secs(15 * 60);
+
+pub fn silent_reasoning_idle(idle_timeout: Duration) -> Duration {
+    idle_timeout.min(SILENT_REASONING_IDLE)
+}
+
 pub(crate) fn first_token_timeout_error(budget: Duration) -> SamplingError {
     SamplingError::EventStreamError(format!(
         "timed out waiting for the first token after {}",
@@ -107,6 +117,27 @@ mod first_token_wait_tests {
         assert!(
             budget <= idle,
             "must not wait longer than post-token idle before the first token, got {budget:?}"
+        );
+    }
+
+    #[test]
+    fn silent_reasoning_idle_caps_at_fifteen_minutes() {
+        let hour = Duration::from_secs(3600);
+        let cap = silent_reasoning_idle(hour);
+        assert_eq!(
+            cap, SILENT_REASONING_IDLE,
+            "a 3600s inference idle must not keep a reasoning-only stall open for an hour, got {cap:?}"
+        );
+        assert!(
+            cap < Duration::from_secs(16 * 60),
+            "reasoning-only idle must end before sixteen minutes, got {cap:?}"
+        );
+        let short = Duration::from_secs(30);
+        assert_eq!(
+            silent_reasoning_idle(short),
+            short,
+            "must not wait longer than the configured inference idle, got {:?}",
+            silent_reasoning_idle(short)
         );
     }
 }

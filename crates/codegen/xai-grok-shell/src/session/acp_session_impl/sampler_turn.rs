@@ -157,9 +157,32 @@ pub(super) fn transient_backoff_delay(attempts_used: u32) -> std::time::Duration
 
 /// Stream stalls (never retried internally), transport errors, retryable 5xx.
 /// Vetoes mirror `is_retry_vetoed`. Status-less `Api` fails closed; other kinds keep their dedicated recovery or terminal path.
+/// A 15-minute reasoning-only idle (`SILENT_REASONING_IDLE`) is terminal: resubmit
+/// would open another silent stream and keep the turn thinking past sixteen minutes.
+fn silent_reasoning_idle_timeout(error: &xai_grok_sampler::SamplingErrorInfo) -> bool {
+    use xai_grok_sampler::SamplingErrorKind;
+    if error.kind != SamplingErrorKind::IdleTimeout {
+        return false;
+    }
+    let cap = xai_grok_sampler::stream::SILENT_REASONING_IDLE.as_secs();
+    let message = error.message.as_str();
+    let elapsed = message
+        .strip_prefix("inference idle timeout after ")
+        .and_then(|rest| rest.strip_suffix("s with no chunks"))
+        .or_else(|| {
+            message
+                .strip_prefix("The model stopped responding after ")
+                .and_then(|rest| rest.strip_suffix("s."))
+        })
+        .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|value| value.parse::<u64>().ok());
+    elapsed == Some(cap)
+}
+
 pub(super) fn transient_retry_eligible(error: &xai_grok_sampler::SamplingErrorInfo) -> bool {
     use xai_grok_sampler::SamplingErrorKind;
     if error.should_retry == Some(false)
+        || silent_reasoning_idle_timeout(error)
         || xai_grok_sampling_types::is_context_length_error(&error.message)
         // Deterministic rejection however the proxy wrapped it (400 or 500); the sampler's own classifier already stripped images and gave up
         || matches!(
@@ -2233,7 +2256,13 @@ impl SessionActor {
 
         // 4d. Bounded resubmit, after the auth arms, before the terminal paths.
         //     Budgeted workflow children stay terminal (guards above)
-        if transient_retry_eligible(&error) && transient.enabled {
+        if transient_retry_eligible(&error)
+            && if self.startup_hints.is_subagent {
+                self.transient_retry_enabled && error.status_code == Some(500)
+            } else {
+                transient.enabled
+            }
+        {
             if transient.budget_remaining(transient_retry_window(self.inference_idle_timeout)) {
                 // Count intercepted attempts; section 5 sees only the final one.
                 if matches!(error.kind, SamplingErrorKind::IdleTimeout) {
@@ -3333,6 +3362,10 @@ fn resolve_configured_cutoff(
 #[cfg(test)]
 #[path = "sampler_turn_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../acp_session_tests/turn/nested_http_500_mid_edit_retry_tests.rs"]
+mod nested_http_500_mid_edit_retry_tests;
 
 #[cfg(test)]
 mod stream_drain_tests {

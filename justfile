@@ -3559,10 +3559,10 @@ install:
     fi
     remote_src="/home/nixbuilder/grok-oss-src"
     echo "==> just install: rsync filtered source to the builder"
-    ssh -o BatchMode=yes ${NIX_SSHOPTS} "${ssh_spec}" "mkdir -p ${remote_src}"
+    ssh -o BatchMode=yes ${NIX_SSHOPTS} "${ssh_spec}" "mkdir -p ${remote_src} /home/nixbuilder/grok-oss-gcroots"
     rsync -a --delete --exclude target -e "ssh -o BatchMode=yes ${NIX_SSHOPTS}" "${snapshot}/" "${ssh_spec}:${remote_src}/"
     echo "==> just install: nix build grok-oss-remote on the builder"
-    build_out="$(ssh -o BatchMode=yes ${NIX_SSHOPTS} "${ssh_spec}" "nix build --cores $(just builder_cores) --no-link --print-out-paths 'path:/home/nixbuilder/grok-oss-src#grok-oss-remote'")"
+    build_out="$(ssh -o BatchMode=yes ${NIX_SSHOPTS} "${ssh_spec}" "nix build --cores $(just builder_cores) --out-link /home/nixbuilder/grok-oss-gcroots/grok-oss-remote --print-out-paths 'path:/home/nixbuilder/grok-oss-src#grok-oss-remote'")"
     store_lines="$(printf '%s\n' "${build_out}" | grep -c '^/nix/store/' || true)"
     nonempty="$(printf '%s\n' "${build_out}" | grep -c . || true)"
     if [[ "${store_lines}" != "1" || "${nonempty}" != "1" ]]; then
@@ -3635,6 +3635,30 @@ install-dist: build-dist
 # Same GC-root wrapProgram wrapper as install. Do not strip the wrapper.
 install-nix:
     just install
+
+# Manual after a merged PR. Removes builder Nix GC roots, then runs
+# nix-collect-garbage on the builder. check-remote and install do not call this.
+gc-remote:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export GROK_REMOTE_PREFLIGHT_LABEL="just gc-remote"
+    just require_remote_builder
+    export GROK_NIX_BUILDERS_FILE="${GROK_NIX_BUILDERS_FILE:-$HOME/.config/nix/machines}"
+    known_hosts="${GROK_NIX_KNOWN_HOSTS:-$HOME/.ssh/known_hosts}"
+    extra_ssh="-o UserKnownHostsFile=${known_hosts} -o StrictHostKeyChecking=yes"
+    if [[ -n "${NIX_SSHOPTS:-}" ]]; then
+      export NIX_SSHOPTS="${NIX_SSHOPTS} ${extra_ssh}"
+    else
+      export NIX_SSHOPTS="${extra_ssh}"
+    fi
+    store_uri="$(awk '$1 ~ /^ssh-ng:/ { print $1; exit }' "${GROK_NIX_BUILDERS_FILE}")"
+    ssh_spec="${store_uri#ssh-ng://}"
+    ssh_spec="${ssh_spec%%\?*}"
+    if [[ -z "${ssh_spec}" || -z "${store_uri}" || "${store_uri}" != ssh-ng://* ]]; then
+      echo "just gc-remote: builders file has no ssh-ng destination" >&2
+      exit 2
+    fi
+    ssh -o BatchMode=yes ${NIX_SSHOPTS} "${ssh_spec}" "rm -f /home/nixbuilder/grok-oss-gcroots/*; nix-collect-garbage"
 
 check-limits-first-path:
     #!/usr/bin/env bash
@@ -3891,7 +3915,9 @@ test-install-gate:
       grep -qF 'git+file' "${argv_dump}" && fail "nix argv must not contain git+file"
       grep -qF 'grok-oss-install-src' "${argv_dump}" && fail "nix argv must not contain grok-oss-install-src"
       grep -q -- '--print-out-paths' "${argv_dump}" || fail "nix argv missing --print-out-paths"
-      grep -q -- '--no-link' "${argv_dump}" || fail "nix argv missing --no-link"
+      grep -q -- '--out-link' "${argv_dump}" || fail "nix argv missing --out-link"
+      grep -qF '/home/nixbuilder/grok-oss-gcroots/grok-oss-remote' "${argv_dump}" || fail "nix argv missing /home/nixbuilder/grok-oss-gcroots/grok-oss-remote"
+      grep -q -- '--no-link' "${argv_dump}" && fail "nix argv must not pass --no-link"
       [[ -s "${copy_dump}" ]] || fail "stub nix copy did not dump argv"
       grep -q -- '--from' "${copy_dump}" || fail "nix copy missing --from"
       [[ -s "${store_dump}" ]] || fail "stub nix-store did not dump argv"

@@ -582,6 +582,7 @@ mod tests {
             session_id: "test-session".into(),
             tool_call_id: "call_123".into(),
             plan_content: Some("# Plan\n\n## Step 1\nDo something".into()),
+            soft_plan_identity: None,
         };
         let state = PlanApprovalViewState::new(
             request,
@@ -751,6 +752,7 @@ mod tests {
             session_id: "test-session".into(),
             tool_call_id: "call_456".into(),
             plan_content: None,
+            soft_plan_identity: None,
         };
         let state = PlanApprovalViewState::new(
             request,
@@ -835,6 +837,7 @@ mod tests {
             session_id: "test-session".into(),
             tool_call_id: "call_789".into(),
             plan_content: Some("   \n\n  ".into()),
+            soft_plan_identity: None,
         };
         let state = PlanApprovalViewState::new(
             request,

@@ -146,6 +146,23 @@ fn nested_info_from_occupancy(
     }
 }
 
+/// Isolated Preview drafting queued while L1 is `TurnRunning`. Dropped from
+/// the Isolated Preview queue on Isolated Preview Exit or Approve. No
+/// `CancelTurn`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SoftPlanDraft {
+    pub(crate) identity: String,
+    pub(crate) description: String,
+}
+
+/// Isolated Preview drafting that is L1's current turn (L1 idle). Isolated
+/// Preview Exit or Approve sends `CancelTurn` for this prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SoftPlanDraftInFlight {
+    pub(crate) prompt_id: String,
+    pub(crate) identity: String,
+}
+
 /// How chrome should read an open turn's wait.
 ///
 /// `Waiting for the model` is the live sampler wait. It is also the false
@@ -1014,6 +1031,9 @@ impl AgentView {
             isolated_preview_shows_secondary_plan: false,
             last_isolated_preview_plan_feedback: None,
             last_sent_plan_revise_notes: None,
+            soft_plan_draft_queue: VecDeque::new(),
+            soft_plan_draft_by_prompt_id: HashMap::new(),
+            soft_plan_draft_in_flight: None,
             deferred_session_mode: None,
             deferred_permission_mode: None,
             pending_extensions_fetch: false,

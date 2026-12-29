@@ -8,6 +8,7 @@ use tracing::Instrument;
 use xai_grok_hooks::result::HookDecision;
 #[path = "wait_interrupt.rs"]
 mod wait_interrupt;
+use super::turn::soft_plan_draft;
 use wait_interrupt::{
     InterruptedWaitFilter, WaitInterruptCause, apply_interrupted_wait_filter, finished_wait_ids,
     interrupted_wait_tool_result, record_interruptible_wait_outcome, wait_for_wait_interrupt,
@@ -597,6 +598,26 @@ impl SessionActor {
             }
             return Ok(ToolLoop::Continue);
         }
+        let tool_calls = if self.soft_plan_identity.borrow().is_some() {
+            let mut allowed = Vec::new();
+            for call in tool_calls {
+                if soft_plan_draft::refuse_write_edit_or_shell_during_soft_plan_draft(
+                    self.soft_plan_identity.borrow().as_deref(),
+                    &call.function.name,
+                ) {
+                    let tool_call_id = acp::ToolCallId::new(std::sync::Arc::from(call.id.clone()));
+                    let message =
+                        "Rejected: Isolated Preview drafting refuses write, edit, and shell tools.";
+                    self.handle_tool_not_executed(&call.id, &tool_call_id, message.to_string())
+                        .await?;
+                } else {
+                    allowed.push(call);
+                }
+            }
+            allowed
+        } else {
+            tool_calls
+        };
         let mut final_result: Option<ToolLoop> = None;
         let mut deferred_followups: Vec<ConversationItem> = Vec::new();
         let tool_calls = self.reject_excess_media_gen_calls(tool_calls).await?;
@@ -2523,6 +2544,7 @@ impl SessionActor {
             session_id: self.session_id_string(),
             tool_call_id: tool_call_id.to_string(),
             plan_content,
+            soft_plan_identity: self.soft_plan_identity.borrow().clone(),
         };
         debug_assert!(
             !ext_req.session_id.is_empty(),

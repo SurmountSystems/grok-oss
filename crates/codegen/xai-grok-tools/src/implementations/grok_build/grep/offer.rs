@@ -32,15 +32,20 @@ use crate::implementations::grok_build::grep::rg_runner::{
 use crate::implementations::grok_build::grep::{OutputMode, grep_timeout};
 use crate::types::output::GrepSearchOutput;
 
+/// Offered job, request, and fallback `rg` command.
+pub(crate) struct OfferedGrep {
+    job: ContentSearchJob,
+    request: ContentSearchRequest,
+    rg_command: Command,
+}
+
 /// Where a grep call's output comes from.
 pub(crate) enum GrepSource {
-    Rg(RgRunner),
     /// An offered job, with the `rg` command to spawn if it fails.
-    Offered {
-        job: ContentSearchJob,
-        request: ContentSearchRequest,
-        rg_command: Command,
-    },
+    /// Boxed so this variant stays near the size of [`GrepSource::Embedded`].
+    Offered(Box<OfferedGrep>),
+    /// In-process `search_to_rg_stdout` bytes; no sidecar `rg`.
+    Embedded,
 }
 
 /// A [`GrepSource`] after the offered job, if any, ran.
@@ -54,6 +59,8 @@ pub(crate) enum ResolvedSource {
     Answered(OfferAnswer),
     /// The job failed and `rg` could not be spawned.
     SpawnFailed(GrepSearchOutput),
+    /// In-process search bytes already collected; no sidecar `rg`.
+    Embedded,
 }
 
 /// An offered job's hits, rendered as `rg --heading` bytes.
@@ -65,6 +72,18 @@ pub(crate) enum OfferAnswer {
 }
 
 impl GrepSource {
+    pub(crate) fn offered(
+        job: ContentSearchJob,
+        request: ContentSearchRequest,
+        rg_command: Command,
+    ) -> Self {
+        Self::Offered(Box::new(OfferedGrep {
+            job,
+            request,
+            rg_command,
+        }))
+    }
+
     /// Run an offered job until the request deadline, and spawn `rg` when it
     /// fails. A fallback `rg` gets the rest of the request deadline, not a fresh
     /// timeout. Records which path answered on `span`.
@@ -74,18 +93,18 @@ impl GrepSource {
         span: &tracing::Span,
     ) -> ResolvedSource {
         let (job, request, rg_command) = match self {
-            GrepSource::Rg(rg) => {
-                span.record("answered_by", "rg");
-                return ResolvedSource::Rg {
-                    rg: Box::new(rg),
-                    deadline: tokio::time::Instant::now() + grep_timeout(),
-                };
+            GrepSource::Embedded => {
+                span.record("answered_by", "embedded");
+                return ResolvedSource::Embedded;
             }
-            GrepSource::Offered {
-                job,
-                request,
-                rg_command,
-            } => (job, request, rg_command),
+            GrepSource::Offered(offered) => {
+                let OfferedGrep {
+                    job,
+                    request,
+                    rg_command,
+                } = *offered;
+                (job, request, rg_command)
+            }
         };
         let answer = match tokio::time::timeout_at(request.deadline, job).await {
             Err(_elapsed) => Ok(OfferAnswer::TimedOut(Vec::new())),
@@ -296,5 +315,29 @@ pub(crate) fn content_search_request(
 }
 
 #[cfg(test)]
-#[path = "offer_tests.rs"]
-mod tests;
+mod tests {
+    /// Frozen offer_tests.rs constructs `GrepSource::Offered { job, request, rg_command }`.
+    /// Product `GrepSource::Offered` boxes that payload.
+    #[allow(non_snake_case)]
+    mod GrepSource {
+        pub(super) struct Offered {
+            pub job: super::super::ContentSearchJob,
+            pub request: super::super::ContentSearchRequest,
+            pub rg_command: super::super::Command,
+        }
+
+        impl Offered {
+            pub(super) async fn resolve(
+                self,
+                config: &super::super::GrepFormatConfig,
+                span: &tracing::Span,
+            ) -> super::super::ResolvedSource {
+                super::super::GrepSource::offered(self.job, self.request, self.rg_command)
+                    .resolve(config, span)
+                    .await
+            }
+        }
+    }
+
+    include!("offer_tests.rs");
+}

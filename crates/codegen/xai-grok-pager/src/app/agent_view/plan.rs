@@ -598,6 +598,8 @@ impl AgentView {
         );
     }
 
+    /// Exclusive `/plan` session `plan.md`. Isolated Preview identity None
+    /// must not save into a `docs/features/` Isolated Preview file.
     pub(crate) fn persist_session_plan_body(&self, body: &str) {
         if body.trim().is_empty() {
             return;
@@ -617,13 +619,17 @@ impl AgentView {
         }
     }
 
-    /// Persist a named plan identity. Isolated Preview writes the displayed
-    /// Isolated Preview filename and must not reset the primary session
-    /// `plan.md`.
+    /// Persist a named plan identity. Isolated Preview identities write unique
+    /// descriptive ULID markdown under workspace `docs/features/` (GitHub #163).
+    /// `persist_inline_isolated_preview_body_for` calls this. Exclusive `/plan`
+    /// still uses [`Self::persist_session_plan_body`] for session `plan.md`.
+    /// A primary plan must not be saved into a `docs/features/` Isolated
+    /// Preview file.
     pub(crate) fn persist_session_plan_body_for(&self, plan_identity: &str, body: &str) {
         if body.trim().is_empty() {
             return;
         }
+        self.persist_isolated_preview_docs_features_file(plan_identity, body);
         let Some(sid) = self.session.session_id.as_ref().map(|s| s.0.to_string()) else {
             return;
         };
@@ -633,6 +639,90 @@ impl AgentView {
         if let Err(e) = store.upsert_session_plan_body_for(&sid, plan_identity, body) {
             tracing::debug!(error = %e, "session_plans body write failed (fail-open)");
         }
+    }
+
+    /// Isolated Preview model drafts: unique descriptive ULID markdown under
+    /// workspace `docs/features/`. Refuses a name that is not Isolated Preview
+    /// identity, so `plan.md` and `secondary-plan.md` stay out of that directory.
+    fn persist_isolated_preview_docs_features_file(&self, plan_identity: &str, body: &str) {
+        if !crate::slash::commands::plan::is_soft_plan_identity(plan_identity) {
+            return;
+        }
+        if body.trim().is_empty() {
+            return;
+        }
+        if plan_identity.contains('/')
+            || plan_identity.contains('\\')
+            || plan_identity.contains("..")
+        {
+            return;
+        }
+        let dir = self.session.cwd.join("docs").join("features");
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            tracing::debug!(error = %e, "docs/features create failed (fail-open)");
+            return;
+        }
+        let path = dir.join(plan_identity);
+        if let Err(e) = std::fs::write(&path, body) {
+            tracing::debug!(error = %e, "docs/features Isolated Preview write failed (fail-open)");
+        }
+    }
+
+    /// After compact or L1 turn end, send the next Isolated Preview draft
+    /// from the Isolated Preview queue. Isolated Preview with no description
+    /// sends no draft. Returns `(prompt_id, text)` for `Effect::SendPrompt`.
+    /// HTTP 500 pager calls this from session_notification.rs after
+    /// `apply_session_event`. Does not send while L1 is still `TurnRunning`,
+    /// compact is running, or Isolated Preview drafting is already in flight.
+    pub(crate) fn flush_pending_isolated_preview_draft(&mut self) -> Option<(String, String)> {
+        if self.session.state.is_turn_running() || self.session.state.is_compact_running() {
+            return None;
+        }
+        if self.soft_plan_draft_in_flight.is_some() {
+            return None;
+        }
+        loop {
+            let draft = self.soft_plan_draft_queue.pop_front()?;
+            if draft.description.trim().is_empty() {
+                continue;
+            }
+            if !crate::slash::commands::plan::is_soft_plan_identity(&draft.identity) {
+                continue;
+            }
+            let prompt_id = uuid::Uuid::new_v4().to_string();
+            self.soft_plan_draft_by_prompt_id
+                .insert(prompt_id.clone(), draft.clone());
+            self.soft_plan_draft_in_flight = Some(super::SoftPlanDraftInFlight {
+                prompt_id: prompt_id.clone(),
+                identity: draft.identity,
+            });
+            return Some((prompt_id, draft.description));
+        }
+    }
+
+    /// Isolated Preview drafting failed. Drop that Isolated Preview in-flight
+    /// draft. Queued Isolated Preview drafts stay. HTTP 500 pager calls this
+    /// from session_notification.rs.
+    pub(crate) fn notify_isolated_preview_draft_failed(&mut self, prompt_id: Option<&str>) {
+        match prompt_id {
+            Some(pid) => {
+                if self
+                    .soft_plan_draft_in_flight
+                    .as_ref()
+                    .is_some_and(|draft| draft.prompt_id == pid)
+                {
+                    self.soft_plan_draft_in_flight = None;
+                }
+                self.soft_plan_draft_by_prompt_id.remove(pid);
+            }
+            None => {
+                if let Some(in_flight) = self.soft_plan_draft_in_flight.take() {
+                    self.soft_plan_draft_by_prompt_id
+                        .remove(&in_flight.prompt_id);
+                }
+            }
+        }
+        self.show_toast("Isolated Preview drafting failed.");
     }
 
     /// Isolated Preview for `/plan --soft`. Paints the secondary plan. Does
@@ -2333,6 +2423,7 @@ impl AgentView {
             session_id: "test-session".into(),
             tool_call_id: "call-file-plan".into(),
             plan_content: Some("# Isolated plan.md\n\nDo the thing\n".into()),
+            soft_plan_identity: None,
         };
         self.plan_approval_view = Some(PlanApprovalViewState::with_source(
             request,
@@ -3203,6 +3294,7 @@ mod plan_approval_enter_tests {
             session_id: "test-session".into(),
             tool_call_id: "call-1".into(),
             plan_content: Some("# Plan\n\n## Step 1\nDo something".into()),
+            soft_plan_identity: None,
         };
         let mut pav = crate::views::plan_approval_view::PlanApprovalViewState::new(
             request,
@@ -3323,6 +3415,7 @@ mod plan_approval_enter_tests {
             session_id: "test-session".into(),
             tool_call_id: "call-represent".into(),
             plan_content: Some("# Plan\n\n## Step 1\nRevised present\n".into()),
+            soft_plan_identity: None,
         };
         agent.plan_approval_view = Some(
             crate::views::plan_approval_view::PlanApprovalViewState::new(
@@ -4220,6 +4313,7 @@ mod plan_approval_optimistic_mode_tests {
             session_id: "test-session".into(),
             tool_call_id: "call-1".into(),
             plan_content: Some("# Plan\n\n## Step 1\nDo something".into()),
+            soft_plan_identity: None,
         };
         let pav = crate::views::plan_approval_view::PlanApprovalViewState::new(
             request,
@@ -5071,6 +5165,7 @@ mod plan_approval_optimistic_mode_tests {
             session_id: "test-session".into(),
             tool_call_id: "call-1".into(),
             plan_content: Some(body.into()),
+            soft_plan_identity: None,
         };
         agent.plan_approval_view = Some(
             crate::views::plan_approval_view::PlanApprovalViewState::new(
@@ -5158,6 +5253,7 @@ mod plan_approval_optimistic_mode_tests {
             session_id: "test-session".into(),
             tool_call_id: "call-already-decided".into(),
             plan_content: Some("# Done\n\nBody\n".into()),
+            soft_plan_identity: None,
         };
         agent.plan_approval_view = Some(PlanApprovalViewState::new(
             request,
@@ -5310,6 +5406,7 @@ mod plan_approval_optimistic_mode_tests {
             session_id: "test-session".into(),
             tool_call_id: "call-plan-exit".into(),
             plan_content: Some(body.into()),
+            soft_plan_identity: None,
         };
         agent.plan_approval_view = Some(PlanApprovalViewState::new(
             request,
@@ -5651,6 +5748,7 @@ mod plan_rebuild_resume_and_esc_dismiss_tests {
             session_id: "test-session".into(),
             tool_call_id: "call-esc-dismiss".into(),
             plan_content: Some(plan_content.into()),
+            soft_plan_identity: None,
         };
         agent.plan_approval_view = Some(PlanApprovalViewState::new(
             request,
@@ -6093,6 +6191,7 @@ mod session_plan_sql_preview_tests {
             session_id: session_id.into(),
             tool_call_id: "call-represent".into(),
             plan_content: Some(mill.to_owned()),
+            soft_plan_identity: None,
         };
         agent.plan_approval_view = Some(
             crate::views::plan_approval_view::PlanApprovalViewState::new(

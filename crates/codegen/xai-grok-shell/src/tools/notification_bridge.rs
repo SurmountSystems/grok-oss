@@ -477,6 +477,7 @@ async fn handle_notification(
                         prompt_admitted: None,
                         persist_ack: None,
                         parsed_prompt_tx: None,
+                        soft_plan_identity: None,
                     })
                     .is_ok();
                 if !enqueued {

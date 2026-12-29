@@ -97,9 +97,15 @@ impl BudgetWriter {
 
 impl Write for BudgetWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         if self.truncated {
             return Ok(buf.len());
         }
+        // Output after the line budget is already full is truncation. The
+        // sidecar path reads one line past the budget for the same reason:
+        // filling the budget exactly is not enough to know there is more.
         if let Some(max) = self.max_lines
             && self.lines >= max
         {
@@ -109,7 +115,7 @@ impl Write for BudgetWriter {
         self.inner.extend_from_slice(buf);
         self.lines += bytecount_newlines(buf);
         if let Some(max) = self.max_lines
-            && self.lines >= max
+            && self.lines > max
         {
             self.truncated = true;
         }
@@ -250,6 +256,9 @@ pub fn search_to_rg_stdout(req: &SearchRequest) -> Result<SearchStdout, SearchEr
         }
     }
 
+    // The search finished the walk. Extra output past the budget already
+    // set truncated. Filling the budget and then reaching EOF is an exact
+    // fit, so leave truncated clear in that case.
     let truncated = writer.truncated;
     let bytes = writer.inner;
     let exit_code = if !stderr.is_empty() && bytes.is_empty() && !any_match {

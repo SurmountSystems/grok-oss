@@ -993,6 +993,30 @@ fn concurrent_ulid_plan_files(cwd: &std::path::Path, sid: &str) -> Vec<(String, 
     out
 }
 
+/// Unique descriptive ULID markdown files under workspace `docs/features/`
+/// (GitHub #163: `/plan --soft` Isolated Preview save path).
+fn feature_ulid_plan_files(cwd: &std::path::Path) -> Vec<(String, String)> {
+    let dir = cwd.join("docs").join("features");
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !is_soft_plan_identity_name(&name) {
+            continue;
+        }
+        let Ok(body) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        out.push((name, body));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
 /// Operator: "Still suffering from stale plans :(" Isolated Preview
 /// stay-after-present is keeping leftover present after mill work
 /// continues. Human send that is not Comment notes must close Isolated
@@ -3061,9 +3085,10 @@ fn plan_soft_second_identity_keeps_the_first_secondary_body() {
     }
 }
 
-/// A second `/plan --soft` updates the session plan. It does not write a
-/// file under `docs/features`. It does not erase primary `plan.md`. Feature
-/// one stays stored under the first identity after feature two starts.
+/// A second `/plan --soft` writes a new unique descriptive ULID markdown
+/// file under `docs/features`. It does not erase the older file. It does
+/// not erase primary `plan.md`. Feature one stays stored under the first
+/// identity after feature two starts.
 #[test]
 #[serial_test::serial(GROK_HOME)]
 fn soft_plan_writes_a_new_feature_file_and_does_not_erase_the_older_one() {
@@ -3080,19 +3105,40 @@ fn soft_plan_writes_a_new_feature_file_and_does_not_erase_the_older_one() {
         Action::SendPrompt("/plan --soft add feature one".into()),
         &mut app,
     );
+    let first_files = feature_ulid_plan_files(&cwd);
+    assert_eq!(
+        first_files.len(),
+        1,
+        "first `/plan --soft` must write one unique descriptive ULID markdown file under docs/features; got {first_files:?}"
+    );
+    let (first_name, first_body) = &first_files[0];
+    assert!(
+        is_soft_plan_identity_name(first_name),
+        "the docs/features file must be unique descriptive ULID markdown; got {first_name:?}"
+    );
+    assert!(
+        first_body.contains("add feature one"),
+        "feature one must be stored under the first docs/features identity; got {first_body:?}"
+    );
+    let first_name = first_name.clone();
+    let first_body = first_body.clone();
     let _ = crate::app::dispatch::dispatch(
         Action::SendPrompt("/plan --soft add feature two".into()),
         &mut app,
     );
-    assert!(
-        feature_markdown_names(&cwd.join("docs").join("features")).is_empty(),
-        "a soft plan must not create a file under docs/features"
-    );
-    let files = concurrent_ulid_plan_files(&cwd, sid);
+    let files = feature_ulid_plan_files(&cwd);
     assert_eq!(
         files.len(),
         2,
-        "two `/plan --soft` calls must leave two Isolated Preview files; got {files:?}"
+        "two `/plan --soft` calls must leave two unique descriptive ULID markdown files under docs/features; got {files:?}"
+    );
+    let after_first = files
+        .iter()
+        .find(|(name, _)| name == &first_name)
+        .expect("the older docs/features Isolated Preview file must still exist");
+    assert_eq!(
+        after_first.1, first_body,
+        "a second `/plan --soft` must not erase the older docs/features file"
     );
     assert!(
         files.iter().any(
@@ -3105,13 +3151,17 @@ fn soft_plan_writes_a_new_feature_file_and_does_not_erase_the_older_one() {
         disk, primary,
         "a second soft plan must not erase primary plan.md"
     );
-    let docked =
-        docked_preview_title(&app).expect("the preview must show the docked session plan identity");
+    let docked = docked_preview_title(&app)
+        .expect("the preview must show the docked Isolated Preview identity");
     assert!(
         is_soft_plan_identity_name(&docked),
-        "the preview must show the docked Isolated Preview identity, not docs/features; got {docked:?}"
+        "the preview must show the docked unique descriptive ULID markdown identity under docs/features; got {docked:?}"
     );
-    let body = read_session_plan_identity(&cwd, sid, &docked);
+    let body = files
+        .iter()
+        .find(|(name, _)| name == &docked)
+        .map(|(_, body)| body.clone())
+        .unwrap_or_default();
     assert!(
         body.contains("add feature two"),
         "the docked identity must hold the second soft plan; got {body:?}"
@@ -3124,12 +3174,13 @@ fn soft_plan_writes_a_new_feature_file_and_does_not_erase_the_older_one() {
     );
 }
 
-/// A soft plan does not write a file under `docs/features`. The plan body
-/// is the session plan the preview shows. The Operator prompt is not pasted
-/// in as that body. The canned sentence does not return.
+/// `/plan --soft` writes a unique descriptive ULID markdown file under
+/// `docs/features`. The plan body is that file the preview shows. The
+/// Operator prompt is not pasted in as that body. The canned sentence
+/// does not return.
 #[test]
 #[serial_test::serial(GROK_HOME)]
-fn soft_plan_does_not_write_a_file_under_docs_features() {
+fn soft_plan_writes_unique_descriptive_ulid_markdown_under_docs_features() {
     let grok_home = tempfile::tempdir().expect("home");
     let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", grok_home.path());
     let proj = tempfile::tempdir().expect("cwd");
@@ -3143,37 +3194,47 @@ fn soft_plan_does_not_write_a_file_under_docs_features() {
     bind_session_home(&mut app, cwd.clone(), sid);
     let features = cwd.join("docs").join("features");
     let before = feature_markdown_names(&features);
+    assert!(
+        before.is_empty(),
+        "the workspace docs/features directory starts empty; got {before:?}"
+    );
     let _ = crate::app::dispatch::dispatch(
         Action::SendPrompt(format!("/plan --soft {operator_prompt}")),
         &mut app,
     );
     let after = feature_markdown_names(&features);
     assert_eq!(
-        after, before,
-        "a soft plan must not create a file under docs/features; before={before:?} after={after:?}"
+        after.len(),
+        1,
+        "`/plan --soft` must write one unique descriptive ULID markdown file under docs/features; before={before:?} after={after:?}"
     );
     assert_no_secondary_plan_md(&cwd, sid);
-    let files = concurrent_ulid_plan_files(&cwd, sid);
+    let files = feature_ulid_plan_files(&cwd);
     assert_eq!(
         files.len(),
         1,
-        "the session plan must be one Isolated Preview file; got {files:?}"
+        "the Isolated Preview file must be unique descriptive ULID markdown under docs/features; got {files:?}"
     );
     let (name, body) = &files[0];
     assert!(
         is_soft_plan_identity_name(name),
-        "the session plan must be two to six thoughtful words plus a ULID; got {name:?}"
+        "the docs/features file must be two to six thoughtful words plus a ULID; got {name:?}"
+    );
+    assert_eq!(
+        after,
+        vec![name.clone()],
+        "docs/features must contain exactly that unique descriptive ULID markdown file; got {after:?}"
     );
     let painted = leftover_isolated_preview_body(&app)
         .expect("soft plan must paint the session plan in Isolated Preview");
     assert!(
         body.contains(painted.trim()) || painted.contains(body.trim()),
-        "the session plan must contain the plan body the preview shows; file={body:?} painted={painted:?}"
+        "the docs/features plan must contain the plan body the preview shows; file={body:?} painted={painted:?}"
     );
     assert_eq!(
         docked_preview_title(&app).as_deref(),
         Some(name.as_str()),
-        "the preview must show the minted session plan file"
+        "the preview must show the minted unique descriptive ULID markdown file under docs/features"
     );
     assert!(
         !body.contains(operator_prompt),
@@ -3185,13 +3246,14 @@ fn soft_plan_does_not_write_a_file_under_docs_features() {
     );
 }
 
-/// A soft plan presentation writes the session plan, not a `docs/features`
-/// file. The soft-plan input is only an Operator prompt. The written body
-/// plans the work in complete sentences. It is not that prompt, and it is
-/// not a Job/State/Operator status recap. A template that only wraps the
-/// prompt still fails. It does not overwrite primary `plan.md`. It does not
-/// start implementation before Approve. After Approve, work starts.
-/// Always-approve does not click Approve. Empty Enter never Approves.
+/// A soft plan presentation writes a unique descriptive ULID markdown
+/// file under `docs/features`. The soft-plan input is only an Operator
+/// prompt. The written body plans the work in complete sentences. It is
+/// not that prompt, and it is not a Job/State/Operator status recap. A
+/// template that only wraps the prompt still fails. It does not overwrite
+/// primary `plan.md`. It does not start implementation before Approve.
+/// After Approve, work starts. Always-approve does not click Approve.
+/// Empty Enter never Approves.
 #[test]
 #[serial_test::serial(GROK_HOME)]
 fn soft_plan_presentation_creates_a_feature_file_and_does_not_start_until_approve() {
@@ -3227,22 +3289,22 @@ fn soft_plan_presentation_creates_a_feature_file_and_does_not_start_until_approv
     );
     // Presentation that only repeats a status recap must not become the document.
     let _rx = isolated_present(&mut app, "create-plan-call", status_recap);
-    let features = cwd.join("docs").join("features");
-    assert!(
-        feature_markdown_names(&features).is_empty(),
-        "a soft plan must not create a file under docs/features"
-    );
-    assert_no_secondary_plan_md(&cwd, sid);
-    let files = concurrent_ulid_plan_files(&cwd, sid);
+    let files = feature_ulid_plan_files(&cwd);
     assert_eq!(
         files.len(),
         1,
-        "the session plan must be one Isolated Preview file; got {files:?}"
+        "`/plan --soft` presentation must write one unique descriptive ULID markdown file under docs/features; got {files:?}"
     );
+    assert_no_secondary_plan_md(&cwd, sid);
     let (name, bytes) = &files[0];
     assert!(
         is_soft_plan_identity_name(name),
-        "the session plan must be two to six thoughtful words plus a ULID; got {name:?}"
+        "the docs/features file must be two to six thoughtful words plus a ULID; got {name:?}"
+    );
+    assert_eq!(
+        feature_markdown_names(&cwd.join("docs").join("features")),
+        vec![name.clone()],
+        "docs/features must contain exactly that unique descriptive ULID markdown file"
     );
     assert_feature_plan_body(bytes, operator_prompt, status_recap);
     let agent = app.agents.get(&AgentId(0)).unwrap();
@@ -3323,9 +3385,10 @@ fn soft_plan_presentation_creates_a_feature_file_and_does_not_start_until_approv
     );
 }
 
-/// A `/limits` menu complaint is the Operator prompt. The session plan
-/// plans that menu: it names `use-limits` and `slash/commands/limits.rs`.
-/// It does not repeat the canned sentence. It does not write `docs/features`.
+/// A `/limits` menu complaint is the Operator prompt. The unique
+/// descriptive ULID markdown file under `docs/features` plans that menu:
+/// it names `use-limits` and `slash/commands/limits.rs`. It does not
+/// repeat the canned sentence.
 #[test]
 #[serial_test::serial(GROK_HOME)]
 fn soft_plan_for_the_limits_menu_plans_use_limits_and_does_not_repeat_the_canned_template() {
@@ -3344,26 +3407,27 @@ fn soft_plan_for_the_limits_menu_plans_use_limits_and_does_not_repeat_the_canned
         Action::SendPrompt(format!("/plan --soft {operator_prompt}")),
         &mut app,
     );
-    assert!(
-        feature_markdown_names(&cwd.join("docs").join("features")).is_empty(),
-        "a soft plan must not create a file under docs/features"
-    );
-    assert_no_secondary_plan_md(&cwd, sid);
-    let files = concurrent_ulid_plan_files(&cwd, sid);
+    let files = feature_ulid_plan_files(&cwd);
     assert_eq!(
         files.len(),
         1,
-        "the session plan must be one Isolated Preview file; got {files:?}"
+        "`/plan --soft` must write one unique descriptive ULID markdown file under docs/features; got {files:?}"
     );
+    assert_no_secondary_plan_md(&cwd, sid);
     let (name, bytes) = &files[0];
     assert!(
         is_soft_plan_identity_name(name),
-        "the session plan must be two to six thoughtful words plus a ULID; got {name:?}"
+        "the docs/features file must be two to six thoughtful words plus a ULID; got {name:?}"
+    );
+    assert_eq!(
+        feature_markdown_names(&cwd.join("docs").join("features")),
+        vec![name.clone()],
+        "docs/features must contain exactly that unique descriptive ULID markdown file"
     );
     assert_eq!(
         docked_preview_title(&app).as_deref(),
         Some(name.as_str()),
-        "the preview must show the minted session plan file"
+        "the preview must show the minted unique descriptive ULID markdown file under docs/features"
     );
     assert!(
         !bytes.contains("instead of planning"),
@@ -3371,24 +3435,24 @@ fn soft_plan_for_the_limits_menu_plans_use_limits_and_does_not_repeat_the_canned
     );
     assert!(
         bytes.contains("use-limits"),
-        "the session plan must name the use-limits row; got {bytes:?}"
+        "the docs/features plan must name the use-limits row; got {bytes:?}"
     );
     assert!(
         bytes.contains("slash/commands/limits.rs"),
-        "the session plan must name slash/commands/limits.rs; got {bytes:?}"
+        "the docs/features plan must name slash/commands/limits.rs; got {bytes:?}"
     );
     let painted = leftover_isolated_preview_body(&app)
         .expect("the limits soft plan must paint Isolated Preview");
     assert!(
         painted.contains("use-limits"),
-        "Isolated Preview must show the session plan; got {painted:?}"
+        "Isolated Preview must show the docs/features plan; got {painted:?}"
     );
 }
 
 /// `/plan --soft add a dark theme toggle` is the Operator prompt. The
-/// session plan plans a dark theme toggle. It does not repeat the canned
-/// sentence. It does not name `slash/commands/plan.rs`. It does not write
-/// `docs/features`. Work starts only after Approve.
+/// unique descriptive ULID markdown file under `docs/features` plans a
+/// dark theme toggle. It does not repeat the canned sentence. It does
+/// not name `slash/commands/plan.rs`. Work starts only after Approve.
 #[test]
 #[serial_test::serial(GROK_HOME)]
 fn soft_plan_for_a_dark_theme_toggle_plans_that_work_and_does_not_repeat_the_canned_template() {
@@ -3419,23 +3483,24 @@ fn soft_plan_for_a_dark_theme_toggle_plans_that_work_and_does_not_repeat_the_can
         }),
         "work starts only after Approve; effects={dock_effects:?}"
     );
-    assert!(
-        feature_markdown_names(&cwd.join("docs").join("features")).is_empty(),
-        "a soft plan must not create a file under docs/features"
-    );
-    assert_no_secondary_plan_md(&cwd, sid);
-    let files = concurrent_ulid_plan_files(&cwd, sid);
+    let files = feature_ulid_plan_files(&cwd);
     assert_eq!(
         files.len(),
         1,
-        "the session plan must be one Isolated Preview file; got {files:?}"
+        "`/plan --soft` must write one unique descriptive ULID markdown file under docs/features; got {files:?}"
     );
+    assert_no_secondary_plan_md(&cwd, sid);
     let (name, bytes) = &files[0];
     assert_soft_plan_words_plus_ulid(name, "add-a-dark-theme-toggle");
     assert_eq!(
+        feature_markdown_names(&cwd.join("docs").join("features")),
+        vec![name.clone()],
+        "docs/features must contain exactly that unique descriptive ULID markdown file"
+    );
+    assert_eq!(
         docked_preview_title(&app).as_deref(),
         Some(name.as_str()),
-        "the preview must show the minted session plan file"
+        "the preview must show the minted unique descriptive ULID markdown file under docs/features"
     );
     assert!(
         !bytes.contains("a soft plan would store the Operator prompt or a status recap"),
@@ -3446,8 +3511,10 @@ fn soft_plan_for_a_dark_theme_toggle_plans_that_work_and_does_not_repeat_the_can
         "a dark theme toggle plan must not name slash/commands/plan.rs; got {bytes:?}"
     );
     assert!(
-        !bytes.contains("soft_plan_does_not_write_a_file_under_docs_features"),
-        "a dark theme toggle plan must not cite the docs/features test as its proof; got {bytes:?}"
+        !bytes.contains("soft_plan_does_not_write_a_file_under_docs_features")
+            && !bytes
+                .contains("soft_plan_writes_unique_descriptive_ulid_markdown_under_docs_features"),
+        "a dark theme toggle plan must not cite the docs/features save-path test as its proof; got {bytes:?}"
     );
     assert_ne!(
         bytes.trim(),

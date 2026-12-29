@@ -65,6 +65,7 @@ fn planning_mode_paints_an_attached_image() {
         session_id: "test-session".into(),
         tool_call_id: "call-plan-image".into(),
         plan_content: Some("# Plan\n\nKeep the picture\n".into()),
+        soft_plan_identity: None,
     };
     agent.plan_approval_view = Some(PlanApprovalViewState::new(
         request,

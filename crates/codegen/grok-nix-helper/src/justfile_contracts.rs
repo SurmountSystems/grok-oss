@@ -1046,9 +1046,9 @@ fn just_install_builds_on_builder_over_ssh_and_copies_only_the_output() {
     );
     assert!(
         install.contains(
-            r#"nix build --cores $(just builder_cores) --no-link --print-out-paths 'path:/home/nixbuilder/grok-oss-src#grok-oss-remote'"#
+            r#"nix build --cores $(just builder_cores) --out-link /home/nixbuilder/grok-oss-gcroots/grok-oss-remote --print-out-paths 'path:/home/nixbuilder/grok-oss-src#grok-oss-remote'"#
         ) && install.contains(r#"ssh -o BatchMode=yes ${NIX_SSHOPTS}"#),
-        "just install must ssh nix build with NIX_SSHOPTS, just builder_cores, --no-link --print-out-paths path:/home/nixbuilder/grok-oss-src#grok-oss-remote:\n{install}"
+        "just install must ssh nix build with NIX_SSHOPTS, just builder_cores, --out-link /home/nixbuilder/grok-oss-gcroots/grok-oss-remote --print-out-paths path:/home/nixbuilder/grok-oss-src#grok-oss-remote:\n{install}"
     );
     assert!(
         install.contains("out_path")
@@ -1150,6 +1150,112 @@ fn just_install_builds_on_builder_over_ssh_and_copies_only_the_output() {
             && !install_nix.contains("nix_retry")
             && !install_nix.contains("path:"),
         "install-nix stays just install:\n{install_nix}"
+    );
+}
+
+#[test]
+fn install_pins_remote_gc_root_on_builder() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let install = recipe_body(&just, "install");
+    let install_code: String = install
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let creates_gcroots = install_code.lines().any(|line| {
+        let t = line.trim();
+        t.contains("ssh") && t.contains("mkdir") && t.contains("/home/nixbuilder/grok-oss-gcroots")
+    });
+    assert!(
+        creates_gcroots,
+        "just install must create /home/nixbuilder/grok-oss-gcroots on the builder:\n{install}"
+    );
+    let remote_out_link = install_code.lines().any(|line| {
+        let t = line.trim();
+        t.contains("ssh")
+            && t.contains("nix build")
+            && t.contains("--out-link /home/nixbuilder/grok-oss-gcroots/grok-oss-remote")
+            && t.contains("--print-out-paths")
+    });
+    assert!(
+        remote_out_link,
+        "just install remote nix build must use --out-link /home/nixbuilder/grok-oss-gcroots/grok-oss-remote and --print-out-paths:\n{install}"
+    );
+    let remote_nix_no_link = install_code.lines().any(|line| {
+        let t = line.trim();
+        t.contains("nix build") && t.contains("--no-link")
+    });
+    assert!(
+        !remote_nix_no_link,
+        "just install remote nix build must not pass --no-link:\n{install}"
+    );
+    assert!(
+        install.contains("out_path")
+            && install.contains("/nix/store/")
+            && (install.contains("exactly one")
+                || install.contains("grep -c")
+                || install.contains("wc -l")),
+        "just install must fail unless the remote build prints exactly one /nix/store output path into out_path:\n{install}"
+    );
+    assert!(
+        install.contains(r#"nix-store --add-root "${GROK_NIX_OUT_LINK}" --realise "${out_path}""#)
+            && install.contains(
+                r#"GROK_NIX_OUT_LINK="${XDG_STATE_HOME:-$HOME/.local/state}/grok-oss/grok-oss-remote""#
+            ),
+        "horizon nix-store --add-root under GROK_NIX_OUT_LINK stays:\n{install}"
+    );
+}
+
+#[test]
+fn gc_remote_is_manual_post_merge_recipe() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    assert!(
+        recipe_defined(&just, "gc-remote"),
+        "justfile must define recipe gc-remote"
+    );
+    let gc = recipe_body(&just, "gc-remote");
+    let gc_code: String = gc
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let removes_builder_roots = gc_code.lines().any(|line| {
+        let t = line.trim();
+        t.contains("ssh") && t.contains("/home/nixbuilder/grok-oss-gcroots/*")
+    });
+    assert!(
+        removes_builder_roots,
+        "gc-remote must remove /home/nixbuilder/grok-oss-gcroots/* on the builder:\n{gc}"
+    );
+    let collects = gc_code
+        .lines()
+        .any(|line| line.trim().contains("nix-collect-garbage"));
+    assert!(collects, "gc-remote must run nix-collect-garbage:\n{gc}");
+    let remote = recipe_body(&just, "check-remote");
+    let remote_code: String = remote
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !remote_code.contains("gc-remote"),
+        "check-remote must not call gc-remote:\n{remote}"
+    );
+    let install = recipe_body(&just, "install");
+    let install_code: String = install
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !install_code.contains("gc-remote"),
+        "install must not call gc-remote:\n{install}"
     );
 }
 

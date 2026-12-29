@@ -464,6 +464,8 @@ pub enum SessionCommand {
         /// Optional screen mode from the prompt request meta (`_meta.screenMode`, pager-only: `fullscreen` | `inline` | `minimal` | `headless`).
         /// Telemetry-only; `None` for other clients and synthetic prompts.
         screen_mode: Option<String>,
+        /// Isolated Preview identity for this prompt (`_meta.softPlanIdentity`). Some means Isolated Preview drafting.
+        soft_plan_identity: Option<String>,
         /// Skip `<user_query>` wrapping and large-prompt truncation.
         verbatim: bool,
         /// W3C traceparent from the caller's OTEL span context, used to link `session.handle_prompt` back to `agent.prompt` across the channel hop.

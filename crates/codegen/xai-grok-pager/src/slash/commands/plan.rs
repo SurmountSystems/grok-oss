@@ -378,18 +378,21 @@ impl AgentView {
 
     /// A soft-plan present that is only the Operator prompt, or only a
     /// Job/State/Operator status recap, is not the document. Repaint the
-    /// session plan that `/plan --soft` wrote. Do not write `docs/features`.
+    /// Isolated Preview plan that `/plan --soft` wrote under workspace
+    /// `docs/features/` (GitHub #163 unique descriptive ULID markdown).
+    /// Isolated Preview restore reads Isolated Preview identity, not leftover
+    /// current session `plan.md`.
     pub(crate) fn restore_soft_feature_plan_over_prompt_or_status(&mut self) {
         if self.exclusive_covering_is_open() {
             return;
         }
-        let Some(filename) = self.docked_soft_plan_identity() else {
+        let Some(identity) = self.docked_soft_plan_identity() else {
             return;
         };
-        let Some(path) = self.session_plan_markdown_path(&filename) else {
+        if !is_soft_plan_identity(&identity) {
             return;
-        };
-        let Ok(on_disk) = std::fs::read_to_string(&path) else {
+        }
+        let Some(on_disk) = self.docs_features_isolated_preview_body(&identity) else {
             return;
         };
         if on_disk.trim().is_empty() {
@@ -398,17 +401,15 @@ impl AgentView {
         let body = if feature_plan_states_the_work(&on_disk) {
             on_disk
         } else {
-            let planned = compose_soft_feature_plan(&on_disk);
-            self.write_session_plan_markdown(&filename, &planned);
-            planned
+            compose_soft_feature_plan(&on_disk)
         };
         if let Some(pav) = self.plan_approval_view.as_mut() {
             pav.plan_content = Some(body.clone());
             pav.has_plan = true;
         }
         self.latest_inline_plan_content = Some(body.clone());
-        self.persist_session_plan_body_for(&filename, &body);
-        self.paint_secondary_isolated_preview(body, &filename);
+        self.persist_inline_isolated_preview_body_for(&identity, &body);
+        self.paint_secondary_isolated_preview(body, &identity);
         if let Some(ref mut viewer) = self.line_viewer {
             viewer.fullscreen = false;
             viewer.kind = crate::views::file_search::line_viewer::LineViewerKind::PlanPreview;
@@ -434,30 +435,10 @@ impl AgentView {
     }
 
     fn newest_session_soft_plan_identity(&self) -> Option<String> {
-        let path = self.session_plan_markdown_path("_")?;
-        let dir = path.parent()?;
-        let mut best: Option<(std::time::SystemTime, String)> = None;
-        for entry in std::fs::read_dir(dir).ok()?.flatten() {
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            if !is_soft_plan_identity(&name) {
-                continue;
-            }
-            let Ok(mtime) = entry.metadata().and_then(|meta| meta.modified()) else {
-                continue;
-            };
-            let replace = match &best {
-                None => true,
-                Some((best_time, best_name)) => {
-                    mtime > *best_time || (mtime == *best_time && name > *best_name)
-                }
-            };
-            if replace {
-                best = Some((mtime, name));
-            }
-        }
-        best.map(|(_, name)| name)
+        newest_soft_plan_identity_in_dir(&self.docs_features_dir()).or_else(|| {
+            let path = self.session_plan_markdown_path("_")?;
+            newest_soft_plan_identity_in_dir(path.parent()?)
+        })
     }
 
     fn session_plan_markdown_path(&self, plan_identity: &str) -> Option<std::path::PathBuf> {
@@ -483,20 +464,71 @@ impl AgentView {
         let _ = std::fs::write(path, body);
     }
 
-    /// Persist inline Isolated Preview content. Isolated Preview identities
-    /// are thoughtful-words plus ULID (including older `plan-<ULID>.md`).
-    /// This path must not write `secondary-plan.md` and must not rewrite
-    /// primary `plan.md` when Isolated Preview is showing.
+    /// Persist inline Isolated Preview content. Isolated Preview identity
+    /// Some writes unique descriptive ULID markdown under workspace
+    /// `docs/features/` (GitHub #163). Exclusive
+    /// [`Self::persist_session_plan_body`] still writes session `plan.md`.
     pub(crate) fn persist_inline_isolated_preview_body(&self, body: &str) {
         if let Some(identity) = self.docked_soft_plan_identity() {
-            self.persist_session_plan_body_for(&identity, body);
-            self.write_session_plan_markdown(&identity, body);
+            self.persist_inline_isolated_preview_body_for(&identity, body);
             return;
         }
         if self.isolated_preview_shows_secondary_plan {
             return;
         }
         self.persist_session_plan_body(body);
+    }
+
+    /// Persist inline Isolated Preview content for a named Isolated Preview
+    /// identity. Isolated Preview identity Some writes unique descriptive
+    /// ULID markdown under workspace `docs/features/` (GitHub #163). Exclusive
+    /// [`Self::persist_session_plan_body`] still writes session `plan.md`.
+    /// Refuses a name that is not Isolated Preview identity.
+    pub(crate) fn persist_inline_isolated_preview_body_for(&self, identity: &str, body: &str) {
+        if !is_soft_plan_identity(identity) {
+            return;
+        }
+        self.write_docs_features_isolated_preview(identity, body);
+        self.persist_session_plan_body_for(identity, body);
+        self.write_session_plan_markdown(identity, body);
+    }
+
+    fn docs_features_dir(&self) -> std::path::PathBuf {
+        self.session.cwd.join("docs").join("features")
+    }
+
+    fn docs_features_isolated_preview_path(&self, identity: &str) -> Option<std::path::PathBuf> {
+        if !is_soft_plan_identity(identity) {
+            return None;
+        }
+        if identity.contains('/') || identity.contains('\\') || identity.contains("..") {
+            return None;
+        }
+        Some(self.docs_features_dir().join(identity))
+    }
+
+    fn docs_features_isolated_preview_body(&self, identity: &str) -> Option<String> {
+        let path = self.docs_features_isolated_preview_path(identity)?;
+        std::fs::read_to_string(path)
+            .ok()
+            .filter(|body| !body.trim().is_empty())
+    }
+
+    fn write_docs_features_isolated_preview(&self, identity: &str, body: &str) {
+        if body.trim().is_empty() {
+            return;
+        }
+        let Some(path) = self.docs_features_isolated_preview_path(identity) else {
+            return;
+        };
+        let dir = self.docs_features_dir();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            tracing::debug!(error = %e, "docs/features create failed (fail-open)");
+            return;
+        }
+        if let Err(e) = std::fs::write(&path, body) {
+            tracing::debug!(error = %e, "docs/features Isolated Preview write failed (fail-open)");
+        }
     }
 
     fn session_plan_body_from_identity(&self, plan_identity: &str) -> Option<String> {
@@ -517,6 +549,31 @@ impl AgentView {
             .ok()
             .filter(|body| !body.trim().is_empty())
     }
+}
+
+fn newest_soft_plan_identity_in_dir(dir: &std::path::Path) -> Option<String> {
+    let mut best: Option<(std::time::SystemTime, String)> = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !is_soft_plan_identity(&name) {
+            continue;
+        }
+        let Ok(mtime) = entry.metadata().and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        let replace = match &best {
+            None => true,
+            Some((best_time, best_name)) => {
+                mtime > *best_time || (mtime == *best_time && name > *best_name)
+            }
+        };
+        if replace {
+            best = Some((mtime, name));
+        }
+    }
+    best.map(|(_, name)| name)
 }
 
 /// True when this present must not become the feature document.
@@ -651,7 +708,7 @@ fn compose_soft_feature_plan(operator_prompt: &str) -> String {
 
 fn skip_leading_add(words: &[String]) -> Vec<String> {
     if words.first().is_some_and(|word| word == "add") {
-        words[1..].to_vec()
+        words.get(1..).unwrap_or(&[]).to_vec()
     } else {
         words.to_vec()
     }

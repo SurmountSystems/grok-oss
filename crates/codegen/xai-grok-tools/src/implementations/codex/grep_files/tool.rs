@@ -6,13 +6,12 @@
 //! grok-build `GrepTool`.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 use tokio::time::timeout;
 
-use crate::implementations::grok_build::grep::ripgrep::rg_path;
+use crate::implementations::grok_build::grep::embedded::{self, PrintMode};
 use crate::types::output::CodexGrepFilesOutput;
 use crate::types::requirements::Expr;
 #[allow(unused_imports)]
@@ -75,38 +74,49 @@ async fn run_rg_search(
     limit: usize,
     cwd: &Path,
 ) -> Result<Vec<String>, String> {
-    let rg_exec = rg_path().map_err(|e| e.to_string())?;
-    let mut command = Command::new(rg_exec);
-    command
-        .current_dir(cwd)
-        .arg("--files-with-matches")
-        .arg("--sortr=modified")
-        .arg("--regexp")
-        .arg(pattern)
-        .arg("--no-messages");
-
-    if let Some(glob) = include {
-        command.arg("--glob").arg(glob);
-    }
-
-    command.arg("--").arg(search_path);
-    crate::util::detach_search_command(&mut command);
-
-    let output = timeout(COMMAND_TIMEOUT, command.output())
+    let pattern = pattern.to_string();
+    let include = include.map(str::to_owned);
+    let search_path = search_path.to_path_buf();
+    let cwd = cwd.to_path_buf();
+    let searched = tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
+        let req = embedded::SearchRequest {
+            pattern,
+            path: search_path,
+            case_insensitive: false,
+            literal: false,
+            glob: include,
+            extra_globs: Vec::new(),
+            deny_globs: Vec::new(),
+            file_type: None,
+            hidden: false,
+            no_ignore: false,
+            multiline: false,
+            before_context: 0,
+            after_context: 0,
+            max_filesize: None,
+            max_columns: None,
+            print: PrintMode::FilesWithMatches,
+            max_output_lines: None,
+        };
+        let out = embedded::search_to_rg_stdout(&req).map_err(|err| format!("rg failed: {err}"))?;
+        match out.exit_code {
+            0 => {
+                let mut paths = parse_results(&out.bytes, usize::MAX);
+                sort_paths_by_mtime_desc(&cwd, &mut paths);
+                paths.truncate(limit);
+                Ok(paths)
+            }
+            1 => Ok(Vec::new()),
+            _ => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                Err(format!("rg failed: {stderr}"))
+            }
+        }
+    });
+    timeout(COMMAND_TIMEOUT, searched)
         .await
         .map_err(|_| "rg timed out after 30 seconds".to_string())?
-        .map_err(|err| {
-            format!("failed to launch rg: {err}. Ensure ripgrep is installed and on PATH.")
-        })?;
-
-    match output.status.code() {
-        Some(0) => Ok(parse_results(&output.stdout, limit)),
-        Some(1) => Ok(Vec::new()),
-        _ => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            Err(format!("rg failed: {stderr}"))
-        }
-    }
+        .map_err(|err| format!("embedded search join failed: {err}"))?
 }
 
 /// Parse newline-separated file paths from rg stdout.
@@ -129,6 +139,24 @@ fn parse_results(stdout: &[u8], limit: usize) -> Vec<String> {
         }
     }
     results
+}
+
+/// Newest modified time first. Relative paths resolve against `cwd`.
+fn sort_paths_by_mtime_desc(cwd: &Path, paths: &mut [String]) {
+    paths.sort_by_key(|path| {
+        let candidate = Path::new(path);
+        let resolved = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            cwd.join(candidate)
+        };
+        std::cmp::Reverse(
+            std::fs::metadata(&resolved)
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .unwrap_or(UNIX_EPOCH),
+        )
+    });
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────
@@ -255,6 +283,7 @@ impl xai_tool_runtime::Tool for CodexGrepFilesTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::implementations::grok_build::grep::ripgrep::rg_path;
     use crate::types::resources::Resources;
     use std::process::Command as StdCommand;
     use tempfile::TempDir;
@@ -322,10 +351,38 @@ mod tests {
     // ── Integration tests (run_rg_search) ───────────────────────
 
     #[tokio::test]
+    async fn grep_files_search_without_sidecar_rg() {
+        let src = include_str!("tool.rs");
+        let product = src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("product source precedes tests");
+        let after_fn = product
+            .split("async fn run_rg_search")
+            .nth(1)
+            .expect("run_rg_search present");
+        let body = after_fn
+            .split("fn parse_results")
+            .next()
+            .expect("parse_results follows run_rg_search");
+        assert!(
+            !body.contains("rg_path") && !body.contains("Command::new"),
+            "run_rg_search must not call rg_path or spawn sidecar rg"
+        );
+
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("match.rs"), "needle").unwrap();
+        std::fs::write(tmp.path().join("nomatch.rs"), "hay").unwrap();
+
+        let results = run_rg_search("needle", None, tmp.path(), 100, tmp.path())
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert!(results.first().is_some_and(|r| r.contains("match.rs")));
+    }
+
+    #[tokio::test]
     async fn run_search_returns_results() {
-        if !rg_available() {
-            return;
-        }
         let tmp = TempDir::new().unwrap();
         std::fs::write(tmp.path().join("match.rs"), "needle in haystack").unwrap();
         std::fs::write(tmp.path().join("nomatch.rs"), "just hay").unwrap();
@@ -339,9 +396,6 @@ mod tests {
 
     #[tokio::test]
     async fn run_search_with_glob_filter() {
-        if !rg_available() {
-            return;
-        }
         let tmp = TempDir::new().unwrap();
         std::fs::write(tmp.path().join("alpha.rs"), "needle").unwrap();
         std::fs::write(tmp.path().join("beta.txt"), "needle").unwrap();
@@ -355,9 +409,6 @@ mod tests {
 
     #[tokio::test]
     async fn run_search_respects_limit() {
-        if !rg_available() {
-            return;
-        }
         let tmp = TempDir::new().unwrap();
         for i in 0..5 {
             std::fs::write(tmp.path().join(format!("file_{i}.rs")), "needle").unwrap();
@@ -371,9 +422,6 @@ mod tests {
 
     #[tokio::test]
     async fn run_search_handles_no_matches() {
-        if !rg_available() {
-            return;
-        }
         let tmp = TempDir::new().unwrap();
         std::fs::write(tmp.path().join("file.rs"), "no match here").unwrap();
 

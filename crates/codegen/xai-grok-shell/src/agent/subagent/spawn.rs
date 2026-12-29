@@ -560,6 +560,8 @@ pub(crate) fn inject_subagent_completed_prompt(params: InjectParams) {
             artifact_upload_ctx: None,
             client_identifier: None,
             screen_mode: None,
+            // None is a primary plan. Isolated Preview drafting sets Some.
+            soft_plan_identity: Default::default(),
             verbatim: true,
             traceparent: None,
             json_schema: None,

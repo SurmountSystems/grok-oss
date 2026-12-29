@@ -1242,6 +1242,13 @@ impl AcpAgent for MvpAgent {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let soft_plan_identity = arguments
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("softPlanIdentity"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
         let turn_number = self.allocate_turn_number(&arguments.session_id);
         tracing::Span::current().record("turn_number", turn_number);
         tracing::info!("Setting up prompt tracing");
@@ -1555,6 +1562,7 @@ impl AcpAgent for MvpAgent {
                     artifact_upload_ctx,
                     client_identifier: prompt_client_identifier,
                     screen_mode: prompt_screen_mode,
+                    soft_plan_identity,
                     verbatim,
                     traceparent,
                     json_schema,
@@ -1580,6 +1588,7 @@ impl AcpAgent for MvpAgent {
                     artifact_upload_ctx,
                     client_identifier: prompt_client_identifier,
                     screen_mode: prompt_screen_mode,
+                    soft_plan_identity,
                     verbatim,
                     traceparent,
                     json_schema,

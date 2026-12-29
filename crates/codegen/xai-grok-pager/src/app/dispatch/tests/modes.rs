@@ -579,6 +579,187 @@ fn after_plan_exit_slash_plan_soft_during_autocompact_docks_isolated_preview() {
     assert!(agent.plan_decision_resolved, "empty Enter never Approves");
 }
 
+/// Isolated Preview with a description during compact docks now and
+/// queues Isolated Preview drafting. Isolated Preview compact send
+/// after compact. Isolated Preview with no description sends no draft.
+#[test]
+fn isolated_preview_described_during_compact_sends_the_drafting_request_after_compact() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.state = AgentState::TurnRunning;
+        agent
+            .session
+            .set_compaction_activity(Some(crate::acp::tracker::TurnActivity::AutoCompacting));
+        let mut nested = super::make_test_subagent("child-sess", "l2-worker");
+        nested.status = Some(Arc::from("Working"));
+        agent
+            .subagent_sessions
+            .insert("child-l2".to_string(), nested);
+    }
+
+    let no_desc = dispatch(Action::SendPrompt("/plan --soft".into()), &mut app);
+    assert!(
+        no_desc.iter().all(|e| !matches!(
+            e,
+            Effect::SendPrompt { .. }
+                | Effect::SetSessionMode { .. }
+                | Effect::SetModeThenPrompt { .. }
+                | Effect::SendInterject { .. }
+        )),
+        "Isolated Preview with no description sends no Isolated Preview drafting request; got {no_desc:?}"
+    );
+    {
+        let agent = &app.agents[&id];
+        assert!(
+            agent.is_plan_viewer(),
+            "Isolated Preview with no description during compact must dock Isolated Preview"
+        );
+        assert!(
+            agent.soft_plan_draft_queue.is_empty(),
+            "Isolated Preview with no description must not queue Isolated Preview drafting"
+        );
+        assert!(
+            agent.soft_plan_draft_in_flight.is_none(),
+            "Isolated Preview with no description must not start Isolated Preview drafting"
+        );
+        assert!(
+            agent.session.pending_prompts.is_empty(),
+            "`/plan --soft` must not be swallowed onto pending_prompts"
+        );
+    }
+
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.state = AgentState::Idle;
+        agent.session.set_compaction_activity(None);
+    }
+    let after_none = dispatch(Action::DrainQueue, &mut app);
+    assert!(
+        after_none
+            .iter()
+            .all(|e| !matches!(e, Effect::SendPrompt { .. })),
+        "Isolated Preview with no description sends no Isolated Preview drafting request after compact; got {after_none:?}"
+    );
+    assert!(
+        app.agents[&id].soft_plan_draft_in_flight.is_none(),
+        "Isolated Preview with no description sends no Isolated Preview drafting request"
+    );
+
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.state = AgentState::TurnRunning;
+        agent
+            .session
+            .set_compaction_activity(Some(crate::acp::tracker::TurnActivity::AutoCompacting));
+    }
+
+    let during = dispatch(
+        Action::SendPrompt("/plan --soft add feature".into()),
+        &mut app,
+    );
+    assert!(
+        during.iter().all(|e| !matches!(
+            e,
+            Effect::SendPrompt { .. }
+                | Effect::SetSessionMode { .. }
+                | Effect::SetModeThenPrompt { .. }
+                | Effect::SendInterject { .. }
+                | Effect::CancelTurn { .. }
+                | Effect::KillSubagent { .. }
+        )),
+        "Isolated Preview during compact queues Isolated Preview drafting, not send; got {during:?}"
+    );
+    {
+        let agent = &app.agents[&id];
+        assert!(
+            agent.is_plan_viewer(),
+            "Isolated Preview with a description during compact must dock Isolated Preview"
+        );
+        assert!(
+            agent
+                .line_viewer
+                .as_ref()
+                .is_some_and(|v| v.is_soft_plan_side_pane()),
+            "Isolated Preview is a right dock, not covering exclusive present"
+        );
+        assert_eq!(
+            agent
+                .soft_plan_draft_queue
+                .front()
+                .map(|draft| draft.description.as_str()),
+            Some("add feature"),
+            "Isolated Preview during compact queues Isolated Preview drafting"
+        );
+        assert!(
+            agent.soft_plan_draft_in_flight.is_none(),
+            "Isolated Preview compact send is after compact, not during compact"
+        );
+        assert!(
+            agent.session.pending_prompts.is_empty(),
+            "`/plan --soft add feature` must not be swallowed onto pending_prompts"
+        );
+        assert!(
+            !agent.plan_mode_active && agent.plan_mode_pending.is_none(),
+            "Isolated Preview drafting is not exclusive `/plan`"
+        );
+        let nested = &agent.subagent_sessions["child-l2"];
+        assert!(
+            !nested.attempt.pending_kill && !nested.finished,
+            "nested L2 must stay Working while Isolated Preview drafting is queued"
+        );
+        assert_eq!(nested.status.as_deref(), Some("Working"));
+    }
+
+    let still_compact = dispatch(Action::DrainQueue, &mut app);
+    assert!(
+        still_compact
+            .iter()
+            .all(|e| !matches!(e, Effect::SendPrompt { .. })),
+        "Isolated Preview compact send is after compact, not while compact holds; got {still_compact:?}"
+    );
+    assert_eq!(
+        app.agents[&id]
+            .soft_plan_draft_queue
+            .front()
+            .map(|draft| draft.description.as_str()),
+        Some("add feature"),
+        "Isolated Preview during compact still queues Isolated Preview drafting"
+    );
+
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        agent.session.state = AgentState::Idle;
+        agent.session.set_compaction_activity(None);
+    }
+    let after = dispatch(Action::DrainQueue, &mut app);
+    assert!(
+        after.iter().any(|e| matches!(
+            e,
+            Effect::SendPrompt { text, .. } if text == "add feature"
+        )),
+        "Isolated Preview compact send after compact must SendPrompt Isolated Preview drafting; got {after:?}"
+    );
+    {
+        let agent = &app.agents[&id];
+        assert!(
+            agent.soft_plan_draft_queue.is_empty(),
+            "Isolated Preview compact send after compact drains Isolated Preview drafting queue"
+        );
+        assert!(
+            agent.soft_plan_draft_in_flight.is_some(),
+            "Isolated Preview compact send after compact marks Isolated Preview drafting in flight"
+        );
+        let nested = &agent.subagent_sessions["child-l2"];
+        assert!(
+            !nested.attempt.pending_kill && !nested.finished,
+            "nested L2 must stay Working after Isolated Preview compact send"
+        );
+        assert_eq!(nested.status.as_deref(), Some("Working"));
+    }
+}
+
 /// Named contract: `/plan --soft` docks Isolated Preview on the right.
 /// It does not enter plan mode. It does not park L1 exclusive. Nested
 /// L2s stay Working. Present is not Approve. Empty Enter never Approves.

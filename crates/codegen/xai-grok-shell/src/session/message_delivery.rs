@@ -34,6 +34,8 @@ pub(crate) struct HumanPromptContent {
     pub(crate) artifact_upload_ctx: Option<crate::upload::manifest::ArtifactUploadContext>,
     pub(crate) client_identifier: Option<String>,
     pub(crate) screen_mode: Option<String>,
+    /// Isolated Preview identity for this prompt (`_meta.softPlanIdentity`). Some means Isolated Preview drafting.
+    pub(crate) soft_plan_identity: Option<String>,
     pub(crate) verbatim: bool,
     pub(crate) traceparent: Option<String>,
     pub(crate) json_schema: Option<serde_json::Value>,
@@ -52,6 +54,7 @@ impl HumanPromptContent {
             artifact_upload_ctx: self.artifact_upload_ctx,
             client_identifier: self.client_identifier,
             screen_mode: self.screen_mode,
+            soft_plan_identity: self.soft_plan_identity,
             verbatim: self.verbatim,
             traceparent: self.traceparent,
             json_schema: self.json_schema,

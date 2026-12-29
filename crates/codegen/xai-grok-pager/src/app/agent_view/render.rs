@@ -6286,6 +6286,7 @@ mod plan_approval_draw_contract_tests {
             session_id: "test-session".into(),
             tool_call_id: "call-file-plan".into(),
             plan_content: Some("# Isolated plan.md\n\nDo the thing\n".into()),
+            soft_plan_identity: None,
         };
         agent.plan_approval_view = Some(
             crate::views::plan_approval_view::PlanApprovalViewState::with_source(
@@ -7337,6 +7338,7 @@ mod plan_approval_draw_contract_tests {
             session_id: "test-session".into(),
             tool_call_id: "call-file-plan".into(),
             plan_content: Some("# Isolated plan.md\n\nDo the thing\n".into()),
+            soft_plan_identity: None,
         };
         agent.plan_approval_view = Some(
             crate::views::plan_approval_view::PlanApprovalViewState::with_source(
@@ -7446,6 +7448,7 @@ mod plan_approval_draw_contract_tests {
             session_id: "test-session".into(),
             tool_call_id: "call-file-plan".into(),
             plan_content: Some("# Isolated plan.md\n\nDo the thing\n".into()),
+            soft_plan_identity: None,
         };
         agent.plan_approval_view = Some(
             crate::views::plan_approval_view::PlanApprovalViewState::with_source(
@@ -7507,6 +7510,7 @@ mod plan_approval_draw_contract_tests {
             session_id: "test-session".into(),
             tool_call_id: "call-file-plan".into(),
             plan_content: Some("# Isolated plan.md\n\nDo the thing\n".into()),
+            soft_plan_identity: None,
         };
         agent.plan_approval_view = Some(
             crate::views::plan_approval_view::PlanApprovalViewState::with_source(
@@ -7628,6 +7632,7 @@ mod plan_approval_draw_contract_tests {
             session_id: "test-session".into(),
             tool_call_id: "call-file-plan".into(),
             plan_content: Some("# Isolated plan.md\n\nDo the thing\n".into()),
+            soft_plan_identity: None,
         };
         agent.plan_approval_view = Some(
             crate::views::plan_approval_view::PlanApprovalViewState::with_source(
@@ -8202,6 +8207,7 @@ mod plan_approval_draw_contract_tests {
             session_id: "test-session".into(),
             tool_call_id: "call-file-plan".into(),
             plan_content: Some("# Isolated plan.md\n\nDo the thing\n".into()),
+            soft_plan_identity: None,
         };
         agent.plan_approval_view = Some(
             crate::views::plan_approval_view::PlanApprovalViewState::with_source(
@@ -12388,6 +12394,7 @@ mod plan_turn_row_revising_copy_tests {
             session_id: "test-session".into(),
             tool_call_id: "call-1".into(),
             plan_content: Some(body.into()),
+            soft_plan_identity: None,
         };
         agent.plan_approval_view = Some(PlanApprovalViewState::new(
             request,

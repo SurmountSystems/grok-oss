@@ -5,12 +5,8 @@
 //! modification time (most recent first), capped at 100 results.
 
 use std::path::PathBuf;
-use std::process::Stdio;
 
-use tokio::io::AsyncReadExt;
-use tokio::process::Command;
-
-use crate::implementations::grok_build::grep::ripgrep::rg_path;
+use crate::implementations::grok_build::grep::embedded;
 use crate::types::output::ToolOutput;
 #[allow(unused_imports)]
 use crate::types::resources::{
@@ -22,11 +18,6 @@ use crate::types::tool_io::ToolInput;
 // ─── Constants ──────────────────────────────────────────────────────
 
 const RESULT_LIMIT: usize = 100;
-
-/// Hard cap on bytes read from ripgrep's stdout (5 MB). Same bound as
-/// `grok_build::grep::capped_output::MAX_STDOUT_BYTES`, which is not visible
-/// outside that private module.
-const MAX_STDOUT_BYTES: usize = 5_000_000;
 
 // ─── Description ────────────────────────────────────────────────────
 
@@ -79,8 +70,7 @@ pub struct GlobOutput {
     pub tool_output_for_prompt: String,
     /// Number of files included in `entries` (capped at `RESULT_LIMIT`).
     pub count: usize,
-    /// Total files matched by ripgrep before the cap. May exceed `count`.
-    /// When `truncated_by_bytes` was hit this is a lower bound.
+    /// Total files matched before the cap. May exceed `count`.
     pub total_count: usize,
     /// Whether results were truncated at the limit.
     pub truncated: bool,
@@ -170,26 +160,10 @@ impl xai_tool_runtime::Tool for GlobTool {
             &input.path.clone().unwrap_or_default(),
         );
 
-        // ── Build ripgrep command ───────────────────────────────
-        //   rg --files --glob='!.git/*' --hidden --glob=<pattern> <search_dir>
-        let rg_exec = rg_path()?;
-        let mut cmd = Command::new(rg_exec);
-        cmd.arg("--files")
-            .arg("--glob=!.git/*")
-            .arg("--hidden")
-            .arg("--glob")
-            .arg(&input.pattern)
-            .arg(&search_dir)
-            .stdout(Stdio::piped())
-            // stderr is never read; a pipe would block rg once warnings fill it.
-            // Cached descriptor, not `Stdio::null()`: an unlinked `/dev/null`
-            // must not fail the spawn.
-            .stderr(xai_tty_utils::null_stdio());
-        crate::util::detach_search_command(&mut cmd);
-
-        #[allow(clippy::disallowed_methods)] // search helper, waited on below
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
+        // In-process ignore walker: hidden files included, .gitignore
+        // respected, extra exclude `!.git/*`. Then mtime descending and cap.
+        let listed = match embedded::list_files(&search_dir, &input.pattern, &["!.git/*"]) {
+            Ok(paths) => paths,
             Err(e) => {
                 return Ok(GlobOutput {
                     tool_output_for_prompt: format!("Error running glob: {e}"),
@@ -204,88 +178,36 @@ impl xai_tool_runtime::Tool for GlobTool {
             }
         };
 
-        // ── Read stdout with byte cap ───────────────────────────
-        let mut stdout_buf = Vec::with_capacity(MAX_STDOUT_BYTES.min(65_536));
-        let mut truncated_by_bytes = false;
-        if let Some(mut stdout_pipe) = child.stdout.take() {
-            let mut tmp = [0u8; 8192];
-            loop {
-                match stdout_pipe.read(&mut tmp).await {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if stdout_buf.len() + n <= MAX_STDOUT_BYTES {
-                            if let Some(chunk) = tmp.get(..n) {
-                                stdout_buf.extend_from_slice(chunk);
-                            }
-                        } else {
-                            let remaining = MAX_STDOUT_BYTES.saturating_sub(stdout_buf.len());
-                            if remaining > 0
-                                && let Some(chunk) = tmp.get(..remaining)
-                            {
-                                stdout_buf.extend_from_slice(chunk);
-                            }
-                            truncated_by_bytes = true;
-                            let _ = child.start_kill();
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
-
-        if truncated_by_bytes {
-            // Bounded reap: a D-state rg must not stall this future forever.
-            crate::util::reap_killed_search_child(&mut child).await;
-        } else {
-            let _ = child.wait().await;
-        }
-
-        // ── Parse file paths from stdout ────────────────────────
-        let stdout = String::from_utf8_lossy(&stdout_buf);
-        let mut truncated = truncated_by_bytes;
-
         struct FileEntry {
             path: PathBuf,
             mtime_ms: i64,
         }
 
-        // Collect every match so total_count is accurate. Cap stat()s and the returned entry list
-        // at RESULT_LIMIT so we don't pay the syscall cost on huge result sets, but keep counting
-        // lines past the cap so the truncation marker can report the real overflow.
-        let mut entries: Vec<FileEntry> = Vec::new();
-        let mut total_count: usize = 0;
-        for line in stdout.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            total_count += 1;
+        let mut entries: Vec<FileEntry> = listed
+            .into_iter()
+            .map(|full_path| {
+                let mtime_ms = std::fs::metadata(&full_path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .map(|t| {
+                        t.duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(0)
+                    })
+                    .unwrap_or(0);
+                FileEntry {
+                    path: full_path,
+                    mtime_ms,
+                }
+            })
+            .collect();
 
-            if entries.len() >= RESULT_LIMIT {
-                truncated = true;
-                continue;
-            }
-
-            let full_path = search_dir.join(line);
-            let mtime_ms = std::fs::metadata(&full_path)
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .map(|t| {
-                    t.duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as i64)
-                        .unwrap_or(0)
-                })
-                .unwrap_or(0);
-
-            entries.push(FileEntry {
-                path: full_path,
-                mtime_ms,
-            });
-        }
-
-        // ── Sort by mtime descending (most recent first) ────────
+        let total_count = entries.len();
         entries.sort_by_key(|b| std::cmp::Reverse(b.mtime_ms));
+        let truncated = total_count > RESULT_LIMIT;
+        if truncated {
+            entries.truncate(RESULT_LIMIT);
+        }
 
         // ── Format output ───────────────────────────────────────
         let count = entries.len();
@@ -340,6 +262,68 @@ mod tests {
         let mut resources = Resources::new();
         resources.insert(Cwd(cwd.to_path_buf()));
         resources
+    }
+
+    /// Glob lists files in-process. `run` must not call `rg_path`. This test
+    /// does not skip when an external `rg` binary is absent.
+    #[tokio::test]
+    async fn glob_lists_files_without_sidecar_rg() {
+        const SRC: &str = include_str!("mod.rs");
+        let run_start = SRC.find("async fn run(").expect("GlobTool::run must exist");
+        let after_run = SRC.get(run_start..).expect("run start is in range");
+        let tests_at = after_run
+            .find("\n#[cfg(test)]")
+            .or_else(|| after_run.find("\nmod tests {"))
+            .unwrap_or(after_run.len());
+        let run_body = after_run.get(..tests_at).expect("run body is in range");
+        assert!(
+            !run_body.contains("rg_path"),
+            "execute / run must not call rg_path:\n{run_body}"
+        );
+
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("hello.ts"), "console.log('hi');\n").unwrap();
+        std::fs::write(tmp.path().join("world.ts"), "export {};\n").unwrap();
+        std::fs::write(tmp.path().join("readme.md"), "# readme\n").unwrap();
+
+        let tool = GlobTool;
+        let resources = test_resources(tmp.path());
+        let output = xai_tool_runtime::Tool::run(
+            &tool,
+            test_ctx(resources.into_shared()),
+            GlobInput {
+                pattern: "*.ts".to_string(),
+                path: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(output.count, 2, "hello.ts and world.ts, not readme.md");
+        assert!(!output.truncated);
+        let prompt = &output.tool_output_for_prompt;
+        assert!(prompt.contains("hello.ts"), "expected hello.ts in {prompt}");
+        assert!(prompt.contains("world.ts"), "expected world.ts in {prompt}");
+        assert!(
+            !prompt.contains("readme.md"),
+            "readme.md must not match *.ts: {prompt}"
+        );
+        assert_eq!(output.entries.len(), 2);
+        assert!(
+            output.entries.iter().any(|p| p.contains("hello.ts")),
+            "entries must include hello.ts: {:?}",
+            output.entries
+        );
+        assert!(
+            output.entries.iter().any(|p| p.contains("world.ts")),
+            "entries must include world.ts: {:?}",
+            output.entries
+        );
+        assert!(
+            output.entries.iter().all(|p| !p.contains("readme.md")),
+            "entries must not include readme.md: {:?}",
+            output.entries
+        );
     }
 
     #[test]
@@ -417,7 +401,7 @@ mod tests {
     }
 
     /// One unreadable subdir must not lose sibling results or report
-    /// truncation (rg's warnings go to a null stderr, not a droppable pipe).
+    /// truncation (the ignore walker skips unreadable entries).
     #[cfg(unix)]
     #[tokio::test]
     async fn glob_survives_unreadable_subdir() {

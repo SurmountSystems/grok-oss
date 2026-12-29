@@ -35,6 +35,8 @@ pub(crate) struct QueueInputRequest {
     pub(crate) artifact_tracker: Option<crate::upload::manifest::ArtifactTracker>,
     pub(crate) client_identifier: Option<String>,
     pub(crate) screen_mode: Option<String>,
+    /// Isolated Preview identity for this prompt. Some means Isolated Preview drafting.
+    pub(crate) soft_plan_identity: Option<String>,
     pub(crate) verbatim: bool,
     pub(crate) json_schema: Option<serde_json::Value>,
     pub(crate) send_now: bool,
@@ -81,6 +83,7 @@ impl QueueInputRequest {
             artifact_tracker: None,
             client_identifier: None,
             screen_mode: None,
+            soft_plan_identity: None,
             verbatim: false,
             json_schema: None,
             send_now: false,
@@ -130,6 +133,7 @@ impl SessionActor {
             artifact_tracker,
             client_identifier,
             screen_mode,
+            soft_plan_identity,
             verbatim,
             json_schema,
             send_now,
@@ -142,6 +146,7 @@ impl SessionActor {
             initial_child_prompt_ready,
             traceparent,
         } = request;
+        self.soft_plan_identity.replace(soft_plan_identity);
         if unstick_retry {
             self.orphan_stuck_running_task_for_unstick().await;
         }

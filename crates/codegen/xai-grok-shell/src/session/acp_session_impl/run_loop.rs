@@ -738,7 +738,7 @@ pub(super) async fn run_session(
                         SessionCommand::SetToolOverrides { overrides } => {
                             session.set_tool_overrides(overrides);
                         }
-                        SessionCommand::Prompt { prompt_id, prompt_blocks, prompt_mode, artifact_upload_ctx, client_identifier, screen_mode, verbatim, traceparent, json_schema, send_now, unstick_retry, admission, tool_overrides_update, respond_to, prompt_admitted, persist_ack, parsed_prompt_tx } => {
+                        SessionCommand::Prompt { prompt_id, prompt_blocks, prompt_mode, artifact_upload_ctx, client_identifier, screen_mode, soft_plan_identity, verbatim, traceparent, json_schema, send_now, unstick_retry, admission, tool_overrides_update, respond_to, prompt_admitted, persist_ack, parsed_prompt_tx } => {
                             let origin = super::PromptOrigin::from_prompt_id(&prompt_id);
                             if admission.is_none()
                                 && tool_overrides_update.is_none()
@@ -817,6 +817,7 @@ pub(super) async fn run_session(
                                     artifact_tracker,
                                     client_identifier,
                                     screen_mode,
+                                    soft_plan_identity,
                                     verbatim,
                                     json_schema,
                                     send_now,

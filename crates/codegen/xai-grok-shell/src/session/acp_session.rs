@@ -754,6 +754,8 @@ pub(crate) struct SessionActor {
     /// Start of the current transient-recovery episode (first failed attempt; cleared on a successful sample).
     /// Prompt-scoped with the counter above.
     pub(crate) transient_episode_start: std::cell::Cell<Option<tokio::time::Instant>>,
+    /// Isolated Preview identity for this prompt. Some means Isolated Preview drafting.
+    pub(crate) soft_plan_identity: std::cell::RefCell<Option<String>>,
     /// Normal sessions hold a clone of `MvpAgent::auth_method_id`.
     /// Subagents instead get a fresh, isolated handle seeded once at spawn (frozen for their lifetime).
     /// `None` until the agent has selected a method.
@@ -2129,6 +2131,9 @@ mod prompt_context_persistence_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/turn/rate_limit_backoff_tests.rs"]
 mod rate_limit_backoff_tests;
+#[cfg(test)]
+#[path = "acp_session_tests/turn/reasoning_stall_main_turn_tests.rs"]
+mod reasoning_stall_main_turn_tests;
 /// Nested reconstruct inherit pool, post-output cap API suffix, and 1-based pool_slot logs.
 #[cfg(test)]
 #[path = "acp_session_tests/turn/reconstruct_pool_suffix_tests.rs"]

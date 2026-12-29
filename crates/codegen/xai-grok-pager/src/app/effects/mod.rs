@@ -1387,6 +1387,8 @@ pub(crate) fn execute(
             let tx = acp_tx.clone();
             let screen_mode = session_flags.screen_mode_label;
             let is_api_key_auth = session_flags.is_api_key_auth;
+            let soft_plan_identity =
+                isolated_preview_drafting_identity(app, agent_id, &prompt_id);
             tasks
                 .spawn(async move {
                     ulog::info(
@@ -1404,7 +1406,11 @@ pub(crate) fn execute(
                     let prompt = vec![plain_prompt_content_block(text, &skill_token_ranges)];
                     let req = acp::PromptRequest::new(session_id.clone(), prompt)
                         .meta(
-                            prompt_request_meta(&prompt_id, screen_mode)
+                            prompt_request_meta_with_soft_plan_identity(
+                                &prompt_id,
+                                screen_mode,
+                                soft_plan_identity.as_deref(),
+                            )
                                 .as_object()
                                 .cloned(),
                         );
@@ -1446,10 +1452,16 @@ pub(crate) fn execute(
             let tx = acp_tx.clone();
             let screen_mode = session_flags.screen_mode_label;
             let is_api_key_auth = session_flags.is_api_key_auth;
+            let soft_plan_identity =
+                isolated_preview_drafting_identity(app, agent_id, &prompt_id);
             tasks
                 .spawn(async move {
                     let prompt = vec![acp::ContentBlock::Text(acp::TextContent::new(String::new()))];
-                    let mut meta = prompt_request_meta(&prompt_id, screen_mode);
+                    let mut meta = prompt_request_meta_with_soft_plan_identity(
+                        &prompt_id,
+                        screen_mode,
+                        soft_plan_identity.as_deref(),
+                    );
                     if let Some(map) = meta.as_object_mut() {
                         let mut execute_plan = serde_json::Map::new();
                         execute_plan
@@ -1507,6 +1519,8 @@ pub(crate) fn execute(
             let tx = acp_tx.clone();
             let screen_mode = session_flags.screen_mode_label;
             let is_api_key_auth = session_flags.is_api_key_auth;
+            let soft_plan_identity =
+                isolated_preview_drafting_identity(app, agent_id, &prompt_id);
             tasks
                 .spawn(async move {
                     ulog::info(
@@ -1528,7 +1542,11 @@ pub(crate) fn execute(
                             &dir, &images,
                         ));
                     }
-                    let mut meta = prompt_request_meta(&prompt_id, screen_mode);
+                    let mut meta = prompt_request_meta_with_soft_plan_identity(
+                        &prompt_id,
+                        screen_mode,
+                        soft_plan_identity.as_deref(),
+                    );
                     if let Some(map) = meta.as_object_mut() {
                         map.insert("unstickRetry".into(), serde_json::Value::Bool(true));
                         map.extend(recovered_meta);
@@ -1570,6 +1588,8 @@ pub(crate) fn execute(
             let tx = acp_tx.clone();
             let screen_mode = session_flags.screen_mode_label;
             let is_api_key_auth = session_flags.is_api_key_auth;
+            let soft_plan_identity =
+                isolated_preview_drafting_identity(app, agent_id, &prompt_id);
             tasks
                 .spawn(async move {
                     ulog::info(
@@ -1584,7 +1604,11 @@ pub(crate) fn execute(
                         ),
                     );
                     let send_start = std::time::Instant::now();
-                    let mut meta = prompt_request_meta(&prompt_id, screen_mode);
+                    let mut meta = prompt_request_meta_with_soft_plan_identity(
+                        &prompt_id,
+                        screen_mode,
+                        soft_plan_identity.as_deref(),
+                    );
                     if send_now && let Some(map) = meta.as_object_mut() {
                         map.insert("sendNow".into(), serde_json::Value::Bool(true));
                     }
@@ -1632,6 +1656,8 @@ pub(crate) fn execute(
             let tx = acp_tx.clone();
             let screen_mode = session_flags.screen_mode_label;
             let is_api_key_auth = session_flags.is_api_key_auth;
+            let soft_plan_identity =
+                isolated_preview_drafting_identity(app, agent_id, &prompt_id);
             tasks
                 .spawn(async move {
                     use xai_grok_shell::extensions::prompt_meta::PromptBlockMeta;
@@ -1658,7 +1684,11 @@ pub(crate) fn execute(
                 )];
                     let req = acp::PromptRequest::new(session_id.clone(), prompt)
                         .meta(
-                            prompt_request_meta(&prompt_id, screen_mode)
+                            prompt_request_meta_with_soft_plan_identity(
+                                &prompt_id,
+                                screen_mode,
+                                soft_plan_identity.as_deref(),
+                            )
                                 .as_object()
                                 .cloned(),
                         );
@@ -1910,6 +1940,8 @@ pub(crate) fn execute(
             let tx = acp_tx.clone();
             let screen_mode = session_flags.screen_mode_label;
             let is_api_key_auth = session_flags.is_api_key_auth;
+            let soft_plan_identity =
+                isolated_preview_drafting_identity(app, agent_id, &prompt_id);
             tasks
                 .spawn(async move {
                     let mode_req = acp::SetSessionModeRequest::new(
@@ -1927,7 +1959,11 @@ pub(crate) fn execute(
                     let prompt = vec![plain_prompt_content_block(text, &skill_token_ranges)];
                     let req = acp::PromptRequest::new(session_id.clone(), prompt)
                         .meta(
-                            prompt_request_meta(&prompt_id, screen_mode)
+                            prompt_request_meta_with_soft_plan_identity(
+                                &prompt_id,
+                                screen_mode,
+                                soft_plan_identity.as_deref(),
+                            )
                                 .as_object()
                                 .cloned(),
                         );
@@ -5729,17 +5765,54 @@ fn plain_prompt_content_block(
     };
     acp::ContentBlock::Text(acp::TextContent::new(text).meta(meta))
 }
+/// Isolated Preview identity for this prompt when Isolated Preview is drafting.
+/// Omitted from `_meta` when Isolated Preview is not drafting, so the legacy
+/// `{"promptId"}` wire shape stays byte-identical.
+fn isolated_preview_drafting_identity(
+    app: &AppView,
+    agent_id: AgentId,
+    prompt_id: &str,
+) -> Option<String> {
+    let agent = app.agents.get(&agent_id)?;
+    if let Some(in_flight) = agent.soft_plan_draft_in_flight.as_ref()
+        && in_flight.prompt_id == prompt_id
+    {
+        let identity = in_flight.identity.as_str();
+        if !identity.is_empty() {
+            return Some(in_flight.identity.clone());
+        }
+    }
+    agent
+        .soft_plan_draft_by_prompt_id
+        .get(prompt_id)
+        .map(|draft| draft.identity.clone())
+        .filter(|identity| !identity.is_empty())
+}
 /// Build the `PromptRequest._meta` payload: `promptId` for notification / response correlation, plus `screenMode`.
 /// `screenMode` is `fullscreen` | `inline` | `minimal` (headless stamps `"headless"` in its own path).
 /// `screen_mode` is `None` only under `SessionFlags::default()` (tests); the key is omitted then, keeping the legacy wire shape byte-identical.
+/// Isolated Preview identity (`softPlanIdentity`) is present only when Isolated Preview is drafting.
 fn prompt_request_meta(
     prompt_id: &str,
     screen_mode: Option<&'static str>,
+) -> serde_json::Value {
+    prompt_request_meta_with_soft_plan_identity(prompt_id, screen_mode, None)
+}
+fn prompt_request_meta_with_soft_plan_identity(
+    prompt_id: &str,
+    screen_mode: Option<&'static str>,
+    soft_plan_identity: Option<&str>,
 ) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     map.insert("promptId".into(), serde_json::Value::String(prompt_id.into()));
     if let Some(mode) = screen_mode {
         map.insert("screenMode".into(), serde_json::Value::String(mode.into()));
+    }
+    if let Some(identity) = soft_plan_identity.filter(|s| !s.is_empty()) {
+        map.insert(
+            "softPlanIdentity".into(),
+            serde_json::Value::String((*identity).into()),
+        );
     }
     serde_json::Value::Object(map)
 }

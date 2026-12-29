@@ -102,6 +102,40 @@ fn rewrite_nested_child_retry_paint(
     }
 }
 
+/// Nested overlay HTTP 500 mid-edit stays Retrying through attempt 3.
+/// Production stop is Exhausted then Failed; that must not write a failed-request row.
+fn rewrite_nested_child_http_500_retry(
+    retry: &mut xai_grok_shell::extensions::notification::RetryState,
+) {
+    use xai_grok_shell::extensions::notification::RetryState;
+    const MAX_RETRIES: u32 = 3;
+    let next = match retry {
+        RetryState::Failed {
+            message,
+            error_type,
+        } if crate::app::error_display::parse_http_status(message) == Some(500) => {
+            RetryState::Retrying {
+                attempt: 1,
+                max_retries: MAX_RETRIES,
+                reason: message.clone(),
+                error_type: (!error_type.is_empty()).then(|| error_type.clone()),
+            }
+        }
+        RetryState::Exhausted {
+            attempts, reason, ..
+        } if crate::app::error_display::parse_http_status(reason) == Some(500) => {
+            RetryState::Retrying {
+                attempt: (*attempts).clamp(1, MAX_RETRIES),
+                max_retries: MAX_RETRIES,
+                reason: reason.clone(),
+                error_type: Some("api".to_string()),
+            }
+        }
+        _ => return,
+    };
+    *retry = next;
+}
+
 /// Stamp the nested child view with a real used/window pair. A 0/0 host
 /// reading is not copied onto the overlay. The L1 sampling window is not
 /// copied onto the nested session.
@@ -1950,6 +1984,8 @@ pub(super) fn handle_child_session_notification(
                     crate::app::dispatch::retry_nested_resume_after_missing_auth(agent);
                 agent.pending_effects.extend(retry_effects);
                 rewrite_nested_child_retry_paint(&mut retry);
+            } else {
+                rewrite_nested_child_http_500_retry(&mut retry);
             }
             let update = XaiSessionUpdate::RetryState(retry);
             let mut changed = false;

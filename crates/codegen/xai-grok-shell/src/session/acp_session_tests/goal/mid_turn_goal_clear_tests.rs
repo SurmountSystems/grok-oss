@@ -134,6 +134,7 @@ impl Fixture {
                 prompt_admitted: None,
                 persist_ack: None,
                 parsed_prompt_tx: None,
+                soft_plan_identity: None,
             })
             .expect("session loop is running");
         rx
