@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::app::dispatch::present_export_copy_tip;
+use crate::views::plan_approval_view::SECONDARY_PLAN_DRAFTING_PLACEHOLDER;
 
 /// `ShowPlanNudge` is a no-op when its per-tip gate is off: no tip shown, no count burned, even on a drawable agent.
 #[test]
@@ -930,8 +931,9 @@ fn bare_plan_exclusive_blocks_nested_implementers_plan_soft_keeps_them_working()
 }
 
 /// Named contract: `/plan --soft add feature` does not grow
-/// pending_prompts with that text. The description seeds Isolated
-/// Preview. It does not enter plan mode.
+/// pending_prompts with that text. Isolated Preview shows the GitHub
+/// #365 drafting placeholder while L1 researches. It does not enter
+/// plan mode.
 #[test]
 fn plan_soft_with_feature_seeds_isolated_preview_and_does_not_enqueue_prompt() {
     let mut app = test_app_with_agent();
@@ -989,9 +991,22 @@ fn plan_soft_with_feature_seeds_isolated_preview_and_does_not_enqueue_prompt() {
             .as_ref()
             .and_then(|p| p.plan_content.as_deref()))
         .unwrap_or("");
+    assert_eq!(
+        preview.trim(),
+        SECONDARY_PLAN_DRAFTING_PLACEHOLDER.trim(),
+        "Isolated Preview must show the drafting placeholder while L1 drafts, got {preview:?}"
+    );
     assert!(
-        preview.contains("add feature"),
-        "description must seed Isolated Preview, got {preview:?}"
+        preview.contains("# Drafting plan")
+            && preview.contains(
+                "L1 is researching and drafting this plan. Work starts only after Approve."
+            ),
+        "Isolated Preview drafting placeholder must name Drafting plan and that work starts only after Approve; got {preview:?}"
+    );
+    assert!(
+        !preview.contains("What is wrong is that")
+            && !preview.contains("does_not_repeat_the_canned_template"),
+        "Isolated Preview must not contain the canned template; got {preview:?}"
     );
     assert!(!agent.plan_decision_resolved, "present is not Approve");
     let nested = &agent.subagent_sessions["child-l2"];

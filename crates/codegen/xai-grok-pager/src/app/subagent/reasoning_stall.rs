@@ -18,6 +18,7 @@ use agent_client_protocol::v1::schema as acp;
 use crate::app::actions::Effect;
 use crate::app::agent::AgentId;
 use crate::scrollback::{RenderBlock, ScrollbackState};
+use crate::unified_log as ulog;
 
 use super::SubagentAttemptInfo;
 
@@ -106,6 +107,9 @@ pub(crate) struct ReasoningStallTick<'a> {
     /// the stall clock and sends no nudge or kill. After the first nudge
     /// it does not clear `nudged` and does not restart the kill clock.
     pub busy_with_work: bool,
+    /// False for a live L3: do not `SendInterject` at 10 minutes. Kill at
+    /// 15 minutes is unchanged. `AppView::apply_reasoning_stall` sets this.
+    pub allow_interject_nudge: bool,
 }
 
 /// Watchdog step. Real progress is `tool_call_count`, `turn_count`,
@@ -192,6 +196,17 @@ pub(crate) fn tick_reasoning_stall(
         entry.nudged = true;
         entry.stall_reason =
             Some("no tool call, turn, or non-reasoning output for 10 minutes".to_owned());
+        if !tick.allow_interject_nudge {
+            ulog::warn(
+                "subagent.reasoning_stall_l3_nudge_skipped",
+                Some(tick.child_session_id.0.as_ref()),
+                Some(serde_json::json!({
+                    "subagent_id": tick.subagent_id,
+                    "parent_session_id": tick.parent_session_id.0.as_ref(),
+                })),
+            );
+            return Vec::new();
+        }
         return vec![Effect::SendInterject {
             agent_id: tick.agent_id,
             session_id: tick.child_session_id,
@@ -309,6 +324,7 @@ mod tests {
                 info,
                 non_reasoning_output_len: output_len,
                 busy_with_work,
+                allow_interject_nudge: true,
             },
         )
     }

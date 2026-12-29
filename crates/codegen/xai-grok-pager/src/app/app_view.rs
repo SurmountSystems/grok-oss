@@ -1993,7 +1993,16 @@ impl AppView {
                     if reconnect_success_hides_mismatch(d.error_toast.as_deref(), msg) {
                         return;
                     }
-                    d.error_toast = Some(crate::glyphs::sanitize_toast_message(msg).into_owned());
+                    let sanitized = crate::glyphs::sanitize_toast_message(msg).into_owned();
+                    xai_grok_telemetry::unified_log::info(
+                        "ui.toast",
+                        None,
+                        Some(serde_json::json!({
+                            "message": sanitized,
+                            "view": "dashboard",
+                        })),
+                    );
+                    d.error_toast = Some(sanitized);
                 }
             }
             ActiveView::Welcome => {
@@ -5533,6 +5542,20 @@ impl AppView {
                                     == Some(child_session_id.as_ref()))
                     });
                     let busy_with_work = activity_busy || nested_busy;
+                    // Same L3 predicate as overlay_operator_clarify (depth >= 2)
+                    // and resolve_uniquely_named_live_l2 (parent is another child).
+                    let is_l3 = info.attempt.depth.is_some_and(|d| d >= 2)
+                        || info
+                            .attempt
+                            .parent_session_id
+                            .as_deref()
+                            .is_some_and(|parent| {
+                                agent.subagent_sessions.iter().any(|(key, other)| {
+                                    key.as_str() != child_sid.as_str()
+                                        && (key.as_str() == parent
+                                            || other.child_session_id.as_ref() == parent)
+                                })
+                            });
                     let subagent_id = {
                         let Some(info) = agent.subagent_sessions.get_mut(&child_sid) else {
                             continue;
@@ -5550,6 +5573,7 @@ impl AppView {
                                     info: &mut info.attempt,
                                     non_reasoning_output_len: output_len,
                                     busy_with_work,
+                                    allow_interject_nudge: !is_l3,
                                 },
                             ),
                         );

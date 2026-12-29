@@ -2299,14 +2299,16 @@ fn cargo_artifacts_and_remote_drop_git_sha_packages_keep_it() {
     let artifacts_remote =
         split_named_block(&grok, "cargoArtifactsRemote = craneLib.buildDepsOnly");
     let pkg = split_named_block(&grok, "grok-oss = craneLib.buildPackage");
-    let pkg_remote = split_named_block(&grok, "grok-oss-remote = craneLib.buildPackage");
+    let pkg_remote = split_named_block(&grok, "grok-oss-remote-bin = craneLib.buildPackage");
     assert!(
-        artifacts.contains(drop_sha) && artifacts_remote.contains(drop_sha),
-        "cargoArtifacts and cargoArtifactsRemote must drop GROK_GIT_SHA via lib.removeAttrs commonArgs [ \"GROK_GIT_SHA\" ]:\nartifacts:{artifacts}\nremote:{artifacts_remote}"
+        artifacts.contains(drop_sha)
+            && artifacts_remote.contains(drop_sha)
+            && pkg_remote.contains(drop_sha),
+        "cargoArtifacts, cargoArtifactsRemote, and grok-oss-remote-bin must drop GROK_GIT_SHA via lib.removeAttrs commonArgs [ \"GROK_GIT_SHA\" ]:\nartifacts:{artifacts}\nremote:{artifacts_remote}\npkg_remote:{pkg_remote}"
     );
     assert!(
-        !pkg.contains("removeAttrs commonArgs") && !pkg_remote.contains("removeAttrs commonArgs"),
-        "grok-oss and grok-oss-remote keep GROK_GIT_SHA and must not removeAttrs commonArgs:\npkg:{pkg}\nremote:{pkg_remote}"
+        !pkg.contains("removeAttrs commonArgs"),
+        "grok-oss keeps GROK_GIT_SHA and must not removeAttrs commonArgs:\n{pkg}"
     );
 }
 
@@ -2316,7 +2318,7 @@ fn grok_oss_remote_skips_check_and_uses_full_remote_codegen() {
         return;
     };
     let grok = read(&root, "flake/grok-oss.nix");
-    let pkg_remote = split_named_block(&grok, "grok-oss-remote = craneLib.buildPackage");
+    let pkg_remote = split_named_block(&grok, "grok-oss-remote-bin = craneLib.buildPackage");
     let artifacts_remote =
         split_named_block(&grok, "cargoArtifactsRemote = craneLib.buildDepsOnly");
     let pkg = split_named_block(&grok, "grok-oss = craneLib.buildPackage");
@@ -2326,7 +2328,7 @@ fn grok_oss_remote_skips_check_and_uses_full_remote_codegen() {
             && pkg_remote.contains("CARGO_INCREMENTAL = \"0\"")
             && pkg_remote.contains("CARGO_PROFILE_RELEASE_CODEGEN_UNITS = \"80\"")
             && pkg_remote.contains("CARGO_PROFILE_RELEASE_STRIP = \"symbols\""),
-        "grok-oss-remote must set doCheck = false, CARGO_INCREMENTAL = \"0\", CARGO_PROFILE_RELEASE_CODEGEN_UNITS = \"80\", and CARGO_PROFILE_RELEASE_STRIP = \"symbols\":\n{pkg_remote}"
+        "grok-oss-remote-bin must set doCheck = false, CARGO_INCREMENTAL = \"0\", CARGO_PROFILE_RELEASE_CODEGEN_UNITS = \"80\", and CARGO_PROFILE_RELEASE_STRIP = \"symbols\":\n{pkg_remote}"
     );
     assert!(
         artifacts_remote.contains("CARGO_INCREMENTAL = \"0\"")
@@ -2376,7 +2378,7 @@ fn grok_oss_remote_skips_check_and_uses_full_remote_codegen() {
     assert!(
         artifacts_remote.contains("CARGO_PROFILE_RELEASE_STRIP = \"symbols\"")
             && pkg_remote.contains("CARGO_PROFILE_RELEASE_STRIP = \"symbols\""),
-        "CARGO_PROFILE_RELEASE_STRIP = \"symbols\" is required on both cargoArtifactsRemote and grok-oss-remote:\nartifacts_remote:{artifacts_remote}\npkg_remote:{pkg_remote}"
+        "CARGO_PROFILE_RELEASE_STRIP = \"symbols\" is required on both cargoArtifactsRemote and grok-oss-remote-bin:\nartifacts_remote:{artifacts_remote}\npkg_remote:{pkg_remote}"
     );
     assert!(
         !pkg.contains("CARGO_INCREMENTAL = \"0\"")
@@ -2399,7 +2401,7 @@ fn cargo_artifacts_remote_and_grok_oss_remote_share_fingerprint_profile_env() {
     let grok = read(&root, "flake/grok-oss.nix");
     let artifacts_remote =
         split_named_block(&grok, "cargoArtifactsRemote = craneLib.buildDepsOnly");
-    let pkg_remote = split_named_block(&grok, "grok-oss-remote = craneLib.buildPackage");
+    let pkg_remote = split_named_block(&grok, "grok-oss-remote-bin = craneLib.buildPackage");
     let keys = [
         "CARGO_BUILD_JOBS = \"80\"",
         "CARGO_INCREMENTAL = \"0\"",
@@ -2414,7 +2416,7 @@ fn cargo_artifacts_remote_and_grok_oss_remote_share_fingerprint_profile_env() {
     for key in keys {
         assert!(
             artifacts_remote.contains(key) && pkg_remote.contains(key),
-            "cargoArtifactsRemote and grok-oss-remote must share fingerprint profile env {key}:\nartifacts_remote:{artifacts_remote}\npkg_remote:{pkg_remote}"
+            "cargoArtifactsRemote and grok-oss-remote-bin must share fingerprint profile env {key}:\nartifacts_remote:{artifacts_remote}\npkg_remote:{pkg_remote}"
         );
     }
     assert!(
@@ -2431,14 +2433,14 @@ fn deps_profile_release_strip_matches_package() {
     let grok = read(&root, "flake/grok-oss.nix");
     let artifacts_remote =
         split_named_block(&grok, "cargoArtifactsRemote = craneLib.buildDepsOnly");
-    let pkg_remote = split_named_block(&grok, "grok-oss-remote = craneLib.buildPackage");
+    let pkg_remote = split_named_block(&grok, "grok-oss-remote-bin = craneLib.buildPackage");
     let strip = "CARGO_PROFILE_RELEASE_STRIP = \"symbols\"";
     // Operator-named alignment from the fingerprint log (rustc -C strip=symbols
     // 1345 times on third-party crates; drv-env STRIP mismatch). Not fitting a
     // test to code.
     assert!(
         artifacts_remote.contains(strip) && pkg_remote.contains(strip),
-        "cargoArtifactsRemote STRIP must match grok-oss-remote STRIP ({strip}):\nartifacts_remote:{artifacts_remote}\npkg_remote:{pkg_remote}"
+        "cargoArtifactsRemote STRIP must match grok-oss-remote-bin STRIP ({strip}):\nartifacts_remote:{artifacts_remote}\npkg_remote:{pkg_remote}"
     );
 }
 
@@ -2456,6 +2458,172 @@ fn package_profile_release_strip_is_none() {
         !pkg.contains("CARGO_PROFILE_RELEASE_STRIP")
             && !artifacts.contains("CARGO_PROFILE_RELEASE_STRIP"),
         "local grok-oss and local cargoArtifacts must leave CARGO_PROFILE_RELEASE_STRIP unset (Cargo default none):\npkg:{pkg}\nartifacts:{artifacts}"
+    );
+}
+
+/// `.git` / `target` / `.grok-git-sha` named as a hash exclude, not rsync snapshot.
+fn check_remote_hash_excludes(src: &str, name: &str) -> bool {
+    src.lines().any(|line| {
+        let t = line.trim();
+        if t.starts_with('#') || t.contains("rsync") {
+            return false;
+        }
+        if !(t.contains("prune")
+            || t.contains("--exclude")
+            || t.contains("-name ")
+            || t.contains("-name\t"))
+        {
+            return false;
+        }
+        let mut rest = t;
+        while let Some(idx) = rest.find(name) {
+            let after = rest.as_bytes().get(idx + name.len()).copied();
+            let boundary = match after {
+                None => true,
+                Some(b) => !b.is_ascii_alphanumeric() && b != b'_' && b != b'-' && b != b'.',
+            };
+            if boundary {
+                return true;
+            }
+            rest = &rest[idx + 1..];
+        }
+        false
+    })
+}
+
+#[test]
+fn grok_oss_remote_decouples_git_sha_from_rust_compilation() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let grok = read(&root, "flake/grok-oss.nix");
+    let drop_sha = "lib.removeAttrs commonArgs [ \"GROK_GIT_SHA\" ]";
+    let remote_bin = split_named_block(&grok, "grok-oss-remote-bin = craneLib.buildPackage");
+    let wrapper = split_named_block(&grok, "grok-oss-remote = pkgs.runCommand");
+    assert!(
+        grok.contains("grok-oss-remote-bin = craneLib.buildPackage"),
+        "flake/grok-oss.nix must define grok-oss-remote-bin = craneLib.buildPackage:\n{grok}"
+    );
+    assert!(
+        remote_bin.contains(drop_sha),
+        "grok-oss-remote-bin must compile with {drop_sha} so GROK_GIT_SHA is not a rustc env:\n{remote_bin}"
+    );
+    let speed = [
+        "CARGO_BUILD_JOBS = \"80\"",
+        "doCheck = false",
+        "CARGO_INCREMENTAL = \"0\"",
+        "CARGO_PROFILE_RELEASE_CODEGEN_UNITS = \"80\"",
+        "CARGO_PROFILE_RELEASE_LTO = \"off\"",
+        "CARGO_PROFILE_RELEASE_OPT_LEVEL = \"3\"",
+        "CARGO_PROFILE_RELEASE_TRIM_PATHS = \"all\"",
+        "CARGO_PROFILE_RELEASE_STRIP = \"symbols\"",
+        "MOLD_JOBS = \"80\"",
+        "RUSTFLAGS = remoteSpeedRustflags",
+    ];
+    for key in speed {
+        assert!(
+            remote_bin.contains(key),
+            "grok-oss-remote-bin must keep 80-core remote speed flag {key}:\n{remote_bin}"
+        );
+    }
+    assert!(
+        grok.contains("grok-oss-remote = pkgs.runCommand")
+            && !grok.contains("grok-oss-remote = craneLib.buildPackage"),
+        "grok-oss-remote must be a thin pkgs.runCommand wrapper, not craneLib.buildPackage:\n{grok}"
+    );
+    assert!(
+        wrapper.contains("makeWrapper") && wrapper.contains("${grok-oss-remote-bin}/bin/grok-oss"),
+        "grok-oss-remote must wrap ${{grok-oss-remote-bin}}/bin/grok-oss via makeWrapper:\n{wrapper}"
+    );
+    assert!(
+        wrapper.contains("$out/bin/.grok-oss-wrapped"),
+        "grok-oss-remote must symlink $out/bin/.grok-oss-wrapped:\n{wrapper}"
+    );
+    assert!(
+        wrapper.contains("--set GROK_INSTALLED_GIT_SHA")
+            && wrapper.contains("GROK_TESSERACT_BIN")
+            && wrapper.contains("TESSDATA_PREFIX")
+            && wrapper.contains("LD_LIBRARY_PATH"),
+        "grok-oss-remote must --set GROK_INSTALLED_GIT_SHA, GROK_TESSERACT_BIN, TESSDATA_PREFIX, and LD_LIBRARY_PATH:\n{wrapper}"
+    );
+    assert!(
+        wrapper.contains("GROK_GIT_SHA = commonArgs.GROK_GIT_SHA;"),
+        "grok-oss-remote must keep GROK_GIT_SHA = commonArgs.GROK_GIT_SHA;:\n{wrapper}"
+    );
+}
+
+#[test]
+fn check_remote_caches_green_receipt_by_source_content_hash_with_force_bypass() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    let remote = recipe_body(&just, "check-remote");
+    let cache_dir = "/home/nixbuilder/grok-oss-target/check-remote-cache";
+    assert!(
+        remote.contains(cache_dir),
+        "check-remote must use {cache_dir}:\n{remote}"
+    );
+    let hashed = remote.contains("sha256sum")
+        || remote.contains("nix-hash")
+        || remote.contains("nix hash ")
+        || remote.contains("openssl dgst");
+    assert!(
+        hashed && remote.contains("/home/nixbuilder/grok-oss-src"),
+        "check-remote must hash /home/nixbuilder/grok-oss-src (sha256sum or nix-hash):\n{remote}"
+    );
+    for name in [".git", "target", ".grok-git-sha"] {
+        assert!(
+            check_remote_hash_excludes(&remote, name),
+            "check-remote must exclude {name} when hashing /home/nixbuilder/grok-oss-src:\n{remote}"
+        );
+    }
+    let force = remote.contains("GROK_CHECK_REMOTE_FORCE=1")
+        || (remote.contains("GROK_CHECK_REMOTE_FORCE")
+            && (remote.contains("== \"1\"")
+                || remote.contains("= \"1\"")
+                || remote.contains("!= \"1\"")
+                || remote.contains("== 1")
+                || remote.contains("!= 1")));
+    assert!(
+        force,
+        "check-remote must support GROK_CHECK_REMOTE_FORCE=1 bypass:\n{remote}"
+    );
+    assert!(
+        remote.contains("cache_hit=1")
+            && remote.contains("cache_key")
+            && remote.contains("cached_at_utc"),
+        "check-remote must print a cache-hit banner (cache_hit=1, cache_key, cached_at_utc):\n{remote}"
+    );
+    let cache_hit_at = remote
+        .find("cache_hit=1")
+        .expect("cache_hit=1 after the banner assert");
+    let nextest_at = remote
+        .find("cargo nextest run --workspace --locked")
+        .expect("check-remote must run cargo nextest run --workspace --locked");
+    assert!(
+        cache_hit_at < nextest_at,
+        "cache-hit banner must run before nextest so a hit can exit 0 without re-running nextest:\n{remote}"
+    );
+    let hit_lo = cache_hit_at.saturating_sub(500);
+    let hit_hi = cache_hit_at.saturating_add(500).min(remote.len());
+    let hit_window = &remote[hit_lo..hit_hi];
+    assert!(
+        hit_window.contains("exit 0"),
+        "cache hit must exit 0 without re-running nextest:\n{hit_window}"
+    );
+    let after_nextest = &remote[nextest_at..];
+    let atomic = after_nextest.lines().any(|line| {
+        let t = line.trim();
+        !t.starts_with('#')
+            && (t.contains("mv -f")
+                || t.contains("mv --")
+                || t.starts_with("mv ")
+                || t.contains(" mv "))
+    });
+    assert!(
+        atomic,
+        "check-remote must write the cache receipt atomically (mv) only after a green pass:\n{after_nextest}"
     );
 }
 

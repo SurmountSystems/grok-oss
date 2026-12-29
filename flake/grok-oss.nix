@@ -170,8 +170,10 @@ let
   };
 
   # Deps stubs do not need the pager build-id. GROK_GIT_SHA from
-  # dirtyShortRev would bust this drv on any dirty tree. grok-oss and
-  # grok-oss-remote keep it (pager build.rs).
+  # dirtyShortRev would bust this drv on any dirty tree. grok-oss
+  # keeps it (pager build.rs). grok-oss-remote-bin drops it so a SHA
+  # change does not recompile rustc; grok-oss-remote sets
+  # GROK_INSTALLED_GIT_SHA on the wrapper.
   cargoArtifacts = craneLib.buildDepsOnly (
     (lib.removeAttrs commonArgs [ "GROK_GIT_SHA" ])
     // {
@@ -208,13 +210,14 @@ let
   # derivations override it. surmount-remote pins them to the remote builder.
   # Incremental off, 80 codegen units, LTO off, opt-level 3, trim-paths all,
   # and mold --threads=80 are on both remote drvs.
-  # Skip crane checkPhase only on grok-oss-remote. Strip symbols on both
-  # remote drvs so cargoArtifactsRemote fingerprints match grok-oss-remote
-  # (fingerprint log: rustc -C strip=symbols 1345 times on third-party
-  # crates after unpacking deps that lacked STRIP). Local grok-oss stays
-  # default check and default strip (none). CARGO_BUILD_JOBS=80 is at least
-  # half of 80 cores; codegen-units, mold threads, and enableParallelBuilding
-  # also fan out. One-core utilization on this builder is a failure mode.
+  # Skip crane checkPhase only on grok-oss-remote-bin. Strip symbols on both
+  # remote compile drvs so cargoArtifactsRemote fingerprints match
+  # grok-oss-remote-bin (fingerprint log: rustc -C strip=symbols 1345 times
+  # on third-party crates after unpacking deps that lacked STRIP). Local
+  # grok-oss stays default check and default strip (none). CARGO_BUILD_JOBS=80
+  # is at least half of 80 cores; codegen-units, mold threads, and
+  # enableParallelBuilding also fan out. One-core utilization on this builder
+  # is a failure mode.
   cargoArtifactsRemote = craneLib.buildDepsOnly (
     (lib.removeAttrs commonArgs [ "GROK_GIT_SHA" ])
     // {
@@ -239,8 +242,8 @@ let
     }
   );
 
-  grok-oss-remote = craneLib.buildPackage (
-    commonArgs
+  grok-oss-remote-bin = craneLib.buildPackage (
+    (lib.removeAttrs commonArgs [ "GROK_GIT_SHA" ])
     // {
       cargoArtifacts = cargoArtifactsRemote;
       cargoExtraArgs = "-p xai-grok-pager-bin";
@@ -261,16 +264,6 @@ let
       CARGO_PROFILE_RELEASE_STRIP = "symbols";
       MOLD_JOBS = "80";
       RUSTFLAGS = remoteSpeedRustflags;
-      postInstall = ''
-        if [ ! -f ${tesseractEng}/share/tessdata/eng.traineddata ]; then
-          echo "grok-oss: eng.traineddata missing from the bundled tesseract" >&2
-          exit 1
-        fi
-        wrapProgram $out/bin/grok-oss \
-          --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath buildInputs} \
-          --set GROK_TESSERACT_BIN ${tesseractEng}/bin/tesseract \
-          --set TESSDATA_PREFIX ${tesseractEng}/share/tessdata
-      '';
       meta = {
         description = "Unofficial open-source Grok Build coding agent (Surmount fork)";
         homepage = "https://github.com/SurmountSystems/grok-oss";
@@ -279,6 +272,34 @@ let
       };
     }
   );
+
+  # Thin wrapper only. GROK_GIT_SHA must not enter rustc env on
+  # grok-oss-remote-bin; a SHA change rebuilds this drv, not rustc.
+  grok-oss-remote = pkgs.runCommand "grok-oss-${commonArgs.version}" {
+    nativeBuildInputs = [ pkgs.makeWrapper ];
+    GROK_GIT_SHA = commonArgs.GROK_GIT_SHA;
+    passthru = {
+      unwrapped = grok-oss-remote-bin;
+    };
+    meta = {
+      description = "Unofficial open-source Grok Build coding agent (Surmount fork)";
+      homepage = "https://github.com/SurmountSystems/grok-oss";
+      license = lib.licenses.asl20;
+      mainProgram = "grok-oss";
+    };
+  } ''
+    if [ ! -f ${tesseractEng}/share/tessdata/eng.traineddata ]; then
+      echo "grok-oss: eng.traineddata missing from the bundled tesseract" >&2
+      exit 1
+    fi
+    mkdir -p $out/bin
+    ln -s ${grok-oss-remote-bin}/bin/grok-oss $out/bin/.grok-oss-wrapped
+    makeWrapper ${grok-oss-remote-bin}/bin/grok-oss $out/bin/grok-oss \
+      --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath buildInputs} \
+      --set GROK_TESSERACT_BIN ${tesseractEng}/bin/tesseract \
+      --set TESSDATA_PREFIX ${tesseractEng}/share/tessdata \
+      --set GROK_INSTALLED_GIT_SHA ${lib.escapeShellArg commonArgs.GROK_GIT_SHA}
+  '';
 
   cargoCheck = craneLib.mkCargoDerivation (
     commonArgs
@@ -310,6 +331,7 @@ in
     cargoArtifacts
     grok-oss
     cargoArtifactsRemote
+    grok-oss-remote-bin
     grok-oss-remote
     cargoCheck
     openrouter-credentials

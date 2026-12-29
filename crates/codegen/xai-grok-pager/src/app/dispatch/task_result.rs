@@ -2151,6 +2151,14 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
                             continue_prior_work: false,
                         });
                 }
+                crate::unified_log::warn(
+                    "interject.failed",
+                    Some(session_id.0.as_ref()),
+                    Some(serde_json::json!({
+                        "error": error,
+                        "requeued": requeue,
+                    })),
+                );
                 if requeue {
                     agent.show_toast(&format!("Interjection failed. Requeued: {error}"));
                 } else {

@@ -182,21 +182,43 @@ pub fn cancel(request: CancelRequest<'_>) -> Result<ActAccepted, CancelError> {
 
 /// Session plan path and body.
 ///
-/// Walks `$GROK_HOME/sessions/<encoded-cwd>/<session_id>/` as today. Inside
-/// that directory, [`crate::session::plan_file::resolve_session_plan_file`]:
+/// Walks `$GROK_HOME/sessions/<encoded-cwd>/<session_id>/` as today.
+/// Prefers a `plan_inventory` row with `dock_open` whose path is a file:
+/// newest mtime wins; equal mtime prefers a descriptive Isolated Preview
+/// identity over `plan-<ULID>.md` over `plan.md`.
+/// If none of those files exist, [`crate::session::plan_file::resolve_session_plan_file`]:
 /// `plan_mode.json` `plan_file` basename when that path is a file; else the
 /// newest mtime among existing `plan.md` and `plan-<26 Crockford chars>.md`;
 /// else `plan.md` with an empty body. Does not mint a ULID. Does not create
 /// a file. If the chosen path is a file and read fails, the command fails.
 /// Empty body is allowed when no plan file exists.
 pub fn plan(request: LookRequest<'_>) -> (PathBuf, String) {
-    let path = session_plan_file_path(request.grok_home, request.session_id);
+    let path = newest_open_inventory_plan(request)
+        .unwrap_or_else(|| session_plan_file_path(request.grok_home, request.session_id));
     let body = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(_) if !path.is_file() => String::new(),
         Err(err) => panic!("failed to read session plan file {}: {err}", path.display()),
     };
     (path, body)
+}
+
+fn newest_open_inventory_plan(request: LookRequest<'_>) -> Option<PathBuf> {
+    let mut best: Option<(std::time::SystemTime, u8, String, PathBuf)> = None;
+    for entry in plan_inventory(request) {
+        if !entry.dock_open || !entry.path.is_file() {
+            continue;
+        }
+        let Ok(mtime) = std::fs::metadata(&entry.path).and_then(|m| m.modified()) else {
+            continue;
+        };
+        let rank = crate::session::plan_file::plan_basename_rank(&entry.identity);
+        let candidate = (mtime, rank, entry.identity, entry.path);
+        if best.as_ref().is_none_or(|cur| candidate > *cur) {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, _, _, path)| path)
 }
 
 /// One `session_plans` row for a looked-up session. `github_issue` and
@@ -1020,6 +1042,63 @@ mod bus_plan_tests {
         assert!(
             secondary.dock_open,
             "secondary Isolated Preview dock_open must round-trip"
+        );
+    }
+
+    /// Named contract: `plan` returns the newest `dock_open` descriptive
+    /// soft plan, not a stale resolved `plan_mode.json` pin
+    /// (`state` Inactive, `plan_decision_resolved` true).
+    #[test]
+    fn bus_plan_returns_newest_open_soft_plan_over_stale_resolved_plan_mode_pin() {
+        let fx = plan_fixture();
+        let old_name = format!("plan-{OLDER_ULID}.md");
+        let new_name = format!("implement-three-updates-{NEWER_ULID}.md");
+        let old_path = fx.session_dir.join(&old_name);
+        let new_path = fx.session_dir.join(&new_name);
+        fs::write(&old_path, "stale resolved plan body\n").expect("older resolved plan");
+        fs::write(&new_path, "newest open soft plan body\n").expect("newer open soft plan");
+        set_mtime(&old_path, false);
+        set_mtime(&new_path, true);
+        fs::write(
+            fx.session_dir.join("plan_mode.json"),
+            format!(
+                r#"{{"state":"Inactive","was_previously_active":true,"reminder_count":0,"pending_exit_reminder":false,"awaiting_plan_approval":false,"plan_decision_resolved":true,"plan_file":"{old_name}"}}"#
+            ),
+        )
+        .expect("stale resolved plan_mode.json");
+
+        let db = fx.grok_home.path().join(crate::grok_oss::GROK_OSS_DB_FILE);
+        let store = crate::grok_oss::open_at(&db).expect("open grok_oss.db");
+        store
+            .upsert_session_plan(
+                &fx.session_id,
+                &old_name,
+                Some("stale resolved"),
+                "stale resolved plan body\n",
+                false,
+                "[]",
+            )
+            .expect("store stale resolved identity");
+        store
+            .upsert_session_plan(
+                &fx.session_id,
+                &new_name,
+                Some("implement three updates"),
+                "newest open soft plan body\n",
+                true,
+                "[]",
+            )
+            .expect("store newer open soft identity");
+        drop(store);
+
+        let (path, body) = plan(look_request(&fx));
+        assert_eq!(
+            path, new_path,
+            "plan() must return the newest dock_open descriptive soft plan over a stale Inactive resolved plan_mode.json pin"
+        );
+        assert_eq!(
+            body, "newest open soft plan body\n",
+            "plan() body must be the newest dock_open soft plan, not the stale resolved pin"
         );
     }
 }

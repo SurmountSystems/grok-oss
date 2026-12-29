@@ -19,7 +19,7 @@ use crate::app::app_view::InputOutcome;
 use crate::scrollback::block::RenderBlock;
 use crate::views::plan_approval_view::{
     PLAN_APPROVED_IMPLEMENT_MESSAGE, PLAN_APPROVED_REVIEW_COMMENTS_LEAD, PLAN_REWRITE_WAIT_HEADING,
-    PlanApprovalFocus, PlanFeedbackInFlight, PlanPromptIntent,
+    PlanApprovalFocus, PlanFeedbackInFlight, PlanPromptIntent, SECONDARY_PLAN_DRAFTING_PLACEHOLDER,
 };
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -27,6 +27,7 @@ use crossterm::event::{
 use ratatui::layout::Rect;
 use xai_grok_shell::session::prompt_wal::PromptWalKind;
 use xai_grok_shell::session::unsent_prompt_draft::pending_prompts::PersistedQueuedPrompt;
+use xai_grok_test_support::acp_fixtures;
 
 /// Operator quote, first tests.
 const OPERATOR_STALE_PROMPT: &str = concat!(
@@ -887,6 +888,65 @@ const MILL_PLAN_MD: &str =
     "# Mill 69 of 69 GREEN\n\nCurrent mill plan.md after mill work continued.\n";
 const MILL_CONTINUE_HUMAN: &str = "continue mill 69 of 69";
 
+/// Presented Isolated Preview bodies after L1 drafts. Not the canned
+/// Isolated Preview template. Work starts only after Approve.
+const REAL_ADD_FEATURE_PLAN: &str = concat!(
+    "# Add feature\n\n",
+    "The product will add this Isolated Preview feature.\n\n",
+    "Work starts only after Approve.\n\n",
+    "The files that change are crates/codegen/xai-grok-pager/.\n\n",
+    "The Operator will see the add feature plan in Isolated Preview.\n",
+);
+const REAL_ADD_FEATURE_ONE_PLAN: &str = concat!(
+    "# Add feature one\n\n",
+    "The product will add feature one in Isolated Preview.\n\n",
+    "Work starts only after Approve.\n\n",
+    "The files that change are crates/codegen/xai-grok-pager/.\n\n",
+    "The Operator will see feature one in Isolated Preview.\n",
+);
+const REAL_ADD_FEATURE_TWO_PLAN: &str = concat!(
+    "# Add feature two\n\n",
+    "The product will add feature two in Isolated Preview.\n\n",
+    "Work starts only after Approve.\n\n",
+    "The files that change are crates/codegen/xai-grok-pager/.\n\n",
+    "The Operator will see feature two in Isolated Preview.\n",
+);
+const REAL_REWRITE_AUTH_PLAN: &str = concat!(
+    "# Rewrite auth\n\n",
+    "The product will rewrite auth in Isolated Preview.\n\n",
+    "Work starts only after Approve.\n\n",
+    "The files that change are crates/codegen/xai-grok-pager/.\n\n",
+    "The Operator will see the rewrite auth plan in Isolated Preview.\n",
+);
+const REAL_MINTED_IDENTITY_PLAN: &str = concat!(
+    "# Isolated Preview identity\n\n",
+    "The product will keep this Isolated Preview identity after L1 presents.\n\n",
+    "Work starts only after Approve.\n\n",
+    "The files that change are crates/codegen/xai-grok-pager/.\n\n",
+    "The Operator will see this plan in Isolated Preview.\n",
+);
+const REAL_LIMITS_MENU_PLAN: &str = concat!(
+    "# Limits menu use-limits row\n\n",
+    "The product will add a use-limits row to the /limits menu.\n\n",
+    "Work starts only after Approve.\n\n",
+    "The files that change are slash/commands/limits.rs.\n\n",
+    "The Operator will see what is spent on that use-limits row.\n",
+);
+const REAL_WEEKLY_LIMITS_CHIP_PLAN: &str = concat!(
+    "# Weekly limits chip\n\n",
+    "The product will add a weekly limits chip in the session plan.\n\n",
+    "Work starts only after Approve.\n\n",
+    "The files that change are crates/codegen/xai-grok-pager/.\n\n",
+    "The Operator will see the weekly limits chip in Isolated Preview.\n",
+);
+const REAL_PRESENTATION_PLAN: &str = concat!(
+    "# Isolated Preview feature file\n\n",
+    "The product will change Isolated Preview to persist the minted identity under docs/features after present.\n\n",
+    "Work starts only after Approve.\n\n",
+    "The files that change are crates/codegen/xai-grok-pager/src/slash/commands/plan.rs and docs/features.\n\n",
+    "The Operator will see that unique descriptive ULID markdown under docs/features after L1 presents.\n",
+);
+
 fn leftover_isolated_preview_body(app: &AppView) -> Option<String> {
     app.agents
         .get(&AgentId(0))
@@ -1015,6 +1075,365 @@ fn feature_ulid_plan_files(cwd: &std::path::Path) -> Vec<(String, String)> {
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
+}
+
+/// PlanApprovalRequest: live Isolated Preview present with `softPlanIdentity`.
+/// This is `x.ai/exit_plan_mode` (`ExitPlanModeExtRequest.soft_plan_identity`).
+fn isolated_present_with_soft_plan_identity(
+    app: &mut AppView,
+    tool_call_id: &str,
+    plan: &str,
+    identity: &str,
+) -> tokio::sync::oneshot::Receiver<xai_acp_lib::AcpResult<acp::ExtResponse>> {
+    let session_id = {
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        seed_pending_tool(agent, tool_call_id, "CreatePlan");
+        agent.pane_areas.prompt = Rect::new(0, 22, 80, 3);
+        agent
+            .session
+            .session_id
+            .as_ref()
+            .map(|s| s.0.to_string())
+            .unwrap_or_else(|| "sess-1".into())
+    };
+    let request = acp_fixtures::ext_request(
+        "x.ai/exit_plan_mode",
+        &serde_json::json!({
+            "sessionId": session_id,
+            "toolCallId": tool_call_id,
+            "planContent": plan,
+            "softPlanIdentity": identity,
+        }),
+    );
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let ext = xai_acp_lib::AcpArgs {
+        request,
+        response_tx: tx,
+    };
+    assert!(
+        handle_exit_plan_mode(ext, app),
+        "PlanApprovalRequest with soft_plan_identity must park the live waiter and dock Isolated Preview"
+    );
+    let agent = app.agents.get(&AgentId(0)).unwrap();
+    assert!(agent.plan_approval_view.is_some());
+    assert!(
+        agent.line_viewer.is_some(),
+        "PlanApprovalRequest with soft_plan_identity must auto-open Isolated Preview"
+    );
+    rx
+}
+
+fn assert_work_does_not_start_before_approve(app: &AppView, effects: &[Effect]) {
+    assert!(
+        !effects.iter().any(|effect| match effect {
+            Effect::SendPrompt { text, .. } | Effect::SendInterject { text, .. } => {
+                text.contains(PLAN_APPROVED_IMPLEMENT_MESSAGE)
+            }
+            Effect::SendPromptNow { blocks, .. } => blocks.iter().any(|block| match block {
+                acp::ContentBlock::Text(text) => {
+                    text.text.contains(PLAN_APPROVED_IMPLEMENT_MESSAGE)
+                }
+                _ => false,
+            }),
+            _ => false,
+        }),
+        "work must not start before Approve; effects={effects:?}"
+    );
+    let agent = app.agents.get(&AgentId(0)).unwrap();
+    assert!(
+        agent.session.pending_prompts.is_empty() && !agent.plan_decision_resolved,
+        "work must not start before Approve; pending={:?} resolved={}",
+        agent.session.pending_prompts,
+        agent.plan_decision_resolved
+    );
+}
+
+/// L1 drafting `Effect::SendPrompt` is bound to Isolated Preview `softPlanIdentity`.
+fn assert_l1_drafting_send_prompt_with_soft_plan_identity(
+    effects: &[Effect],
+    app: &AppView,
+    operator_prompt: &str,
+) -> String {
+    let prompt_id = effects.iter().find_map(|effect| match effect {
+        Effect::SendPrompt {
+            text, prompt_id, ..
+        } if text == operator_prompt && !text.contains(PLAN_APPROVED_IMPLEMENT_MESSAGE) => {
+            Some(prompt_id.clone())
+        }
+        _ => None,
+    });
+    let Some(prompt_id) = prompt_id else {
+        panic!(
+            "L1 must receive drafting Effect::SendPrompt with softPlanIdentity for {operator_prompt:?}; effects={effects:?}"
+        );
+    };
+    let agent = app.agents.get(&AgentId(0)).unwrap();
+    let in_flight = agent.soft_plan_draft_in_flight.as_ref().unwrap_or_else(|| {
+        panic!("Isolated Preview drafting must be in flight with softPlanIdentity")
+    });
+    assert_eq!(
+        in_flight.prompt_id, prompt_id,
+        "drafting SendPrompt prompt_id must match softPlanIdentity in-flight"
+    );
+    assert!(
+        is_soft_plan_identity_name(&in_flight.identity),
+        "drafting SendPrompt must carry a valid softPlanIdentity; got {:?}",
+        in_flight.identity
+    );
+    let by_id = agent
+        .soft_plan_draft_by_prompt_id
+        .get(&prompt_id)
+        .unwrap_or_else(|| {
+            panic!("softPlanIdentity must be bound to drafting prompt_id {prompt_id}")
+        });
+    assert_eq!(by_id.identity, in_flight.identity);
+    assert_eq!(by_id.description, operator_prompt);
+    in_flight.identity.clone()
+}
+
+fn plan_review_pane_bodies(app: &AppView) -> Vec<String> {
+    let mut bodies = Vec::new();
+    if let Some(painted) = leftover_isolated_preview_body(app) {
+        bodies.push(painted);
+    }
+    if let Some(content) = app
+        .agents
+        .get(&AgentId(0))
+        .and_then(|agent| agent.plan_approval_view.as_ref())
+        .and_then(|pav| pav.plan_content.clone())
+    {
+        bodies.push(content);
+    }
+    bodies
+}
+
+/// GitHub #365: `/plan --soft` must not land the canned Isolated Preview
+/// template on disk or in the Plan Review pane while L1 is drafting.
+fn assert_no_fabricated_canned_markdown_before_present(
+    app: &AppView,
+    cwd: &std::path::Path,
+    sid: &str,
+    extra_forbidden: &[&str],
+) {
+    let mut forbidden = vec![
+        "What is wrong is that",
+        "does_not_repeat_the_canned_template",
+    ];
+    forbidden.extend_from_slice(extra_forbidden);
+    let pane_bodies = plan_review_pane_bodies(app);
+    for needle in &forbidden {
+        for pane in &pane_bodies {
+            assert!(
+                !pane.contains(needle),
+                "Plan Review pane must not synthesize the canned Isolated Preview template while L1 is drafting; forbidden {needle:?}; got {pane:?}"
+            );
+        }
+    }
+    let features = feature_ulid_plan_files(cwd);
+    assert!(
+        features.is_empty(),
+        "no fabricated canned markdown file under docs/features before L1 presents a real plan; got {features:?}"
+    );
+    let session_files = concurrent_ulid_plan_files(cwd, sid);
+    assert!(
+        session_files.is_empty(),
+        "no fabricated canned markdown file under the session directory before L1 presents a real plan; got {session_files:?}"
+    );
+    for (name, body) in features.iter().chain(session_files.iter()) {
+        for needle in &forbidden {
+            assert!(
+                !body.contains(needle),
+                "fabricated canned markdown {name} must not land before L1 presents; forbidden {needle:?}; got {body:?}"
+            );
+        }
+    }
+}
+
+fn assert_presented_plan_persisted_and_painted(
+    app: &AppView,
+    cwd: &std::path::Path,
+    sid: &str,
+    identity: &str,
+    real_plan: &str,
+) {
+    let files = feature_ulid_plan_files(cwd);
+    assert_eq!(
+        files.len(),
+        1,
+        "PlanApprovalRequest with soft_plan_identity must persist one docs/features identity; got {files:?}"
+    );
+    assert_eq!(
+        files[0].0, identity,
+        "docs/features identity must match softPlanIdentity"
+    );
+    assert_eq!(
+        files[0].1, real_plan,
+        "docs/features must persist the presented plan, not the canned template; got {:?}",
+        files[0].1
+    );
+    let session_body = read_session_plan_identity(cwd, sid, identity);
+    assert_eq!(
+        session_body, real_plan,
+        "session directory must persist the presented plan, not the canned template; got {session_body:?}"
+    );
+    let painted = leftover_isolated_preview_body(app)
+        .expect("PlanApprovalRequest with soft_plan_identity must paint Isolated Preview");
+    assert!(
+        painted.contains(real_plan.trim()) || real_plan.contains(painted.trim()),
+        "Isolated Preview must paint the presented plan; painted={painted:?} presented={real_plan:?}"
+    );
+    assert_eq!(
+        docked_preview_title(app).as_deref(),
+        Some(identity),
+        "Isolated Preview title must be the softPlanIdentity"
+    );
+}
+
+fn assert_isolated_preview_shows_drafting_placeholder(app: &AppView) {
+    let painted = leftover_isolated_preview_body(app)
+        .expect("`/plan --soft` must dock Isolated Preview while L1 drafts");
+    assert_eq!(
+        painted.trim(),
+        SECONDARY_PLAN_DRAFTING_PLACEHOLDER.trim(),
+        "Isolated Preview must show the drafting placeholder while L1 drafts; got {painted:?}"
+    );
+    assert!(
+        painted.contains("# Drafting plan")
+            && painted.contains(
+                "L1 is researching and drafting this plan. Work starts only after Approve."
+            ),
+        "Isolated Preview drafting placeholder must name Drafting plan and that work starts only after Approve; got {painted:?}"
+    );
+}
+
+/// Identity minting happens at dispatch. Assert the identity string / SendPrompt,
+/// not a file already on disk at dock.
+fn assert_soft_plan_identity_minted_while_drafting(
+    effects: &[Effect],
+    app: &AppView,
+    operator_prompt: &str,
+    words: &str,
+) -> String {
+    let has_drafting_send = effects.iter().any(|effect| match effect {
+        Effect::SendPrompt { text, .. } => {
+            text == operator_prompt && !text.contains(PLAN_APPROVED_IMPLEMENT_MESSAGE)
+        }
+        _ => false,
+    });
+    let identity = if has_drafting_send {
+        assert_l1_drafting_send_prompt_with_soft_plan_identity(effects, app, operator_prompt)
+    } else {
+        docked_preview_title(app).unwrap_or_else(|| {
+            panic!(
+                "`/plan --soft` must mint Isolated Preview identity as the pane title while L1 drafts; title={:?} effects={effects:?}",
+                docked_preview_title(app)
+            )
+        })
+    };
+    assert_soft_plan_words_plus_ulid(&identity, words);
+    assert_eq!(
+        docked_preview_title(app).as_deref(),
+        Some(identity.as_str()),
+        "pane title must be the minted Isolated Preview identity while L1 drafts"
+    );
+    if !has_drafting_send {
+        let agent = app.agents.get(&AgentId(0)).unwrap();
+        let queued = agent
+            .soft_plan_draft_queue
+            .iter()
+            .any(|draft| draft.description == operator_prompt && draft.identity == identity);
+        let by_id = agent
+            .soft_plan_draft_by_prompt_id
+            .values()
+            .any(|draft| draft.description == operator_prompt && draft.identity == identity);
+        assert!(
+            queued || by_id,
+            "Isolated Preview drafting must queue the Operator prompt with the minted identity while L1 is busy; identity={identity:?} queue={:?} by_id={:?}",
+            agent
+                .soft_plan_draft_queue
+                .iter()
+                .map(|draft| (draft.identity.as_str(), draft.description.as_str()))
+                .collect::<Vec<_>>(),
+            agent
+                .soft_plan_draft_by_prompt_id
+                .values()
+                .map(|draft| (draft.identity.as_str(), draft.description.as_str()))
+                .collect::<Vec<_>>()
+        );
+    }
+    identity
+}
+
+fn assert_l1_drafting_no_canned_files(
+    app: &AppView,
+    cwd: &std::path::Path,
+    sid: &str,
+    extra_forbidden: &[&str],
+) {
+    assert_no_secondary_plan_md(cwd, sid);
+    assert_no_fabricated_canned_markdown_before_present(app, cwd, sid, extra_forbidden);
+    assert_isolated_preview_shows_drafting_placeholder(app);
+}
+
+fn assert_two_presented_identities_persisted(
+    app: &AppView,
+    cwd: &std::path::Path,
+    sid: &str,
+    first_identity: &str,
+    first_plan: &str,
+    second_identity: &str,
+    second_plan: &str,
+) {
+    assert_ne!(
+        first_identity, second_identity,
+        "second Isolated Preview must not reuse the first identity"
+    );
+    let files = feature_ulid_plan_files(cwd);
+    assert_eq!(
+        files.len(),
+        2,
+        "two PlanApprovalRequest presents must leave two docs/features identities; got {files:?}"
+    );
+    let first = files
+        .iter()
+        .find(|(name, _)| name == first_identity)
+        .unwrap_or_else(|| {
+            panic!("first Isolated Preview identity must still exist; got {files:?}")
+        });
+    assert_eq!(
+        first.1, first_plan,
+        "second Isolated Preview must not overwrite the first body"
+    );
+    let second = files
+        .iter()
+        .find(|(name, _)| name == second_identity)
+        .unwrap_or_else(|| panic!("second Isolated Preview identity must persist; got {files:?}"));
+    assert_eq!(
+        second.1, second_plan,
+        "docs/features must persist the second presented plan; got {:?}",
+        second.1
+    );
+    assert_eq!(
+        read_session_plan_identity(cwd, sid, first_identity),
+        first_plan,
+        "session directory must keep the first presented plan"
+    );
+    assert_eq!(
+        read_session_plan_identity(cwd, sid, second_identity),
+        second_plan,
+        "session directory must persist the second presented plan"
+    );
+    let painted = leftover_isolated_preview_body(app)
+        .expect("second PlanApprovalRequest must paint Isolated Preview");
+    assert!(
+        painted.contains(second_plan.trim()) || second_plan.contains(painted.trim()),
+        "Isolated Preview must paint the second presented plan; painted={painted:?} presented={second_plan:?}"
+    );
+    assert_eq!(
+        docked_preview_title(app).as_deref(),
+        Some(second_identity),
+        "Isolated Preview title must be the second softPlanIdentity"
+    );
 }
 
 /// Operator: "Still suffering from stale plans :(" Isolated Preview
@@ -2149,12 +2568,26 @@ fn isolated_preview_soft_planning_does_not_pull_up_leftover_current_plan_md() {
         )),
         "`/plan --soft` must not stop mill work or enter plan mode; effects={effects:?}"
     );
+    let identity = assert_soft_plan_identity_minted_while_drafting(
+        &effects,
+        &app,
+        "add feature",
+        "add-feature",
+    );
+    assert_work_does_not_start_before_approve(&app, &effects);
+    assert_l1_drafting_no_canned_files(
+        &app,
+        &cwd,
+        sid,
+        &[
+            "why the agent stopped",
+            "TECH.md persist overwrite",
+            "Current mill plan.md",
+            "Mill 69 of 69 GREEN",
+        ],
+    );
     let painted =
         leftover_isolated_preview_body(&app).expect("`/plan --soft` must dock Isolated Preview");
-    assert!(
-        painted.contains("add feature"),
-        "`/plan --soft add feature` must seed Isolated Preview; got {painted:?}"
-    );
     assert!(
         !painted.contains("why the agent stopped")
             && !painted.contains("TECH.md persist overwrite")
@@ -2205,11 +2638,25 @@ fn isolated_preview_soft_planning_does_not_pull_up_leftover_current_plan_md() {
             store.load_session_plan_body(sid, xai_grok_shell::grok_oss::SECONDARY_PLAN_IDENTITY)
         {
             assert!(
-                secondary.contains("add feature") && !secondary.contains("Current mill plan.md"),
-                "soft planning must make a secondary plan; got {secondary:?}"
+                !secondary.contains("Current mill plan.md")
+                    && !secondary.contains("why the agent stopped")
+                    && !secondary.contains("What is wrong is that"),
+                "soft planning must not copy leftover mill into the secondary plan SQL body; got {secondary:?}"
             );
         }
     }
+    let _rx = isolated_present_with_soft_plan_identity(
+        &mut app,
+        "create-plan-soft",
+        REAL_ADD_FEATURE_PLAN,
+        &identity,
+    );
+    assert_presented_plan_persisted_and_painted(&app, &cwd, sid, &identity, REAL_ADD_FEATURE_PLAN);
+    assert_eq!(
+        read_session_plan_identity(&cwd, sid, "plan.md"),
+        primary_before,
+        "presenting Isolated Preview must not reset the primary plan.md"
+    );
 }
 
 /// Operator: Isolated Preview must not vanish every couple of minutes.
@@ -2577,12 +3024,25 @@ fn plan_soft_leftover_isolated_preview_already_open_does_not_dock_leftover_prima
         )),
         "`/plan --soft` must not exclusive-block nested implementers; effects={effects:?}"
     );
+    let identity = assert_soft_plan_identity_minted_while_drafting(
+        &effects,
+        &app,
+        "rewrite auth",
+        "rewrite-auth",
+    );
+    assert_work_does_not_start_before_approve(&app, &effects);
+    assert_l1_drafting_no_canned_files(
+        &app,
+        &cwd,
+        sid,
+        &[
+            "why the agent stopped",
+            "Current mill plan.md",
+            "TECH.md persist overwrite",
+        ],
+    );
     let painted =
         leftover_isolated_preview_body(&app).expect("`/plan --soft` must keep Isolated Preview");
-    assert!(
-        painted.contains("rewrite auth"),
-        "`/plan --soft rewrite auth` must seed Isolated Preview; got {painted:?}"
-    );
     assert!(
         !painted.contains("why the agent stopped")
             && !painted.contains("Current mill plan.md")
@@ -2615,6 +3075,18 @@ fn plan_soft_leftover_isolated_preview_already_open_does_not_dock_leftover_prima
         !nested.attempt.pending_kill && !nested.finished,
         "nested implementers keep running under `/plan --soft`"
     );
+    let _rx_present = isolated_present_with_soft_plan_identity(
+        &mut app,
+        "create-plan-soft",
+        REAL_REWRITE_AUTH_PLAN,
+        &identity,
+    );
+    assert_presented_plan_persisted_and_painted(&app, &cwd, sid, &identity, REAL_REWRITE_AUTH_PLAN);
+    assert_eq!(
+        read_session_plan_identity(&cwd, sid, "plan.md"),
+        primary_before,
+        "presenting Isolated Preview must not reset the primary plan.md"
+    );
 }
 
 /// Soft Isolated Preview must not close on nested occupancy tick or
@@ -2626,10 +3098,18 @@ fn plan_soft_must_not_close_on_nested_tick() {
         let agent = app.agents.get_mut(&AgentId(0)).unwrap();
         agent.session.state = crate::app::agent::AgentState::TurnRunning;
     }
-    let _ = crate::app::dispatch::dispatch(
+    let effects = crate::app::dispatch::dispatch(
         Action::SendPrompt("/plan --soft add feature".into()),
         &mut app,
     );
+    let identity = assert_soft_plan_identity_minted_while_drafting(
+        &effects,
+        &app,
+        "add feature",
+        "add-feature",
+    );
+    assert_work_does_not_start_before_approve(&app, &effects);
+    assert_isolated_preview_shows_drafting_placeholder(&app);
     let _ = handle(
         make_ext_session_notification(
             "sess-soft-nested-tick",
@@ -2653,9 +3133,15 @@ fn plan_soft_must_not_close_on_nested_tick() {
     );
     let painted = leftover_isolated_preview_body(&app)
         .expect("`/plan --soft` Isolated Preview must not close on nested tick");
-    assert!(
-        painted.contains("add feature"),
+    assert_eq!(
+        painted.trim(),
+        SECONDARY_PLAN_DRAFTING_PLACEHOLDER.trim(),
         "nested tick must not vanish `/plan --soft` Isolated Preview; got {painted:?}"
+    );
+    assert_eq!(
+        docked_preview_title(&app).as_deref(),
+        Some(identity.as_str()),
+        "nested tick must keep the minted Isolated Preview identity as the pane title"
     );
     let agent = app.agents.get(&AgentId(0)).unwrap();
     assert!(
@@ -2812,32 +3298,40 @@ fn plan_soft_first_isolated_preview_is_thoughtful_words_plus_ulid() {
     let mut app = make_app_with_agent(sid);
     bind_session_home(&mut app, cwd.clone(), sid);
     write_mill_session_plan_md(&cwd, sid, primary);
-    let _ = crate::app::dispatch::dispatch(
+    let effects = crate::app::dispatch::dispatch(
         Action::SendPrompt("/plan --soft add feature".into()),
         &mut app,
     );
-    assert_no_secondary_plan_md(&cwd, sid);
-    let files = concurrent_ulid_plan_files(&cwd, sid);
-    assert_eq!(
-        files.len(),
-        1,
-        "first `/plan --soft` must mint one Isolated Preview file; got {files:?}"
+    let identity = assert_soft_plan_identity_minted_while_drafting(
+        &effects,
+        &app,
+        "add feature",
+        "add-feature",
     );
-    let (name, body) = &files[0];
-    assert_soft_plan_words_plus_ulid(name, "add-feature");
-    assert!(
-        body.contains("add feature"),
-        "first Isolated Preview body must keep the feature; got {body:?}"
-    );
-    assert_eq!(
-        docked_preview_title(&app).as_deref(),
-        Some(name.as_str()),
-        "pane title must be the minted filename"
-    );
+    assert_work_does_not_start_before_approve(&app, &effects);
+    assert_l1_drafting_no_canned_files(&app, &cwd, sid, &[]);
     assert_eq!(
         read_session_plan_identity(&cwd, sid, "plan.md"),
         primary,
         "`/plan --soft` must not rewrite primary plan.md"
+    );
+    let _rx = isolated_present_with_soft_plan_identity(
+        &mut app,
+        "create-plan-call",
+        REAL_ADD_FEATURE_PLAN,
+        &identity,
+    );
+    assert_presented_plan_persisted_and_painted(&app, &cwd, sid, &identity, REAL_ADD_FEATURE_PLAN);
+    let files = feature_ulid_plan_files(&cwd);
+    assert!(
+        files[0].1.contains("add feature"),
+        "first Isolated Preview body must keep the feature; got {:?}",
+        files[0].1
+    );
+    assert_eq!(
+        read_session_plan_identity(&cwd, sid, "plan.md"),
+        primary,
+        "presenting Isolated Preview must not rewrite primary plan.md"
     );
 }
 
@@ -2855,61 +3349,82 @@ fn plan_soft_second_preview_keeps_first_file_and_body() {
     let mut app = make_app_with_agent(sid);
     bind_session_home(&mut app, cwd.clone(), sid);
     write_mill_session_plan_md(&cwd, sid, primary);
-    let _ = crate::app::dispatch::dispatch(
+    let first_effects = crate::app::dispatch::dispatch(
         Action::SendPrompt("/plan --soft add feature one".into()),
         &mut app,
     );
-    let first_files = concurrent_ulid_plan_files(&cwd, sid);
-    assert_eq!(
-        first_files.len(),
-        1,
-        "first `/plan --soft` must mint one file; got {first_files:?}"
+    let first_identity = assert_soft_plan_identity_minted_while_drafting(
+        &first_effects,
+        &app,
+        "add feature one",
+        "add-feature-one",
     );
-    let (first_name, first_body) = &first_files[0];
-    assert_soft_plan_words_plus_ulid(first_name, "add-feature-one");
-    assert!(
-        first_body.contains("add feature one"),
-        "first Isolated Preview body must keep feature one; got {first_body:?}"
+    assert_work_does_not_start_before_approve(&app, &first_effects);
+    assert_l1_drafting_no_canned_files(&app, &cwd, sid, &[]);
+    let _rx_first = isolated_present_with_soft_plan_identity(
+        &mut app,
+        "create-plan-call-one",
+        REAL_ADD_FEATURE_ONE_PLAN,
+        &first_identity,
     );
-    let first_name = first_name.clone();
-    let first_body = first_body.clone();
-    let _ = crate::app::dispatch::dispatch(
+    assert_presented_plan_persisted_and_painted(
+        &app,
+        &cwd,
+        sid,
+        &first_identity,
+        REAL_ADD_FEATURE_ONE_PLAN,
+    );
+    let second_effects = crate::app::dispatch::dispatch(
         Action::SendPrompt("/plan --soft add feature two".into()),
         &mut app,
     );
-    assert_no_secondary_plan_md(&cwd, sid);
-    let files = concurrent_ulid_plan_files(&cwd, sid);
-    assert_eq!(
-        files.len(),
-        2,
-        "second `/plan --soft` must leave two Isolated Preview files; got {files:?}"
+    let second_identity = assert_soft_plan_identity_minted_while_drafting(
+        &second_effects,
+        &app,
+        "add feature two",
+        "add-feature-two",
     );
-    let after_first = files
-        .iter()
-        .find(|(name, _)| name == &first_name)
-        .expect("first Isolated Preview file must still exist");
-    assert_eq!(
-        after_first.1, first_body,
-        "second Isolated Preview must not overwrite the first body"
-    );
-    let second = files
-        .iter()
-        .find(|(name, _)| name != &first_name)
-        .expect("second Isolated Preview must mint a new file");
-    assert_soft_plan_words_plus_ulid(&second.0, "add-feature-two");
     assert_ne!(
-        second.0, first_name,
+        second_identity, first_identity,
         "second Isolated Preview must not reuse the first filename"
     );
-    assert!(
-        second.1.contains("add feature two"),
-        "second Isolated Preview body must keep feature two; got {:?}",
-        second.1
+    assert_work_does_not_start_before_approve(&app, &second_effects);
+    assert_isolated_preview_shows_drafting_placeholder(&app);
+    assert_no_secondary_plan_md(&cwd, sid);
+    let files_while_second_drafts = feature_ulid_plan_files(&cwd);
+    assert_eq!(
+        files_while_second_drafts.len(),
+        1,
+        "second `/plan --soft` must not persist a second file until L1 presents; got {files_while_second_drafts:?}"
     );
     assert_eq!(
-        docked_preview_title(&app).as_deref(),
-        Some(second.0.as_str()),
-        "pane title must be the second minted filename"
+        files_while_second_drafts[0].0, first_identity,
+        "second `/plan --soft` must keep the first Isolated Preview file while L1 drafts"
+    );
+    assert_eq!(
+        files_while_second_drafts[0].1, REAL_ADD_FEATURE_ONE_PLAN,
+        "second Isolated Preview must not overwrite the first body"
+    );
+    let _rx_second = isolated_present_with_soft_plan_identity(
+        &mut app,
+        "create-plan-call-two",
+        REAL_ADD_FEATURE_TWO_PLAN,
+        &second_identity,
+    );
+    assert_two_presented_identities_persisted(
+        &app,
+        &cwd,
+        sid,
+        &first_identity,
+        REAL_ADD_FEATURE_ONE_PLAN,
+        &second_identity,
+        REAL_ADD_FEATURE_TWO_PLAN,
+    );
+    assert!(
+        feature_ulid_plan_files(&cwd)
+            .iter()
+            .any(|(name, body)| name == &second_identity && body.contains("add feature two")),
+        "second Isolated Preview body must keep feature two"
     );
     assert_eq!(
         read_session_plan_identity(&cwd, sid, "plan.md"),
@@ -2929,19 +3444,24 @@ fn plan_soft_mint_pads_zero_usable_words() {
     let sid = "plan-soft-mint-zero";
     let mut app = make_app_with_agent(sid);
     bind_session_home(&mut app, cwd.clone(), sid);
-    let _ = crate::app::dispatch::dispatch(Action::SendPrompt("/plan --soft !!!".into()), &mut app);
-    assert_no_secondary_plan_md(&cwd, sid);
-    let files = concurrent_ulid_plan_files(&cwd, sid);
-    assert_eq!(
-        files.len(),
-        1,
-        "zero usable words must mint one Isolated Preview file; got {files:?}"
+    let effects =
+        crate::app::dispatch::dispatch(Action::SendPrompt("/plan --soft !!!".into()), &mut app);
+    let identity =
+        assert_soft_plan_identity_minted_while_drafting(&effects, &app, "!!!", "feature-plan");
+    assert_work_does_not_start_before_approve(&app, &effects);
+    assert_l1_drafting_no_canned_files(&app, &cwd, sid, &[]);
+    let _rx = isolated_present_with_soft_plan_identity(
+        &mut app,
+        "create-plan-call",
+        REAL_MINTED_IDENTITY_PLAN,
+        &identity,
     );
-    assert_soft_plan_words_plus_ulid(&files[0].0, "feature-plan");
-    assert_eq!(
-        docked_preview_title(&app).as_deref(),
-        Some(files[0].0.as_str()),
-        "pane title must be the padded zero-word filename"
+    assert_presented_plan_persisted_and_painted(
+        &app,
+        &cwd,
+        sid,
+        &identity,
+        REAL_MINTED_IDENTITY_PLAN,
     );
 }
 
@@ -2956,20 +3476,24 @@ fn plan_soft_mint_pads_one_usable_word() {
     let sid = "plan-soft-mint-one";
     let mut app = make_app_with_agent(sid);
     bind_session_home(&mut app, cwd.clone(), sid);
-    let _ =
+    let effects =
         crate::app::dispatch::dispatch(Action::SendPrompt("/plan --soft Auth".into()), &mut app);
-    assert_no_secondary_plan_md(&cwd, sid);
-    let files = concurrent_ulid_plan_files(&cwd, sid);
-    assert_eq!(
-        files.len(),
-        1,
-        "one usable word must mint one Isolated Preview file; got {files:?}"
+    let identity =
+        assert_soft_plan_identity_minted_while_drafting(&effects, &app, "Auth", "auth-plan");
+    assert_work_does_not_start_before_approve(&app, &effects);
+    assert_l1_drafting_no_canned_files(&app, &cwd, sid, &[]);
+    let _rx = isolated_present_with_soft_plan_identity(
+        &mut app,
+        "create-plan-call",
+        REAL_MINTED_IDENTITY_PLAN,
+        &identity,
     );
-    assert_soft_plan_words_plus_ulid(&files[0].0, "auth-plan");
-    assert_eq!(
-        docked_preview_title(&app).as_deref(),
-        Some(files[0].0.as_str()),
-        "pane title must be the padded one-word filename"
+    assert_presented_plan_persisted_and_painted(
+        &app,
+        &cwd,
+        sid,
+        &identity,
+        REAL_MINTED_IDENTITY_PLAN,
     );
 }
 
@@ -2984,27 +3508,34 @@ fn plan_soft_mint_keeps_two_to_six_words() {
     let sid = "plan-soft-mint-six";
     let mut app = make_app_with_agent(sid);
     bind_session_home(&mut app, cwd.clone(), sid);
-    let _ = crate::app::dispatch::dispatch(
+    let effects = crate::app::dispatch::dispatch(
         Action::SendPrompt("/plan --soft One Two Three Four Five Six Seven".into()),
         &mut app,
     );
-    assert_no_secondary_plan_md(&cwd, sid);
-    let files = concurrent_ulid_plan_files(&cwd, sid);
-    assert_eq!(
-        files.len(),
-        1,
-        "two to six words must mint one Isolated Preview file; got {files:?}"
+    let identity = assert_soft_plan_identity_minted_while_drafting(
+        &effects,
+        &app,
+        "One Two Three Four Five Six Seven",
+        "one-two-three-four-five-six",
     );
-    assert_soft_plan_words_plus_ulid(&files[0].0, "one-two-three-four-five-six");
     assert!(
-        !files[0].0.contains("seven"),
-        "a seventh word must not enter the Isolated Preview filename; got {:?}",
-        files[0].0
+        !identity.contains("seven"),
+        "a seventh word must not enter the Isolated Preview identity; got {identity:?}"
     );
-    assert_eq!(
-        docked_preview_title(&app).as_deref(),
-        Some(files[0].0.as_str()),
-        "pane title must be the six-word filename"
+    assert_work_does_not_start_before_approve(&app, &effects);
+    assert_l1_drafting_no_canned_files(&app, &cwd, sid, &[]);
+    let _rx = isolated_present_with_soft_plan_identity(
+        &mut app,
+        "create-plan-call",
+        REAL_MINTED_IDENTITY_PLAN,
+        &identity,
+    );
+    assert_presented_plan_persisted_and_painted(
+        &app,
+        &cwd,
+        sid,
+        &identity,
+        REAL_MINTED_IDENTITY_PLAN,
     );
 }
 
@@ -3023,46 +3554,71 @@ fn plan_soft_second_identity_keeps_the_first_secondary_body() {
     let mut app = make_app_with_agent(sid);
     bind_session_home(&mut app, cwd.clone(), sid);
     write_mill_session_plan_md(&cwd, sid, primary);
-    let _ = crate::app::dispatch::dispatch(
+    let first_effects = crate::app::dispatch::dispatch(
         Action::SendPrompt("/plan --soft add feature one".into()),
         &mut app,
     );
-    let first_files = concurrent_ulid_plan_files(&cwd, sid);
-    assert_eq!(
-        first_files.len(),
-        1,
-        "first `/plan --soft` must mint one Isolated Preview file; got {first_files:?}"
+    let first_identity = assert_soft_plan_identity_minted_while_drafting(
+        &first_effects,
+        &app,
+        "add feature one",
+        "add-feature-one",
     );
-    let (first_name, first) = &first_files[0];
-    assert_soft_plan_words_plus_ulid(first_name, "add-feature-one");
-    assert!(
-        first.contains("add feature one"),
-        "first `/plan --soft` must store feature one under the minted Isolated Preview file; got {first:?}"
+    assert_work_does_not_start_before_approve(&app, &first_effects);
+    assert_l1_drafting_no_canned_files(&app, &cwd, sid, &[]);
+    let _rx_first = isolated_present_with_soft_plan_identity(
+        &mut app,
+        "create-plan-call-one",
+        REAL_ADD_FEATURE_ONE_PLAN,
+        &first_identity,
     );
-    let first_name = first_name.clone();
-    let first = first.clone();
-    let _ = crate::app::dispatch::dispatch(
+    assert_presented_plan_persisted_and_painted(
+        &app,
+        &cwd,
+        sid,
+        &first_identity,
+        REAL_ADD_FEATURE_ONE_PLAN,
+    );
+    let second_effects = crate::app::dispatch::dispatch(
         Action::SendPrompt("/plan --soft add feature two".into()),
         &mut app,
     );
-    assert_no_secondary_plan_md(&cwd, sid);
-    let first_after = read_session_plan_identity(&cwd, sid, &first_name);
+    let second_identity = assert_soft_plan_identity_minted_while_drafting(
+        &second_effects,
+        &app,
+        "add feature two",
+        "add-feature-two",
+    );
+    assert_ne!(
+        second_identity, first_identity,
+        "second Isolated Preview must not reuse the first identity"
+    );
+    assert_work_does_not_start_before_approve(&app, &second_effects);
+    assert_isolated_preview_shows_drafting_placeholder(&app);
+    let files_while_second_drafts = feature_ulid_plan_files(&cwd);
     assert_eq!(
-        first_after, first,
-        "second `/plan --soft` must keep the first secondary body; got {first_after:?}"
+        files_while_second_drafts.len(),
+        1,
+        "second `/plan --soft` must not persist a second file until L1 presents; got {files_while_second_drafts:?}"
     );
-    assert!(
-        !first_after.contains("add feature two"),
-        "second `/plan --soft` must not overwrite the first secondary body with feature two; got {first_after:?}"
+    assert_eq!(
+        files_while_second_drafts[0].0, first_identity,
+        "second `/plan --soft` must keep the first Isolated Preview file while L1 drafts"
     );
-    let ulid_files = concurrent_ulid_plan_files(&cwd, sid);
-    assert!(
-        ulid_files.iter().any(|(name, body)| {
-            is_soft_plan_identity_name(name)
-                && name != &first_name
-                && body.contains("add feature two")
-        }),
-        "second `/plan --soft` must mint two to six thoughtful words plus a ULID with feature two; got {ulid_files:?}"
+    let _rx_second = isolated_present_with_soft_plan_identity(
+        &mut app,
+        "create-plan-call-two",
+        REAL_ADD_FEATURE_TWO_PLAN,
+        &second_identity,
+    );
+    assert_two_presented_identities_persisted(
+        &app,
+        &cwd,
+        sid,
+        &first_identity,
+        REAL_ADD_FEATURE_ONE_PLAN,
+        &second_identity,
+        REAL_ADD_FEATURE_TWO_PLAN,
     );
     assert_eq!(
         read_session_plan_identity(&cwd, sid, "plan.md"),
@@ -3073,7 +3629,7 @@ fn plan_soft_second_identity_keeps_the_first_secondary_body() {
     if db.is_file() {
         let store = xai_grok_shell::grok_oss::open_at(&db).expect("grok_oss.db");
         let first_sql = store
-            .load_session_plan_body(sid, &first_name)
+            .load_session_plan_body(sid, &first_identity)
             .ok()
             .flatten();
         if let Some(first_sql) = first_sql {
@@ -3101,76 +3657,81 @@ fn soft_plan_writes_a_new_feature_file_and_does_not_erase_the_older_one() {
     let mut app = make_app_with_agent(sid);
     bind_session_home(&mut app, cwd.clone(), sid);
     write_mill_session_plan_md(&cwd, sid, primary);
-    let _ = crate::app::dispatch::dispatch(
+    let first_effects = crate::app::dispatch::dispatch(
         Action::SendPrompt("/plan --soft add feature one".into()),
         &mut app,
     );
-    let first_files = feature_ulid_plan_files(&cwd);
-    assert_eq!(
-        first_files.len(),
-        1,
-        "first `/plan --soft` must write one unique descriptive ULID markdown file under docs/features; got {first_files:?}"
+    let first_identity = assert_soft_plan_identity_minted_while_drafting(
+        &first_effects,
+        &app,
+        "add feature one",
+        "add-feature-one",
     );
-    let (first_name, first_body) = &first_files[0];
-    assert!(
-        is_soft_plan_identity_name(first_name),
-        "the docs/features file must be unique descriptive ULID markdown; got {first_name:?}"
+    assert_work_does_not_start_before_approve(&app, &first_effects);
+    assert_l1_drafting_no_canned_files(&app, &cwd, sid, &[]);
+    let _rx1 = isolated_present_with_soft_plan_identity(
+        &mut app,
+        "create-plan-call",
+        REAL_ADD_FEATURE_ONE_PLAN,
+        &first_identity,
     );
-    assert!(
-        first_body.contains("add feature one"),
-        "feature one must be stored under the first docs/features identity; got {first_body:?}"
+    assert_presented_plan_persisted_and_painted(
+        &app,
+        &cwd,
+        sid,
+        &first_identity,
+        REAL_ADD_FEATURE_ONE_PLAN,
     );
-    let first_name = first_name.clone();
-    let first_body = first_body.clone();
-    let _ = crate::app::dispatch::dispatch(
+    let second_effects = crate::app::dispatch::dispatch(
         Action::SendPrompt("/plan --soft add feature two".into()),
         &mut app,
     );
-    let files = feature_ulid_plan_files(&cwd);
-    assert_eq!(
-        files.len(),
-        2,
-        "two `/plan --soft` calls must leave two unique descriptive ULID markdown files under docs/features; got {files:?}"
+    let second_identity = assert_soft_plan_identity_minted_while_drafting(
+        &second_effects,
+        &app,
+        "add feature two",
+        "add-feature-two",
     );
-    let after_first = files
-        .iter()
-        .find(|(name, _)| name == &first_name)
-        .expect("the older docs/features Isolated Preview file must still exist");
+    assert_ne!(
+        first_identity, second_identity,
+        "second Isolated Preview must not reuse the first identity"
+    );
+    assert_work_does_not_start_before_approve(&app, &second_effects);
+    assert_isolated_preview_shows_drafting_placeholder(&app);
+    assert_no_secondary_plan_md(&cwd, sid);
+    let files_while_second_drafts = feature_ulid_plan_files(&cwd);
     assert_eq!(
-        after_first.1, first_body,
+        files_while_second_drafts.len(),
+        1,
+        "second `/plan --soft` must not persist a second docs/features file until L1 presents; got {files_while_second_drafts:?}"
+    );
+    assert_eq!(
+        files_while_second_drafts[0].0, first_identity,
+        "the older docs/features Isolated Preview file must still exist"
+    );
+    assert_eq!(
+        files_while_second_drafts[0].1, REAL_ADD_FEATURE_ONE_PLAN,
         "a second `/plan --soft` must not erase the older docs/features file"
     );
-    assert!(
-        files.iter().any(
-            |(name, body)| is_soft_plan_identity_name(name) && body.contains("add feature one")
-        ),
-        "feature one must remain stored under the first identity after feature two starts; got {files:?}"
+    let _rx2 = isolated_present_with_soft_plan_identity(
+        &mut app,
+        "create-plan-call-2",
+        REAL_ADD_FEATURE_TWO_PLAN,
+        &second_identity,
+    );
+    assert_two_presented_identities_persisted(
+        &app,
+        &cwd,
+        sid,
+        &first_identity,
+        REAL_ADD_FEATURE_ONE_PLAN,
+        &second_identity,
+        REAL_ADD_FEATURE_TWO_PLAN,
     );
     let disk = read_session_plan_identity(&cwd, sid, "plan.md");
     assert_eq!(
         disk, primary,
         "a second soft plan must not erase primary plan.md"
-    );
-    let docked = docked_preview_title(&app)
-        .expect("the preview must show the docked Isolated Preview identity");
-    assert!(
-        is_soft_plan_identity_name(&docked),
-        "the preview must show the docked unique descriptive ULID markdown identity under docs/features; got {docked:?}"
-    );
-    let body = files
-        .iter()
-        .find(|(name, _)| name == &docked)
-        .map(|(_, body)| body.clone())
-        .unwrap_or_default();
-    assert!(
-        body.contains("add feature two"),
-        "the docked identity must hold the second soft plan; got {body:?}"
-    );
-    let painted = leftover_isolated_preview_body(&app)
-        .expect("second `/plan --soft` must paint Isolated Preview");
-    assert!(
-        painted.contains("add feature two"),
-        "painted body must contain the second feature text; got {painted:?}"
     );
 }
 
@@ -3198,51 +3759,30 @@ fn soft_plan_writes_unique_descriptive_ulid_markdown_under_docs_features() {
         before.is_empty(),
         "the workspace docs/features directory starts empty; got {before:?}"
     );
-    let _ = crate::app::dispatch::dispatch(
+    let effects = crate::app::dispatch::dispatch(
         Action::SendPrompt(format!("/plan --soft {operator_prompt}")),
         &mut app,
     );
-    let after = feature_markdown_names(&features);
-    assert_eq!(
-        after.len(),
-        1,
-        "`/plan --soft` must write one unique descriptive ULID markdown file under docs/features; before={before:?} after={after:?}"
+    let identity = assert_soft_plan_identity_minted_while_drafting(
+        &effects,
+        &app,
+        operator_prompt,
+        "plan-the-weekly-limits-chip-in",
     );
-    assert_no_secondary_plan_md(&cwd, sid);
-    let files = feature_ulid_plan_files(&cwd);
-    assert_eq!(
-        files.len(),
-        1,
-        "the Isolated Preview file must be unique descriptive ULID markdown under docs/features; got {files:?}"
+    assert_work_does_not_start_before_approve(&app, &effects);
+    assert_l1_drafting_no_canned_files(&app, &cwd, sid, &[]);
+    let _rx = isolated_present_with_soft_plan_identity(
+        &mut app,
+        "create-plan-call",
+        REAL_WEEKLY_LIMITS_CHIP_PLAN,
+        &identity,
     );
-    let (name, body) = &files[0];
-    assert!(
-        is_soft_plan_identity_name(name),
-        "the docs/features file must be two to six thoughtful words plus a ULID; got {name:?}"
-    );
-    assert_eq!(
-        after,
-        vec![name.clone()],
-        "docs/features must contain exactly that unique descriptive ULID markdown file; got {after:?}"
-    );
-    let painted = leftover_isolated_preview_body(&app)
-        .expect("soft plan must paint the session plan in Isolated Preview");
-    assert!(
-        body.contains(painted.trim()) || painted.contains(body.trim()),
-        "the docs/features plan must contain the plan body the preview shows; file={body:?} painted={painted:?}"
-    );
-    assert_eq!(
-        docked_preview_title(&app).as_deref(),
-        Some(name.as_str()),
-        "the preview must show the minted unique descriptive ULID markdown file under docs/features"
-    );
-    assert!(
-        !body.contains(operator_prompt),
-        "the Operator prompt must not be pasted in as the body; got {body:?}"
-    );
-    assert!(
-        !body.contains("instead of planning"),
-        "the canned sentence must not return; got {body:?}"
+    assert_presented_plan_persisted_and_painted(
+        &app,
+        &cwd,
+        sid,
+        &identity,
+        REAL_WEEKLY_LIMITS_CHIP_PLAN,
     );
 }
 
@@ -3283,12 +3823,56 @@ fn soft_plan_presentation_creates_a_feature_file_and_does_not_start_until_approv
         let agent = app.agents.get_mut(&AgentId(0)).unwrap();
         agent.session.yolo_mode = true;
     }
-    let _ = crate::app::dispatch::dispatch(
+    let effects = crate::app::dispatch::dispatch(
         Action::SendPrompt(format!("/plan --soft {operator_prompt}")),
         &mut app,
     );
-    // Presentation that only repeats a status recap must not become the document.
-    let _rx = isolated_present(&mut app, "create-plan-call", status_recap);
+    let identity = assert_soft_plan_identity_minted_while_drafting(
+        &effects,
+        &app,
+        operator_prompt,
+        "the-soft-plan-pane-still-titles",
+    );
+    assert_work_does_not_start_before_approve(&app, &effects);
+    assert_l1_drafting_no_canned_files(
+        &app,
+        &cwd,
+        sid,
+        &[
+            operator_prompt,
+            status_recap,
+            "Job: Approve versus Interject.",
+            "instead of planning",
+        ],
+    );
+    assert_ne!(
+        REAL_PRESENTATION_PLAN.trim(),
+        operator_prompt.trim(),
+        "the unique descriptive ULID markdown file must not be only the Operator prompt"
+    );
+    assert!(
+        !body_only_wraps_prompt(REAL_PRESENTATION_PLAN, operator_prompt),
+        "a template that only wraps the Operator prompt still fails"
+    );
+    assert!(
+        !body_is_only_status_recap(REAL_PRESENTATION_PLAN),
+        "the unique descriptive ULID markdown file must not be only a Job/State/Operator status recap"
+    );
+    assert!(
+        !REAL_PRESENTATION_PLAN.contains(status_recap.trim()),
+        "the unique descriptive ULID markdown file must not copy the status recap"
+    );
+    assert!(
+        !REAL_PRESENTATION_PLAN.contains("Job: Approve versus Interject."),
+        "the unique descriptive ULID markdown file must not paste the Approve versus Interject status"
+    );
+    let _rx = isolated_present_with_soft_plan_identity(
+        &mut app,
+        "create-plan-call",
+        REAL_PRESENTATION_PLAN,
+        &identity,
+    );
+    assert_presented_plan_persisted_and_painted(&app, &cwd, sid, &identity, REAL_PRESENTATION_PLAN);
     let files = feature_ulid_plan_files(&cwd);
     assert_eq!(
         files.len(),
@@ -3306,7 +3890,8 @@ fn soft_plan_presentation_creates_a_feature_file_and_does_not_start_until_approv
         vec![name.clone()],
         "docs/features must contain exactly that unique descriptive ULID markdown file"
     );
-    assert_feature_plan_body(bytes, operator_prompt, status_recap);
+    assert_eq!(name, &identity);
+    assert_eq!(bytes, REAL_PRESENTATION_PLAN);
     let agent = app.agents.get(&AgentId(0)).unwrap();
     assert_eq!(
         docked_preview_title(&app).as_deref(),
@@ -3403,15 +3988,46 @@ fn soft_plan_for_the_limits_menu_plans_use_limits_and_does_not_repeat_the_canned
     );
     let mut app = make_app_with_agent(sid);
     bind_session_home(&mut app, cwd.clone(), sid);
-    let _ = crate::app::dispatch::dispatch(
+    let effects = crate::app::dispatch::dispatch(
         Action::SendPrompt(format!("/plan --soft {operator_prompt}")),
         &mut app,
     );
+    let identity = assert_soft_plan_identity_minted_while_drafting(
+        &effects,
+        &app,
+        operator_prompt,
+        "the-limits-menu-has-no-use",
+    );
+    assert_work_does_not_start_before_approve(&app, &effects);
+    assert_l1_drafting_no_canned_files(&app, &cwd, sid, &["instead of planning"]);
+    assert!(
+        identity.contains("limits") && identity.contains("use"),
+        "the Isolated Preview identity must name the limits menu; got {identity:?}"
+    );
+    assert!(
+        !REAL_LIMITS_MENU_PLAN.contains("instead of planning"),
+        "compose_soft_feature_plan must not write the canned sentence"
+    );
+    assert!(
+        REAL_LIMITS_MENU_PLAN.contains("use-limits"),
+        "the docs/features plan must name the use-limits row"
+    );
+    assert!(
+        REAL_LIMITS_MENU_PLAN.contains("slash/commands/limits.rs"),
+        "the docs/features plan must name slash/commands/limits.rs"
+    );
+    let _rx = isolated_present_with_soft_plan_identity(
+        &mut app,
+        "create-plan-call",
+        REAL_LIMITS_MENU_PLAN,
+        &identity,
+    );
+    assert_presented_plan_persisted_and_painted(&app, &cwd, sid, &identity, REAL_LIMITS_MENU_PLAN);
     let files = feature_ulid_plan_files(&cwd);
     assert_eq!(
         files.len(),
         1,
-        "`/plan --soft` must write one unique descriptive ULID markdown file under docs/features; got {files:?}"
+        "PlanApprovalRequest present must write one unique descriptive ULID markdown file under docs/features; got {files:?}"
     );
     assert_no_secondary_plan_md(&cwd, sid);
     let (name, bytes) = &files[0];
@@ -3449,10 +4065,12 @@ fn soft_plan_for_the_limits_menu_plans_use_limits_and_does_not_repeat_the_canned
     );
 }
 
-/// `/plan --soft add a dark theme toggle` is the Operator prompt. The
-/// unique descriptive ULID markdown file under `docs/features` plans a
-/// dark theme toggle. It does not repeat the canned sentence. It does
-/// not name `slash/commands/plan.rs`. Work starts only after Approve.
+/// GitHub #365: `/plan --soft add a dark theme toggle` dispatches L1
+/// drafting without writing the canned Isolated Preview template. When L1
+/// presents the drafted dark-theme-toggle plan via PlanApprovalRequest with
+/// `soft_plan_identity`, that real plan is persisted under
+/// `docs/features/<identity>` and painted in Isolated Preview. Work starts
+/// only after Approve. Do not rename this function.
 #[test]
 #[serial_test::serial(GROK_HOME)]
 fn soft_plan_for_a_dark_theme_toggle_plans_that_work_and_does_not_repeat_the_canned_template() {
@@ -3468,90 +4086,117 @@ fn soft_plan_for_a_dark_theme_toggle_plans_that_work_and_does_not_repeat_the_can
         Action::SendPrompt(format!("/plan --soft {operator_prompt}")),
         &mut app,
     );
+    let identity = assert_l1_drafting_send_prompt_with_soft_plan_identity(
+        &dock_effects,
+        &app,
+        operator_prompt,
+    );
     assert!(
-        !dock_effects.iter().any(|effect| match effect {
-            Effect::SendPrompt { text, .. } | Effect::SendInterject { text, .. } => {
-                text.contains(PLAN_APPROVED_IMPLEMENT_MESSAGE)
-            }
-            Effect::SendPromptNow { blocks, .. } => blocks.iter().any(|block| match block {
-                acp::ContentBlock::Text(text) => {
-                    text.text.contains(PLAN_APPROVED_IMPLEMENT_MESSAGE)
-                }
-                _ => false,
-            }),
-            _ => false,
-        }),
-        "work starts only after Approve; effects={dock_effects:?}"
+        identity.contains("dark") && identity.contains("theme") && identity.contains("toggle"),
+        "Isolated Preview identity must name a dark theme toggle; got {identity:?}"
     );
-    let files = feature_ulid_plan_files(&cwd);
-    assert_eq!(
-        files.len(),
-        1,
-        "`/plan --soft` must write one unique descriptive ULID markdown file under docs/features; got {files:?}"
-    );
+    assert_work_does_not_start_before_approve(&app, &dock_effects);
     assert_no_secondary_plan_md(&cwd, sid);
-    let (name, bytes) = &files[0];
-    assert_soft_plan_words_plus_ulid(name, "add-a-dark-theme-toggle");
-    assert_eq!(
-        feature_markdown_names(&cwd.join("docs").join("features")),
-        vec![name.clone()],
-        "docs/features must contain exactly that unique descriptive ULID markdown file"
-    );
-    assert_eq!(
-        docked_preview_title(&app).as_deref(),
-        Some(name.as_str()),
-        "the preview must show the minted unique descriptive ULID markdown file under docs/features"
-    );
-    assert!(
-        !bytes.contains("a soft plan would store the Operator prompt or a status recap"),
-        "compose_soft_feature_plan must not write the canned sentence; got {bytes:?}"
-    );
-    assert!(
-        !bytes.contains("slash/commands/plan.rs"),
-        "a dark theme toggle plan must not name slash/commands/plan.rs; got {bytes:?}"
-    );
-    assert!(
-        !bytes.contains("soft_plan_does_not_write_a_file_under_docs_features")
-            && !bytes
-                .contains("soft_plan_writes_unique_descriptive_ulid_markdown_under_docs_features"),
-        "a dark theme toggle plan must not cite the docs/features save-path test as its proof; got {bytes:?}"
+    assert_no_fabricated_canned_markdown_before_present(&app, &cwd, sid, &[]);
+
+    const REAL_DARK_THEME_PLAN: &str = concat!(
+        "# Dark theme toggle\n\n",
+        "The product will add a dark theme toggle in Isolated Preview.\n\n",
+        "Work starts only after Approve.\n\n",
+        "The files that change are crates/codegen/xai-grok-pager/.\n\n",
+        "The Operator will see a dark theme toggle in Isolated Preview.\n",
     );
     assert_ne!(
-        bytes.trim(),
+        REAL_DARK_THEME_PLAN.trim(),
         operator_prompt,
-        "the document must not be the Operator prompt; got {bytes:?}"
+        "the presented plan must not be the Operator prompt"
     );
     assert!(
-        !body_is_only_status_recap(bytes),
-        "the document must not be a Job/State/Operator status recap; got {bytes:?}"
+        !body_is_only_status_recap(REAL_DARK_THEME_PLAN),
+        "the presented plan must not be a Job/State/Operator status recap"
     );
+    assert!(
+        !REAL_DARK_THEME_PLAN.contains("slash/commands/plan.rs"),
+        "a dark theme toggle plan must not name slash/commands/plan.rs"
+    );
+    let _rx = isolated_present_with_soft_plan_identity(
+        &mut app,
+        "create-plan-call",
+        REAL_DARK_THEME_PLAN,
+        &identity,
+    );
+    assert_presented_plan_persisted_and_painted(&app, &cwd, sid, &identity, REAL_DARK_THEME_PLAN);
+    let files = feature_ulid_plan_files(&cwd);
+    let bytes = &files[0].1;
     assert!(
         bytes.to_ascii_lowercase().contains("dark theme toggle"),
-        "the session plan must plan a dark theme toggle; got {bytes:?}"
+        "the persisted plan must plan a dark theme toggle; got {bytes:?}"
     );
     assert!(
         bytes.contains("Isolated Preview") && bytes.contains("crates/codegen/xai-grok-pager/"),
-        "a request that does not name a path must name the Isolated Preview session plan and crates/codegen/xai-grok-pager/; got {bytes:?}"
+        "the persisted plan must name Isolated Preview and crates/codegen/xai-grok-pager/; got {bytes:?}"
     );
-    assert!(
-        bytes.contains(
-            "soft_plan_for_a_dark_theme_toggle_plans_that_work_and_does_not_repeat_the_canned_template"
-        ),
-        "the session plan must name the test that proves a dark theme toggle; got {bytes:?}"
+    assert_work_does_not_start_before_approve(&app, &[]);
+}
+
+/// GitHub #365: `/plan --soft` while L1 is drafting must not synthesize or
+/// persist the canned Isolated Preview template. The first `/` token from the
+/// Operator prompt must not become the files sentence. Work starts only
+/// after Approve. After L1 presents a real plan via PlanApprovalRequest with
+/// `soft_plan_identity`, that body is persisted and painted.
+#[test]
+#[serial_test::serial(GROK_HOME)]
+fn soft_plan_while_l1_is_drafting_does_not_synthesize_or_persist_canned_template() {
+    let grok_home = tempfile::tempdir().expect("home");
+    let _home = xai_grok_test_support::EnvGuard::set("GROK_HOME", grok_home.path());
+    let proj = tempfile::tempdir().expect("cwd");
+    let cwd = proj.path().to_path_buf();
+    let sid = "plan-soft-l1-drafting-canned";
+    let operator_prompt =
+        "implement three coordinated updates for gabrielus using /tmp/grok-oss-builder.lock";
+    let mut app = make_app_with_agent(sid);
+    bind_session_home(&mut app, cwd.clone(), sid);
+    let dock_effects = crate::app::dispatch::dispatch(
+        Action::SendPrompt(format!("/plan --soft {operator_prompt}")),
+        &mut app,
     );
+    let identity = assert_l1_drafting_send_prompt_with_soft_plan_identity(
+        &dock_effects,
+        &app,
+        operator_prompt,
+    );
+    assert_work_does_not_start_before_approve(&app, &dock_effects);
+    assert_no_secondary_plan_md(&cwd, sid);
+    assert_no_fabricated_canned_markdown_before_present(
+        &app,
+        &cwd,
+        sid,
+        &["/tmp/grok-oss-builder.lock"],
+    );
+
+    const REAL_GABRIELUS_PLAN: &str = concat!(
+        "# Coordinated gabrielus Isolated Preview\n\n",
+        "L1 drafted three coordinated updates for gabrielus.\n\n",
+        "The product will land those updates in Isolated Preview after Approve.\n\n",
+        "The files that change are crates/codegen/xai-grok-pager/.\n\n",
+        "The Operator will see the researched plan, not a canned template.\n",
+    );
+    let _rx = isolated_present_with_soft_plan_identity(
+        &mut app,
+        "create-plan-call",
+        REAL_GABRIELUS_PLAN,
+        &identity,
+    );
+    assert_presented_plan_persisted_and_painted(&app, &cwd, sid, &identity, REAL_GABRIELUS_PLAN);
     let painted = leftover_isolated_preview_body(&app)
-        .expect("the dark theme toggle soft plan must paint Isolated Preview");
+        .expect("the presented gabrielus plan must paint Isolated Preview");
     assert!(
-        painted.to_ascii_lowercase().contains("dark theme toggle"),
-        "Isolated Preview must show the dark theme toggle plan; got {painted:?}"
+        !painted.contains("What is wrong is that")
+            && !painted.contains("does_not_repeat_the_canned_template")
+            && !painted.contains("/tmp/grok-oss-builder.lock"),
+        "Isolated Preview must paint the presented plan, not the canned template; got {painted:?}"
     );
-    let agent = app.agents.get(&AgentId(0)).unwrap();
-    assert!(
-        agent.session.pending_prompts.is_empty() && !agent.plan_decision_resolved,
-        "work starts only after Approve; pending={:?} resolved={}",
-        agent.session.pending_prompts,
-        agent.plan_decision_resolved
-    );
+    assert_work_does_not_start_before_approve(&app, &[]);
 }
 
 /// A non-empty Operator prompt is quoted. It is not `> (empty)`.

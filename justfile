@@ -629,9 +629,35 @@ check-remote:
 	ssh -o BatchMode=yes ${NIX_SSHOPTS} "${ssh_spec}" "nix flake metadata 'path:${remote_src}'"
 	echo "==> just check-remote: fmt, clippy, nextest, and doctests on the builder"
 	# Do not realize the quality derivation.
-	ssh -o BatchMode=yes ${NIX_SSHOPTS} "${ssh_spec}" "bash -s" <<-'GROK_CHECK_REMOTE_SCRIPT'
+	ssh -o BatchMode=yes ${NIX_SSHOPTS} "${ssh_spec}" "GROK_CHECK_REMOTE_FORCE=${GROK_CHECK_REMOTE_FORCE:-0} bash -s" <<-'GROK_CHECK_REMOTE_SCRIPT'
 	set -euo pipefail
+	GROK_CHECK_REMOTE_FORCE="${GROK_CHECK_REMOTE_FORCE:-0}"
 	mkdir -p /home/nixbuilder/grok-oss-target
+	mkdir -p /home/nixbuilder/grok-oss-target/check-remote-cache
+	cd /home/nixbuilder/grok-oss-src
+	# Content hash skips .git, target, and the install git-sha stamp.
+	cache_key="$(
+	  {
+	    printf 'v1\n'
+	    uname -s -m
+	    while IFS= read -r -d '' rel; do
+	      printf '%s\0' "${rel}"
+	      if [[ -L "${rel}" ]]; then
+	        readlink -- "${rel}"
+	        printf '\0'
+	      else
+	        cat -- "${rel}"
+	        printf '\0'
+	      fi
+	    done < <(LC_ALL=C find . \( -name .git -o -name target -o -name .grok-git-sha \) -prune -o \( -type f -o -type l \) -print0 | LC_ALL=C sort -z)
+	  } | sha256sum | awk '{print $1}'
+	)"
+	cache_file="/home/nixbuilder/grok-oss-target/check-remote-cache/${cache_key}.txt"
+	if [[ "${GROK_CHECK_REMOTE_FORCE}" != "1" && -s "${cache_file}" ]]; then
+	  cp -f "${cache_file}" /home/nixbuilder/grok-oss-target/quality-summary.txt
+	  echo "==> just check-remote: cache_hit=1 cache_key=${cache_key} (set GROK_CHECK_REMOTE_FORCE=1 to force full re-run)"
+	  exit 0
+	fi
 	cat > /home/nixbuilder/grok-oss-target/run-quality.sh <<-'GROK_CHECK_REMOTE_QUALITY'
 	set -euo pipefail
 	cd /home/nixbuilder/grok-oss-src
@@ -850,6 +876,13 @@ check-remote:
 	GROK_CHECK_REMOTE_QUALITY
 	cd /home/nixbuilder/grok-oss-src
 	nix develop 'path:/home/nixbuilder/grok-oss-src' -c bash /home/nixbuilder/grok-oss-target/run-quality.sh
+	cache_tmp="$(mktemp /home/nixbuilder/grok-oss-target/check-remote-cache/tmp.XXXXXX)"
+	{
+	  echo "cache_key=${cache_key}"
+	  echo "cached_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+	  cat /home/nixbuilder/grok-oss-target/quality-summary.txt
+	} > "${cache_tmp}"
+	mv -f "${cache_tmp}" "${cache_file}"
 	GROK_CHECK_REMOTE_SCRIPT
 	echo "==> just check-remote: quality receipt"
 	ssh -o BatchMode=yes ${NIX_SSHOPTS} "${ssh_spec}" "cat /home/nixbuilder/grok-oss-target/quality-summary.txt"

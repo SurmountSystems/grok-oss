@@ -19,7 +19,13 @@ impl AgentView {
     /// Displayed for ~3 seconds (90 ticks at 30fps).
     /// A previous transient toast is replaced; [`Self::sticky_toast`] is preserved and returns after this expires or is dismissed.
     pub fn show_toast(&mut self, msg: &str) {
-        self.toast = Some((crate::glyphs::sanitize_toast_message(msg).into_owned(), 90));
+        let sanitized = crate::glyphs::sanitize_toast_message(msg).into_owned();
+        xai_grok_telemetry::unified_log::info(
+            "ui.toast",
+            self.session.session_id.as_ref().map(|s| s.0.as_ref()),
+            Some(serde_json::json!({ "message": sanitized })),
+        );
+        self.toast = Some((sanitized, 90));
     }
 
     /// Show an ephemeral tip in the banner row above the prompt, gated by the app-level per-session `seen_counts` map (`AppView::tip_seen_counts`).
@@ -585,6 +591,101 @@ mod mouse_off_banner_tests {
         assert!(
             !msg.chars().any(char::is_control),
             "sticky toast must scrub controls: {msg:?}"
+        );
+    }
+
+    /// GitHub #362: each toast writes one sanitized `ui.toast` JSONL line.
+    /// AppView on an Agent view must not double-log; dashboard AppView is a third toast.
+    #[test]
+    fn show_toast_logs_sanitized_message_and_session_id_to_unified_jsonl() {
+        let tmp = tempfile::tempdir().expect("temp dir for unified.jsonl");
+        let log_path = tmp.path().join("unified.jsonl");
+        let _thread_log =
+            xai_grok_telemetry::unified_log::redirect_this_thread_for_tests(log_path.clone());
+
+        const RAW: &str = "Interjection failed\n\x1b[31mboom\x1b[0m";
+        let sanitized = crate::glyphs::sanitize_toast_message(RAW).into_owned();
+        assert!(
+            !sanitized.chars().any(char::is_control),
+            "sanitized toast must drop controls: {sanitized:?}"
+        );
+
+        let mut agent = make_running_agent();
+        let agent_sid = agent
+            .session
+            .session_id
+            .as_ref()
+            .map(|s| s.0.as_ref().to_owned())
+            .expect("make_running_agent binds a session id");
+        agent.show_toast(RAW);
+        assert_eq!(
+            agent.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some(sanitized.as_str())
+        );
+
+        let mut app = crate::app::app_view::tests::test_app_with_agent();
+        assert!(
+            matches!(app.active_view, crate::app::app_view::ActiveView::Agent(_)),
+            "test_app_with_agent must be on an Agent view"
+        );
+        let app_sid = app
+            .active_session_id()
+            .expect("agent view must have a session id")
+            .to_owned();
+        app.show_toast(RAW);
+
+        let mut dashboard_app = crate::app::app_view::tests::test_app();
+        dashboard_app.active_view = crate::app::app_view::ActiveView::AgentDashboard;
+        dashboard_app.dashboard = Some(crate::views::dashboard::DashboardState::new());
+        dashboard_app.show_toast(RAW);
+
+        let bytes = std::fs::read(&log_path).unwrap_or_default();
+        let toasts: Vec<serde_json::Value> = String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter(|line| !line.is_empty())
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|entry| entry.get("msg").and_then(|m| m.as_str()) == Some("ui.toast"))
+            .collect();
+        assert_eq!(
+            toasts.len(),
+            3,
+            "one ui.toast JSONL line per toast (AgentView, AppView on Agent, AppView on dashboard); log was:\n{}",
+            String::from_utf8_lossy(&bytes)
+        );
+
+        for (idx, sid) in [(0usize, agent_sid.as_str()), (1, app_sid.as_str())] {
+            let line = toasts.get(idx).unwrap_or_else(|| {
+                panic!(
+                    "missing ui.toast line {idx}; log was:\n{}",
+                    String::from_utf8_lossy(&bytes)
+                )
+            });
+            assert_eq!(
+                line.get("ctx")
+                    .and_then(|c| c.get("message"))
+                    .and_then(|m| m.as_str()),
+                Some(sanitized.as_str()),
+                "agent toast {idx} ctx.message must be sanitized, got {line}"
+            );
+            assert_eq!(
+                line.get("sid").and_then(|s| s.as_str()),
+                Some(sid),
+                "agent toast {idx} must populate sid, got {line}"
+            );
+        }
+
+        let dash = toasts.get(2).unwrap_or_else(|| {
+            panic!(
+                "missing dashboard ui.toast line; log was:\n{}",
+                String::from_utf8_lossy(&bytes)
+            )
+        });
+        assert_eq!(
+            dash.get("ctx")
+                .and_then(|c| c.get("message"))
+                .and_then(|m| m.as_str()),
+            Some(sanitized.as_str()),
+            "dashboard toast ctx.message must be sanitized, got {dash}"
         );
     }
 }

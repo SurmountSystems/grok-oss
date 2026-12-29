@@ -46,6 +46,10 @@ fn send_prompt_count(effects: &[Effect]) -> usize {
 }
 
 fn kill_count(effects: &[Effect], parent: &acp::SessionId) -> usize {
+    kill_count_named(effects, parent, SUBAGENT)
+}
+
+fn kill_count_named(effects: &[Effect], parent: &acp::SessionId, named: &str) -> usize {
     effects
         .iter()
         .filter(|effect| {
@@ -55,7 +59,7 @@ fn kill_count(effects: &[Effect], parent: &acp::SessionId) -> usize {
                     session_id,
                     subagent_id,
                     ..
-                } if session_id == parent && subagent_id == SUBAGENT
+                } if session_id == parent && subagent_id == named
             )
         })
         .count()
@@ -321,6 +325,7 @@ fn stall_tick(
             info,
             non_reasoning_output_len: output_len,
             busy_with_work,
+            allow_interject_nudge: true,
         },
     )
 }
@@ -558,5 +563,133 @@ fn reasoning_stall_after_nudge_busy_with_work_does_not_clear_nudged() {
         stall_parent_finish_is_cancelled_or_blocked(map.parent_finish(SUBAGENT)),
         "parent wait-tool finish after kill is cancelled or blocked, got {:?}",
         map.parent_finish(SUBAGENT)
+    );
+}
+
+/// GitHub #363: live L3 must not get `SendInterject` at 10 minutes; the 15-minute
+/// kill still fires. L2 at depth 1 still gets the nudge. An L3 is depth >= 2 or
+/// `parent_session_id` pointing at another live child L2.
+#[test]
+fn reasoning_stall_skips_send_interject_for_live_l3_and_still_kills_at_15m() {
+    const L2: &str = "l2-child";
+    const L3_DEPTH: &str = "l3-depth";
+    const L2_HOST: &str = "l2-host";
+    const L3_NESTED: &str = "l3-nested";
+    const SA_L2: &str = "sa-l2-child";
+    const SA_L3_DEPTH: &str = "sa-l3-depth";
+    const SA_L2_HOST: &str = "sa-l2-host";
+    const SA_L3_NESTED: &str = "sa-l3-nested";
+
+    with_app_stall_map(|map| {
+        map.forget(SA_L2);
+        map.forget(SA_L3_DEPTH);
+        map.forget(SA_L2_HOST);
+        map.forget(SA_L3_NESTED);
+    });
+
+    let mut app = test_app_with_agent();
+    let parent_id = AgentId(0);
+    let parent = parent_sid();
+    let l2_sid = acp::SessionId::new(L2);
+    let l3_depth_sid = acp::SessionId::new(L3_DEPTH);
+    let l3_nested_sid = acp::SessionId::new(L3_NESTED);
+
+    {
+        let agent = app
+            .agents
+            .get_mut(&parent_id)
+            .expect("test app has agent 0");
+        agent.session.session_id = Some(parent.clone());
+        agent.session.state = AgentState::TurnRunning;
+
+        let mut l2 = running_subagent_info(L2);
+        l2.attempt.depth = Some(1);
+        l2.attempt.parent_session_id = Some(Arc::from("parent-session"));
+        l2.attempt.activity_label = Some("Thinking".into());
+        l2.attempt.turn_count = Some(0);
+        l2.attempt.tool_call_count = Some(0);
+        agent.subagent_sessions.insert(L2.to_owned(), l2);
+
+        let mut l3_depth = running_subagent_info(L3_DEPTH);
+        l3_depth.attempt.depth = Some(2);
+        l3_depth.attempt.parent_session_id = Some(Arc::from("parent-session"));
+        l3_depth.attempt.activity_label = Some("Thinking".into());
+        l3_depth.attempt.turn_count = Some(0);
+        l3_depth.attempt.tool_call_count = Some(0);
+        agent
+            .subagent_sessions
+            .insert(L3_DEPTH.to_owned(), l3_depth);
+
+        let mut l2_host = running_subagent_info(L2_HOST);
+        l2_host.attempt.depth = Some(1);
+        l2_host.attempt.parent_session_id = Some(Arc::from("parent-session"));
+        l2_host.attempt.activity_label = Some("Thinking".into());
+        l2_host.attempt.turn_count = Some(0);
+        l2_host.attempt.tool_call_count = Some(0);
+        agent.subagent_sessions.insert(L2_HOST.to_owned(), l2_host);
+
+        let mut l3_nested = running_subagent_info(L3_NESTED);
+        l3_nested.attempt.depth = Some(2);
+        l3_nested.attempt.parent_session_id = Some(Arc::from(L2_HOST));
+        l3_nested.attempt.activity_label = Some("Thinking".into());
+        l3_nested.attempt.turn_count = Some(0);
+        l3_nested.attempt.tool_call_count = Some(0);
+        agent
+            .subagent_sessions
+            .insert(L3_NESTED.to_owned(), l3_nested);
+    }
+
+    let t0 = Instant::now();
+    let at_start = app.apply_reasoning_stall(t0);
+    assert_eq!(send_interject_count(&at_start, &l2_sid), 0);
+    assert_eq!(send_interject_count(&at_start, &l3_depth_sid), 0);
+    assert_eq!(send_interject_count(&at_start, &l3_nested_sid), 0);
+    assert_eq!(kill_count_named(&at_start, &parent, SA_L3_DEPTH), 0);
+    assert_eq!(kill_count_named(&at_start, &parent, SA_L3_NESTED), 0);
+
+    let t_nudge = t0 + NUDGE_AFTER;
+    let nudged = app.apply_reasoning_stall(t_nudge);
+    assert_eq!(
+        send_interject_count(&nudged, &l2_sid),
+        1,
+        "live L2 at depth 1 still gets SendInterject at 10 minutes, got {nudged:?}"
+    );
+    assert_eq!(
+        send_interject_count(&nudged, &l3_depth_sid),
+        0,
+        "live L3 at depth 2 must not get SendInterject at 10 minutes, got {nudged:?}"
+    );
+    assert_eq!(
+        send_interject_count(&nudged, &l3_nested_sid),
+        0,
+        "live L3 whose parent_session_id points to a child L2 must not get SendInterject at 10 minutes, got {nudged:?}"
+    );
+    assert_eq!(
+        send_prompt_count(&nudged),
+        0,
+        "nudge must not be SendPrompt, got {nudged:?}"
+    );
+
+    let t_kill = t0 + KILL_AFTER;
+    let killed = app.apply_reasoning_stall(t_kill);
+    assert_eq!(
+        send_interject_count(&killed, &l3_depth_sid),
+        0,
+        "15-minute stall must not SendInterject to L3, got {killed:?}"
+    );
+    assert_eq!(
+        send_interject_count(&killed, &l3_nested_sid),
+        0,
+        "15-minute stall must not SendInterject to nested L3, got {killed:?}"
+    );
+    assert_eq!(
+        kill_count_named(&killed, &parent, SA_L3_DEPTH),
+        1,
+        "wedged L3 at depth 2 still gets KillSubagent at 15 minutes, got {killed:?}"
+    );
+    assert_eq!(
+        kill_count_named(&killed, &parent, SA_L3_NESTED),
+        1,
+        "wedged L3 whose parent_session_id points to a child L2 still gets KillSubagent at 15 minutes, got {killed:?}"
     );
 }
