@@ -607,6 +607,9 @@ pub mod worktree_pool;
 #[path = "repetitive_l2_session_end_tests.rs"]
 mod repetitive_l2_session_end_tests;
 
+#[cfg(test)]
+mod nested_child_write_set;
+
 pub mod nested_output {
     //! Session-owned output tokens for a nested agent.
     //!

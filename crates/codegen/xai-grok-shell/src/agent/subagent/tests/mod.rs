@@ -777,6 +777,8 @@ fn auto_wake_test_request(id: &str) -> SubagentRequest {
         cancel_token: CancellationToken::new(),
         spawn_root: Default::default(),
         tool_call_id: None,
+        write_paths: None,
+        read_only: None,
     }
 }
 fn prompt_text(blocks: &[acp::ContentBlock]) -> String {
@@ -1881,6 +1883,8 @@ fn bootstrap_test_request(fork_context: bool) -> SubagentRequest {
         cancel_token: CancellationToken::new(),
         spawn_root: Default::default(),
         tool_call_id: None,
+        write_paths: None,
+        read_only: None,
     }
 }
 #[tokio::test]

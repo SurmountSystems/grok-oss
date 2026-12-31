@@ -10,6 +10,7 @@ use super::*;
 use crate::agent::session_metrics::SessionStartKind;
 use crate::sampling::EffortTarget;
 use agent_client_protocol::v1::schema as acp;
+use xai_grok_sampling_types::ANTHROPIC_BLOCKED_REASON;
 /// Refusals resume must give verbatim, so a test cannot mistake some other `invalid_params` for the guard it is pinning.
 pub(super) const RESUME_REFUSES_CHAT: &str =
     "session/resume is not supported for chat sessions; use session/load";
@@ -407,6 +408,15 @@ impl MvpAgent {
         let init = self.initialize_request.get().ok_or_else(|| {
             acp::Error::invalid_params().data("initialize must be called before new_session")
         })?;
+        if let Some(id) = arguments
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("modelId"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            reject_anthropic_blocked_model_id(id)?;
+        }
         self.report_setup_phase(SessionSetupPhase::Auth);
         self.seed_client_config_auth_if_available();
         self.spawn_settings_reapply();
@@ -554,6 +564,12 @@ impl MvpAgent {
         let build_custom_model_id: Option<String> = campaign_nudge
             .map(|c| c.value)
             .or_else(|| build_custom_model_id.map(str::to_owned));
+        if let Some(id) = build_custom_model_id.as_deref() {
+            reject_anthropic_blocked_model_id(id)?;
+            if let Ok(entry) = self.resolve_model_id(&acp::SessionModeId::new(id)) {
+                reject_anthropic_blocked_catalog_entry(id, &entry)?;
+            }
+        }
         let resolved_custom_model = build_custom_model_id
             .as_deref()
             .and_then(|custom_model| match self
@@ -815,12 +831,15 @@ impl MvpAgent {
                     tracing::debug!(session_id = %session_id.0, "new_session: set_session_model")
                 }
                 Err(err) => {
-                    tracing::warn!(
-                        session_id = %session_id.0,
-                        error = ?err,
-                        requested_effort = ?switch_effort,
-                        "new_session: set_session_model failed; session keeps spawn defaults"
-                    )
+                    if err.message != ANTHROPIC_BLOCKED_REASON {
+                        tracing::warn!(
+                            session_id = %session_id.0,
+                            error = ?err,
+                            requested_effort = ?switch_effort,
+                            "new_session: set_session_model failed; session keeps spawn defaults"
+                        );
+                    }
+                    surface_anthropic_blocked_apply(err)?;
                 }
             }
         }
@@ -1804,14 +1823,37 @@ impl MvpAgent {
         initial_reasoning_effort: Option<ReasoningEffort>,
     ) {
         let session_id = session_id.clone();
+        let persisted = summary.current_model_id.clone();
+        if reject_anthropic_blocked_model_id(persisted.0.as_ref()).is_err() {
+            self.session_registry
+                .set_unavailable_model(&session_id, persisted);
+            return;
+        }
+        if let Ok(entry) = self.resolve_model_id(&persisted)
+            && reject_anthropic_blocked_catalog_entry(persisted.0.as_ref(), &entry).is_err()
+        {
+            self.session_registry
+                .set_unavailable_model(&session_id, persisted);
+            return;
+        }
         let catalog_ready = summary.context_window.is_none()
             || self
                 .models_manager
                 .wait_for_first_catalog(self.models_manager.is_models_fetch_enabled())
                 .await;
-        let model_id = self
-            .resolve_restored_model(&session_id, summary.current_model_id.clone())
-            .await;
+        let model_id = self.resolve_restored_model(&session_id, persisted).await;
+        if reject_anthropic_blocked_model_id(model_id.0.as_ref()).is_err() {
+            self.session_registry
+                .set_unavailable_model(&session_id, model_id);
+            return;
+        }
+        if let Ok(entry) = self.resolve_model_id(&model_id)
+            && reject_anthropic_blocked_catalog_entry(model_id.0.as_ref(), &entry).is_err()
+        {
+            self.session_registry
+                .set_unavailable_model(&session_id, model_id);
+            return;
+        }
         tracing::debug!(
             session_id = %session_id.0,
             final_model_id = %model_id.0,
@@ -1845,6 +1887,11 @@ impl MvpAgent {
             )
             .await
             {
+                if err.message == ANTHROPIC_BLOCKED_REASON {
+                    self.session_registry
+                        .set_unavailable_model(&session_id, model_id);
+                    return;
+                }
                 tracing::warn!(
                     session_id = %session_id.0,
                     error = ?err,
@@ -2083,6 +2130,34 @@ pub(super) fn load_request_for_resume(args: acp::ResumeSessionRequest) -> acp::L
         .mcp_servers(mcp_servers)
         .meta(meta.unwrap_or_default())
 }
+/// Anthropic-blocked `model_switch::apply` must surface [`ANTHROPIC_BLOCKED_REASON`].
+/// Other apply errors may still keep spawn defaults.
+pub(super) fn surface_anthropic_blocked_apply(err: acp::Error) -> Result<(), acp::Error> {
+    if err.message == ANTHROPIC_BLOCKED_REASON {
+        Err(err)
+    } else {
+        Ok(())
+    }
+}
+/// Reject a requested, persisted, or latched Claude/Anthropic model id.
+pub(super) fn reject_anthropic_blocked_model_id(model_id: &str) -> Result<(), acp::Error> {
+    crate::agent::config::reject_blocked_model_fields_for_send(
+        Some(model_id),
+        None,
+        None,
+        None,
+        None,
+    )
+    .map_err(crate::agent::config::anthropic_blocked_to_acp)
+}
+/// Reject a catalog row whose wire/backend is Claude/Anthropic even when the key is not.
+pub(super) fn reject_anthropic_blocked_catalog_entry(
+    model_id: &str,
+    entry: &crate::agent::config::ModelEntry,
+) -> Result<(), acp::Error> {
+    crate::agent::config::reject_blocked_model_entry_for_send(Some(model_id), entry)
+        .map_err(crate::agent::config::anthropic_blocked_to_acp)
+}
 #[cfg(test)]
 mod session_kind_claim_tests {
     use super::parse_client_session_kind;
@@ -2141,3 +2216,6 @@ mod session_kind_claim_tests {
         }
     }
 }
+#[cfg(test)]
+#[path = "session_setup_anthropic_block_tests.rs"]
+mod session_setup_anthropic_block_tests;

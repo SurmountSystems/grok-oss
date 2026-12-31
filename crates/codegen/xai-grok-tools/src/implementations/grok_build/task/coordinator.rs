@@ -74,6 +74,7 @@ use super::types::{
     SubagentEvent, SubagentFollowUpOutcome, SubagentFollowUpRequest, SubagentOutstandingReply,
     SubagentRegistryCounts, SubagentRequest, SubagentResult, SubagentResumeLookup,
     SubagentResumeSource, SubagentSnapshot, SubagentValidateTypeOutcome,
+    restore_parent_write_set_on_child_finish,
 };
 pub use active_message::ActiveChildGeneration;
 use active_message::{ActiveMessageFuture, ActiveMessageLifecycle, SpawnReadyMessages};
@@ -1764,6 +1765,8 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
     }
 
     fn finish_child(&mut self, id: &str, mut output: ChildRunOutput<R::CompletionData>) {
+        // Parent bash must not stay scoped to this child's write set.
+        restore_parent_write_set_on_child_finish(id);
         // Parked continues stay NotActiveOrFinalizing when the child leaves.
         // Admitting them on a skip note is too wide for failed-wake sends.
         // The skipped-metadata live continue is accepted on the fresh oneshot

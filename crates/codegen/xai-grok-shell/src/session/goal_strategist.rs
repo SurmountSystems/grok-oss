@@ -184,6 +184,8 @@ impl ChannelSpawner {
             cancel_token: tokio_util::sync::CancellationToken::new(),
             spawn_root: Default::default(),
             tool_call_id: None,
+            write_paths: None,
+            read_only: None,
         };
         let backend = ChannelBackend::new(self.event_tx.clone());
         let result = backend

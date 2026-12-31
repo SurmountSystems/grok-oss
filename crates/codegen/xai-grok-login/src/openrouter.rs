@@ -16,6 +16,21 @@ use std::path::Path;
 
 use super::credentials_store::{BEARER_USERNAME, CredentialsStore, CredentialsStoreError};
 use super::harness_secrets;
+use xai_grok_config_types::{
+    NonSpaceXsiFeature, NonSpaceXsiFeatureDisabled, non_spacexsi_feature_runtime_enabled,
+    require_non_spacexsi_feature,
+};
+
+/// Fail closed before OpenRouter login, CLI, or credit-bar work.
+/// Never hops to xAI Chat Completions or another provider.
+pub fn require_openrouter_feature() -> Result<(), NonSpaceXsiFeatureDisabled> {
+    require_non_spacexsi_feature(NonSpaceXsiFeature::OpenRouter)
+}
+
+/// True when OpenRouter is compiled in and grok-oss.toml has not turned it off.
+pub fn openrouter_runtime_enabled() -> bool {
+    non_spacexsi_feature_runtime_enabled(NonSpaceXsiFeature::OpenRouter)
+}
 
 /// Default OpenRouter OpenAI-compatible API base URL.
 pub const OPENROUTER_API_URL: &str = "https://openrouter.ai/api/v1";
@@ -161,10 +176,18 @@ pub fn clear_openrouter_api_key(store: &CredentialsStore) -> Result<(), Credenti
 }
 
 /// Whether a catalog / model id is the OpenRouter-backed Grok entry (or a
-/// future `openrouter-*` catalog id).
+/// future `openrouter-*` catalog id). Compiled-out OpenRouter never matches.
 pub fn is_openrouter_catalog_id(model_id: &str) -> bool {
-    let id = model_id.trim();
-    id == OPENROUTER_GROK_45_CATALOG_ID || id.starts_with("openrouter-")
+    #[cfg(not(feature = "openrouter"))]
+    {
+        let _ = model_id;
+        return false;
+    }
+    #[cfg(feature = "openrouter")]
+    {
+        let id = model_id.trim();
+        id == OPENROUTER_GROK_45_CATALOG_ID || id.starts_with("openrouter-")
+    }
 }
 
 /// Account-wide credits payload from `GET /api/v1/credits`.
@@ -197,41 +220,59 @@ pub fn usd_to_cents(usd: f64) -> i64 {
 
 /// Fetch remaining OpenRouter account credits (USD cents) for the configured key.
 ///
-/// Returns `None` when no key is available, the request fails, or the body
-/// cannot be parsed. Callers treat that as "keep last known / hide OR line".
+/// Returns `None` when OpenRouter is compiled out, grok-oss.toml has turned it
+/// off, no key is available, the request fails, or the body cannot be parsed.
+/// Callers treat that as "keep last known / hide OR line". Never hops to xAI.
 pub async fn fetch_openrouter_credit_balance_cents() -> Option<i64> {
-    let key = load_openrouter_api_key_default().ok().flatten()?;
-    fetch_openrouter_credit_balance_cents_with_key(&key).await
+    require_non_spacexsi_feature(NonSpaceXsiFeature::OpenRouter).ok()?;
+    #[cfg(not(feature = "openrouter"))]
+    {
+        return None;
+    }
+    #[cfg(feature = "openrouter")]
+    {
+        let key = load_openrouter_api_key_default().ok().flatten()?;
+        fetch_openrouter_credit_balance_cents_with_key(&key).await
+    }
 }
 
 /// Same as [`fetch_openrouter_credit_balance_cents`] with an explicit API key.
 pub async fn fetch_openrouter_credit_balance_cents_with_key(api_key: &str) -> Option<i64> {
-    let key = api_key.trim();
-    if key.is_empty() {
+    require_non_spacexsi_feature(NonSpaceXsiFeature::OpenRouter).ok()?;
+    #[cfg(not(feature = "openrouter"))]
+    {
+        let _ = api_key;
         return None;
     }
-    let url = format!("{OPENROUTER_API_URL}/credits");
-    let client = xai_grok_http::shared_client();
-    let response = client
-        .get(&url)
-        .header("Authorization", format!("Bearer {key}"))
-        .header("HTTP-Referer", OPENROUTER_HTTP_REFERER)
-        .header(OPENROUTER_X_OPENROUTER_TITLE_HEADER, OPENROUTER_X_TITLE)
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-        .ok()?;
-    if !response.status().is_success() {
-        tracing::debug!(
-            status = response.status().as_u16(),
-            "openrouter credits: non-success status"
-        );
-        return None;
+    #[cfg(feature = "openrouter")]
+    {
+        let key = api_key.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let url = format!("{OPENROUTER_API_URL}/credits");
+        let client = xai_grok_http::shared_client();
+        let response = client
+            .get(&url)
+            .header("Authorization", format!("Bearer {key}"))
+            .header("HTTP-Referer", OPENROUTER_HTTP_REFERER)
+            .header(OPENROUTER_X_OPENROUTER_TITLE_HEADER, OPENROUTER_X_TITLE)
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            tracing::debug!(
+                status = response.status().as_u16(),
+                "openrouter credits: non-success status"
+            );
+            return None;
+        }
+        let parsed: OpenRouterCreditsResponse = response.json().await.ok()?;
+        Some(usd_to_cents(openrouter_balance_usd_from_credits(
+            &parsed.data,
+        )))
     }
-    let parsed: OpenRouterCreditsResponse = response.json().await.ok()?;
-    Some(usd_to_cents(openrouter_balance_usd_from_credits(
-        &parsed.data,
-    )))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -240,6 +281,8 @@ pub enum OpenRouterAuthError {
     EnvVarSet,
     #[error("OpenRouter API key must not be empty")]
     EmptyKey,
+    #[error(transparent)]
+    FeatureDisabled(#[from] NonSpaceXsiFeatureDisabled),
     #[error(transparent)]
     Store(#[from] CredentialsStoreError),
     #[error(transparent)]
@@ -250,52 +293,74 @@ pub enum OpenRouterAuthError {
 ///
 /// When `api_key` is `Some`, use it (library / stdin materialize only — never
 /// argv secrets). When `None`, no-echo TTY prompt (or env short-circuit).
+/// Fail closed when OpenRouter is compiled out or grok-oss.toml has
+/// `openrouter = false`. Does not fall through to xAI login.
 pub fn run_openrouter_login(
     grok_home: &Path,
     api_key: Option<&str>,
 ) -> Result<(), OpenRouterAuthError> {
-    let store = CredentialsStore::at_grok_home(grok_home);
-    let key = if let Some(k) = api_key {
-        k.to_owned()
-    } else if let Some(k) = openrouter_api_key_from_env() {
-        eprintln!(
-            "{OPENROUTER_API_KEY_ENV} is set; OpenRouter will use the environment variable \
-             (not writing to the secret store)."
-        );
-        eprintln!("OpenRouter authentication ready via {OPENROUTER_API_KEY_ENV}.");
-        return Ok(());
-    } else {
-        super::secret_entry::prompt_api_key_no_echo(
-            "Enter your OpenRouter API key (https://openrouter.ai/keys): ",
-        )?
-    };
+    require_non_spacexsi_feature(NonSpaceXsiFeature::OpenRouter)?;
+    #[cfg(not(feature = "openrouter"))]
+    {
+        let _ = (grok_home, api_key);
+        return Err(NonSpaceXsiFeatureDisabled::CompiledOut(NonSpaceXsiFeature::OpenRouter).into());
+    }
+    #[cfg(feature = "openrouter")]
+    {
+        let store = CredentialsStore::at_grok_home(grok_home);
+        let key = if let Some(k) = api_key {
+            k.to_owned()
+        } else if let Some(k) = openrouter_api_key_from_env() {
+            eprintln!(
+                "{OPENROUTER_API_KEY_ENV} is set; OpenRouter will use the environment variable \
+                 (not writing to the secret store)."
+            );
+            eprintln!("OpenRouter authentication ready via {OPENROUTER_API_KEY_ENV}.");
+            return Ok(());
+        } else {
+            super::secret_entry::prompt_api_key_no_echo(
+                "Enter your OpenRouter API key (https://openrouter.ai/keys): ",
+            )?
+        };
 
-    // After secret accept: dual-backend budget progress on TTY stderr while
-    // keyring write blocks (same contract as console login).
-    let show_progress = super::secret_store_progress::should_show_secret_store_progress();
-    super::secret_store_progress::with_secret_store_progress(show_progress, || {
-        store_openrouter_api_key(&store, &key)
-    })?;
-    eprintln!("OpenRouter API key saved to the secret store.");
-    eprintln!(
-        "Select the model with `/model {OPENROUTER_GROK_45_CATALOG_ID}` or \
-         `grok -m {OPENROUTER_GROK_45_CATALOG_ID}`."
-    );
-    Ok(())
+        // After secret accept: dual-backend budget progress on TTY stderr while
+        // keyring write blocks (same contract as console login).
+        let show_progress = super::secret_store_progress::should_show_secret_store_progress();
+        super::secret_store_progress::with_secret_store_progress(show_progress, || {
+            store_openrouter_api_key(&store, &key)
+        })?;
+        eprintln!("OpenRouter API key saved to the secret store.");
+        eprintln!(
+            "Select the model with `/model {OPENROUTER_GROK_45_CATALOG_ID}` or \
+             `grok -m {OPENROUTER_GROK_45_CATALOG_ID}`."
+        );
+        Ok(())
+    }
 }
 
 /// `grok logout --openrouter` — remove stored OpenRouter key.
+/// Fail closed when OpenRouter is compiled out or grok-oss.toml has
+/// `openrouter = false`. Does not fall through to xAI logout.
 pub fn run_openrouter_logout(grok_home: &Path) -> Result<(), OpenRouterAuthError> {
-    let store = CredentialsStore::at_grok_home(grok_home);
-    clear_openrouter_api_key(&store)?;
-    if openrouter_api_key_from_env().is_some() {
-        eprintln!(
-            "Cleared stored OpenRouter key. {OPENROUTER_API_KEY_ENV} is still set and will be used."
-        );
-    } else {
-        eprintln!("Cleared stored OpenRouter API key.");
+    require_non_spacexsi_feature(NonSpaceXsiFeature::OpenRouter)?;
+    #[cfg(not(feature = "openrouter"))]
+    {
+        let _ = grok_home;
+        return Err(NonSpaceXsiFeatureDisabled::CompiledOut(NonSpaceXsiFeature::OpenRouter).into());
     }
-    Ok(())
+    #[cfg(feature = "openrouter")]
+    {
+        let store = CredentialsStore::at_grok_home(grok_home);
+        clear_openrouter_api_key(&store)?;
+        if openrouter_api_key_from_env().is_some() {
+            eprintln!(
+                "Cleared stored OpenRouter key. {OPENROUTER_API_KEY_ENV} is still set and will be used."
+            );
+        } else {
+            eprintln!("Cleared stored OpenRouter API key.");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

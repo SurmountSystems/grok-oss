@@ -1283,6 +1283,8 @@ fn dispatch_open_reset_confirm_no_op_in_release_when_no_settings_modal() {
 fn every_setting_has_action_for_reset_arm() {
     use crate::settings::current_value_for;
     with_theme_test_env(|| {
+        let grok_home = tempfile::tempdir().expect("temp grok home");
+        let _home = xai_dirs::set_thread_grok_home_for_tests(grok_home.path());
         let reg = crate::settings::SettingsRegistry::defaults();
         for meta in reg.all() {
             if matches!(meta.kind, crate::settings::SettingKind::Group { .. }) {
@@ -1319,6 +1321,8 @@ fn every_setting_has_action_for_reset_arm() {
 #[test]
 fn every_persisting_setting_has_rollback_arm() {
     with_theme_test_env(|| {
+        let grok_home = tempfile::tempdir().expect("temp grok home");
+        let _home = xai_dirs::set_thread_grok_home_for_tests(grok_home.path());
         let reg = crate::settings::SettingsRegistry::defaults();
         for meta in reg.all() {
             let default_value = crate::settings::default_value_for(meta);
@@ -2025,6 +2029,15 @@ fn move_setting_away_from_default(app: &mut AppView, key: crate::settings::Setti
         }
         "default_reasoning_effort" => {
             let _ = dispatch(Action::SetDefaultReasoningEffort("high".to_string()), app);
+        }
+        "anthropic" | "google" | "openrouter" => {
+            let _ = dispatch(
+                Action::SetNonSpaceXsiFeature {
+                    key,
+                    enabled: false,
+                },
+                app,
+            );
         }
         "fork_secondary_model" => {
             use agent_client_protocol::v1::schema as acp;

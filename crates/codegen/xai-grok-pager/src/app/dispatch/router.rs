@@ -89,7 +89,7 @@ use super::settings::setters::{
     set_display_refresh_auto_cadence, set_economic_mode, set_features_session_recap,
     set_follow_up_behavior, set_fork_secondary_model, set_group_tool_verbs, set_hide_header,
     set_hunk_tracker_mode, set_invert_scroll, set_keep_text_selection, set_max_thoughts_width,
-    set_multiline_mode, set_notifications_session_recap,
+    set_multiline_mode, set_non_spacexsi_feature, set_notifications_session_recap,
     set_notifications_session_recap_threshold_secs, set_page_flip_on_send, set_plan_approval_park,
     set_process_rule_reminders, set_process_rule_reminders_enabled, set_prompt_suggestions,
     set_remember_tool_approvals, set_render_mermaid, set_respect_manual_folds,
@@ -1318,6 +1318,9 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::SetMaxThoughtsWidth(v) => set_max_thoughts_width(app, v),
         Action::SetShowTips(v) => set_show_tips(app, v),
         Action::SetAutoUpdate(v) => set_auto_update(app, v),
+        Action::SetNonSpaceXsiFeature { key, enabled } => {
+            set_non_spacexsi_feature(app, key, enabled)
+        }
         Action::SetHideHeader(v) => set_hide_header(app, v),
         Action::SetComposerMultiline(v) => set_composer_multiline(app, v),
         Action::SetAllowSessionMultiline(v) => set_allow_session_multiline(app, v),

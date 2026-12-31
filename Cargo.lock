@@ -4794,6 +4794,22 @@ name = "grok-nix-helper"
 version = "0.1.0"
 
 [[package]]
+name = "grok-pool-limits"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "fs2",
+ "grok-rate-limit",
+ "jiff 1.1.1",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+ "xai-dirs",
+ "xai-grok-sampling-types",
+]
+
+[[package]]
 name = "grok-rate-limit"
 version = "0.1.0"
 dependencies = [
@@ -4804,6 +4820,33 @@ dependencies = [
  "tokio",
  "tracing",
  "xai-dirs",
+]
+
+[[package]]
+name = "grok-session-bus-wire"
+version = "0.1.0"
+dependencies = [
+ "dunce",
+ "jiff 1.1.1",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "toml",
+]
+
+[[package]]
+name = "grok-subagent-core"
+version = "0.1.0"
+dependencies = [
+ "dunce",
+ "pulldown-cmark",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "toml",
+ "xai-tool-types",
 ]
 
 [[package]]
@@ -13786,6 +13829,7 @@ dependencies = [
  "strum",
  "toml",
  "tracing",
+ "xai-dirs",
  "xai-grok-config",
  "xai-grok-sandbox",
 ]
@@ -13866,6 +13910,18 @@ dependencies = [
  "tracing",
  "webpki-root-certs",
  "webpki-roots 1.0.12",
+]
+
+[[package]]
+name = "xai-grok-eyes-ocr"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "serial_test",
+ "tempfile",
+ "tesseract-rs",
+ "tracing",
+ "xai-grok-env",
 ]
 
 [[package]]
@@ -14014,6 +14070,7 @@ dependencies = [
  "ctor",
  "filetime",
  "fs2",
+ "grok-pool-limits",
  "indexmap 2.15.0",
  "jiff 1.1.1",
  "jsonwebtoken",
@@ -14311,6 +14368,7 @@ dependencies = [
  "xai-grok-announcements",
  "xai-grok-cloud-config",
  "xai-grok-config",
+ "xai-grok-config-types",
  "xai-grok-dashboard-store",
  "xai-grok-external-agent-migration",
  "xai-grok-extra-ca",
@@ -14485,7 +14543,6 @@ dependencies = [
  "supports-color",
  "syntect",
  "tempfile",
- "tesseract-rs",
  "textwrap",
  "tokio",
  "toml",
@@ -14503,6 +14560,7 @@ dependencies = [
  "xai-dirs",
  "xai-grok-config",
  "xai-grok-env",
+ "xai-grok-eyes-ocr",
  "xai-grok-gboom",
  "xai-grok-markdown",
  "xai-grok-paths",
@@ -14601,6 +14659,7 @@ dependencies = [
  "uuid",
  "xai-dirs",
  "xai-grok-auth",
+ "xai-grok-config-types",
  "xai-grok-extra-ca",
  "xai-grok-sampling-types",
  "xai-grok-test-support",
@@ -14762,7 +14821,9 @@ dependencies = [
  "gethostname",
  "git2",
  "glob",
+ "grok-pool-limits",
  "grok-rate-limit",
+ "grok-session-bus-wire",
  "ignore",
  "image",
  "indexmap 2.15.0",
@@ -14970,6 +15031,7 @@ dependencies = [
 name = "xai-grok-subagent-resolution"
 version = "0.1.0"
 dependencies = [
+ "grok-subagent-core",
  "jiff 1.1.1",
  "serde",
  "serde_json",

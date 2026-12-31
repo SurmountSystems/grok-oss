@@ -111,6 +111,7 @@ xai-file-utils = { path = "../xai-file-utils" }
 xai-grok-active-sessions = { workspace = true }
 surmount-coordinator-gui = { path = "../surmount-coordinator-gui" }
 xai-grok-config = { workspace = true }
+xai-grok-config-types = { workspace = true }
 xai-grok-external-agent-migration = { workspace = true }
 xai-grok-feedback = { workspace = true }
 xai-grok-sampling-types = { path = "../xai-grok-sampling-types", optional = true }
@@ -269,6 +270,9 @@ default-bazel = [
     "sandbox-enforce",
     "test-support",
     "local-workspace",
+    "anthropic",
+    "google",
+    "openrouter",
     ]
 local-workspace = ["xai-grok-shell/local-workspace"]
 # No-op on this crate: the actual `#[global_allocator]` (and the
@@ -283,3 +287,8 @@ release-dist = []
 # `AgentSession::set_yolo_mode_for_test`) to sibling crates' test builds — used
 # by `xai-grok-pager-minimal`'s unit tests. Never enabled in production builds.
 test-support = ["xai-grok-pager-render/test-support", "xai-grok-gboom/test-support"]
+# First-class non-SpaceXSI providers. Independently toggleable. Not in cargo
+# `default`, so pager-bin `stock` (xai-grok-pager/default) stays SpaceXSI-only.
+anthropic = ["xai-grok-shell/anthropic", "xai-grok-update/anthropic"]
+google = ["xai-grok-shell/google", "xai-grok-update/google"]
+openrouter = ["xai-grok-shell/openrouter", "xai-grok-update/openrouter"]

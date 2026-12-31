@@ -2377,6 +2377,51 @@ pub fn default_settings() -> Vec<SettingMeta> {
             restart_required: false,
             hidden_in_minimal: false,
         },
+        SettingMeta {
+            key: "anthropic",
+            category: SettingCategory::Models,
+            owner: SettingOwner::Shell,
+            label: "Anthropic",
+            description: "Allow Anthropic as a first-class provider. Persisted in \
+                          grok-oss.toml, never config.toml. Default on. Turning off \
+                          is fail-closed with no silent hop to another host.",
+            keywords: &["anthropic", "provider", "model", "grok-oss", "non-spacexsi"],
+            kind: SettingKind::Bool { default: true },
+            restart_required: false,
+            hidden_in_minimal: false,
+        },
+        SettingMeta {
+            key: "google",
+            category: SettingCategory::Models,
+            owner: SettingOwner::Shell,
+            label: "Google",
+            description: "Allow Google as a first-class provider. Persisted in \
+                          grok-oss.toml, never config.toml. Default on. Turning off \
+                          is fail-closed with no silent hop to another host.",
+            keywords: &["google", "provider", "model", "grok-oss", "non-spacexsi"],
+            kind: SettingKind::Bool { default: true },
+            restart_required: false,
+            hidden_in_minimal: false,
+        },
+        SettingMeta {
+            key: "openrouter",
+            category: SettingCategory::Models,
+            owner: SettingOwner::Shell,
+            label: "OpenRouter",
+            description: "Allow OpenRouter as a first-class provider. Persisted in \
+                          grok-oss.toml, never config.toml. Default on. Turning off \
+                          is fail-closed with no silent hop to another host.",
+            keywords: &[
+                "openrouter",
+                "provider",
+                "model",
+                "grok-oss",
+                "non-spacexsi",
+            ],
+            kind: SettingKind::Bool { default: true },
+            restart_required: false,
+            hidden_in_minimal: false,
+        },
         // Only the CLI flag (`--todo-gate`) is wired. Those arms don't yet have a place to land. `restart_required: false`
         // because the config-reloader rebroadcasts UI changes.
         SettingMeta {

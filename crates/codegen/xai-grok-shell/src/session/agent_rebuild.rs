@@ -165,6 +165,10 @@ pub(crate) struct AgentRebuildSpec {
     pub owner_session_id: Option<String>,
     pub parent_scheduler_handle:
         Option<xai_grok_tools::implementations::grok_build::scheduler::types::SchedulerHandle>,
+    /// Assigned spawn `write_paths` for this session bag. `None` or empty means no scoped write set.
+    pub write_paths: Option<Vec<String>>,
+    /// True when this session is ReadOnly. `None` means the spawn did not set the restriction.
+    pub read_only: Option<bool>,
 }
 impl AgentRebuildSpec {
     /// This is the canonical construction path; see module docs for the invariant.
@@ -269,6 +273,8 @@ impl AgentRebuildSpec {
             is_non_interactive,
             owner_session_id,
             parent_scheduler_handle,
+            write_paths,
+            read_only,
         } = self.as_ref();
         let _ = mcp_state;
         let _ = scheduler_background_loops;
@@ -465,6 +471,26 @@ impl AgentRebuildSpec {
                             *path_not_found_hints,
                         ),
                     );
+                {
+                    let assigned: Vec<PathBuf> = write_paths
+                        .as_ref()
+                        .into_iter()
+                        .flatten()
+                        .map(|path| path.trim())
+                        .filter(|path| !path.is_empty())
+                        .map(PathBuf::from)
+                        .collect();
+                    if !assigned.is_empty() {
+                        resources.insert(
+                            xai_grok_tools::types::resources::SubagentWritePaths(assigned),
+                        );
+                    }
+                    if *read_only == Some(true) {
+                        resources.insert(
+                            xai_grok_tools::types::resources::SubagentReadOnly(true),
+                        );
+                    }
+                }
                 if let Some(client) = managed_gateway_tool_client.clone() {
                     resources.insert(client);
                 }
@@ -558,6 +584,8 @@ pub(crate) fn test_rebuild_spec_default() -> Arc<AgentRebuildSpec> {
         is_non_interactive: false,
         owner_session_id: Some("test-session".to_string()),
         parent_scheduler_handle: None,
+        write_paths: None,
+        read_only: None,
     })
 }
 #[cfg(test)]

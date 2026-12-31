@@ -43,8 +43,13 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 libc = { workspace = true }
 
 [features]
+# Non-SpaceXSI providers stay out of `default` so pager-bin `stock` stays
+# SpaceXSI-only.
 default = ["xai-grok-shell/default"]
-default-bazel = []
+default-bazel = ["anthropic", "google", "openrouter"]
+anthropic = ["xai-grok-shell/anthropic", "xai-grok-login/anthropic"]
+google = ["xai-grok-shell/google", "xai-grok-login/google"]
+openrouter = ["xai-grok-shell/openrouter", "xai-grok-login/openrouter"]
 
 [dev-dependencies]
 semver = { workspace = true }

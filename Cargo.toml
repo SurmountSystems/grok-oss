@@ -25,9 +25,12 @@ members = [
     "crates/build/xai-proto-build",
     "crates/codegen/cargo-mem-guard",
     "crates/codegen/grok-nix-helper",
+    "crates/codegen/grok-pool-limits",
+    "crates/codegen/grok-rate-limit",
+    "crates/codegen/grok-session-bus-wire",
+    "crates/codegen/grok-subagent-core",
     "crates/codegen/ptyctl",
     "crates/codegen/ptyctl-cli",
-    "crates/codegen/grok-rate-limit",
     "crates/codegen/surmount-coordinator-gui",
     "crates/codegen/xai-acp-lib",
     "crates/codegen/xai-agent-lifecycle",
@@ -55,6 +58,7 @@ members = [
     "crates/codegen/xai-grok-env",
     "crates/codegen/xai-grok-external-agent-migration",
     "crates/codegen/xai-grok-extra-ca",
+    "crates/codegen/xai-grok-eyes-ocr",
     "crates/codegen/xai-grok-feedback",
     "crates/codegen/xai-grok-file-lock",
     "crates/codegen/xai-grok-foreign-sessions",
@@ -390,6 +394,7 @@ xai-grok-diag-server = { path = "crates/codegen/xai-grok-diag-server" }
 xai-grok-env = { path = "crates/codegen/xai-grok-env" }
 xai-grok-external-agent-migration = { path = "crates/codegen/xai-grok-external-agent-migration" }
 xai-grok-extra-ca = { path = "crates/codegen/xai-grok-extra-ca" }
+xai-grok-eyes-ocr = { path = "crates/codegen/xai-grok-eyes-ocr" }
 xai-grok-feedback = { path = "crates/codegen/xai-grok-feedback" }
 xai-grok-file-lock = { path = "crates/codegen/xai-grok-file-lock" }
 xai-grok-foreign-sessions = { path = "crates/codegen/xai-grok-foreign-sessions" }
@@ -403,7 +408,10 @@ xai-grok-mcp = { path = "crates/codegen/xai-grok-mcp" }
 xai-grok-memory = { path = "crates/codegen/xai-grok-memory" }
 xai-grok-mermaid = { path = "crates/codegen/xai-grok-mermaid" }
 xai-grok-models = { path = "crates/codegen/xai-grok-models" }
+grok-pool-limits = { path = "crates/codegen/grok-pool-limits" }
 grok-rate-limit = { path = "crates/codegen/grok-rate-limit" }
+grok-session-bus-wire = { path = "crates/codegen/grok-session-bus-wire" }
+grok-subagent-core = { path = "crates/codegen/grok-subagent-core" }
 xai-grok-otel = { path = "crates/codegen/xai-grok-otel" }
 xai-grok-permission-rules = { path = "crates/codegen/xai-grok-permission-rules" }
 xai-grok-sampler = { path = "crates/codegen/xai-grok-sampler" }

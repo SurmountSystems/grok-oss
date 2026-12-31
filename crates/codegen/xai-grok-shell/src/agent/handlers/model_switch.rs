@@ -5,19 +5,93 @@ use crate::agent::config;
 use crate::agent::mvp_agent::{
     MvpAgent, agent_name_after_model_switch, harnesses_are_compatible, resolve_required_agent_type,
 };
-use crate::agent::remote_config::keep_unverified_persisted_model;
-use crate::sampling::EffortTarget;
+use crate::sampling::{ApiBackend, EffortTarget};
 use crate::session::SessionCommand;
 pub(crate) use crate::session::SwitchContextWindow;
 use agent_client_protocol::v1::schema as acp;
 use std::num::NonZeroU64;
 use tokio::sync::oneshot;
-use xai_grok_sampling_types::ReasoningEffort;
+use xai_grok_sampling_types::{AnthropicBlockedError, ReasoningEffort};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConfigNotice {
     Send,
     Skip,
 }
+/// Catalog miss fallback used by `/model`, resume, retry, and apply.
+/// Claude slugs must not seed Chat Completions.
+pub(crate) fn fallback_model_entry_for_apply(
+    slug: &str,
+) -> Result<crate::agent::config::ModelEntry, AnthropicBlockedError> {
+    config::reject_blocked_model_fields_for_send(Some(slug), None, None, None, None)?;
+    Ok(crate::agent::config::ModelEntry::fallback(
+        slug,
+        &crate::agent::config::EndpointsConfig::default(),
+    ))
+}
+
+/// Fail closed before switching to Messages, OpenCodeAcp, or OpenRouter.
+/// Never hops to xAI Chat Completions or Gemini Neon.
+fn require_non_spacexsi_before_switch(
+    slug: &str,
+    entry: Option<&crate::agent::config::ModelEntry>,
+) -> Result<(), acp::Error> {
+    require_non_spacexsi_for_openrouter_switch_slug(slug)?;
+    let Some(entry) = entry else {
+        return Ok(());
+    };
+    require_non_spacexsi_for_switch_backend(&entry.info().api_backend)?;
+    if crate::auth::openrouter::is_openrouter_base_url(&entry.info().base_url)
+        || entry
+            .api_base_url
+            .as_deref()
+            .is_some_and(crate::auth::openrouter::is_openrouter_base_url)
+    {
+        require_non_spacexsi_for_openrouter_switch()?;
+    }
+    if let Some(id) = entry.info().id.as_deref() {
+        require_non_spacexsi_for_openrouter_switch_slug(id)?;
+    }
+    require_non_spacexsi_for_openrouter_switch_slug(&entry.info().model)
+}
+
+fn require_non_spacexsi_for_switch_backend(backend: &ApiBackend) -> Result<(), acp::Error> {
+    match backend {
+        ApiBackend::ChatCompletions | ApiBackend::Responses => Ok(()),
+        #[cfg(feature = "anthropic")]
+        ApiBackend::Messages => xai_grok_config_types::require_non_spacexsi_feature(
+            xai_grok_config_types::NonSpaceXsiFeature::Anthropic,
+        )
+        .map_err(config::non_spacexsi_disabled_to_acp),
+        #[cfg(feature = "google")]
+        ApiBackend::OpenCodeAcp => xai_grok_config_types::require_non_spacexsi_feature(
+            xai_grok_config_types::NonSpaceXsiFeature::Google,
+        )
+        .map_err(config::non_spacexsi_disabled_to_acp),
+    }
+}
+
+fn require_non_spacexsi_for_openrouter_switch_slug(slug: &str) -> Result<(), acp::Error> {
+    let id = slug.trim();
+    let is_openrouter = id
+        .eq_ignore_ascii_case(crate::auth::openrouter::OPENROUTER_GROK_45_CATALOG_ID)
+        || id.to_ascii_lowercase().starts_with("openrouter-");
+    match is_openrouter {
+        false => Ok(()),
+        #[cfg(feature = "openrouter")]
+        true => require_non_spacexsi_for_openrouter_switch(),
+        #[cfg(not(feature = "openrouter"))]
+        true => require_non_spacexsi_for_openrouter_switch(),
+    }
+}
+
+fn require_non_spacexsi_for_openrouter_switch() -> Result<(), acp::Error> {
+    // Compiled-in still needs grok-oss.toml on. Compiled-out returns CompiledOut.
+    xai_grok_config_types::require_non_spacexsi_feature(
+        xai_grok_config_types::NonSpaceXsiFeature::OpenRouter,
+    )
+    .map_err(config::non_spacexsi_disabled_to_acp)
+}
+
 /// Catalog hit, a requested grok-4.7 id kept when the catalog omits it, or a
 /// seeded non-`grok-*` slug kept on Chat Completions.
 /// Other missing `grok-*` slugs do not take that seeded fallback.
@@ -25,10 +99,16 @@ pub(crate) fn model_entry_for_apply(
     agent: &MvpAgent,
     model_id: &acp::SessionModeId,
 ) -> Result<crate::agent::config::ModelEntry, acp::Error> {
+    let raw = model_id.0.as_ref();
+    config::reject_blocked_model_fields_for_send(Some(raw), None, None, None, None)
+        .map_err(config::anthropic_blocked_to_acp)?;
+    require_non_spacexsi_before_switch(raw, None)?;
     if let Ok(entry) = agent.resolve_model_id(model_id) {
+        config::reject_blocked_model_entry_for_send(Some(raw), &entry)
+            .map_err(config::anthropic_blocked_to_acp)?;
+        require_non_spacexsi_before_switch(raw, Some(&entry))?;
         return Ok(entry);
     }
-    let raw = model_id.0.as_ref();
     if raw == "grok-4.7" {
         return Ok(crate::agent::config::ModelEntry::fallback(
             raw,
@@ -38,10 +118,7 @@ pub(crate) fn model_entry_for_apply(
     if raw.starts_with("grok-") {
         return Err(acp::Error::invalid_params().data("unknown model id"));
     }
-    Ok(crate::agent::config::ModelEntry::fallback(
-        raw,
-        &crate::agent::config::EndpointsConfig::default(),
-    ))
+    fallback_model_entry_for_apply(raw).map_err(config::anthropic_blocked_to_acp)
 }
 
 /// How a model switch resolves the session's reasoning effort.
@@ -79,7 +156,12 @@ pub(crate) async fn apply(
         .ok_or_else(|| acp::Error::invalid_params().data("unknown session id"))?;
     let _config_guard = agent.config_mutation_lock(&session_id).lock_owned().await;
     let handle = agent.resident_handle(&session_id).unwrap_or(handle);
+    config::reject_blocked_model_fields_for_send(Some(model_id.0.as_ref()), None, None, None, None)
+        .map_err(config::anthropic_blocked_to_acp)?;
     let model = model_entry_for_apply(agent, &model_id)?;
+    config::reject_blocked_model_entry_for_send(Some(model_id.0.as_ref()), &model)
+        .map_err(config::anthropic_blocked_to_acp)?;
+    require_non_spacexsi_before_switch(model_id.0.as_ref(), Some(&model))?;
     let use_concise = model.info().use_concise;
     let session_default = handle
         .session_default_agent_profile
@@ -410,3 +492,7 @@ async fn notify_config_options(agent: &MvpAgent, session_id: &acp::SessionId) {
             acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(options)),
         ));
 }
+
+#[cfg(test)]
+#[path = "model_switch_anthropic_block_tests.rs"]
+mod anthropic_block_send_tests;

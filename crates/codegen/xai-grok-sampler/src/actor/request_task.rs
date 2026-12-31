@@ -22,7 +22,9 @@ use xai_grok_sampling_types::{
 use crate::actor::request_metadata::{
     CompletionState, SamplingResultWithMetrics, merge_signal_labels,
 };
-use crate::client::{ApiBackend, SamplingClient};
+#[cfg(feature = "google")]
+use crate::client::opencode_acp_unavailable_on_http_client;
+use crate::client::{ApiBackend, SamplingClient, reject_blocked_sampler_http};
 use crate::config::{RetryPolicy, SamplerConfig};
 use crate::doom_loop_recovery::{FailedResponseCapture, append_recovery_context};
 use crate::events::{SamplingErrorInfo, SamplingErrorKind, SamplingEvent, StripReason};
@@ -30,6 +32,7 @@ use crate::handle::CollectedSamplingResult;
 use crate::metrics::InferenceLatencyStats;
 use crate::retry::{self as retry_mod, RetryDecision, clone_error, resolve_max_retries};
 use crate::stream::chat_completions::stream_chat_completions_with_guard;
+#[cfg(feature = "anthropic")]
 use crate::stream::messages::stream_messages_with_guard;
 use crate::stream::responses::stream_responses_tracked;
 use crate::types::RequestId;
@@ -197,6 +200,21 @@ pub(crate) async fn run_request_task(
         let err = SamplingError::auth_unknown(
             "no further request until the included SuperGrok period resets",
         );
+        let terminal_event_queued = emit_failed(&event_tx, &request_id, &err);
+        send_completion(&mut completion, Err(err), terminal_event_queued);
+        return request_id;
+    }
+
+    let request_model = request
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Err(err) = reject_blocked_sampler_http(
+        request_model.or(Some(config.model.as_str())),
+        &config.api_backend,
+        &config.base_url,
+    ) {
         let terminal_event_queued = emit_failed(&event_tx, &request_id, &err);
         send_completion(&mut completion, Err(err), terminal_event_queued);
         return request_id;
@@ -967,6 +985,9 @@ async fn run_one_attempt(
     repetition: &mut crate::stream::StreamRepetitionGuard,
 ) -> AttemptOutcome {
     let length_policy = request.length_policy;
+    if let Err(error) = client.reject_blocked_send(request.model.as_deref()) {
+        return AttemptOutcome::InitFailed { error };
+    }
     match client.api_backend() {
         ApiBackend::ChatCompletions => {
             let (raw, metadata) =
@@ -1040,6 +1061,7 @@ async fn run_one_attempt(
             )
             .await
         }
+        #[cfg(feature = "anthropic")]
         ApiBackend::Messages => {
             let (raw, metadata) =
                 match await_stream_init(cancel_token, client.conversation_stream_messages(request))
@@ -1069,6 +1091,13 @@ async fn run_one_attempt(
             )
             .await
         }
+        // Native ACP is `opencode_acp::OpenCodeAcpClient` (stdio JSON-RPC).
+        // SamplingClient is HTTP-only: no spawn config, no permission callback.
+        // A blocked Claude model already failed above. Do not hop to xAI.
+        #[cfg(feature = "google")]
+        ApiBackend::OpenCodeAcp => AttemptOutcome::InitFailed {
+            error: opencode_acp_unavailable_on_http_client(),
+        },
     }
 }
 
@@ -4078,6 +4107,7 @@ mod tests {
                 .to_string(),
             )
         }
+        #[cfg(feature = "anthropic")]
         fn messages_thinking_start() -> Vec<Event> {
             vec![
                 Event::default().event("message_start").data(
@@ -4106,6 +4136,7 @@ mod tests {
                 ),
             ]
         }
+        #[cfg(feature = "anthropic")]
         fn messages_thinking_delta(text: &str) -> Event {
             Event::default().event("content_block_delta").data(
                 serde_json::json!({
@@ -4116,6 +4147,7 @@ mod tests {
                 .to_string(),
             )
         }
+        #[cfg(feature = "anthropic")]
         fn messages_complete_ok() -> Vec<Event> {
             vec![
                 Event::default().event("content_block_stop").data(
@@ -4319,34 +4351,37 @@ mod tests {
         })
         .await;
 
-        let looping_msg = looping.clone();
-        run_backend(ApiBackend::Messages, "/v1/messages", &looping, {
-            let looping = looping_msg;
-            move |n| {
-                if n == 0 {
-                    let mut start = messages_thinking_start();
-                    start.push(messages_thinking_delta(&looping));
-                    start.push(messages_thinking_delta(&looping));
-                    Sse::new(async_stream::stream! {
-                        for ev in start {
-                            yield Ok::<_, std::io::Error>(ev);
-                        }
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                        yield Err(std::io::Error::other("retry attempt"));
-                    })
-                    .into_response()
-                } else {
-                    let mut evs = messages_thinking_start();
-                    evs.push(messages_thinking_delta(&looping));
-                    evs.extend(messages_complete_ok());
-                    Sse::new(futures_util::stream::iter(
-                        evs.into_iter().map(Ok::<_, std::convert::Infallible>),
-                    ))
-                    .into_response()
+        #[cfg(feature = "anthropic")]
+        {
+            let looping_msg = looping.clone();
+            run_backend(ApiBackend::Messages, "/v1/messages", &looping, {
+                let looping = looping_msg;
+                move |n| {
+                    if n == 0 {
+                        let mut start = messages_thinking_start();
+                        start.push(messages_thinking_delta(&looping));
+                        start.push(messages_thinking_delta(&looping));
+                        Sse::new(async_stream::stream! {
+                            for ev in start {
+                                yield Ok::<_, std::io::Error>(ev);
+                            }
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            yield Err(std::io::Error::other("retry attempt"));
+                        })
+                        .into_response()
+                    } else {
+                        let mut evs = messages_thinking_start();
+                        evs.push(messages_thinking_delta(&looping));
+                        evs.extend(messages_complete_ok());
+                        Sse::new(futures_util::stream::iter(
+                            evs.into_iter().map(Ok::<_, std::convert::Infallible>),
+                        ))
+                        .into_response()
+                    }
                 }
-            }
-        })
-        .await;
+            })
+            .await;
+        }
     }
 }
 

@@ -240,6 +240,9 @@ pub fn encode_screen_subagent_frame_request(request: &super::screen::ScreenReque
         payload.push_str(&toon_line_value(&path.display().to_string()));
         payload.push('\n');
     }
+    if request.ocr {
+        payload.push_str("ocr: true\n");
+    }
     if let Some(id) = &request.subagent {
         payload.push_str("subagent: ");
         payload.push_str(&toon_line_value(id));
@@ -830,6 +833,7 @@ mod screen_subagent_frame_tests {
             ansi: true,
             png: Some(PathBuf::from("/tmp/out.png")),
             subagent: Some("l3-child".into()),
+            ocr: false,
         };
         let bytes = encode_screen_subagent_frame_request(&request);
         assert!(

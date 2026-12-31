@@ -589,6 +589,10 @@ impl HostService {
                     cancel_token: cancel_token.clone(),
                     spawn_root: Default::default(),
                     tool_call_id: None,
+                    write_paths: None,
+                    read_only: (capability_mode
+                        == Some(xai_tool_types::SubagentCapabilityMode::ReadOnly))
+                    .then_some(true),
                 }
             };
 

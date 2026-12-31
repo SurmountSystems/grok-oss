@@ -3,7 +3,7 @@
 use super::act::{self, ActAccepted, ActRequest};
 use super::config::load_bus_config;
 use super::listen::{self, SessionLayer, grok_oss_dir, last_three_look_turns, live_meta};
-use super::look_contract::SubagentsSnapshot;
+use super::look_contract::{DescendantRow, SubagentsSnapshot, normalize_look_state};
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -48,6 +48,15 @@ pub struct BusSessionRow {
     pub binary_version: String,
     /// RFC 3339 build time. Empty until B1c records at startup.
     pub binary_built_at: String,
+}
+
+/// One on-screen control `bus controls` reports. Ids match dock buttons.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BusControl {
+    pub id: String,
+    pub label: String,
+    pub area: String,
+    pub enabled: bool,
 }
 
 /// Look failures.
@@ -143,7 +152,42 @@ pub fn look(request: LookRequest<'_>) -> Result<SessionLookState, LookError> {
 fn finish_look(mut state: SessionLookState, grok_home: &Path) -> SessionLookState {
     state.turns = last_three_look_turns(&state.turns);
     listen::attach_pool_limits_from_snapshot(&mut state, grok_home);
+    overlay_soft_plan_look(&mut state);
     state
+}
+
+/// Pager `plan_ready` while L2/L3 work is live is Isolated Preview, not exclusive `/plan`.
+fn overlay_soft_plan_look(state: &mut SessionLookState) {
+    if normalize_look_state(&state.state) != "plan_ready" {
+        return;
+    }
+    if plan_approval_is_pending(state) {
+        return;
+    }
+    if descendants_are_active(&state.descendants) {
+        state.state = "children_running".into();
+    }
+}
+
+fn plan_approval_is_pending(state: &SessionLookState) -> bool {
+    state
+        .pending_approval
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
+fn descendants_are_active(rows: &[DescendantRow]) -> bool {
+    rows.iter().any(descendant_is_active)
+}
+
+fn descendant_is_active(row: &DescendantRow) -> bool {
+    if row.layer != "L2" && row.layer != "L3" {
+        return false;
+    }
+    matches!(
+        normalize_look_state(&row.state),
+        "thinking" | "tool_running" | "children_running"
+    )
 }
 
 fn look_from_live_meta(session_id: &str, grok_home: &Path) -> Result<SessionLookState, LookError> {
@@ -158,6 +202,36 @@ fn look_from_live_meta(session_id: &str, grok_home: &Path) -> Result<SessionLook
         });
     };
     Ok(finish_look(state, grok_home))
+}
+
+/// Controls that must agree with visible dock buttons.
+///
+/// Empty while a `plan_ready` dock is shown is a fail. Soft Isolated Preview is
+/// not exclusive `/plan`; `look` overlays that to `children_running` first.
+pub fn controls(request: LookRequest<'_>) -> Result<Vec<BusControl>, LookError> {
+    let state = look(request)?;
+    Ok(controls_from_look(&state))
+}
+
+fn controls_from_look(state: &SessionLookState) -> Vec<BusControl> {
+    if normalize_look_state(&state.state) != "plan_ready" {
+        return Vec::new();
+    }
+    vec![
+        bus_control("plan.approve", "Approve", "plan"),
+        bus_control("plan.revise", "Revise", "plan"),
+        bus_control("plan.comment", "Comment", "plan"),
+        bus_control("plan.exit", "Exit", "plan"),
+    ]
+}
+
+fn bus_control(id: &str, label: &str, area: &str) -> BusControl {
+    BusControl {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        area: area.to_owned(),
+        enabled: true,
+    }
 }
 
 /// Stop the L1 turn in one call, or kill a nested agent when `child` is set.
@@ -1102,3 +1176,7 @@ mod bus_plan_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "soft_plan_look_controls_tests.rs"]
+mod soft_plan_look_controls_tests;

@@ -4386,3 +4386,399 @@ fn remote_etc_overlay_cleanup_preserves_exit_status() {
         assert_sentinel_kept(&ignore, &format!("{delimiter} SIGTERM-ignoring stub"));
     }
 }
+
+fn justfile_non_comment_code(body: &str) -> String {
+    let mut out = String::new();
+    for line in body.lines() {
+        let t = line.trim_start();
+        if t.starts_with('#') {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn toon_quote_field(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn sudax_eyes_toon(rows: &str, ocr: &str) -> String {
+    let quoted_rows = toon_quote_field(rows);
+    let quoted_ocr = toon_quote_field(ocr);
+    let quoted_ansi = toon_quote_field(rows);
+    format!(
+        "v: 1\nwidth: 80\nheight: 24\nrows: {quoted_rows}\nansi: {quoted_ansi}\nocr: {quoted_ocr}\nok: screen\n"
+    )
+}
+
+fn sudax_eyes_recipe_script(justfile: &str, root: &Path) -> String {
+    let body = recipe_body(justfile, "sudax-eyes");
+    let mut script = String::new();
+    let mut started = false;
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if !started {
+            if trimmed.starts_with("#!") {
+                started = true;
+            } else {
+                continue;
+            }
+        }
+        let content = line.strip_prefix("    ").unwrap_or(trimmed);
+        script.push_str(content);
+        script.push('\n');
+    }
+    assert!(
+        started && script.contains("set -euo pipefail"),
+        "sudax-eyes recipe must be a bash shebang body"
+    );
+    script.replace("{{ justfile_directory() }}", &root.display().to_string())
+}
+
+fn write_executable(path: &Path, contents: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap_or_else(|e| panic!("mkdir {}: {e}", parent.display()));
+    }
+    fs::write(path, contents).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+    let mut perms = fs::metadata(path)
+        .unwrap_or_else(|e| panic!("stat {}: {e}", path.display()))
+        .permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).unwrap_or_else(|e| panic!("chmod {}: {e}", path.display()));
+}
+
+struct SudaxEyesRun {
+    work: PathBuf,
+    out_dir: PathBuf,
+    status: Option<ExitStatus>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Drop for SudaxEyesRun {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.work);
+    }
+}
+
+impl SudaxEyesRun {
+    fn code(&self) -> Option<i32> {
+        self.status.and_then(|st| st.code())
+    }
+
+    fn saved_ocr(&self) -> String {
+        slurp(&self.out_dir.join("ocr.txt"))
+    }
+}
+
+fn run_sudax_eyes_with_stub(root: &Path, tag: &str, rows: &str, ocr: &str) -> SudaxEyesRun {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let work = env::temp_dir().join(format!("sudax-eyes-{tag}-{}-{nanos}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    let bin_dir = work.join("bin");
+    let out_dir = work.join("out");
+    fs::create_dir_all(&bin_dir).unwrap_or_else(|e| panic!("mkdir {}: {e}", bin_dir.display()));
+    fs::create_dir_all(&out_dir).unwrap_or_else(|e| panic!("mkdir {}: {e}", out_dir.display()));
+    let stub = bin_dir.join("grok-oss");
+    let toon = sudax_eyes_toon(rows, ocr);
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+png=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --png)
+      png="${{2:-}}"
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+if [[ -n "${{png}}" ]]; then
+  printf 'PNG' > "${{png}}"
+fi
+cat <<'GROK_OSS_TOON'
+{toon}
+GROK_OSS_TOON
+"#
+    );
+    write_executable(&stub, &script);
+    let justfile = read(root, "justfile");
+    let recipe_path = work.join("sudax-eyes.sh");
+    write_executable(&recipe_path, &sudax_eyes_recipe_script(&justfile, root));
+    let stdout_path = work.join("stdout");
+    let stderr_path = work.join("stderr");
+    let stdout = fs::File::create(&stdout_path)
+        .unwrap_or_else(|e| panic!("create {}: {e}", stdout_path.display()));
+    let stderr = fs::File::create(&stderr_path)
+        .unwrap_or_else(|e| panic!("create {}: {e}", stderr_path.display()));
+    let child = Command::new("bash")
+        .arg(&recipe_path)
+        .arg(&out_dir)
+        .current_dir(root)
+        .env("GROK_OSS_BIN", &stub)
+        .env("GROK_SKIP_EDIT_VERIFY", "1")
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn sudax-eyes recipe: {e}"));
+    let mut guard = ChildGuard::new(child);
+    let status = guard.wait_timeout(Duration::from_secs(20));
+    SudaxEyesRun {
+        work,
+        out_dir,
+        status,
+        stdout: slurp(&stdout_path),
+        stderr: slurp(&stderr_path),
+    }
+}
+
+fn assert_sudax_eyes_garbage_fail(run: &SudaxEyesRun, what: &str) {
+    let Some(st) = run.status else {
+        panic!(
+            "{what} timed out; stdout={} stderr={}",
+            run.stdout, run.stderr
+        );
+    };
+    assert_eq!(
+        st.code(),
+        Some(1),
+        "{what}; status={st:?} stdout={} stderr={}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stdout.contains("garbage=yes") || run.stderr.contains("garbage"),
+        "{what} must report garbage OCR; stdout={} stderr={}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        !run.saved_ocr().is_empty(),
+        "{what} must still write ocr.txt before exit 1; stdout={} stderr={}",
+        run.stdout,
+        run.stderr
+    );
+}
+
+/// Live HE-13 OCR (saved `ocr.txt`) plus 2 of 5 landmarks and 8 percent row
+/// overlap must not make `just sudax-eyes` exit 0. The first OCR line is
+/// HE-13 garbage. Chat body can still contain Surmount, grok-oss, 128K, and
+/// check-remote. MB-13 chrome and Lo erokoss footer garbage also fail.
+#[test]
+fn sudax_eyes_fails_on_saved_he13_garbage_ocr_txt() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    assert!(
+        recipe_defined(&just, "sudax-eyes"),
+        "justfile must define recipe sudax-eyes"
+    );
+    let body = recipe_body(&just, "sudax-eyes");
+    let code = justfile_non_comment_code(&body);
+    assert!(
+        !code.contains("landmark_hits}\" -lt 2"),
+        "just sudax-eyes must not pass OCR with only 2 of 5 landmarks:\n{body}"
+    );
+    assert!(
+        code.contains("head") && code.contains("HB-13"),
+        "just sudax-eyes must require HB-13 on the first OCR line so HE-13 chrome garbage fails:\n{body}"
+    );
+    assert!(
+        !code.contains("overlap_pct}\" -lt 8"),
+        "just sudax-eyes must not treat 8 percent row overlap as enough:\n{body}"
+    );
+    assert!(
+        code.contains("overlap_pct}\" -lt 30"),
+        "just sudax-eyes must require at least 30 percent row overlap when rows have tokens:\n{body}"
+    );
+    assert!(
+        code.contains("exit 1"),
+        "just sudax-eyes must exit 1 when OCR is garbage; nonempty is not enough:\n{body}"
+    );
+
+    let he13_ocr = concat!(
+        "HE-13 1PSURMOUNTGROK-BUILD 142K  2S6K  LIMITS 128 u  SURMOUNT s TASKS 171  aLin\n",
+        "TESSERACT INPUT NHOW TREATS LIME AS INKs USES INK-ROW BANDSE AND A HYPHENS\n",
+        "DIGIT WHITELIST HAMED TESTS RECOVERED HE-138 GROK-OSS8 128Ks SURMOUNTHE\n",
+        "AND JUST CHECK-REMOTE ON SURMOUNT-2 QUOTED RED 2 TESTS RUN 8 PASSEDN 2\n",
+        "Lo erokoss [a]\n"
+    );
+    let he13_rows = concat!(
+        " HB-13 ~/P/surmount/grok-build      142K / 256K │ limits 12% │ Surmount │ tasks 1/1 │ [L1]\n",
+        "Tesseract input now treats lime as ink, uses ink-row bands, and a hyphen\n",
+        "digit whitelist. Named tests recovered HB-13, grok-oss, 128K, Surmount,\n",
+        "and just check-remote on surmount-2. Quoted red 2 tests run 0 passed, 2\n",
+        "Grok OSS [a]\n"
+    );
+    let he13 = run_sudax_eyes_with_stub(&root, "he13", he13_rows, he13_ocr);
+    assert_sudax_eyes_garbage_fail(
+        &he13,
+        "just sudax-eyes must not exit 0 on saved HE-13 garbage OCR (2 of 5 landmarks plus 8 percent row overlap is not a pass)",
+    );
+    assert!(
+        he13.saved_ocr().contains("HE-13"),
+        "saved HE-13 garbage OCR must still land in ocr.txt; ocr={}",
+        he13.saved_ocr()
+    );
+
+    let two_of_five_ocr = "Surmount grok-oss\n";
+    let two_of_five_rows = concat!(
+        "aaa bbb ccc ddd eee fff ggg hhh iii jjj kkk lll mmm nnn ooo ppp qqq rrr ",
+        "sss ttt uuu vvv www Surmount grok-oss\n"
+    );
+    let two = run_sudax_eyes_with_stub(&root, "two5", two_of_five_rows, two_of_five_ocr);
+    assert_sudax_eyes_garbage_fail(
+        &two,
+        "just sudax-eyes must not exit 0 on saved HE-13 garbage OCR (2 of 5 landmarks plus 8 percent row overlap is not a pass)",
+    );
+
+    let mb13_ocr = concat!(
+        "MB-13 ~/P/surmount/grok-build 251K / 256K | limits 15 |  Surmount | tasks 3/3 | [LL]\n",
+        "GROK-OSS 128K check-remote Surmount body\n",
+        "Lo erokoss [a]\n"
+    );
+    let mb13_rows = concat!(
+        " HB-13 ~/P/surmount/grok-build       251K / 256K │ limits 1% │ Surmount │ tasks 3/3 │ [L1]\n",
+        "grok-oss 128K check-remote Surmount body\n",
+        "Grok OSS [a]\n"
+    );
+    let mb13 = run_sudax_eyes_with_stub(&root, "mb13", mb13_rows, mb13_ocr);
+    assert_sudax_eyes_garbage_fail(
+        &mb13,
+        "just sudax-eyes must not exit 0 on MB-13 chrome garbage OCR (Lo erokoss footer is not a pass)",
+    );
+
+    let lo_ocr = concat!(
+        "Lo erokoss [a]\n",
+        "GROK-OSS8 128Ks SURMOUNT CHECK-REMOTE\n"
+    );
+    let lo_rows = concat!(
+        " HB-13 ~/P/surmount/grok-build       251K / 256K │ limits 1% │ Surmount │ tasks 3/3 │ [L1]\n",
+        "grok-oss 128K check-remote Surmount body\n",
+        "Grok OSS [a]\n"
+    );
+    let lo = run_sudax_eyes_with_stub(&root, "loer", lo_rows, lo_ocr);
+    assert_sudax_eyes_garbage_fail(
+        &lo,
+        "just sudax-eyes must not exit 0 on Lo erokoss first-line garbage OCR",
+    );
+}
+
+fn painted_251k_rows() -> &'static str {
+    concat!(
+        " HB-13 ~/P/surmount/grok-build       251K / 256K │ limits 1% │ Surmount │ tasks 3/3 │ [L1]\n",
+        "check-remote footer grok-build limits tasks\n"
+    )
+}
+
+/// Context counter must match the painted screen (`rows.txt` / ansi), not a
+/// hardcoded 128K landmark. OCR that reads 251K on a 251K / 256K screen may
+/// pass that landmark; OCR that reads 128K or 243K on that screen must fail.
+/// Do not treat a copy of the full expected screen as the OCR fixture.
+#[test]
+fn sudax_eyes_compares_context_counter_with_actual_screen() {
+    let Some(root) = skip_or_root() else {
+        return;
+    };
+    let just = read(&root, "justfile");
+    assert!(
+        recipe_defined(&just, "sudax-eyes"),
+        "justfile must define recipe sudax-eyes"
+    );
+    let body = recipe_body(&just, "sudax-eyes");
+    let code = justfile_non_comment_code(&body);
+    let rows = painted_251k_rows();
+    let matching_ocr = concat!(
+        "HB-13 ~/P/surmount/grok-build 251K / 256K limits 1% Surmount tasks 3/3 [L1]\n",
+        "grok-oss check-remote footer grok-build limits tasks\n"
+    );
+    let matching = run_sudax_eyes_with_stub(&root, "c251", rows, matching_ocr);
+    let Some(match_st) = matching.status else {
+        panic!(
+            "just sudax-eyes timed out on matching 251K OCR; stdout={} stderr={}",
+            matching.stdout, matching.stderr
+        );
+    };
+    assert_eq!(
+        match_st.code(),
+        Some(0),
+        "just sudax-eyes must compare the context counter with the actual screen (251K) instead of requiring 128K; matching OCR must not be garbage; status={match_st:?} stdout={} stderr={}",
+        matching.stdout,
+        matching.stderr
+    );
+    assert!(
+        matching.stdout.contains("garbage=no"),
+        "just sudax-eyes must accept OCR that reads the painted 251K counter; stdout={} stderr={}",
+        matching.stdout,
+        matching.stderr
+    );
+    assert!(
+        matching.saved_ocr().contains("251K"),
+        "matching fixture OCR must keep the painted 251K counter, not a copied full screen; ocr={}",
+        matching.saved_ocr()
+    );
+    assert!(
+        !matching.saved_ocr().contains("128K"),
+        "matching fixture must not smuggle a 128K landmark into OCR; ocr={}",
+        matching.saved_ocr()
+    );
+
+    let ocr_128k = concat!(
+        "HB-13 ~/P/surmount/grok-build 128K / 256K limits 1% Surmount tasks 3/3 [L1]\n",
+        "grok-oss check-remote footer grok-build limits tasks\n"
+    );
+    let wrong_128 = run_sudax_eyes_with_stub(&root, "c128", rows, ocr_128k);
+    assert_eq!(
+        wrong_128.code(),
+        Some(1),
+        "just sudax-eyes must fail OCR that reads 128K when the screen is 251K / 256K; status={:?} stdout={} stderr={}",
+        wrong_128.status,
+        wrong_128.stdout,
+        wrong_128.stderr
+    );
+
+    let ocr_243k = concat!(
+        "HB-13 ~/P/surmount/grok-build 243K / 256K limits 1% Surmount tasks 3/3 [L1]\n",
+        "grok-oss check-remote footer grok-build limits tasks\n"
+    );
+    let wrong_243 = run_sudax_eyes_with_stub(&root, "c243", rows, ocr_243k);
+    assert_eq!(
+        wrong_243.code(),
+        Some(1),
+        "just sudax-eyes must fail OCR that reads 243K when the screen is 251K / 256K; status={:?} stdout={} stderr={}",
+        wrong_243.status,
+        wrong_243.stdout,
+        wrong_243.stderr
+    );
+
+    assert!(
+        !code.contains("\"128K\"") && !code.contains("'128K'"),
+        "just sudax-eyes must compare the context counter against the actual screen instead of requiring the fixed string 128K:\n{body}"
+    );
+    assert!(
+        code.contains("rows_file") || code.contains("rows.txt"),
+        "just sudax-eyes must score the context counter against screen rows, not a baked 128K landmark:\n{body}"
+    );
+}

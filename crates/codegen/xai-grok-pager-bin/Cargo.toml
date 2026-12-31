@@ -100,20 +100,50 @@ default = [
     "stock",
     "jemalloc",
     "sandbox-enforce",
+    "anthropic",
+    "google",
+    "openrouter",
     ]
 default-bazel = [
     "stock",
     "jemalloc",
     "sandbox-enforce",
     "local-workspace",
+    "anthropic",
+    "google",
+    "openrouter",
     ]
 # The defaults of the crates this binary builds on. `default` and `release-dist` turn them on; a
-# `--no-default-features` build that wants them names this feature.
+# `--no-default-features` build that wants them names this feature. Non-SpaceXSI providers stay
+# out of `stock` so a SpaceXSI-only binary is expressible.
 stock = [
     "xai-grok-pager/default",
     "xai-grok-pager-minimal/default",
     "xai-grok-shell/default",
     "xai-grok-update/default",
+]
+# First-class non-SpaceXSI providers. Independently toggleable. Empty of each other.
+# Not inside `stock`. Library `default` stays SpaceXSI-only.
+anthropic = [
+    "xai-grok-shell/anthropic",
+    "xai-grok-pager/anthropic",
+    "xai-grok-pager-minimal/anthropic",
+    "xai-grok-update/anthropic",
+    "xai-grok-login/anthropic",
+]
+google = [
+    "xai-grok-shell/google",
+    "xai-grok-pager/google",
+    "xai-grok-pager-minimal/google",
+    "xai-grok-update/google",
+    "xai-grok-login/google",
+]
+openrouter = [
+    "xai-grok-shell/openrouter",
+    "xai-grok-pager/openrouter",
+    "xai-grok-pager-minimal/openrouter",
+    "xai-grok-update/openrouter",
+    "xai-grok-login/openrouter",
 ]
 jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-sys", "dep:tikv-jemalloc-ctl"]
 # xai-grok-workspace no longer enables sandbox-enforce by default, so enable it here.
@@ -127,6 +157,9 @@ test-seams = []
 release-dist = [
     "stock",
     "xai-grok-pager/release-dist",
+    "anthropic",
+    "google",
+    "openrouter",
     ]
 
 [lints]

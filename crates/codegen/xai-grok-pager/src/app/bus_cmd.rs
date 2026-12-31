@@ -289,11 +289,13 @@ fn run_command(command: &BusCommand) -> Result<()> {
             ansi,
             png,
             subagent,
+            ocr,
         } => super::bus_screen::run_screen(
             session.as_deref(),
             *ansi,
             png.as_deref(),
             subagent.as_deref(),
+            *ocr,
         ),
         BusCommand::Resolve { name } => run_resolve(name),
         BusCommand::Subagents { session, depth } => run_subagents(session, *depth),

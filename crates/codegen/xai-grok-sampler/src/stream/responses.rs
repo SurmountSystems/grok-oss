@@ -12,9 +12,11 @@ use std::time::{Duration, Instant};
 
 use futures_util::stream::{BoxStream, Stream};
 
+#[cfg(feature = "anthropic")]
+use xai_grok_sampling_types::messages as messages_types;
 use xai_grok_sampling_types::{
     ConversationItem, ConversationResponse, ResponseModelMetadata, SamplingError, StopReason,
-    TokenUsage, messages as messages_types, rs,
+    TokenUsage, rs,
 };
 
 use crate::doom_loop_recovery::FailedResponseCapture;
@@ -30,6 +32,28 @@ const INCOMPLETE_REASON_MAX_OUTPUT_TOKENS: &str = "max_output_tokens";
 const INCOMPLETE_REASON_MAX_PROMPT_TOKENS: &str = "max_prompt_tokens";
 /// A server-side time limit cut generation short (xAI extension).
 const INCOMPLETE_REASON_MAX_TIME_LIMIT: &str = "max_time_limit";
+
+fn incomplete_raw_max_output_tokens() -> String {
+    #[cfg(feature = "anthropic")]
+    {
+        messages_types::StopReason::MaxTokens.wire_str()
+    }
+    #[cfg(not(feature = "anthropic"))]
+    {
+        "max_tokens".to_string()
+    }
+}
+
+fn incomplete_raw_max_prompt_tokens() -> String {
+    #[cfg(feature = "anthropic")]
+    {
+        messages_types::StopReason::ModelContextWindowExceeded.wire_str()
+    }
+    #[cfg(not(feature = "anthropic"))]
+    {
+        "model_context_window_exceeded".to_string()
+    }
+}
 
 /// Returns whether a Responses API event reflects real model progress rather than a liveness-only heartbeat or status transition.
 pub(crate) fn responses_event_has_meaningful_content(event: &rs::ResponseStreamEvent) -> bool {
@@ -789,7 +813,7 @@ pub(crate) fn stream_responses_tracked<'a>(
         // The single classification of an Incomplete response: the collapsed [`StopReason`] plus the typed raw reason carried to consumers
         // The Responses wire strings never leave this module; the raw reason reuses the Messages wire strings so the shell speaks one vocabulary
         // Only the strings match: the xAI Messages backend itself reports a context cut as `max_tokens`, and only this mapping splits it
-        let incomplete_classification: Option<(StopReason, Option<messages_types::StopReason>)> =
+        let incomplete_classification: Option<(StopReason, Option<String>)> =
             if matches!(status, Status::Incomplete) {
                 Some(match incomplete_reason.as_deref() {
                     // A moderation cut ("content_filter") maps to ContentFilter, not Length
@@ -797,11 +821,11 @@ pub(crate) fn stream_responses_tracked<'a>(
                     Some(INCOMPLETE_REASON_CONTENT_FILTER) => (StopReason::ContentFilter, None),
                     Some(INCOMPLETE_REASON_MAX_OUTPUT_TOKENS) => (
                         StopReason::Length,
-                        Some(messages_types::StopReason::MaxTokens),
+                        Some(incomplete_raw_max_output_tokens()),
                     ),
                     Some(INCOMPLETE_REASON_MAX_PROMPT_TOKENS) => (
                         StopReason::Length,
-                        Some(messages_types::StopReason::ModelContextWindowExceeded),
+                        Some(incomplete_raw_max_prompt_tokens()),
                     ),
                     // A time-limit cut is a Length cut with no Messages vocabulary word
                     // Log it because the truncation notice the user sees says "output limit"
@@ -843,7 +867,7 @@ pub(crate) fn stream_responses_tracked<'a>(
             match status {
                 Status::Completed => (Some(StopReason::Stop), None),
                 Status::Incomplete => match incomplete_classification {
-                    Some((stop, raw)) => (Some(stop), raw.map(|r| r.wire_str())),
+                    Some((stop, raw)) => (Some(stop), raw),
                     None => (None, None),
                 },
                 _ => (None, None),

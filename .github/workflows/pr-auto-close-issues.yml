@@ -1,0 +1,208 @@
+# Close this-repo issues named by GitHub closing keywords in a merged
+# pull request body. GitHub itself links at most 10 issues per pull
+# request, so extra Closes / Fixes / Resolves lines need this job.
+#
+# Use pull_request closed (not pull_request_target). pull_request_target
+# would run the default-branch copy of this file, which is missing on
+# the merge that introduces it. A merged pull_request closed job runs
+# against the branch it was merged into, which then contains this file.
+#
+# Never check out the pull request head. Read the body from the event
+# payload or the API. Parser rules must stay in sync with
+# .github/scripts/pr-auto-close-issues.sh.
+
+name: Close issues named in a merged pull request
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Merged pull request number whose body should close issues
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  close-issues:
+    name: Close issues named in the merged pull request
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
+    steps:
+      - name: Close issues from merged pull request body
+        uses: actions/github-script@v7
+        with:
+          script: |
+            // Parser rules must stay in sync with
+            // .github/scripts/pr-auto-close-issues.sh
+            function stripFencedCodeBlocks(text) {
+              let out = '';
+              let rest = text;
+              while (true) {
+                const start = rest.indexOf('```');
+                if (start < 0) {
+                  out += rest;
+                  break;
+                }
+                out += rest.slice(0, start);
+                rest = rest.slice(start + 3);
+                const end = rest.indexOf('```');
+                if (end < 0) {
+                  break;
+                }
+                rest = rest.slice(end + 3);
+              }
+              return out;
+            }
+
+            function parseClosingIssueNumbers(body) {
+              const stripped = stripFencedCodeBlocks(body || '');
+              const keywordRe = /\b(?:close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved)\b/gi;
+              const numbers = new Set();
+              for (const line of stripped.split(/\r?\n/)) {
+                keywordRe.lastIndex = 0;
+                let m;
+                while ((m = keywordRe.exec(line)) !== null) {
+                  let rest = line.slice(m.index + m[0].length);
+                  rest = rest.replace(/^\s*:?\s*/, '');
+                  let first = true;
+                  while (rest.length) {
+                    if (first) {
+                      rest = rest.replace(/^\s*/, '');
+                    } else {
+                      const sep = rest.match(/^\s*(?:,|\band\b)\s*/);
+                      if (!sep) {
+                        break;
+                      }
+                      rest = rest.slice(sep[0].length);
+                    }
+                    first = false;
+                    const cross = rest.match(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+/);
+                    if (cross) {
+                      rest = rest.slice(cross[0].length);
+                      continue;
+                    }
+                    const local = rest.match(/^#(\d+)/);
+                    if (local) {
+                      numbers.add(parseInt(local[1], 10));
+                      rest = rest.slice(local[0].length);
+                      continue;
+                    }
+                    break;
+                  }
+                }
+              }
+              return [...numbers].sort((a, b) => a - b);
+            }
+
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            let prNumber;
+            let mergeSha;
+            let body;
+
+            if (context.eventName === 'workflow_dispatch') {
+              const raw = String((context.payload.inputs && context.payload.inputs.pr_number) || '').trim();
+              if (!/^[1-9][0-9]*$/.test(raw)) {
+                core.setFailed(`invalid pr_number: ${raw}`);
+                return;
+              }
+              prNumber = parseInt(raw, 10);
+              const { data: pr } = await github.rest.pulls.get({
+                owner,
+                repo,
+                pull_number: prNumber,
+              });
+              if (!pr.merged) {
+                core.setFailed(`PR #${prNumber} is not merged; refusing to close issues`);
+                return;
+              }
+              body = pr.body || '';
+              mergeSha = pr.merge_commit_sha;
+            } else {
+              const pr = context.payload.pull_request;
+              if (!pr || !pr.merged) {
+                core.setFailed('pull_request event is not a merge');
+                return;
+              }
+              prNumber = pr.number;
+              mergeSha = pr.merge_commit_sha;
+              body = pr.body || '';
+            }
+
+            if (!mergeSha) {
+              core.setFailed(`PR #${prNumber} has no merge commit sha`);
+              return;
+            }
+
+            const numbers = parseClosingIssueNumbers(body);
+            core.info(`parsed ${numbers.length} unique issue number(s): ${numbers.join(', ')}`);
+            if (numbers.length === 0) {
+              core.info('no closing-keyword issue numbers in the pull request body');
+              return;
+            }
+
+            const failures = [];
+            for (const issueNumber of numbers) {
+              core.info(`issue ${issueNumber}: looking up`);
+              let issue;
+              try {
+                const res = await github.rest.issues.get({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                });
+                issue = res.data;
+              } catch (err) {
+                const status = err.status || (err.response && err.response.status);
+                if (status === 404 || status === 410) {
+                  core.info(`issue ${issueNumber}: skip (not found)`);
+                  continue;
+                }
+                const msg = `issue ${issueNumber}: lookup failed: ${err.message}`;
+                core.error(msg);
+                failures.push(msg);
+                continue;
+              }
+
+              if (issue.pull_request) {
+                core.info(`issue ${issueNumber}: skip (pull request)`);
+                continue;
+              }
+              if (issue.state === 'closed') {
+                core.info(`issue ${issueNumber}: skip (already closed)`);
+                continue;
+              }
+
+              try {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                  body: `Closed by #${prNumber} (merged as ${mergeSha}).`,
+                });
+                await github.rest.issues.update({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                  state: 'closed',
+                  state_reason: 'completed',
+                });
+                core.info(`issue ${issueNumber}: closed`);
+              } catch (err) {
+                const msg = `issue ${issueNumber}: close failed: ${err.message}`;
+                core.error(msg);
+                failures.push(msg);
+              }
+            }
+
+            if (failures.length) {
+              core.setFailed(`${failures.length} close call(s) failed`);
+            }

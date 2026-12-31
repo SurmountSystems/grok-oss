@@ -58,6 +58,9 @@ const ALL_SETTINGS_EXERCISED: &[&str] = &[
     "show_tips",
     "auto_update",
     "fork_secondary_model",
+    "anthropic",
+    "google",
+    "openrouter",
     "show_thinking_blocks",
     "hide_header",
     "always_expand_thinking",
@@ -2091,6 +2094,9 @@ fn registry_kind_membership_through_pr_14() {
             "contextual_hints.word_select",
             "contextual_hints.export_copy",
             "contextual_hints.ssh_wrap",
+            "anthropic",
+            "google",
+            "openrouter",
         ]
         .into_iter()
         .collect::<std::collections::BTreeSet<_>>()
@@ -2299,6 +2305,9 @@ fn defaults_round_trip_through_registry() {
             "show_tips" => SettingValue::Bool(true),
             "auto_update" => SettingValue::Bool(true),
             "fork_secondary_model" => SettingValue::String(String::new()),
+            "anthropic" => SettingValue::Bool(true),
+            "google" => SettingValue::Bool(true),
+            "openrouter" => SettingValue::Bool(true),
             "show_thinking_blocks" => SettingValue::Bool(true),
             "hide_header" => SettingValue::Bool(false),
             "always_expand_thinking" => SettingValue::Bool(false),
@@ -2385,6 +2394,10 @@ fn settings_value_payload_matches_kind() {
         }
         // Group children are toggled inside the sub-sheet, not as top-level rows (covered by the group sub-sheet e2e test), so skip navigation
         if is_group_child(&reg, meta.key) {
+            continue;
+        }
+        // grok-oss.toml provider toggles persist in the modal, not via typed PersistSetting setters.
+        if matches!(meta.key, "anthropic" | "google" | "openrouter") {
             continue;
         }
         let mut state = make_state();
@@ -8915,4 +8928,124 @@ fn token_economy_and_resume_meta_categories_and_bounds() {
             other => panic!("expected Int for `{key}`, got {other:?}"),
         }
     }
+}
+
+const NON_SPACEXSI_TOGGLE_KEYS: &[&str] = &["anthropic", "google", "openrouter"];
+
+struct IsolatedGrokHome {
+    dir: tempfile::TempDir,
+}
+
+impl IsolatedGrokHome {
+    fn new() -> Self {
+        let dir = tempfile::TempDir::new().expect("isolated grok home");
+        unsafe {
+            std::env::set_var("GROK_HOME", dir.path());
+        }
+        Self { dir }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        self.dir.path()
+    }
+}
+
+impl Drop for IsolatedGrokHome {
+    fn drop(&mut self) {
+        unsafe {
+            std::env::remove_var("GROK_HOME");
+        }
+    }
+}
+
+fn persist_non_spacexsi_toggles_off_via_settings() {
+    let reg = SettingsRegistry::defaults();
+    for &key in NON_SPACEXSI_TOGGLE_KEYS {
+        let meta = reg
+            .find(key)
+            .unwrap_or_else(|| panic!("SettingsRegistry::defaults() must register `{key}`"));
+        assert!(
+            matches!(meta.kind, SettingKind::Bool { default: true }),
+            "`{key}` must be a Bool default ON when compiled in"
+        );
+    }
+    let mut s = make_state();
+    for &key in NON_SPACEXSI_TOGGLE_KEYS {
+        navigate_to(&mut s, key);
+        let _ = handle_settings_key(&mut s, &press(KeyCode::Char(' ')));
+    }
+}
+
+/// Settings persist for anthropic / google / openrouter must land in
+/// `$GROK_HOME/grok-oss.toml`, never `config.toml` / PersistSetting.
+#[test]
+#[serial_test::serial(GROK_HOME)]
+fn settings_e2e_persists_non_spacexsi_toggles_to_grok_oss_toml_not_config_toml() {
+    let home = IsolatedGrokHome::new();
+    let config_toml = home.path().join("config.toml");
+    let bait = concat!(
+        "theme = \"doge\"\n",
+        "anthropic = true\n",
+        "google = true\n",
+        "openrouter = true\n",
+        "[features]\n",
+        "anthropic = true\n",
+        "google = true\n",
+        "openrouter = true\n",
+    );
+    std::fs::write(&config_toml, bait).expect("write config.toml bait");
+
+    persist_non_spacexsi_toggles_off_via_settings();
+
+    let oss_path = home.path().join("grok-oss.toml");
+    assert!(
+        oss_path.is_file(),
+        "Settings persist must write $GROK_HOME/grok-oss.toml"
+    );
+    let oss = std::fs::read_to_string(&oss_path).expect("read grok-oss.toml");
+    for &key in NON_SPACEXSI_TOGGLE_KEYS {
+        assert!(
+            oss.contains(&format!("{key} = false")),
+            "grok-oss.toml must persist `{key} = false` after Settings toggle off; got {oss}"
+        );
+    }
+    assert!(
+        !oss.to_ascii_lowercase().contains("openai")
+            && !oss.to_ascii_lowercase().contains("ollama")
+            && !oss.to_ascii_lowercase().contains("bedrock"),
+        "BYOK providers must not be grok-oss.toml feature keys: {oss}"
+    );
+
+    let config_after = std::fs::read_to_string(&config_toml).expect("config.toml bait remains");
+    assert_eq!(
+        config_after, bait,
+        "Settings persist must not write fork-only provider toggles through PersistSetting/config.toml"
+    );
+}
+
+/// Fork-only provider toggles are grok-oss.toml keys. config.toml must not own them.
+#[test]
+#[serial_test::serial(GROK_HOME)]
+fn config_toml_has_no_fork_only_provider_toggles() {
+    let home = IsolatedGrokHome::new();
+    persist_non_spacexsi_toggles_off_via_settings();
+
+    let oss_path = home.path().join("grok-oss.toml");
+    assert!(
+        oss_path.is_file(),
+        "Settings persist must write grok-oss.toml, not config.toml"
+    );
+    let oss = std::fs::read_to_string(&oss_path).expect("read grok-oss.toml");
+    for &key in NON_SPACEXSI_TOGGLE_KEYS {
+        assert!(
+            oss.contains(key),
+            "grok-oss.toml must own `{key}`; got {oss}"
+        );
+    }
+
+    let config_toml = home.path().join("config.toml");
+    assert!(
+        !config_toml.exists(),
+        "Settings persist of anthropic/google/openrouter must not create config.toml"
+    );
 }

@@ -1,29 +1,10 @@
 //! Frozen look / subagents descendant and background-command rows.
+//!
+//! `DescendantRow` and `BgCommandRow` are the session-bus wire types ingest stores.
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// One nested L2 or L3 row. Product JSON/TOON names the seconds field `elapsed`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DescendantRow {
-    pub id: String,     // child session id
-    pub layer: String,  // "L2" or "L3"
-    pub parent: String, // parent session id
-    pub state: String,  // thinking | tool_running | children_running | idle
-    pub tool: String,   // current tool title, empty when none
-    #[serde(rename = "elapsed")]
-    pub elapsed_secs: u64, // whole seconds since the child started
-    /// Whole seconds this descendant has been in `state`.
-    #[serde(default)]
-    pub state_secs: u64,
-    /// Whole seconds since the last tool call. Absent when this child has never called a tool.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub secs_since_tool_call: Option<u64>,
-    /// Latest visible line, capped at 120 characters.
-    #[serde(default)]
-    pub last_line: String,
-}
+pub use grok_session_bus_wire::{BgCommandRow, DescendantRow, SubagentsSnapshot};
 
 pub fn normalize_look_state(raw: &str) -> &str {
     match raw.trim() {
@@ -38,16 +19,6 @@ pub fn descendant_layer(depth: Option<u32>) -> &'static str {
     } else {
         "L2"
     }
-}
-
-/// One running background shell command. Product JSON/TOON names the seconds field `elapsed`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct BgCommandRow {
-    pub owner: String,   // session id of the L1 or descendant that owns the command
-    pub command: String, // BgTaskState.description if Some, else BgTaskState.command
-    #[serde(rename = "elapsed")]
-    pub elapsed_secs: u64, // whole seconds since BgTaskState.start_time
 }
 
 /// Depth 0 hides every descendant. Depth 1 is L2. Depth 2 or more is L2 and L3.
@@ -128,12 +99,6 @@ pub(crate) fn project_bg_command_row(row: &BgCommandRow) -> Value {
     object.insert("command".to_owned(), Value::String(row.command.clone()));
     object.insert("elapsed".to_owned(), Value::from(row.elapsed_secs));
     Value::Object(object)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct SubagentsSnapshot {
-    pub descendants: Vec<DescendantRow>,
-    pub bg_commands: Vec<BgCommandRow>,
 }
 
 #[cfg(test)]

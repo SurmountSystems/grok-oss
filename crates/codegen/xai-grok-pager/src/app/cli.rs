@@ -141,6 +141,7 @@ pub struct InspectArgs {
 #[derive(Debug, clap::Args, Clone)]
 pub struct LogoutArgs {
     /// Clear only the stored OpenRouter API key (not the xAI session).
+    #[cfg(feature = "openrouter")]
     #[arg(long = "openrouter")]
     pub openrouter: bool,
 }
@@ -155,17 +156,20 @@ pub struct LoginArgs {
     #[arg(
         long = "oauth",
         alias = "oidc",
-        conflicts_with_all = ["device_auth", "openrouter", "api_key"]
+        conflicts_with_all = ["device_auth", "api_key"]
     )]
+    #[cfg_attr(feature = "openrouter", arg(conflicts_with = "openrouter"))]
     pub oauth: bool,
     /// Use device-code authentication for headless/remote environments.
     #[arg(
         long = "device-auth",
         visible_alias = "device-code",
-        conflicts_with_all = ["oauth", "openrouter", "api_key"]
+        conflicts_with_all = ["oauth", "api_key"]
     )]
+    #[cfg_attr(feature = "openrouter", arg(conflicts_with = "openrouter"))]
     pub device_auth: bool,
     /// Store an OpenRouter API key. Does not replace xAI login.
+    #[cfg(feature = "openrouter")]
     #[arg(long = "openrouter", conflicts_with_all = ["oauth", "device_auth"])]
     pub openrouter: bool,
     /// OpenRouter key material. Bare flag prompts. `-` reads non-TTY stdin.
@@ -185,6 +189,34 @@ pub struct LoginArgs {
     /// Store this SuperGrok account in the grok-oss failover pool.
     #[arg(long = "pool")]
     pub pool: bool,
+}
+
+impl LogoutArgs {
+    /// Fail closed before OpenRouter logout CLI work. Never hops to xAI SuperGrok logout.
+    pub fn require_openrouter_feature(
+        &self,
+    ) -> Result<(), xai_grok_config_types::NonSpaceXsiFeatureDisabled> {
+        let _ = self;
+        require_openrouter_cli_feature()
+    }
+}
+
+impl LoginArgs {
+    /// Fail closed before OpenRouter login CLI work. Never hops to xAI SuperGrok login.
+    pub fn require_openrouter_feature(
+        &self,
+    ) -> Result<(), xai_grok_config_types::NonSpaceXsiFeatureDisabled> {
+        let _ = self;
+        require_openrouter_cli_feature()
+    }
+}
+
+/// Fail closed before OpenRouter CLI work. Never hops to xAI SuperGrok login or logout.
+pub fn require_openrouter_cli_feature()
+-> Result<(), xai_grok_config_types::NonSpaceXsiFeatureDisabled> {
+    xai_grok_config_types::require_non_spacexsi_feature(
+        xai_grok_config_types::NonSpaceXsiFeature::OpenRouter,
+    )
 }
 
 /// `grok-oss running` flags. Boxed on `Command` so clap parse stays small.
@@ -354,6 +386,9 @@ pub enum BusCommand {
         /// Render a specific descendant (L2/L3) child view offscreen by exact child session id.
         #[arg(long, value_name = "CHILD_SESSION_ID")]
         subagent: Option<String>,
+        /// OCR the live TUI in memory (tesseract-rs). Combines with --png, --ansi, and --subagent.
+        #[arg(long)]
+        ocr: bool,
     },
     /// Attach to a named live L1. Connect arms that session for that client. Waits for TUI TOON with act_armed true.
     Connect {
@@ -741,6 +776,9 @@ pub enum EyesCommand {
         /// Write a PNG to this path.
         #[arg(long, value_name = "PATH")]
         png: Option<PathBuf>,
+        /// OCR the live TUI in memory (tesseract-rs). Combines with --png and --ansi.
+        #[arg(long)]
+        ocr: bool,
     },
     /// Insert text into the composer. Does not press Enter.
     Type {
@@ -2294,11 +2332,43 @@ mod tests {
     #[test]
     fn subcommand_takes_precedence_over_positional_prompt() {
         let args = PagerArgs::try_parse_from(["grok", "logout"]).expect("subcommand parses");
+        #[cfg(feature = "openrouter")]
         assert!(matches!(
             args.command,
             Some(Command::Logout(args)) if !args.openrouter
         ));
+        #[cfg(not(feature = "openrouter"))]
+        assert!(matches!(args.command, Some(Command::Logout(_))));
         assert!(args.prompt.is_none());
+    }
+    #[test]
+    fn openrouter_cli_require_never_hops_to_xai() {
+        let login_args = PagerArgs::try_parse_from(["grok", "login"]).expect("login parses");
+        let Some(Command::Login(login)) = login_args.command else {
+            panic!("expected login command");
+        };
+        match login.require_openrouter_feature() {
+            Ok(()) => {}
+            Err(err) => {
+                assert!(
+                    err.silent_fallback_provider().is_none(),
+                    "OpenRouter CLI require must not hop to xAI"
+                );
+            }
+        }
+        let logout_args = PagerArgs::try_parse_from(["grok", "logout"]).expect("logout parses");
+        let Some(Command::Logout(logout)) = logout_args.command else {
+            panic!("expected logout command");
+        };
+        match logout.require_openrouter_feature() {
+            Ok(()) => {}
+            Err(err) => {
+                assert!(
+                    err.silent_fallback_provider().is_none(),
+                    "OpenRouter CLI require must not hop to xAI"
+                );
+            }
+        }
     }
     #[test]
     fn usage_command_parses_session_and_optional_turn() {
@@ -2732,6 +2802,7 @@ mod tests {
                         ansi,
                         png,
                         subagent,
+                        ocr,
                     },
                 ..
             }) => {
@@ -2742,6 +2813,132 @@ mod tests {
                     Some(std::path::Path::new("/tmp/grok-oss-screen-test.png"))
                 );
                 assert!(subagent.is_none(), "expected --subagent to default to None");
+                assert!(!ocr, "expected --ocr to default false");
+            }
+            other => panic!("expected BusCommand::Screen, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bus_screen_clap_parses_ocr() {
+        use clap::CommandFactory;
+        let mut cmd = PagerArgs::command();
+        let bus = cmd.find_subcommand_mut("bus").expect("bus subcommand");
+        let screen = bus
+            .find_subcommand_mut("screen")
+            .expect("bus screen subcommand");
+        let mut help = Vec::new();
+        screen.write_long_help(&mut help).expect("bus screen help");
+        let help = String::from_utf8(help).expect("utf8 help");
+        assert!(
+            help.contains("--ocr"),
+            "bus screen help must list --ocr: {help}"
+        );
+
+        let parsed = PagerArgs::try_parse_from(["grok-oss", "bus", "screen", "SESSION", "--ocr"])
+            .expect("bus screen SESSION --ocr must parse");
+        let dump = format!("{parsed:?}");
+        match parsed.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
+                command:
+                    BusCommand::Screen {
+                        session,
+                        ansi,
+                        png,
+                        subagent,
+                        ocr,
+                    },
+                ..
+            }) => {
+                assert_eq!(session.as_deref(), Some("SESSION"));
+                assert!(!ansi, "expected --ansi to default false");
+                assert!(png.is_none(), "expected --png to default None");
+                assert!(subagent.is_none(), "expected --subagent to default None");
+                assert!(ocr, "bus screen --ocr must set ocr true");
+                assert!(
+                    dump.contains("ocr: true") || dump.contains("ocr:true"),
+                    "bus screen --ocr must set ocr true, got {dump}"
+                );
+            }
+            other => panic!("expected BusCommand::Screen, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn eyes_screen_clap_parses_ocr() {
+        use clap::CommandFactory;
+        let mut cmd = PagerArgs::command();
+        let eyes = cmd.find_subcommand_mut("eyes").expect("eyes subcommand");
+        let screen = eyes
+            .find_subcommand_mut("screen")
+            .expect("eyes screen subcommand");
+        let mut help = Vec::new();
+        screen.write_long_help(&mut help).expect("eyes screen help");
+        let help = String::from_utf8(help).expect("utf8 help");
+        assert!(
+            help.contains("--ocr"),
+            "eyes screen help must list --ocr: {help}"
+        );
+
+        let parsed = PagerArgs::try_parse_from(["grok-oss", "eyes", "screen", "--ocr"])
+            .expect("eyes screen --ocr must parse");
+        match parsed.command {
+            Some(Command::Eyes(eyes)) => {
+                let dump = format!("{:?}", eyes.command);
+                assert!(
+                    matches!(eyes.command, EyesCommand::Screen { ocr: true, .. }),
+                    "expected EyesCommand::Screen with ocr true, got {:?}",
+                    eyes.command
+                );
+                assert!(
+                    dump.contains("ocr: true") || dump.contains("ocr:true"),
+                    "eyes screen --ocr must set ocr true, got {dump}"
+                );
+            }
+            other => panic!("expected Eyes, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bus_screen_clap_parses_ocr_with_png_ansi_and_subagent() {
+        let parsed = PagerArgs::try_parse_from([
+            "grok-oss",
+            "bus",
+            "screen",
+            "SESSION",
+            "--ocr",
+            "--ansi",
+            "--png",
+            "/tmp/grok-oss-screen-ocr.png",
+            "--subagent",
+            "l3-child",
+        ])
+        .expect("bus screen --ocr --png --ansi --subagent must parse together");
+        let dump = format!("{parsed:?}");
+        match parsed.command.and_then(Command::into_bus_args) {
+            Some(BusArgs {
+                command:
+                    BusCommand::Screen {
+                        session,
+                        ansi,
+                        png,
+                        subagent,
+                        ocr,
+                    },
+                ..
+            }) => {
+                assert_eq!(session.as_deref(), Some("SESSION"));
+                assert!(ansi, "expected --ansi");
+                assert_eq!(
+                    png.as_deref(),
+                    Some(std::path::Path::new("/tmp/grok-oss-screen-ocr.png"))
+                );
+                assert_eq!(subagent.as_deref(), Some("l3-child"));
+                assert!(ocr, "combined flags must keep ocr true");
+                assert!(
+                    dump.contains("ocr: true") || dump.contains("ocr:true"),
+                    "combined flags must keep ocr true, got {dump}"
+                );
             }
             other => panic!("expected BusCommand::Screen, got {other:?}"),
         }

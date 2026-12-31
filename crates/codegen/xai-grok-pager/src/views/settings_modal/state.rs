@@ -14,6 +14,9 @@ use crate::settings::{
 };
 use crate::views::modal_window::ModalWindowState;
 
+use xai_grok_config_types::{
+    NonSpaceXsiFeature, SetNonSpaceXsiFeatureError, set_non_spacexsi_feature_runtime,
+};
 use xai_grok_shell::agent::config::UiConfig;
 
 /// Public display title of the modal, also used by `views/modal.rs::ActiveModal::message` so renames stay in one place.
@@ -245,6 +248,8 @@ pub struct SettingsModalState {
     pub(super) picker_last_click: Option<(usize, std::time::Instant)>,
     /// Row visibility policy, snapshotted at open.
     visibility: RowVisibility,
+    /// Last grok-oss.toml persist failure. Same shape as the Settings save-failure toast.
+    persist_error: Option<String>,
 }
 
 impl SettingsModalState {
@@ -304,7 +309,13 @@ impl SettingsModalState {
             close_on_picker_exit: false,
             picker_last_click: None,
             visibility,
+            persist_error: None,
         }
+    }
+
+    /// Persist failure text for the Settings UI. Same shape as `Could not save {key}:`.
+    pub fn persist_error(&self) -> Option<&str> {
+        self.persist_error.as_deref()
     }
 
     /// Why a Browse row cannot be edited (`None` means editable).
@@ -844,6 +855,60 @@ impl SettingsModalState {
     }
 }
 
+/// Persist anthropic / google / openrouter to `$GROK_HOME/grok-oss.toml`.
+/// Never `config.toml` / `Effect::PersistSetting`. True when the focused row is one of those keys.
+pub(super) fn toggle_focused_non_spacexsi(state: &mut SettingsModalState) -> bool {
+    let Some((key, meta)) = state.focused_setting() else {
+        return false;
+    };
+    if !matches!(meta.kind, SettingKind::Bool { .. }) {
+        return false;
+    }
+    let current = state.value_for(key);
+    match persist_non_spacexsi_bool_toggle(key, current) {
+        Ok(false) => false,
+        Ok(true) => {
+            state.persist_error = None;
+            true
+        }
+        Err(SetNonSpaceXsiFeatureError::Save(err)) => {
+            tracing::warn!(
+                target: "settings",
+                key,
+                error = %err,
+                "setting persist failed"
+            );
+            state.persist_error = Some(format!("\u{2717} Could not save {key}: {err}"));
+            true
+        }
+        Err(SetNonSpaceXsiFeatureError::Disabled(err)) => {
+            tracing::info!(
+                target: "settings",
+                key,
+                error = %err,
+                "setting persisted; feature remains disabled"
+            );
+            state.persist_error = None;
+            true
+        }
+    }
+}
+
+pub(super) fn persist_non_spacexsi_bool_toggle(
+    key: SettingKey,
+    current: Option<SettingValue>,
+) -> Result<bool, SetNonSpaceXsiFeatureError> {
+    let Some(feature) = NonSpaceXsiFeature::from_name(key) else {
+        return Ok(false);
+    };
+    let cur = match current {
+        Some(SettingValue::Bool(b)) => b,
+        _ => true,
+    };
+    set_non_spacexsi_feature_runtime(feature, !cur)?;
+    Ok(true)
+}
+
 /// Compute filtered row indices for a query.
 /// Headers are emitted only when at least one setting in their section matches.
 /// Returns all indices when `query` is empty.
@@ -981,6 +1046,19 @@ pub(super) fn action_for_bool(key: SettingKey, new: bool) -> Option<Action> {
         "show_tips" => Some(Action::SetShowTips(new)),
         "auto_update" => Some(Action::SetAutoUpdate(new)),
         "display_refresh_auto_cadence" => Some(Action::SetDisplayRefreshAutoCadence(new)),
+        // grok-oss.toml, never config.toml / PersistSetting.
+        "anthropic" => Some(Action::SetNonSpaceXsiFeature {
+            key: "anthropic",
+            enabled: new,
+        }),
+        "google" => Some(Action::SetNonSpaceXsiFeature {
+            key: "google",
+            enabled: new,
+        }),
+        "openrouter" => Some(Action::SetNonSpaceXsiFeature {
+            key: "openrouter",
+            enabled: new,
+        }),
 
         "economic_mode" => Some(Action::SetEconomicMode(new)),
         "resume_canceled_turn_on_restart" => Some(Action::SetResumeCanceledTurnOnRestart(new)),

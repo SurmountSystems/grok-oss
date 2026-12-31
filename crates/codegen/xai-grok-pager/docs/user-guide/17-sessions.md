@@ -357,6 +357,9 @@ The verbs are look, screen, type, key, touch, scroll, expect, and score. Each on
 ```bash
 grok-oss eyes look
 grok-oss eyes screen
+grok-oss eyes screen --ocr --ansi --png /tmp/sudax-eyes/screen.png
+just sudax-eyes
+just sudax-eyes SESSION /tmp/sudax-eyes-out
 grok-oss eyes type TEXT
 grok-oss eyes type enter
 grok-oss eyes key Enter
@@ -373,7 +376,7 @@ grok-oss eyes score
 
 `grok-oss eyes look` prints at most ten lines from that session: status, composer text, whether the composer is focused, whether the focused composer has a caret, each queued prompt, the last few transcript lines, and one plan line when the plan has text. A queued prompt appears. An empty queue stays empty because it is empty. Look stays semantic.
 
-`grok-oss eyes screen` is a Session Bus client when a socket exists. It prints a TOON error if not. It does not start a PTY simulation. The reply is the read-only cell grid of the last presented ratatui Buffer (Isolated Preview, overlays, dock, `[↗]`). `--ansi` is SGR. `--png PATH` must be absolute and outside the git working tree. Screen does not need `[bus] allow_act`.
+`grok-oss eyes screen` is a Session Bus client when a socket exists. It prints a TOON error if not. It does not start a PTY simulation. The reply is the read-only cell grid of the last presented ratatui Buffer (Isolated Preview, overlays, dock, `[↗]`). `--ansi` is SGR. `--ocr` is in-memory tesseract-rs 0.6.0 and does not call a system tesseract binary. `--png PATH` must be absolute and outside the git working tree. `--ocr`, `--ansi`, and `--png` combine. Screen does not need `[bus] allow_act`. `just sudax-eyes [SESSION] [OUT_DIR]` captures those three artifacts to a directory under `${TMPDIR:-/tmp}` (or an explicit absolute OUT_DIR outside the git working tree) and prints a short validation report: PNG path, whether OCR text is non-empty, and ANSI row count.
 
 `grok-oss eyes type TEXT` inserts that text and does not press Enter. `grok-oss eyes type enter` inserts the five letters e-n-t-e-r and does not submit. type fails when the composer is not focused or the next look lacks the text. type never activates a binding.
 
@@ -389,7 +392,7 @@ grok-oss eyes score
 
 Live look and act verbs go over the Session Bus when `[bus] allow_act` is enabled. They do not go over `leader.sock` plus `live.json`. In the PTY simulation, type and key do not reach the TUI except composer text.
 
-The steps for one open GitHub issue are in `/home/hunter/.agents/skills/enki-eyes/SKILL.md` under grok-oss eyes. This page is not a second copy of that protocol.
+The steps for one open GitHub issue are in `/home/hunter/.agents/skills/enki-eyes/SKILL.md` under grok-oss eyes. This page is not a second copy of that protocol. That host skill still names tesseract-rs 0.5.1 and does not list `grok-oss bus screen --ocr` or `just sudax-eyes`. Update it to tesseract-rs 0.6.0, `grok-oss bus screen --ocr` / `grok-oss eyes screen --ocr`, and `just sudax-eyes`.
 
 ---
 

@@ -21,8 +21,8 @@ use crate::notification::types::ToolNotificationHandle;
 pub use crate::sandbox_launch::SandboxLaunchHook;
 use serde::Serialize;
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 /// Marker trait for types that can be stored in `Resources`. Each implementor must provide a unique `ID` string of the
@@ -824,6 +824,191 @@ impl std::fmt::Debug for McpResourceAccess {
         f.debug_struct("McpResourceAccess").finish()
     }
 }
+
+/// Assigned spawn `write_paths` for the current subagent. Empty means no scoped write set.
+/// Spawn-time overlap is still a soft assignment (`try_reserve_writes`). This resource is the
+/// bash-callable worktree check (GitHub #367 requirement 2).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubagentWritePaths(pub Vec<PathBuf>);
+
+/// True when the current subagent is in [`xai_tool_types::SubagentCapabilityMode::ReadOnly`].
+/// Spawn still filters tool kinds; this flag is the bash-callable worktree check.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SubagentReadOnly(pub bool);
+
+/// Facts production bash already has or can snapshot after a shell command in a git worktree.
+#[derive(Debug, Clone)]
+pub(crate) struct WorktreeWriteSetCheck<'a> {
+    pub git_root: &'a Path,
+    /// Assigned write_paths. Empty means no scoped write set.
+    pub write_paths: &'a [PathBuf],
+    /// True for [`xai_tool_types::SubagentCapabilityMode::ReadOnly`].
+    pub read_only: bool,
+    /// Newly created or modified paths (absolute, or relative to `git_root`).
+    pub changed_paths: &'a [PathBuf],
+}
+
+/// Refusal from [`try_refuse_worktree_write_set`]. Does not delete files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorktreeWriteSetRefusal {
+    pub message: String,
+    pub unexpected_paths: Vec<PathBuf>,
+}
+
+/// Paths in `after` that were not in `before`, joined onto `git_root`.
+/// Production bash can pass untracked-name snapshots here. Does not delete files.
+pub(crate) fn newly_created_untracked_paths(
+    git_root: &Path,
+    before: &HashSet<String>,
+    after: &HashSet<String>,
+) -> Vec<PathBuf> {
+    let mut names: Vec<&String> = after
+        .iter()
+        .filter(|name| !before.contains(*name))
+        .collect();
+    names.sort();
+    names.into_iter().map(|name| git_root.join(name)).collect()
+}
+
+/// Detect unexpected file creation or modification outside the assigned write set,
+/// or any worktree change in read-only mode. Does not delete files or overwrite user work.
+///
+/// Returns `Some` when production bash should refuse or flag the command.
+/// GitHub #367 requirement 2.
+/// Production callers use this; it calls [`try_refuse_worktree_write_set_message`]
+/// for the operator-facing text so that wrapper is live.
+#[must_use]
+pub(crate) fn try_refuse_worktree_write_set(
+    check: &WorktreeWriteSetCheck<'_>,
+) -> Option<WorktreeWriteSetRefusal> {
+    let message = try_refuse_worktree_write_set_message(
+        check.git_root,
+        check.write_paths,
+        check.read_only,
+        check.changed_paths,
+    )?;
+    Some(WorktreeWriteSetRefusal {
+        message,
+        unexpected_paths: worktree_write_set_refusal(check)
+            .map(|refusal| refusal.unexpected_paths)
+            .unwrap_or_default(),
+    })
+}
+
+fn worktree_write_set_refusal(
+    check: &WorktreeWriteSetCheck<'_>,
+) -> Option<WorktreeWriteSetRefusal> {
+    let git_root = lexical_normalize(check.git_root);
+    let allowed: Vec<PathBuf> = check
+        .write_paths
+        .iter()
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(|path| resolve_against(&git_root, path))
+        .collect();
+    let mut unexpected = Vec::new();
+    for changed in check.changed_paths {
+        if changed.as_os_str().is_empty() {
+            continue;
+        }
+        let resolved = resolve_against(&git_root, changed);
+        if check.read_only {
+            unexpected.push(resolved);
+            continue;
+        }
+        if allowed.is_empty() {
+            continue;
+        }
+        if !allowed
+            .iter()
+            .any(|allowed_path| path_is_under(&resolved, allowed_path))
+        {
+            unexpected.push(resolved);
+        }
+    }
+    if unexpected.is_empty() {
+        return None;
+    }
+    unexpected.sort();
+    unexpected.dedup();
+    let display: Vec<String> = unexpected
+        .iter()
+        .map(|path| display_rel(&git_root, path))
+        .collect();
+    let message = if check.read_only {
+        format!(
+            "Read-only subagent shell cannot modify the git worktree: {}. The files were left on disk.",
+            display.join(", ")
+        )
+    } else {
+        let allowed_display: Vec<String> = allowed
+            .iter()
+            .map(|path| display_rel(&git_root, path))
+            .collect();
+        format!(
+            "Subagent shell cannot write outside the assigned write set: {} (allowed: {}). The files were left on disk.",
+            display.join(", "),
+            allowed_display.join(", ")
+        )
+    };
+    Some(WorktreeWriteSetRefusal {
+        message,
+        unexpected_paths: unexpected,
+    })
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_against(git_root: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        lexical_normalize(path)
+    } else {
+        lexical_normalize(&git_root.join(path))
+    }
+}
+
+fn path_is_under(child: &Path, parent: &Path) -> bool {
+    child == parent || child.starts_with(parent)
+}
+
+fn display_rel(git_root: &Path, path: &Path) -> String {
+    path.strip_prefix(git_root)
+        .ok()
+        .map(|rel| rel.display().to_string())
+        .filter(|rel| !rel.is_empty())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Same as [`try_refuse_worktree_write_set`], returning only the refuse message.
+/// Production [`try_refuse_worktree_write_set`] calls this wrapper (GitHub #367).
+#[must_use]
+pub(crate) fn try_refuse_worktree_write_set_message(
+    git_root: &Path,
+    write_paths: &[PathBuf],
+    read_only: bool,
+    changed_paths: &[PathBuf],
+) -> Option<String> {
+    worktree_write_set_refusal(&WorktreeWriteSetCheck {
+        git_root,
+        write_paths,
+        read_only,
+        changed_paths,
+    })
+    .map(|refusal| refusal.message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

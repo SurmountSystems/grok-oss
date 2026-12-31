@@ -1330,6 +1330,26 @@ Upstream may allow a peer coordinator spawn. Surmount rejects that so an L2 cann
   `$GROK_HOME/grok_oss.db` (`prompt_tasks`, `prompt_exec_metrics`). This does
   not replace Ctrl+T session todos. Left-sidebar tasks / right-sidebar plan is
   residual. Open: [`RESIDUAL.md`](RESIDUAL.md).
+- [x] **Non-SpaceXSI provider Cargo features default on, independently toggleable.**
+  `xai-grok-pager-bin` turns `anthropic`, `google`, and `openrouter` ON in
+  `default` and `release-dist`, not inside `stock`. Runtime
+  `$GROK_HOME/grok-oss.toml` defaults ON when compiled in and is fail-closed
+  when off. RuntimeOff versus CompiledOut, save-error persist, and
+  test-only Messages/OpenCodeAcp cfg live under heading
+  *Non-SpaceXSI provider Cargo features*. Named tests:
+  `cargo_feature_anthropic_is_in_default_and_toggleable`,
+  `cargo_feature_google_is_in_default_and_toggleable`,
+  `cargo_feature_openrouter_is_in_default_and_toggleable`,
+  `grok_oss_builds_with_anthropic_feature_disabled`,
+  `grok_oss_builds_with_google_feature_disabled`,
+  `grok_oss_builds_with_openrouter_feature_disabled`,
+  `grok_oss_toml_runtime_toggles_default_on_when_compiled_in`,
+  `grok_oss_toml_runtime_off_is_fail_closed_no_silent_fallback`,
+  `compiled_out_feature_cannot_be_enabled_at_runtime`,
+  `grok_oss_toml_save_failure_is_reported`,
+  `settings_e2e_persists_non_spacexsi_toggles_to_grok_oss_toml_not_config_toml`,
+  `persist_non_spacexsi_save_failure_is_reported`,
+  `config_toml_has_no_fork_only_provider_toggles`.
 
 ### Chrome
 
@@ -2112,6 +2132,97 @@ Header workspace-path click opens the session folder (`open_path`); header `task
   [Git hash function transition](https://git-scm.com/docs/hash-function-transition)
   (accessed: 2026-08-25). Dual-pin: [`AGENTS.md`](AGENTS.md) hard
   constraint 16.
+
+### Non-SpaceXSI provider Cargo features
+
+The composition-root binary `xai-grok-pager-bin` turns first-class non-SpaceXSI
+providers ON in `default` and `release-dist`. The names are `anthropic`,
+`google`, and `openrouter`. They stay separate default-on product features.
+They are independently toggleable. They are not inside `stock`. Library crates
+`xai-grok-shell`, `xai-grok-sampler`, `xai-grok-sampling-types`,
+`xai-grok-config-types`, `xai-grok-login`, `xai-grok-pager`,
+`xai-grok-pager-minimal`, and `xai-grok-update` declare the same names and
+forward them. Those library `default` sets stay SpaceXSI-only so `stock` does
+not compile the providers in. Bazel `default-bazel` on those libraries turns
+the names on for hermetic CI. Do not add an `openai` Cargo feature.
+OpenAI-compatible Chat Completions stay BYOK, not a first-class backend.
+
+Nix `flake/grok-oss.nix` `cargoExtraArgs` is `-p xai-grok-pager-bin` with no
+`--no-default-features`, so `nix build .#grok-oss` keeps the three names on.
+
+Build without the other two providers (library or binary feature independence):
+`--no-default-features --features google`.
+`--no-default-features --features anthropic`.
+`--no-default-features --features openrouter`.
+
+SpaceXSI-only binary (stock pager, no non-SpaceXSI providers):
+`--no-default-features --features stock,jemalloc,sandbox-enforce`.
+
+Runtime toggles live in `$GROK_HOME/grok-oss.toml`, not `config.toml`, and in
+unified Settings. Tests load that file after `set_thread_grok_home_for_tests`.
+Persist uses `fs_atomic`. When a name is compiled in, the matching
+grok-oss.toml boolean defaults ON. Runtime off is fail-closed: no silent fallback
+to Chat Completions, SpaceXSI, or another provider. A compiled-out
+feature cannot be enabled at runtime. Settings persist these booleans to
+grok-oss.toml, not config.toml. Keep config.toml compatible with upstream
+grok-build. `config_toml_has_no_fork_only_provider_toggles` is that contract.
+
+RuntimeOff versus CompiledOut. Named tests prove RuntimeOff and compiled-in
+default-on only when run with `--features anthropic,google,openrouter`. Under
+crate default (those three names off) those tests do not prove RuntimeOff.
+Command (quoted green, 7 tests run, 7 passed, 46 skipped):
+`just test-remote -p xai-grok-config-types --features anthropic,google,openrouter grok_oss_toml`.
+That run includes `grok_oss_toml_save_failure_is_reported`. With those three
+features compiled in, default-on calls `require_non_spacexsi_feature` and
+runtime off is `NonSpaceXsiFeatureDisabled::RuntimeOff`, not `CompiledOut`.
+
+`save_grok_oss_toml` returns `std::io::Result<()>`.
+`set_non_spacexsi_feature_runtime` returns
+`Result<GrokOssToml, SetNonSpaceXsiFeatureError>` with `Save(std::io::Error)`.
+Settings `persist_non_spacexsi_bool_toggle` returns
+`Result<bool, SetNonSpaceXsiFeatureError>` and stores save errors on Settings
+`persist_error`. Named pager test `persist_non_spacexsi_save_failure_is_reported`
+quoted green (1 test run, 1 passed, 12647 skipped) with
+`--features anthropic,google,openrouter`. Dispatch `set_non_spacexsi_feature`
+matches `SetNonSpaceXsiFeatureError::Save` and reports via `toast_persist_failure`
+(`Could not save {key}:`). It does not ignore Err. Settings
+`views/settings_modal/render.rs` paints `state.persist_error()` as visible
+Settings text on the reserved footer row (`theme.accent_error`). Named pager
+tests `dispatch_set_non_spacexsi_feature_save_failure_is_reported` and
+`render_settings_modal_paints_persist_error` quoted green (each 1 test run,
+1 passed, 12649 skipped) with `--features anthropic,google,openrouter`.
+
+Test-only cfg for `ApiBackend::Messages` and `ApiBackend::OpenCodeAcp`.
+Sampler `--tests` matrix quoted green (crate default is all three off).
+sampling-types `--tests` matrix quoted green. xai-grok-shell `--tests` matrix
+quoted green (crate default is all three off; product grok-oss still keeps
+anthropic, google, openrouter as separate default-on features at the product
+crate). xai-chat-state `image_budget.rs` Messages assert already cfg'd. Track 1
+stream files (`stream/mod.rs`, `events.rs`, `responses.rs`, `sampler_turn.rs`)
+were not edited for this leftover.
+
+The Anthropic/Claude send blacklist is unconditional. It is not a Cargo
+feature. agy stays on Gemini Neon. The Gemini Neon allowlist remains when
+google is compiled in and the matching grok-oss.toml boolean is on. Runtime
+off does not compile the blacklist or Neon out.
+
+Named cargo tests (grok-nix-helper inspect, plus runtime and Settings
+contracts):
+`cargo_feature_anthropic_is_in_default_and_toggleable`,
+`cargo_feature_google_is_in_default_and_toggleable`,
+`cargo_feature_openrouter_is_in_default_and_toggleable`,
+`grok_oss_builds_with_anthropic_feature_disabled`,
+`grok_oss_builds_with_google_feature_disabled`,
+`grok_oss_builds_with_openrouter_feature_disabled`,
+`grok_oss_toml_runtime_toggles_default_on_when_compiled_in`,
+`grok_oss_toml_runtime_off_is_fail_closed_no_silent_fallback`,
+`compiled_out_feature_cannot_be_enabled_at_runtime`,
+`grok_oss_toml_save_failure_is_reported`,
+`settings_e2e_persists_non_spacexsi_toggles_to_grok_oss_toml_not_config_toml`,
+`persist_non_spacexsi_save_failure_is_reported`,
+`dispatch_set_non_spacexsi_feature_save_failure_is_reported`,
+`render_settings_modal_paints_persist_error`,
+`config_toml_has_no_fork_only_provider_toggles`.
 
 ### Operator and Agent
 

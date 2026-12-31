@@ -377,6 +377,10 @@ pub(crate) async fn spawn_session_actor(
     is_chat_kind: bool,
     spawn_ctx: Option<xai_grok_telemetry::subagent_spawn::SpawnPhaseContext>,
     sampling_gate: Option<Arc<tokio::sync::Semaphore>>,
+    // Assigned nested spawn write set. Parent / unassigned ACP spawn passes None.
+    write_paths: Option<Vec<String>>,
+    // Assigned nested spawn ReadOnly flag. Parent / unassigned ACP spawn passes None.
+    read_only: Option<bool>,
 ) -> Result<(SessionInitResult, tokio::sync::oneshot::Receiver<()>), xai_grok_agent::AgentBuildError>
 {
     if max_turns == Some(0) {
@@ -1305,6 +1309,8 @@ pub(crate) async fn spawn_session_actor(
         } else {
             None
         },
+        write_paths,
+        read_only,
     });
     use xai_grok_telemetry::subagent_spawn::SubagentSpawnPhase;
     let builder_started_at = std::time::Instant::now();
@@ -3017,6 +3023,10 @@ pub(crate) async fn spawn_session_on_thread(
     spawn_ctx: Option<xai_grok_telemetry::subagent_spawn::SpawnPhaseContext>,
     sampling_gate: Option<Arc<tokio::sync::Semaphore>>,
     spawn_trace: Option<xai_grok_telemetry::startup::SpawnTraceContext>,
+    // Assigned nested spawn write set. Parent / unassigned ACP spawn passes None.
+    write_paths: Option<Vec<String>>,
+    // Assigned nested spawn ReadOnly flag. Parent / unassigned ACP spawn passes None.
+    read_only: Option<bool>,
 ) -> Result<(SessionInitResult, SessionThread), acp::Error> {
     let (init_tx, init_rx) = tokio::sync::oneshot::channel::<
         Result<SessionInitResult, xai_grok_agent::AgentBuildError>,
@@ -3224,6 +3234,8 @@ pub(crate) async fn spawn_session_on_thread(
                     is_chat_kind,
                     spawn_ctx,
                     sampling_gate,
+                    write_paths,
+                    read_only,
                 );
                 let actor_result = actor_fut.instrument(session_spawn_span).await;
                 let (init, session_done_rx) = match actor_result {

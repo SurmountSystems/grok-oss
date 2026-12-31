@@ -2506,7 +2506,11 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
             Command::Login(login) => {
                 init_tracing_simple("cli");
                 let _otel_guard = xai_grok_telemetry::otel_layer::otel_guard();
+                #[cfg(feature = "openrouter")]
                 if login.openrouter {
+                    login
+                        .require_openrouter_feature()
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
                     let grok_home = xai_grok_shell::util::grok_home::grok_home();
                     xai_grok_shell::auth::openrouter::run_openrouter_login(
                         &grok_home,
@@ -2573,7 +2577,11 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
             }
             Command::Logout(logout) => {
                 init_tracing_simple("cli");
+                #[cfg(feature = "openrouter")]
                 if logout.openrouter {
+                    logout
+                        .require_openrouter_feature()
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
                     let grok_home = xai_grok_shell::util::grok_home::grok_home();
                     xai_grok_shell::auth::openrouter::run_openrouter_logout(&grok_home)
                         .map_err(|e| anyhow::anyhow!("{e}"))?;

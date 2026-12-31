@@ -83,18 +83,19 @@ fn transient_retry_eligibility_truth_table() {
 }
 
 /// Vetoes mirror `is_retry_vetoed`: `x-should-retry: false` and context-window overflow, whatever status wrapped them.
+/// GitHub #360 treated a 15-minute IdleTimeout as terminal. GitHub #372: IdleTimeout
+/// is retry-eligible (hop pool slot) even when the sampler stamps should_retry=false.
+/// HTTP `x-should-retry: false` and Api 503 with that header still veto.
 #[test]
 fn retry_vetoes_mirror_sampler_classifier() {
     use xai_grok_sampler::SamplingErrorKind as K;
 
-    for kind in [K::IdleTimeout, K::Http] {
-        let mut error = error_of_kind(kind, None);
-        error.should_retry = Some(false);
-        assert!(
-            !transient_retry_eligible(&error),
-            "{kind:?} with should_retry=false must stay terminal"
-        );
-    }
+    let mut http = error_of_kind(K::Http, None);
+    http.should_retry = Some(false);
+    assert!(
+        !transient_retry_eligible(&http),
+        "Http with should_retry=false must stay terminal"
+    );
     let mut vetoed = error_of_kind(K::Api, Some(503));
     vetoed.should_retry = Some(false);
     assert!(!transient_retry_eligible(&vetoed));

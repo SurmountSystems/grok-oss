@@ -1016,6 +1016,142 @@ fn plan_soft_with_feature_seeds_isolated_preview_and_does_not_enqueue_prompt() {
     );
 }
 
+fn isolated_preview_markdown(agent: &crate::app::agent_view::AgentView) -> String {
+    agent
+        .line_viewer
+        .as_ref()
+        .and_then(|v| v.markdown_content_for_test())
+        .or(agent
+            .plan_approval_view
+            .as_ref()
+            .and_then(|p| p.plan_content.as_deref()))
+        .unwrap_or("")
+        .to_string()
+}
+
+/// GitHub #375: Isolated Preview drafting while L1 researches is Isolated
+/// Preview (#365). After L1's Isolated Preview drafting turn ends and
+/// nested work is running, the leftover drafting dock must close or
+/// undock. Hard `/plan` still waits for Approve.
+#[test]
+fn soft_plan_dock_closes_or_undocks_when_l1_spawns_subagents() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+
+    let effects = dispatch(
+        Action::SendPrompt("/plan --soft add feature".into()),
+        &mut app,
+    );
+    assert!(
+        effects
+            .iter()
+            .all(|e| !matches!(e, Effect::SetSessionMode { .. })),
+        "`/plan --soft` must not enter exclusive plan mode; got {effects:?}"
+    );
+    {
+        let agent = &app.agents[&id];
+        assert!(
+            agent.is_plan_viewer(),
+            "`/plan --soft add feature` must dock Isolated Preview while L1 drafts"
+        );
+        let preview = isolated_preview_markdown(agent);
+        assert!(
+            preview.contains("# Drafting plan")
+                && preview.contains(
+                    "L1 is researching and drafting this plan. Work starts only after Approve."
+                ),
+            "Isolated Preview drafting still uses SECONDARY_PLAN_DRAFTING_PLACEHOLDER; got {preview:?}"
+        );
+        assert!(
+            agent.session.state.is_turn_running(),
+            "Isolated Preview drafting is L1's current turn"
+        );
+    }
+
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        let mut nested = super::make_test_subagent("child-sess", "l2-worker");
+        nested.status = Some(Arc::from("Working"));
+        agent
+            .subagent_sessions
+            .insert("child-l2".to_string(), nested);
+        agent.tick_toast();
+        assert!(
+            agent.is_plan_viewer(),
+            "#365: Isolated Preview stays docked while Isolated Preview drafting is still L1's turn"
+        );
+        agent.session.state = AgentState::Idle;
+        agent.tick_toast();
+    }
+
+    let agent = &app.agents[&id];
+    let preview = isolated_preview_markdown(agent);
+    let covering = agent.line_viewer.as_ref().is_some_and(|v| {
+        v.kind == crate::views::file_search::line_viewer::LineViewerKind::PlanPreview
+            && !v.is_soft_plan_side_pane()
+    });
+    assert!(
+        !covering
+            && (agent.line_viewer.is_none()
+                || !preview.contains("Work starts only after Approve.")),
+        "stale Isolated Preview drafting dock must close or undock after L1 spawns nested work; covering={covering} preview={preview:?}"
+    );
+    assert!(
+        !agent.plan_mode_active && agent.plan_mode_pending.is_none(),
+        "closing Isolated Preview drafting must not enter exclusive `/plan`"
+    );
+    let nested = &agent.subagent_sessions["child-l2"];
+    assert!(
+        !nested.attempt.pending_kill && !nested.finished,
+        "nested L2 must stay Working; Isolated Preview undock is not Cancelling"
+    );
+    assert!(
+        !agent.plan_decision_resolved,
+        "hard `/plan` still waits for Approve; Isolated Preview undock is not Approve"
+    );
+}
+
+/// GitHub #375: Isolated Preview drafting copy is for Isolated Preview
+/// research (#365). After Isolated Preview drafting ends and nested
+/// children are running, Isolated Preview must not keep
+/// `Work starts only after Approve.`
+#[test]
+fn soft_plan_never_shows_work_starts_only_after_approve_while_children_running() {
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+
+    let _effects = dispatch(
+        Action::SendPrompt("/plan --soft add feature".into()),
+        &mut app,
+    );
+    {
+        let agent = app.agents.get_mut(&id).unwrap();
+        let mut nested = super::make_test_subagent("child-sess", "l2-worker");
+        nested.status = Some(Arc::from("Working"));
+        agent
+            .subagent_sessions
+            .insert("child-l2".to_string(), nested);
+        agent.session.state = AgentState::Idle;
+        agent.tick_toast();
+    }
+
+    let agent = &app.agents[&id];
+    let preview = isolated_preview_markdown(agent);
+    assert!(
+        !preview.contains("Work starts only after Approve."),
+        "Isolated Preview must not keep hard-plan blocking copy after nested work is running; got {preview:?}"
+    );
+    assert_eq!(
+        agent.subagent_sessions["child-l2"].status.as_deref(),
+        Some("Working"),
+        "nested L2 must stay Working"
+    );
+    assert!(
+        !agent.plan_decision_resolved,
+        "hard `/plan` still waits for Approve; Isolated Preview undock is not Approve"
+    );
+}
+
 /// Named contract: `--soft` is not the queue hold token. Keep `queue`
 /// and `later`. `/plan --soft` still runs this turn and docks Isolated
 /// Preview. It does not enter plan mode.

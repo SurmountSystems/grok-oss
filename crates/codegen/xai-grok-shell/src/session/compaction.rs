@@ -32,7 +32,7 @@ use xai_chat_state::compaction_utils::{
     prepare_conversation_for_verbatim_summarization, sanitize_compacted_history,
     validate_compacted_history,
 };
-use xai_grok_sampling_types::{ApiBackend, ConversationItem};
+use xai_grok_sampling_types::ConversationItem;
 /// Prefix on the early-guard failure payloads below; the user-facing normalizer strips it (the renderer prepends its own headline).
 const COMPACTION_FAILED_GUARD_PREFIX: &str = "Compaction failed: ";
 /// Human-readable "next fire" for a scheduled loop in the compaction reminder.
@@ -380,7 +380,7 @@ impl SessionActor {
         let sampling_cfg = self.chat_state_handle.get_sampling_config().await;
         let strips = sampling_cfg
             .as_ref()
-            .map(|c| c.api_backend == ApiBackend::Messages)
+            .map(|c| c.api_backend.is_messages())
             .unwrap_or(false);
         let model_slug = sampling_cfg
             .as_ref()
@@ -1184,7 +1184,7 @@ impl SessionActor {
         }
         let summary_strips_reasoning = sampling_config
             .as_ref()
-            .map(|c| c.api_backend == ApiBackend::Messages)
+            .map(|c| c.api_backend.is_messages())
             .unwrap_or(false);
         let model_id = sampling_config.map(|c| c.model).unwrap_or_default();
         let compaction = xai_grok_telemetry::events::CompactionScope::begin(

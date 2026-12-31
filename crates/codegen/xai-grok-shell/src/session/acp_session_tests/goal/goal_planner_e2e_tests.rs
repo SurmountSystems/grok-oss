@@ -638,6 +638,8 @@ fn planner_token_link_request(parent: CancellationToken) -> SubagentRequest {
         cancel_token: parent,
         spawn_root: Default::default(),
         tool_call_id: None,
+        write_paths: None,
+        read_only: None,
     }
 }
 

@@ -17,11 +17,13 @@
 //! - `NotificationHandle` — bash execution notifications (optional, noop fallback)
 //! - `TruncationCfg` — max output bytes override (optional)
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::DEFAULT_TOOL_OUTPUT_CHARS;
 use crate::computer::types::TerminalRunRequest;
+use crate::implementations::grok_build::bash::try_parse_shell_redirect_refuse;
 use crate::notification::types::{
     BashExecutionComplete, BashExecutionFailed, BashExecutionTimeout, BashNotificationBase,
 };
@@ -30,7 +32,9 @@ use crate::types::output::{BashOutput, BashToolOutput};
 use crate::types::requirements::{Expr, ToolRequirement};
 #[allow(unused_imports)]
 use crate::types::resources::{
-    Cwd, NotificationHandle, SessionEnv, SessionFolder, SharedResources, Terminal, TruncationCfg,
+    Cwd, NotificationHandle, SessionEnv, SessionFolder, SharedResources, SubagentReadOnly,
+    SubagentWritePaths, Terminal, TruncationCfg, WorktreeWriteSetCheck,
+    newly_created_untracked_paths, try_refuse_worktree_write_set,
 };
 use crate::types::tool::{ToolKind, ToolNamespace};
 use crate::types::tool_io::ToolInput;
@@ -264,6 +268,138 @@ impl BashTool {
     }
 }
 
+/// Git working tree root for cwd, walking for `.git`. [`None`] when cwd is not in a repo.
+fn git_working_tree_root(start: &Path) -> Option<PathBuf> {
+    let mut dir = start.to_path_buf();
+    loop {
+        let marker = dir.join(".git");
+        if marker.is_dir() || marker.is_file() {
+            return Some(dir);
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}
+
+/// Untracked file names sitting directly in `git_root` (`git ls-files --others`).
+/// Root-level only: names with `/` are skipped. Does not delete files.
+fn untracked_root_file_names(git_root: &Path) -> Option<HashSet<String>> {
+    let output = std::process::Command::new("git")
+        .args(["-c", "safe.directory=*"])
+        .args(["ls-files", "-z", "--others", "--exclude-standard"])
+        .current_dir(git_root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut names = HashSet::new();
+    for name in stdout.split('\0') {
+        if name.is_empty() || name.contains('/') {
+            continue;
+        }
+        if git_root.join(name).is_file() {
+            names.insert(name.to_string());
+        }
+    }
+    Some(names)
+}
+
+/// Snapshot untracked root-level files before a shell command. [`None`] outside a git tree.
+fn snapshot_untracked_root_files(cwd: &Path) -> Option<(PathBuf, HashSet<String>)> {
+    let git_root = git_working_tree_root(cwd)?;
+    let names = untracked_root_file_names(&git_root)?;
+    Some((git_root, names))
+}
+
+/// Append a notice for untracked root files created since `before`. Does not delete them.
+fn append_new_untracked_root_files_notice(
+    prompt: &mut String,
+    before: Option<&(PathBuf, HashSet<String>)>,
+) {
+    let Some((git_root, before_names)) = before else {
+        return;
+    };
+    let Some(after_names) = untracked_root_file_names(git_root) else {
+        return;
+    };
+    let newly = newly_created_untracked_paths(git_root, before_names, &after_names);
+    if newly.is_empty() {
+        return;
+    }
+    let names: Vec<String> = newly
+        .iter()
+        .filter_map(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect();
+    prompt.push_str(&format!(
+        "\nNewly created untracked files at the git working tree root: {}",
+        names.join(", ")
+    ));
+}
+
+/// Relative paths from `git status --porcelain` at `git_root`. Includes tracked
+/// modifications and untracked names. Does not delete files.
+fn porcelain_rel_paths(git_root: &Path) -> Option<HashSet<String>> {
+    let output = std::process::Command::new("git")
+        .args(["-c", "safe.directory=*"])
+        .args(["status", "--porcelain"])
+        .current_dir(git_root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut names = HashSet::new();
+    for line in stdout.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let path = &line[3..];
+        let name = path
+            .rsplit_once(" -> ")
+            .map(|(_, dest)| dest)
+            .unwrap_or(path);
+        if !name.is_empty() {
+            names.insert(name.to_string());
+        }
+    }
+    Some(names)
+}
+
+/// Newly created untracked root files plus porcelain paths that appeared after
+/// the command. Reuses the untracked-root snapshot. Does not delete files.
+fn changed_paths_since_untracked_snapshot(
+    git_root: &Path,
+    before_untracked: &HashSet<String>,
+    before_porcelain: Option<&HashSet<String>>,
+) -> Vec<PathBuf> {
+    let after_untracked = untracked_root_file_names(git_root).unwrap_or_default();
+    let mut changed = newly_created_untracked_paths(git_root, before_untracked, &after_untracked);
+    let Some(before_porcelain) = before_porcelain else {
+        return changed;
+    };
+    let Some(after_porcelain) = porcelain_rel_paths(git_root) else {
+        return changed;
+    };
+    for name in after_porcelain {
+        if before_porcelain.contains(&name) {
+            continue;
+        }
+        let path = git_root.join(&name);
+        if !changed.iter().any(|existing| existing == &path) {
+            changed.push(path);
+        }
+    }
+    changed
+}
+
 // ───────────────────────────────────────────────────────────────────────────
 // Into<ToolOutput> for BashToolOutput
 // ───────────────────────────────────────────────────────────────────────────
@@ -375,6 +511,18 @@ impl xai_tool_runtime::Tool for BashTool {
         // --- Resolve working directory ---
         let cwd = Self::resolve_cwd(&session_cwd, input.workdir.as_deref());
 
+        // GitHub #367: refuse unquoted redirects whose target is a shell keyword
+        // (`echo hello > then`) before TerminalBackend. grok_build bash already
+        // exports `try_parse_shell_redirect_refuse` as pub(crate).
+        if let Some(message) = try_parse_shell_redirect_refuse(&input.command) {
+            return Err(xai_tool_runtime::ToolError::invalid_arguments(message));
+        }
+
+        let untracked_root_before = snapshot_untracked_root_files(&cwd);
+        let porcelain_before = untracked_root_before
+            .as_ref()
+            .and_then(|(root, _)| porcelain_rel_paths(root));
+
         // --- Compute effective timeout ---
         let timeout = Self::effective_timeout(input.timeout);
 
@@ -442,7 +590,7 @@ impl xai_tool_runtime::Tool for BashTool {
             });
         }
 
-        Ok(BashToolOutput::Bash(BashOutput {
+        let mut bash = BashOutput {
             output_for_prompt: BashOutput::make_output_for_prompt(&result.combined_output),
             output: result.combined_output.into_bytes(),
             exit_code: result.exit_code.unwrap_or(-1),
@@ -456,7 +604,47 @@ impl xai_tool_runtime::Tool for BashTool {
             total_bytes: result.total_bytes,
             output_delta: None,
             was_bare_echo: false,
-        }))
+        };
+        append_new_untracked_root_files_notice(
+            &mut bash.output_for_prompt,
+            untracked_root_before.as_ref(),
+        );
+
+        // GitHub #367 requirement 2: after the command (success or failure),
+        // call the write-set helper. Empty Resources lookup is a no-op
+        // scoped refuse. Does not delete files or overwrite user work.
+        let (write_paths, read_only) = {
+            let res = resources.lock().await;
+            (
+                res.get::<SubagentWritePaths>()
+                    .map(|paths| paths.0.clone())
+                    .unwrap_or_default(),
+                res.get::<SubagentReadOnly>()
+                    .map(|flag| flag.0)
+                    .unwrap_or(false),
+            )
+        };
+        let git_root = untracked_root_before
+            .as_ref()
+            .map(|(root, _)| root.clone())
+            .unwrap_or_else(|| cwd.clone());
+        let changed_paths = match untracked_root_before.as_ref() {
+            Some((root, before)) => {
+                changed_paths_since_untracked_snapshot(root, before, porcelain_before.as_ref())
+            }
+            None => Vec::new(),
+        };
+        if let Some(refusal) = try_refuse_worktree_write_set(&WorktreeWriteSetCheck {
+            git_root: &git_root,
+            write_paths: &write_paths,
+            read_only,
+            changed_paths: &changed_paths,
+        }) {
+            bash.output_for_prompt.push('\n');
+            bash.output_for_prompt.push_str(&refusal.message);
+        }
+
+        Ok(BashToolOutput::Bash(bash))
     }
 }
 
@@ -479,7 +667,7 @@ mod tests {
         TerminalRunRequest, TerminalRunResult,
     };
     use crate::notification::types::ToolNotificationHandle;
-    use crate::types::resources::Resources;
+    use crate::types::resources::{Resources, SubagentWritePaths};
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -564,17 +752,115 @@ mod tests {
         }
     }
 
+    struct TrackingMock {
+        ran: Arc<std::sync::atomic::AtomicBool>,
+        inner: MockTerminal,
+    }
+
+    #[async_trait::async_trait]
+    impl TerminalBackend for TrackingMock {
+        async fn run(
+            &self,
+            request: TerminalRunRequest,
+        ) -> Result<TerminalRunResult, ComputerError> {
+            self.ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.inner.run(request).await
+        }
+
+        async fn run_background(
+            &self,
+            _request: TerminalRunRequest,
+        ) -> Result<BackgroundHandle, ComputerError> {
+            Err(ComputerError::io("not supported"))
+        }
+
+        async fn get_task(&self, _task_id: &str) -> Option<TaskSnapshot> {
+            None
+        }
+
+        async fn kill_task(&self, _task_id: &str) -> KillOutcome {
+            KillOutcome::NotFound
+        }
+
+        async fn wait_for_completion(
+            &self,
+            _task_id: &str,
+            _timeout: Option<Duration>,
+        ) -> Option<TaskSnapshot> {
+            None
+        }
+
+        async fn list_tasks(&self) -> Vec<TaskSnapshot> {
+            vec![]
+        }
+    }
+
+    struct CreateUntrackedRootThenFail {
+        path: PathBuf,
+        contents: Vec<u8>,
+    }
+
+    #[async_trait::async_trait]
+    impl TerminalBackend for CreateUntrackedRootThenFail {
+        async fn run(
+            &self,
+            _request: TerminalRunRequest,
+        ) -> Result<TerminalRunResult, ComputerError> {
+            std::fs::write(&self.path, &self.contents).expect("write stray root file");
+            Ok(TerminalRunResult {
+                combined_output: String::new(),
+                exit_code: Some(1),
+                truncated: false,
+                signal: None,
+                timed_out: false,
+                output_file: PathBuf::from("/tmp/test.log"),
+                total_bytes: 0,
+                pid: None,
+            })
+        }
+
+        async fn run_background(
+            &self,
+            _request: TerminalRunRequest,
+        ) -> Result<BackgroundHandle, ComputerError> {
+            Err(ComputerError::io("not supported"))
+        }
+
+        async fn get_task(&self, _task_id: &str) -> Option<TaskSnapshot> {
+            None
+        }
+
+        async fn kill_task(&self, _task_id: &str) -> KillOutcome {
+            KillOutcome::NotFound
+        }
+
+        async fn wait_for_completion(
+            &self,
+            _task_id: &str,
+            _timeout: Option<Duration>,
+        ) -> Option<TaskSnapshot> {
+            None
+        }
+
+        async fn list_tasks(&self) -> Vec<TaskSnapshot> {
+            vec![]
+        }
+    }
+
     // ─── Test helpers ───
 
-    fn make_resources(mock: MockTerminal) -> Resources {
+    fn make_resources_with_backend(backend: Arc<dyn TerminalBackend>) -> Resources {
         let mut resources = Resources::new();
-        let backend: Arc<dyn TerminalBackend> = Arc::new(mock);
         resources.insert(Terminal(backend));
         resources.insert(Cwd(PathBuf::from("/tmp")));
         resources.insert(SessionFolder(PathBuf::from("/tmp/session")));
         resources.insert(SessionEnv(Arc::new(HashMap::new())));
         resources.insert(NotificationHandle(ToolNotificationHandle::noop()));
         resources
+    }
+
+    fn make_resources(mock: MockTerminal) -> Resources {
+        make_resources_with_backend(Arc::new(mock))
     }
 
     #[test]
@@ -1135,6 +1421,157 @@ mod tests {
                 .contains("missing required resource"),
             "Expected error about missing required resource"
         );
+    }
+
+    // GitHub #367: opencode bash does not call grok_build BashTool::run().
+    #[tokio::test]
+    async fn opencode_bash_refuses_redirect_to_then_before_execution() {
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let resources = make_resources_with_backend(Arc::new(TrackingMock {
+            ran: ran.clone(),
+            inner: MockTerminal::success("should not run\n", 0),
+        }));
+        let result = xai_tool_runtime::Tool::run(
+            &BashTool,
+            test_ctx(resources.into_shared()),
+            make_input("echo hello > then"),
+        )
+        .await;
+        let err = result.expect_err("unquoted redirect to then must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Refused"),
+            "refuse must say Refused, got: {msg}"
+        );
+        assert!(
+            msg.contains('>') || msg.to_lowercase().contains("redirect"),
+            "refuse must name the redirect, got: {msg}"
+        );
+        assert!(
+            !ran.load(std::sync::atomic::Ordering::SeqCst),
+            "pre-exec refuse must not call TerminalBackend"
+        );
+    }
+
+    #[tokio::test]
+    async fn opencode_bash_reports_new_untracked_root_files_after_command() {
+        xai_test_utils::git::ensure_hermetic_git_on_path();
+        let git_root = tempfile::TempDir::new().unwrap();
+        let nested = git_root.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        xai_test_utils::git::init_git_repo(git_root.path());
+        let stray = git_root.path().join("then");
+        let mut resources = make_resources_with_backend(Arc::new(CreateUntrackedRootThenFail {
+            path: stray.clone(),
+            contents: b"hello\n".to_vec(),
+        }));
+        resources.insert(Cwd(nested));
+        let result = xai_tool_runtime::Tool::run(
+            &BashTool,
+            test_ctx(resources.into_shared()),
+            make_input("printf hello > ../then; exit 1"),
+        )
+        .await
+        .expect("failed command still returns a bash result");
+        let BashToolOutput::Bash(bash) = result else {
+            panic!("expected bash output, got {result:?}");
+        };
+        assert_ne!(bash.exit_code, 0, "command must fail");
+        assert!(
+            stray.is_file(),
+            "untracked root file must still exist (do not auto-delete)"
+        );
+        let prompt = &bash.output_for_prompt;
+        assert!(
+            prompt.contains("untracked") && prompt.contains("then"),
+            "failed command must still flag newly created untracked root files; got: {prompt:?}"
+        );
+    }
+
+    // GitHub #367 requirement 2: opencode bash must call try_refuse_worktree_write_set
+    // after the command, the same helper grok_build bash uses. Isolated temp git
+    // repo. Does not delete the stray file.
+    #[tokio::test]
+    async fn opencode_bash_refuses_write_outside_assigned_write_set() {
+        xai_test_utils::git::ensure_hermetic_git_on_path();
+        let git_root = tempfile::TempDir::new().unwrap();
+        let nested = git_root.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let allowed = git_root.path().join("src").join("allowed.rs");
+        std::fs::create_dir_all(allowed.parent().expect("src")).unwrap();
+        std::fs::write(&allowed, "fn allowed() {}\n").unwrap();
+        xai_test_utils::git::init_git_repo(git_root.path());
+        let stray = git_root.path().join("then");
+        let mut resources = make_resources_with_backend(Arc::new(CreateUntrackedRootThenFail {
+            path: stray.clone(),
+            contents: b"hello\n".to_vec(),
+        }));
+        resources.insert(Cwd(nested));
+        resources.insert(SubagentWritePaths(vec![allowed]));
+        let result = xai_tool_runtime::Tool::run(
+            &BashTool,
+            test_ctx(resources.into_shared()),
+            make_input("printf hello > ../then; exit 1"),
+        )
+        .await
+        .expect("failed command still returns a bash result");
+        let BashToolOutput::Bash(bash) = result else {
+            panic!("expected bash output, got {result:?}");
+        };
+        assert!(
+            stray.is_file(),
+            "refusal must leave the stray file on disk: {}",
+            stray.display()
+        );
+        let prompt = &bash.output_for_prompt;
+        let lower = prompt.to_lowercase();
+        let mentions_then = prompt
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.' && c != '-')
+            .any(|tok| tok == "then");
+        assert!(
+            lower.contains("untracked") && mentions_then,
+            "must keep the untracked-root notice: {prompt:?}"
+        );
+        assert!(
+            prompt.contains("Subagent shell cannot write outside the assigned write set")
+                && mentions_then
+                && prompt.contains("The files were left on disk."),
+            "opencode bash must surface the write-set refusal: {prompt:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn opencode_bash_quoted_and_descriptor_redirects_remain_allowed() {
+        let allowed = [
+            r#"echo "hello > then""#,
+            "echo 'hello > then'",
+            r"echo hello \> then",
+            "cmd 2>&1",
+            "cmd >/dev/null 2>&1",
+            "echo hello > /dev/null",
+            "if true; then echo hi; fi",
+        ];
+        for cmd in allowed {
+            let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let resources = make_resources_with_backend(Arc::new(TrackingMock {
+                ran: ran.clone(),
+                inner: MockTerminal::success("ok\n", 0),
+            }));
+            let result = xai_tool_runtime::Tool::run(
+                &BashTool,
+                test_ctx(resources.into_shared()),
+                make_input(cmd),
+            )
+            .await;
+            assert!(
+                result.is_ok(),
+                "quoted/descriptor redirect must still run `{cmd}`: {result:?}"
+            );
+            assert!(
+                ran.load(std::sync::atomic::Ordering::SeqCst),
+                "allowed `{cmd}` must reach TerminalBackend"
+            );
+        }
     }
 
     // ─── Description template shell-awareness parity tests ─── Same shape as grok_build/bash: the

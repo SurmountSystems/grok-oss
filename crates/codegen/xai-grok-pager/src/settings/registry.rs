@@ -3,6 +3,7 @@
 //! See the module-level docs in `mod.rs` for the architectural rationale.
 
 use agent_client_protocol::v1::schema as acp;
+use xai_grok_config_types::{NonSpaceXsiFeature, load_grok_oss_toml};
 use xai_grok_shell::agent::config::{
     ConfigSource, Feature, FeatureConfigLayers, FeatureSources, Resolved, UiConfig,
 };
@@ -1043,6 +1044,15 @@ pub fn current_value_for(
         "show_tips" => Some(SettingValue::Bool(pager.show_tips.unwrap_or(true))),
         "auto_update" => Some(SettingValue::Bool(pager.auto_update.unwrap_or(true))),
 
+        "anthropic" => Some(SettingValue::Bool(current_non_spacexsi_requested(
+            NonSpaceXsiFeature::Anthropic,
+        ))),
+        "google" => Some(SettingValue::Bool(current_non_spacexsi_requested(
+            NonSpaceXsiFeature::Google,
+        ))),
+        "openrouter" => Some(SettingValue::Bool(current_non_spacexsi_requested(
+            NonSpaceXsiFeature::OpenRouter,
+        ))),
         // fork_secondary_model: baseline value folds to empty string.
         "fork_secondary_model" => Some(SettingValue::String({
             let baseline = xai_grok_shell::models::default_model();
@@ -1060,6 +1070,14 @@ pub fn current_value_for(
 
         _ => None,
     }
+}
+
+/// Requested grok-oss.toml bit. Missing or unreadable files default on.
+/// This is the Settings toggle, not compiled-in enablement.
+fn current_non_spacexsi_requested(feature: NonSpaceXsiFeature) -> bool {
+    load_grok_oss_toml()
+        .map(|file| file.runtime_requested(feature))
+        .unwrap_or(true)
 }
 
 /// Consent chooser: no docs tip, and no `d` reset inside the chooser (hint or key).
@@ -1787,6 +1805,24 @@ mod tests {
                         *default,
                         ui.ulid_session_ids_enabled(),
                         "ulid_session_ids default drifts from UiConfig::default()"
+                    );
+                }
+                ("anthropic", SettingKind::Bool { default }) => {
+                    assert!(
+                        *default,
+                        "anthropic default must be ON (grok-oss.toml, not UiConfig)"
+                    );
+                }
+                ("google", SettingKind::Bool { default }) => {
+                    assert!(
+                        *default,
+                        "google default must be ON (grok-oss.toml, not UiConfig)"
+                    );
+                }
+                ("openrouter", SettingKind::Bool { default }) => {
+                    assert!(
+                        *default,
+                        "openrouter default must be ON (grok-oss.toml, not UiConfig)"
                     );
                 }
 

@@ -34,6 +34,8 @@ mod doctest_crates_tests;
 mod justfile_contracts;
 #[cfg(test)]
 mod nixos_workers;
+#[cfg(test)]
+mod non_spacexsi_feature_gates;
 
 use std::env;
 use std::ffi::OsString;

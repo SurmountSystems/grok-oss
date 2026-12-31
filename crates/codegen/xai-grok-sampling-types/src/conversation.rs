@@ -4,10 +4,12 @@
 //! Each backend owns its own wire conversion in a sibling module.
 
 mod chat_completions;
+#[cfg(feature = "anthropic")]
 mod messages;
 mod responses;
 
 pub use chat_completions::{conversation_item_to_chat_message, conversation_to_chat_messages};
+#[cfg(feature = "anthropic")]
 pub use messages::build_messages_request;
 pub use responses::{
     extra_tool_entries, patch_reasoning_text_types, response_to_conversation_items,
@@ -2578,7 +2580,7 @@ mod chat_completions_tests;
 #[path = "conversation/responses_tests.rs"]
 mod responses_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "anthropic"))]
 #[path = "conversation/messages_tests.rs"]
 mod messages_tests;
 
@@ -2602,7 +2604,10 @@ mod tests {
         for backend in [
             crate::ApiBackend::ChatCompletions,
             crate::ApiBackend::Responses,
+            #[cfg(feature = "anthropic")]
             crate::ApiBackend::Messages,
+            #[cfg(feature = "google")]
+            crate::ApiBackend::OpenCodeAcp,
         ] {
             let on_wire = match backend {
                 crate::ApiBackend::Responses => {
@@ -2618,6 +2623,7 @@ mod tests {
                         .get("prompt_cache_key")
                         .is_some()
                 }
+                #[cfg(feature = "anthropic")]
                 crate::ApiBackend::Messages => {
                     let mapped = super::messages::build_messages_request(&request());
                     serde_json::to_value(&mapped)
@@ -2625,6 +2631,8 @@ mod tests {
                         .get("prompt_cache_key")
                         .is_some()
                 }
+                #[cfg(feature = "google")]
+                crate::ApiBackend::OpenCodeAcp => false,
             };
             assert_eq!(
                 on_wire,
@@ -2848,19 +2856,23 @@ mod tests {
         assert_eq!(f.schema, schema.clone());
 
         // Messages API: json_schema becomes output_config.format
-        let msgs_req = build_messages_request(&req);
-        let output_config = msgs_req.output_config.expect("output_config should be set");
-        let fmt = output_config.format.expect("format should be set");
-        let crate::messages::OutputFormat::JsonSchema { schema: s } = fmt;
-        assert_eq!(s, schema);
-        assert!(msgs_req.thinking.is_none());
-        assert!(output_config.effort.is_none());
+        #[cfg(feature = "anthropic")]
+        {
+            let msgs_req = build_messages_request(&req);
+            let output_config = msgs_req.output_config.expect("output_config should be set");
+            let fmt = output_config.format.expect("format should be set");
+            let crate::messages::OutputFormat::JsonSchema { schema: s } = fmt;
+            assert_eq!(s, schema);
+            assert!(msgs_req.thinking.is_none());
+            assert!(output_config.effort.is_none());
+        }
     }
 
     // ============================================================================
     // Encrypted Reasoning Tests
     // ============================================================================
 
+    #[cfg(feature = "anthropic")]
     #[test]
     fn test_messages_request_cache_breakpoint_placement() {
         let json = agent_request(2);

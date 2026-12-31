@@ -763,6 +763,8 @@ impl SchedulerActor {
             cancel_token: self.cancel_token.child_token(),
             spawn_root: Default::default(),
             tool_call_id: None,
+            write_paths: None,
+            read_only: None,
         };
 
         if events

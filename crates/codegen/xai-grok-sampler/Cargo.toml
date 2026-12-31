@@ -15,6 +15,7 @@ xai-grok-auth = { workspace = true }
 xai-grok-extra-ca = { workspace = true }
 grok-rate-limit = { workspace = true }
 xai-grok-sampling-types = { path = "../xai-grok-sampling-types" }
+xai-grok-config-types = { workspace = true }
 xai-grok-version = { workspace = true }
 xai-tty-utils = { workspace = true }
 
@@ -63,7 +64,12 @@ tokio = { workspace = true, features = [
 # Cargo release builds omit the mock constructor. Bazel enables this via
 # `default-bazel` so shell tests link the same rlib.
 test-support = []
-default-bazel = ["test-support"]
+default-bazel = ["test-support", "anthropic", "google", "openrouter"]
+# First-class non-SpaceXSI providers. Not in cargo `default` so pager-bin `stock`
+# (which forwards xai-grok-shell/default) stays SpaceXSI-only.
+anthropic = ["xai-grok-sampling-types/anthropic", "xai-grok-config-types/anthropic"]
+google = ["xai-grok-sampling-types/google", "xai-grok-config-types/google"]
+openrouter = ["xai-grok-sampling-types/openrouter", "xai-grok-config-types/openrouter"]
 
 [lints]
 workspace = true

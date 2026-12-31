@@ -16,6 +16,10 @@ use crate::settings::{
     SettingKind, SettingMeta, SettingOwner, SettingValue, SettingsRegistry, StringValidator,
 };
 use crate::theme::Theme;
+use xai_grok_config_types::{
+    GROK_OSS_TOML_FILENAME, NonSpaceXsiFeature, SetNonSpaceXsiFeatureError,
+    non_spacexsi_feature_compiled_in,
+};
 use xai_grok_shell::agent::config::UiConfig;
 
 fn make_state() -> SettingsModalState {
@@ -758,6 +762,10 @@ fn rows_contain_categories_and_settings_through_pr_14() {
             // SHELL-owned default_model (Models category).
             "default_model",
             "default_reasoning_effort",
+            // grok-oss.toml provider toggles. Persist grok-oss.toml, never config.toml.
+            "anthropic",
+            "google",
+            "openrouter",
             // Models category. `web_search_model` and `session_summary_model` are not in the registry.
             "fork_secondary_model",
             // Session category.
@@ -7812,5 +7820,109 @@ fn locked_coding_data_sharing_expanded_description_replaces_with_reason() {
     assert!(
         !text.contains("Managed by your team admin."),
         "unlocked expansion must not mention the team-admin lock: {text:?}"
+    );
+}
+
+/// A grok-oss.toml write failure must not be swallowed by Settings persist.
+#[test]
+fn persist_non_spacexsi_save_failure_is_reported() {
+    for feature in NonSpaceXsiFeature::ALL {
+        assert!(
+            non_spacexsi_feature_compiled_in(feature),
+            "{} must be compiled in so CompiledOut cannot stand in for a reported save write failure; run with --features anthropic,google,openrouter",
+            feature.as_str()
+        );
+    }
+
+    let dir = tempfile::tempdir().expect("isolated grok home");
+    let _home = xai_dirs::set_thread_grok_home_for_tests(dir.path());
+    let oss = dir.path().join(GROK_OSS_TOML_FILENAME);
+    std::fs::create_dir_all(&oss).expect("block grok-oss.toml with a directory");
+
+    match persist_non_spacexsi_bool_toggle("anthropic", Some(SettingValue::Bool(true))) {
+        Ok(handled) => panic!("save write failure was swallowed; persist returned Ok({handled})"),
+        Err(SetNonSpaceXsiFeatureError::Save(_)) => {}
+        Err(other) => {
+            panic!("save write failure must be SetNonSpaceXsiFeatureError::Save, not {other:?}")
+        }
+    }
+
+    let mut s = make_state();
+    assert!(
+        s.focus_key("anthropic"),
+        "anthropic Settings row must exist when compiled in"
+    );
+    assert!(
+        toggle_focused_non_spacexsi(&mut s),
+        "Space path must still consume the grok-oss.toml row"
+    );
+    let err = s
+        .persist_error()
+        .expect("save write failure must be stored on Settings state, not swallowed");
+    assert!(
+        err.contains("Could not save anthropic"),
+        "persist error must match the Settings save-failure toast; got {err}"
+    );
+    assert!(
+        oss.is_dir(),
+        "a failed save must not replace the blocking directory with a grok-oss.toml file"
+    );
+}
+
+/// `persist_error` on Settings state is not enough. Settings render must paint that text
+/// so the operator can see a grok-oss.toml save failure in the Settings UI.
+#[test]
+fn render_settings_modal_paints_persist_error() {
+    for feature in NonSpaceXsiFeature::ALL {
+        assert!(
+            non_spacexsi_feature_compiled_in(feature),
+            "{} must be compiled in so CompiledOut cannot stand in for a painted persist_error; run with --features anthropic,google,openrouter",
+            feature.as_str()
+        );
+    }
+
+    let dir = tempfile::tempdir().expect("isolated grok home");
+    let _home = xai_dirs::set_thread_grok_home_for_tests(dir.path());
+    let oss = dir.path().join(GROK_OSS_TOML_FILENAME);
+    std::fs::create_dir_all(&oss).expect("block grok-oss.toml with a directory");
+
+    let mut s = make_state();
+    assert!(
+        s.focus_key("anthropic"),
+        "anthropic Settings row must exist when compiled in"
+    );
+    assert!(
+        toggle_focused_non_spacexsi(&mut s),
+        "Space path must still consume the grok-oss.toml row"
+    );
+    let err = s
+        .persist_error()
+        .expect("save write failure must be stored on Settings state before render is asked to paint it")
+        .to_string();
+    assert!(
+        err.contains("Could not save anthropic"),
+        "persist_error must match the Settings save-failure toast; got {err}"
+    );
+
+    let _guard = crate::theme::cache::pin_theme();
+    let area = Rect {
+        x: 0,
+        y: 0,
+        width: 120,
+        height: 40,
+    };
+    let mut buf = Buffer::empty(area);
+    render_settings_modal(&mut buf, area, &mut s, false, None);
+
+    let painted = (0..area.height)
+        .map(|y| buf_row_text(&buf, y, area.x, area.width))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        painted.contains("Could not save anthropic"),
+        "Settings render must paint persist_error so the operator can see the grok-oss.toml save failure; persist_error was {err:?}; painted {painted:?}"
     );
 }

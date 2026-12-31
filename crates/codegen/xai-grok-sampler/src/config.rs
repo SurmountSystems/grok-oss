@@ -33,7 +33,7 @@ pub enum RequestCompression {
 }
 
 /// All knobs that control a single sampling request.
-/// Auth is selected separately via `auth_scheme`, while `api_backend` controls only the request/response protocol shape.
+/// Auth is selected separately via `auth_scheme`. `api_backend` is Chat Completions (default), Responses, Messages, or OpenCode ACP. Configs that omit it stay Chat Completions.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SamplerConfig {
     pub api_key: Option<String>,

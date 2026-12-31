@@ -6,6 +6,8 @@
 //! again.
 
 use super::*;
+use crate::acp::meta::NotificationMeta;
+use crate::acp::tracker::TurnActivity;
 use crate::app::agent::{AgentId, AgentState};
 use crate::app::agent_view::test_fixtures::{
     make_agent, running_subagent_info, simulate_task_output_wait,
@@ -692,4 +694,252 @@ fn reasoning_stall_skips_send_interject_for_live_l3_and_still_kills_at_15m() {
         1,
         "wedged L3 whose parent_session_id points to a child L2 still gets KillSubagent at 15 minutes, got {killed:?}"
     );
+}
+
+/// GitHub #66 remaining screenshot: nested specialist stuck `Running: Edit` for
+/// tens of minutes while L2 paints Thought with no reply.
+///
+/// `apply_reasoning_stall` sets `busy_with_work` from L3 `ToolRunning` Edit and
+/// from L2 `nested_busy`. Pre-nudge `tick_reasoning_stall` treats that as
+/// progress and resets `last_real_progress_at` every tick, so #363's 15-minute
+/// L3 `KillSubagent` never fires. Hung nested Edit is not cargo: it must not
+/// wedge the tree without recovery.
+fn inject_thought_only_l2(view: &mut crate::app::agent_view::AgentView) {
+    crate::appearance::cache::set_show_thinking_blocks(true);
+    view.session.state = AgentState::TurnRunning;
+    view.session.handle_update(
+        acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(acp::ContentBlock::Text(
+            acp::TextContent::new("planning the nested edit".to_string()),
+        ))),
+        &NotificationMeta::default(),
+        &mut view.scrollback,
+    );
+}
+
+fn inject_running_edit_l3(view: &mut crate::app::agent_view::AgentView) {
+    view.session.state = AgentState::TurnRunning;
+    view.session.handle_update(
+        acp::SessionUpdate::ToolCall(
+            acp::ToolCall::new(
+                acp::ToolCallId::new(Arc::from("tc-edit")),
+                "Edit dest.rs".to_string(),
+            )
+            .kind(acp::ToolKind::Edit)
+            .status(acp::ToolCallStatus::InProgress),
+        ),
+        &NotificationMeta::default(),
+        &mut view.scrollback,
+    );
+}
+
+fn l2_paints_thought_without_reply(view: &crate::app::agent_view::AgentView) -> bool {
+    let mut thought = false;
+    let mut reply = false;
+    for i in 0..view.scrollback.len() {
+        let Some(entry) = view.scrollback.entry(i) else {
+            continue;
+        };
+        match &entry.block {
+            RenderBlock::Thinking(_) => thought = true,
+            RenderBlock::AgentMessage(_) => reply = true,
+            _ => {}
+        }
+    }
+    thought && !reply
+}
+
+/// Nested `Running: Edit` plus L2 Thought cannot hang without recovery.
+#[test]
+fn nested_edit_plus_l2_thought_does_not_wedge_busy_with_work() {
+    const L2: &str = "l2-thought";
+    const L3: &str = "l3-edit";
+    const SA_L2: &str = "sa-l2-thought";
+    const SA_L3: &str = "sa-l3-edit";
+
+    with_app_stall_map(|map| {
+        map.forget(SA_L2);
+        map.forget(SA_L3);
+    });
+
+    let mut app = test_app_with_agent();
+    let parent_id = AgentId(0);
+    let parent = parent_sid();
+    let l3_sid = acp::SessionId::new(L3);
+
+    {
+        let agent = app
+            .agents
+            .get_mut(&parent_id)
+            .expect("test app has agent 0");
+        agent.session.session_id = Some(parent.clone());
+        agent.session.state = AgentState::TurnRunning;
+
+        let mut l2 = running_subagent_info(L2);
+        l2.subagent_id = Arc::from(SA_L2);
+        l2.attempt.depth = Some(1);
+        l2.attempt.turn_count = Some(1);
+        l2.attempt.tool_call_count = Some(1);
+        l2.attempt.activity_label = Some("Thinking".into());
+        agent.subagent_sessions.insert(L2.into(), l2);
+        let mut l2_view = make_agent();
+        inject_thought_only_l2(&mut l2_view);
+        assert!(
+            l2_paints_thought_without_reply(&l2_view),
+            "L2 must paint Thought with no reply"
+        );
+        agent.insert_test_child(L2.to_owned(), Box::new(l2_view));
+
+        let mut l3 = running_subagent_info(L3);
+        l3.subagent_id = Arc::from(SA_L3);
+        l3.attempt.depth = Some(2);
+        l3.attempt.parent_session_id = Some(Arc::from(L2));
+        l3.attempt.turn_count = Some(1);
+        l3.attempt.tool_call_count = Some(1);
+        l3.attempt.activity_label = Some("Running: Edit dest.rs".into());
+        agent.subagent_sessions.insert(L3.into(), l3);
+        let mut l3_view = make_agent();
+        inject_running_edit_l3(&mut l3_view);
+        let activity = l3_view.resolve_turn_activity();
+        assert!(
+            matches!(
+                activity,
+                Some(TurnActivity::ToolRunning { ref title, .. }) if title.contains("Edit")
+            ),
+            "nested specialist must paint Running Edit, got {activity:?}"
+        );
+        agent.insert_test_child(L3.to_owned(), Box::new(l3_view));
+    }
+
+    let t0 = Instant::now();
+    let at_start = app.apply_reasoning_stall(t0);
+    assert_eq!(
+        send_interject_count(&at_start, &l3_sid),
+        0,
+        "live L3 must not get SendInterject at start, got {at_start:?}"
+    );
+    assert_eq!(
+        kill_count_named(&at_start, &parent, SA_L3),
+        0,
+        "kill is at 15 minutes, got {at_start:?}"
+    );
+    assert_eq!(
+        send_prompt_count(&at_start),
+        0,
+        "thought-only L2 plus hung nested Edit must not SendPrompt, got {at_start:?}"
+    );
+
+    let t_nudge = t0 + NUDGE_AFTER;
+    let nudged = app.apply_reasoning_stall(t_nudge);
+    assert_eq!(
+        send_interject_count(&nudged, &l3_sid),
+        0,
+        "live L3 with hung Edit must not get SendInterject at 10 minutes, got {nudged:?}"
+    );
+    assert_eq!(
+        send_prompt_count(&nudged),
+        0,
+        "nudge must not be SendPrompt, got {nudged:?}"
+    );
+
+    let t_kill = t0 + KILL_AFTER;
+    let killed = app.apply_reasoning_stall(t_kill);
+    assert_eq!(
+        send_interject_count(&killed, &l3_sid),
+        0,
+        "15-minute stall must not SendInterject to live L3, got {killed:?}"
+    );
+    assert_eq!(
+        send_prompt_count(&killed),
+        0,
+        "kill path must not SendPrompt, got {killed:?}"
+    );
+    assert_eq!(
+        kill_count_named(&killed, &parent, SA_L3),
+        1,
+        "hung nested Running Edit plus L2 Thought must KillSubagent the L3 at 15 minutes, got {killed:?}"
+    );
+
+    let agent = app.agents.get(&parent_id).expect("test app has agent 0");
+    let l3_info = agent
+        .subagent_sessions
+        .get(L3)
+        .expect("nested Edit child is registered");
+    assert!(
+        l3_info.attempt.pending_kill,
+        "hung nested Edit must be pending_kill after 15 minutes"
+    );
+    assert_eq!(l3_info.attempt.kill_requested_at, Some(t_kill));
+}
+
+/// Same #66 contract at `tick_reasoning_stall`: `busy_with_work` from a hung
+/// nested Edit must not reset the kill clock forever. Live L3 still skips
+/// `SendInterject`.
+#[test]
+fn hung_nested_edit_busy_with_work_still_kills_live_l3_at_fifteen_minutes() {
+    let t0 = Instant::now();
+    let mut info = stall_attempt(t0);
+    info.activity_label = Some("Running: Edit dest.rs".into());
+    info.turn_count = Some(1);
+    info.tool_call_count = Some(1);
+    let mut map = ReasoningStallMap::default();
+    let child = acp::SessionId::new(CHILD);
+    let parent = parent_sid();
+
+    let tick = |map: &mut ReasoningStallMap,
+                now: Instant,
+                info: &mut SubagentAttemptInfo|
+     -> Vec<Effect> {
+        tick_reasoning_stall(
+            map,
+            ReasoningStallTick {
+                now,
+                agent_id: AgentId(0),
+                parent_session_id: parent.clone(),
+                child_session_id: child.clone(),
+                subagent_id: SUBAGENT,
+                info,
+                non_reasoning_output_len: Some(0),
+                busy_with_work: true,
+                allow_interject_nudge: false,
+            },
+        )
+    };
+
+    let started = tick(&mut map, t0, &mut info);
+    assert_eq!(
+        send_interject_count(&started, &child),
+        0,
+        "hung nested Edit must not SendInterject at start, got {started:?}"
+    );
+    assert_eq!(
+        kill_count_named(&started, &parent, SUBAGENT),
+        0,
+        "kill is at 15 minutes, got {started:?}"
+    );
+
+    let nudged = tick(&mut map, t0 + NUDGE_AFTER, &mut info);
+    assert_eq!(
+        send_interject_count(&nudged, &child),
+        0,
+        "live L3 with hung Edit must not get SendInterject at 10 minutes, got {nudged:?}"
+    );
+    assert_eq!(
+        kill_count_named(&nudged, &parent, SUBAGENT),
+        0,
+        "kill is at 15 minutes, got {nudged:?}"
+    );
+
+    let killed = tick(&mut map, t0 + KILL_AFTER, &mut info);
+    assert_eq!(
+        send_interject_count(&killed, &child),
+        0,
+        "15-minute stall must not SendInterject to live L3, got {killed:?}"
+    );
+    assert_eq!(
+        kill_count_named(&killed, &parent, SUBAGENT),
+        1,
+        "hung nested Edit busy_with_work must still KillSubagent at 15 minutes, got {killed:?}"
+    );
+    assert!(info.pending_kill);
+    assert_eq!(info.kill_requested_at, Some(t0 + KILL_AFTER));
 }

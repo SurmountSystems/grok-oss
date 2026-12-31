@@ -1,9 +1,7 @@
 //! L1 session-bus Unix socket: 0600 socket, 0700 dir, file lock, bind temp then rename.
 
 use super::events::EventRing;
-pub use super::look_contract::{
-    BgCommandRow, DescendantRow, SubagentsSnapshot, normalize_look_state,
-};
+pub use super::look_contract::SubagentsSnapshot;
 use super::transcript::TranscriptError;
 #[cfg(unix)]
 use std::collections::VecDeque;
@@ -15,111 +13,33 @@ use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(unix)]
 use std::time::Duration;
 
-/// Cap on concurrent bus subscribers for one L1 (0015).
-pub const MAX_SUBSCRIBERS: usize = 8;
+pub use grok_session_bus_wire::types::{
+    MAX_SUBSCRIBERS, SessionLayer, SessionLookState, TranscriptTurn, TurnSummary, bus_prompt_text,
+    last_three_look_turns, sanitize_look_turns, sanitize_transcript_turns,
+    strip_system_reminder_blocks, turns_after_since,
+};
+pub use grok_session_bus_wire::{BgCommandRow, DescendantRow, normalize_look_state};
 
-/// One turn in a look snapshot.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct TurnSummary {
-    pub id: String,
-    pub summary: String,
-    /// ISO 8601 UTC. Omit when the source has no real time.
-    pub started_at: Option<String>,
-}
-
-/// One full transcript turn. Not a look summary and not the whole session dump.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct TranscriptTurn {
-    pub id: String,
-    pub text: String,
-    /// ISO 8601 UTC. Omit when the source has no real time.
-    pub started_at: Option<String>,
-}
-
-const SYSTEM_REMINDER_OPEN: &str = "<system-reminder>";
-const SYSTEM_REMINDER_CLOSE: &str = "</system-reminder>";
-
-/// Strip every `<system-reminder>...</system-reminder>` block, including nested tags.
-#[must_use]
-pub fn strip_system_reminder_blocks(text: &str) -> String {
-    let mut out = text.to_owned();
-    while let Some(close) = out.find(SYSTEM_REMINDER_CLOSE) {
-        let Some(head) = out.get(..close) else {
-            break;
-        };
-        let Some(open) = head.rfind(SYSTEM_REMINDER_OPEN) else {
-            break;
-        };
-        let end = close.saturating_add(SYSTEM_REMINDER_CLOSE.len());
-        out.replace_range(open..end, "");
-    }
-    out
-}
-
-/// Remaining operator text after reminder strip. `None` when the prompt is only reminders.
-#[must_use]
-pub fn bus_prompt_text(raw: &str) -> Option<String> {
-    let stripped = strip_system_reminder_blocks(raw);
-    if stripped.trim().is_empty() {
-        None
-    } else {
-        Some(stripped)
+fn shell_descendant_row(row: DescendantRow) -> super::look_contract::DescendantRow {
+    super::look_contract::DescendantRow {
+        id: row.id,
+        layer: row.layer,
+        parent: row.parent,
+        state: row.state,
+        tool: row.tool,
+        elapsed_secs: row.elapsed_secs,
+        state_secs: row.state_secs,
+        secs_since_tool_call: row.secs_since_tool_call,
+        last_line: row.last_line,
     }
 }
 
-pub(crate) fn sanitize_look_turns(turns: &[TurnSummary]) -> Vec<TurnSummary> {
-    turns
-        .iter()
-        .filter_map(|turn| {
-            let summary = bus_prompt_text(&turn.summary)?;
-            Some(TurnSummary {
-                id: turn.id.clone(),
-                summary,
-                started_at: turn.started_at.clone(),
-            })
-        })
-        .collect()
-}
-
-pub(crate) fn last_three_look_turns(turns: &[TurnSummary]) -> Vec<TurnSummary> {
-    let mut cleaned = sanitize_look_turns(turns);
-    let skip = cleaned.len().saturating_sub(3);
-    if skip > 0 {
-        cleaned.drain(..skip);
+fn shell_bg_command_row(row: BgCommandRow) -> super::look_contract::BgCommandRow {
+    super::look_contract::BgCommandRow {
+        owner: row.owner,
+        command: row.command,
+        elapsed_secs: row.elapsed_secs,
     }
-    cleaned
-}
-
-pub(crate) fn sanitize_transcript_turns(turns: &[TranscriptTurn]) -> Vec<TranscriptTurn> {
-    turns
-        .iter()
-        .filter_map(|turn| {
-            let text = bus_prompt_text(&turn.text)?;
-            Some(TranscriptTurn {
-                id: turn.id.clone(),
-                text,
-                started_at: turn.started_at.clone(),
-            })
-        })
-        .collect()
-}
-
-/// Turns strictly after `since`. Empty `since` is every turn. Unknown id is `Err(())`.
-pub(crate) fn turns_after_since(
-    turns: &[TranscriptTurn],
-    since: &str,
-) -> Result<Vec<TranscriptTurn>, ()> {
-    if since.is_empty() {
-        return Ok(turns.to_vec());
-    }
-    let Some(cursor) = turns.iter().position(|turn| turn.id == since) else {
-        return Err(());
-    };
-    Ok(turns
-        .iter()
-        .skip(cursor.saturating_add(1))
-        .cloned()
-        .collect())
 }
 
 fn summaries_need_wire_escape(turns: &[TurnSummary]) -> bool {
@@ -132,58 +52,6 @@ fn texts_need_wire_escape(turns: &[TranscriptTurn]) -> bool {
     turns
         .iter()
         .any(|turn| super::frames::wire_text_encode(&turn.text) != turn.text)
-}
-
-/// Look payload: last turns, goal, plan, pending approval, todos, dirty files,
-/// descendant rows, and running background shell commands.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionLookState {
-    pub turns: Vec<TurnSummary>,
-    pub goal: Option<String>,
-    pub plan: Option<String>,
-    pub pending_approval: Option<String>,
-    /// idle, thinking, tool_running, plan_ready, or children_running.
-    pub state: String,
-    /// Whole seconds the L1 has been in `state`.
-    pub state_secs: u64,
-    /// Whole seconds since the last L1 tool call. Absent when this turn has never called a tool.
-    pub secs_since_tool_call: Option<u64>,
-    /// Shared SuperGrok pool look line from `pool_usage_look_line`. None when there are no accounts.
-    pub pool_limits: Option<String>,
-    pub todos: Vec<String>,
-    pub dirty_files: Vec<String>,
-    pub descendants: Vec<DescendantRow>,
-    pub bg_commands: Vec<BgCommandRow>,
-    /// True when look.ok was fitted under `MAX_MESSAGE_BYTES`.
-    pub truncated: bool,
-}
-
-impl Default for SessionLookState {
-    fn default() -> Self {
-        Self {
-            turns: Vec::new(),
-            goal: None,
-            plan: None,
-            pending_approval: None,
-            state: "idle".into(),
-            state_secs: 0,
-            secs_since_tool_call: None,
-            pool_limits: None,
-            todos: Vec::new(),
-            dirty_files: Vec::new(),
-            descendants: Vec::new(),
-            bg_commands: Vec::new(),
-            truncated: false,
-        }
-    }
-}
-
-/// Which agent layer is requesting a bind. Only L1 owns a socket.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionLayer {
-    L1,
-    L2,
-    L3,
 }
 
 /// Bind inputs from XDG runtime dir and the L1 session id.
@@ -487,6 +355,67 @@ fn live_map() -> &'static Mutex<HashMap<String, Arc<Mutex<LiveMeta>>>> {
 fn bound_map() -> &'static Mutex<HashMap<String, Arc<Mutex<LiveMeta>>>> {
     static BOUND: OnceLock<Mutex<HashMap<String, Arc<Mutex<LiveMeta>>>>> = OnceLock::new();
     BOUND.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+type StoredTuiPngEncoder = fn(&str, &super::screen::ScreenViewport) -> Option<Vec<u8>>;
+type StoredTuiOcrEncoder = fn(&str, &super::screen::ScreenViewport) -> Option<String>;
+type SessionPngCacheEntry = (u64, Vec<u8>);
+type SessionPngCache = HashMap<String, SessionPngCacheEntry>;
+
+fn stored_tui_png_encoder() -> &'static Mutex<Option<StoredTuiPngEncoder>> {
+    static ENCODER: OnceLock<Mutex<Option<StoredTuiPngEncoder>>> = OnceLock::new();
+    ENCODER.get_or_init(|| Mutex::new(None))
+}
+
+fn stored_tui_ocr_encoder() -> &'static Mutex<Option<StoredTuiOcrEncoder>> {
+    static ENCODER: OnceLock<Mutex<Option<StoredTuiOcrEncoder>>> = OnceLock::new();
+    ENCODER.get_or_init(|| Mutex::new(None))
+}
+
+fn session_png_cache() -> &'static Mutex<SessionPngCache> {
+    static CACHE: OnceLock<Mutex<SessionPngCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn session_png_encode_counts() -> &'static Mutex<HashMap<String, u64>> {
+    static COUNTS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// TUI hook: `encode_ratatui_buffer_as_png` of the stored presented Buffer.
+pub fn set_stored_tui_png_encoder(encoder: StoredTuiPngEncoder) {
+    *stored_tui_png_encoder()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(encoder);
+}
+
+/// TUI hook: in-memory OCR of the stored presented Buffer. Paint never calls this.
+pub fn set_stored_tui_ocr_encoder(encoder: StoredTuiOcrEncoder) {
+    *stored_tui_ocr_encoder()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(encoder);
+}
+
+/// PNG encodes performed for `session_id`. Cache hits do not increment.
+#[must_use]
+pub fn session_png_encode_count(session_id: &str) -> u64 {
+    session_png_encode_counts()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(session_id)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn clear_session_png_state(session_id: &str) {
+    session_png_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(session_id);
+    session_png_encode_counts()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(session_id);
 }
 
 fn process_binary_identity() -> &'static OnceLock<(String, String)> {
@@ -1364,8 +1293,8 @@ pub(crate) fn subagents_over_socket(
         )
     })?;
     Ok(SubagentsSnapshot {
-        descendants,
-        bg_commands,
+        descendants: descendants.into_iter().map(shell_descendant_row).collect(),
+        bg_commands: bg_commands.into_iter().map(shell_bg_command_row).collect(),
     })
 }
 
@@ -1642,9 +1571,8 @@ pub fn send_screen_request(
         let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
         // TUI poll_connects runs on the animation tick. Wait for screen.ok.
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        stream.write_all(&super::frames::encode_screen_frame_request(
-            request.ansi,
-            request.png.as_deref(),
+        stream.write_all(&length_prefixed_payload(
+            &super::screen::encode_screen_request_toon(request),
         ))?;
         let _ = stream.shutdown(std::net::Shutdown::Write);
         let mut buf = Vec::new();
@@ -1721,8 +1649,8 @@ pub fn send_screen_subagent_request(
         let mut stream = UnixStream::connect(&path)?;
         let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        stream.write_all(&super::frames::encode_screen_subagent_frame_request(
-            request,
+        stream.write_all(&length_prefixed_payload(
+            &super::screen::encode_screen_request_toon(request),
         ))?;
         let _ = stream.shutdown(std::net::Shutdown::Write);
         let mut buf = Vec::new();
@@ -1973,15 +1901,92 @@ fn write_screen_ok(
     session_id: &str,
     request: &super::screen::ScreenRequest,
 ) {
-    let Some(viewport) = snapshot_screen_viewport(session_id) else {
+    let Some(mut viewport) = snapshot_screen_viewport(session_id) else {
         write_bus_error(stream, "no_presented");
         return;
     };
-    let repo = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    if request.png.is_some() {
+        match ensure_session_png_bytes(session_id, &viewport) {
+            Ok(bytes) => viewport.png_bytes = Some(bytes),
+            Err(err) => {
+                write_bus_error(stream, err.code());
+                return;
+            }
+        }
+    }
+    if request.ocr
+        && viewport
+            .ocr
+            .as_ref()
+            .is_none_or(|text| text.trim().is_empty())
+    {
+        if let Some(text) = encode_session_ocr(session_id, &viewport) {
+            viewport.ocr = Some(text);
+        }
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let repo = super::screen::git_working_tree_root(&cwd);
     match super::screen::screen_snapshot(&repo, request, &viewport) {
         Ok(reply) => write_length_prefixed(stream, &super::screen::encode_screen_ok_toon(&reply)),
         Err(err) => write_bus_error(stream, err.code()),
     }
+}
+
+fn ensure_session_png_bytes(
+    session_id: &str,
+    viewport: &super::screen::ScreenViewport,
+) -> Result<Vec<u8>, super::screen::ScreenError> {
+    let generation = super::screen::viewport_buffer_generation(viewport);
+    {
+        let cache = session_png_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached_gen, bytes)) = cache.get(session_id) {
+            if *cached_gen == generation {
+                return Ok(bytes.clone());
+            }
+        }
+    }
+    let from_tui = stored_tui_png_encoder()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .and_then(|encoder| encoder(session_id, viewport))
+        .filter(|bytes| {
+            bytes.starts_with(super::screen::PNG_MAGIC)
+                && bytes.len() > super::screen::PNG_MAGIC.len()
+        });
+    let (bytes, encoded_now) = if let Some(bytes) = from_tui {
+        (bytes, true)
+    } else if let Some(bytes) = viewport.png_bytes.as_ref().filter(|bytes| {
+        bytes.starts_with(super::screen::PNG_MAGIC) && bytes.len() > super::screen::PNG_MAGIC.len()
+    }) {
+        (bytes.clone(), false)
+    } else {
+        (super::screen::encode_viewport_rows_as_png(viewport)?, true)
+    };
+    if encoded_now {
+        let mut counts = session_png_encode_counts()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = counts.entry(session_id.to_owned()).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+    session_png_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(session_id.to_owned(), (generation, bytes.clone()));
+    Ok(bytes)
+}
+
+fn encode_session_ocr(
+    session_id: &str,
+    viewport: &super::screen::ScreenViewport,
+) -> Option<String> {
+    stored_tui_ocr_encoder()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .and_then(|encoder| encoder(session_id, viewport))
+        .filter(|text| !text.trim().is_empty())
 }
 
 #[cfg(unix)]
@@ -2061,9 +2066,30 @@ fn snapshot_live_meta(session_id: &str) -> Option<LiveMeta> {
 }
 
 /// Store the last presented TUI grid for `kind: screen`. Read-only; does not drain acts.
-pub fn set_session_screen_viewport(session_id: &str, viewport: super::screen::ScreenViewport) {
+/// Paint never stores PNG. Keep last OCR only when the grid generation is unchanged.
+/// `bus screen --png` encodes lazily from the stored TUI buffer.
+pub fn set_session_screen_viewport(session_id: &str, mut viewport: super::screen::ScreenViewport) {
+    viewport.png_bytes = None;
+    let generation = super::screen::viewport_buffer_generation(&viewport);
     let _ = with_session_meta(session_id, |meta| {
-        meta.screen_viewport = Some(viewport);
+        let prev_generation = meta
+            .screen_viewport
+            .as_ref()
+            .map(super::screen::viewport_buffer_generation);
+        if prev_generation != Some(generation) {
+            session_png_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(session_id);
+        }
+        if let Some(prev) = meta.screen_viewport.as_mut() {
+            if viewport.ocr.is_none() && prev_generation == Some(generation) {
+                viewport.ocr = prev.ocr.take();
+            }
+            *prev = viewport;
+        } else {
+            meta.screen_viewport = Some(viewport);
+        }
     });
 }
 
@@ -2540,6 +2566,7 @@ impl Drop for SessionListener {
         self.serve_stop.store(true, Ordering::Relaxed);
         unregister_live(&self.session_id);
         lock_bound().remove(&self.session_id);
+        clear_session_png_state(&self.session_id);
         #[cfg(unix)]
         clear_incoming(&self.session_id);
         super::act_inbox::clear(&self.session_id);
@@ -3448,8 +3475,22 @@ mod look_ok_wire_tests {
         let listener = bind_with_look(&xdg, &parent, look.clone());
         let snap: SubagentsSnapshot =
             subagents_over_socket(&xdg, &parent).expect("subagents snapshot");
-        assert_eq!(snap.descendants, look.descendants);
-        assert_eq!(snap.bg_commands, look.bg_commands);
+        assert_eq!(
+            snap.descendants,
+            look.descendants
+                .iter()
+                .cloned()
+                .map(shell_descendant_row)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            snap.bg_commands,
+            look.bg_commands
+                .iter()
+                .cloned()
+                .map(shell_bg_command_row)
+                .collect::<Vec<_>>()
+        );
         let row = snap.descendants.first().expect("id0 row");
         assert_eq!(row.id, "l2-child");
         assert_eq!(row.layer, "L2");
@@ -3496,6 +3537,7 @@ mod screen_subagent_client_tests {
             ansi: false,
             png: None,
             subagent: Some("l3-child".into()),
+            ocr: false,
         }
     }
 
@@ -3533,6 +3575,7 @@ mod screen_subagent_client_tests {
             ansi: None,
             png: None,
             subagent: None,
+            ocr: None,
         };
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");

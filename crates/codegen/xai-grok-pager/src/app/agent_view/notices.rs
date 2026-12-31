@@ -314,6 +314,7 @@ impl AgentView {
     /// Tick the transient toast timer. Call once per animation tick.
     /// Returns true if the transient toast was removed (needs redraw so a sticky banner can reappear).
     pub fn tick_toast(&mut self) -> bool {
+        let closed_drafting = self.close_leftover_isolated_preview_drafting_if_idle_with_nested();
         if let Some((_, ref mut remaining)) = self.toast {
             if *remaining == 0 {
                 self.toast = None;
@@ -321,7 +322,73 @@ impl AgentView {
             }
             *remaining = remaining.saturating_sub(1);
         }
-        false
+        closed_drafting
+    }
+
+    /// GitHub #375: leftover Isolated Preview drafting dock closes once L1
+    /// is Idle after spawning nested L2/L3. Isolated Preview stays docked
+    /// while Isolated Preview drafting is still L1's turn (#365). Hard
+    /// `/plan` covering still waits for Approve. Isolated Preview is not
+    /// exclusive `/plan`.
+    fn close_leftover_isolated_preview_drafting_if_idle_with_nested(&mut self) -> bool {
+        if !self.session.state.is_idle() {
+            return false;
+        }
+        if !self
+            .subagent_sessions
+            .values()
+            .any(|info| info.is_running())
+        {
+            return false;
+        }
+        let Some(viewer) = self.line_viewer.as_ref() else {
+            return false;
+        };
+        if viewer.kind != crate::views::file_search::line_viewer::LineViewerKind::PlanPreview {
+            return false;
+        }
+        if viewer.fullscreen && !viewer.is_soft_plan_side_pane() {
+            return false;
+        }
+        let preview = viewer.markdown_content_for_feedback().unwrap_or_default();
+        let pav_preview = self
+            .plan_approval_view
+            .as_ref()
+            .and_then(|p| p.plan_content.as_deref())
+            .unwrap_or("");
+        if !isolated_preview_drafting_copy_is_leftover(&preview)
+            && !isolated_preview_drafting_copy_is_leftover(pav_preview)
+        {
+            return false;
+        }
+        self.persist_session_plan_dock_open(false);
+        if let Some(sid) = self.session.session_id.as_ref() {
+            crate::slash::commands::plan::persist_isolated_preview_open(
+                &self.session.cwd.to_string_lossy(),
+                sid.0.as_ref(),
+                false,
+            );
+        }
+        self.line_viewer = None;
+        self.view_plan_requested = false;
+        self.isolated_preview_shows_secondary_plan = false;
+        if let Some(pav) = self.plan_approval_view.as_mut() {
+            if pav
+                .plan_content
+                .as_deref()
+                .is_some_and(isolated_preview_drafting_copy_is_leftover)
+            {
+                pav.plan_content = None;
+            }
+        }
+        if self
+            .latest_inline_plan_content
+            .as_deref()
+            .is_some_and(isolated_preview_drafting_copy_is_leftover)
+        {
+            self.latest_inline_plan_content = None;
+        }
+        true
     }
 
     /// Tick the memory modal's transient copy message. Returns true if it just expired.
@@ -476,6 +543,12 @@ pub(crate) enum ImagesDroppedBy {
     SkillPrompt,
     /// A slash command whose result cannot carry images; holds the command token.
     SlashAction(String),
+}
+
+fn isolated_preview_drafting_copy_is_leftover(body: &str) -> bool {
+    let body = body.trim();
+    body == crate::views::plan_approval_view::SECONDARY_PLAN_DRAFTING_PLACEHOLDER.trim()
+        || body.contains("Work starts only after Approve.")
 }
 
 /// `#1, #3` for a toast.

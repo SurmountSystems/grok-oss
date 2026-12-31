@@ -445,6 +445,7 @@ mod tests {
                 ApiBackend::ChatCompletions.default_max_request_bytes()
             ))
         );
+        #[cfg(feature = "anthropic")]
         assert_eq!(
             (30_000_000 - TRIGGER_HEADROOM_BYTES, 15_000_000),
             image_budget_limits(Some(ApiBackend::Messages.default_max_request_bytes()))

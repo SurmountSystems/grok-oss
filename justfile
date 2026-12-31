@@ -3989,3 +3989,291 @@ test-install-gate:
     assert_nix_argv
 
     echo "test-install-gate: ok (a failed fmt, clippy, nextest, or doctest stops before nix build and install; a green run keeps grok-oss.prev 755 and installs the wrapper)"
+
+# Capture a live grok-oss session PNG, in-memory --ocr text, and --ansi rows
+# to a directory outside the git working tree. Product --ocr is tesseract-rs
+# 0.6.0. Do not call a system tesseract binary.
+#
+# Usage: just sudax-eyes [SESSION] [OUT_DIR]
+# SESSION: live session id (omit when only one live session exists).
+# OUT_DIR: defaults to ${TMPDIR:-/tmp}/sudax-eyes-<stamp>. Must be absolute
+# and outside the git working tree. An absolute first argument with no second
+# argument is OUT_DIR.
+[positional-arguments]
+sudax-eyes *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    root="{{ justfile_directory() }}"
+    session="${1:-}"
+    out="${2:-}"
+    if [[ -z "${out}" && "${session}" == /* ]]; then
+      out="${session}"
+      session=""
+    fi
+    if [[ -z "${out}" ]]; then
+      stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+      if [[ -n "${session}" ]]; then
+        safe="${session//[^A-Za-z0-9._-]/_}"
+        out="${TMPDIR:-/tmp}/sudax-eyes-${safe}-${stamp}"
+      else
+        out="${TMPDIR:-/tmp}/sudax-eyes-${stamp}"
+      fi
+    fi
+    if [[ "${out}" != /* ]]; then
+      echo "just sudax-eyes: OUT_DIR must be an absolute path outside the git working tree" >&2
+      exit 2
+    fi
+    git_root=""
+    if git -C "${root}" rev-parse --show-toplevel >/dev/null 2>&1; then
+      git_root="$(git -C "${root}" rev-parse --show-toplevel)"
+    fi
+    root_abs="$(realpath -m "${root}")"
+    out_abs="$(realpath -m "${out}")"
+    under_tree() {
+      local tree="$1"
+      local path="$2"
+      case "${path}" in
+        "${tree}"|"${tree}"/*) return 0 ;;
+      esac
+      return 1
+    }
+    if under_tree "${root_abs}" "${out_abs}"; then
+      echo "just sudax-eyes: OUT_DIR must not be inside the git working tree (${root_abs})" >&2
+      exit 2
+    fi
+    if [[ -n "${git_root}" ]]; then
+      git_abs="$(realpath -m "${git_root}")"
+      if under_tree "${git_abs}" "${out_abs}"; then
+        echo "just sudax-eyes: OUT_DIR must not be inside the git working tree (${git_abs})" >&2
+        exit 2
+      fi
+    fi
+    mkdir -p "${out_abs}"
+    png="${out_abs}/screen.png"
+    toon="${out_abs}/screen.toon"
+    ocr_file="${out_abs}/ocr.txt"
+    ansi_file="${out_abs}/ansi.txt"
+    bin="${GROK_OSS_BIN:-}"
+    if [[ -z "${bin}" ]]; then
+      if [[ -x "${HOME}/.cargo/bin/grok-oss" ]]; then
+        bin="${HOME}/.cargo/bin/grok-oss"
+      elif command -v grok-oss >/dev/null 2>&1; then
+        bin="$(command -v grok-oss)"
+      elif [[ -x "${root}/target/release/grok-oss" ]]; then
+        bin="${root}/target/release/grok-oss"
+      else
+        echo "just sudax-eyes: no grok-oss binary (just install, PATH, build release, or set GROK_OSS_BIN)" >&2
+        exit 2
+      fi
+    fi
+    # Product --ocr is in-memory tesseract-rs 0.6.0. Do not call a tesseract binary.
+    cmd=("${bin}" bus screen)
+    if [[ -n "${session}" ]]; then
+      cmd+=("${session}")
+    fi
+    cmd+=(--ocr --ansi --png "${png}")
+    "${cmd[@]}" >"${toon}"
+    extract_toon_quoted_field() {
+      local field="$1"
+      local src="$2"
+      local dest="$3"
+      : >"${dest}"
+      awk -v field="${field}" -v dest="${dest}" -v q='"' '
+        function unescape(s,    n, i, c, out, hex) {
+          n = length(s)
+          i = 1
+          out = ""
+          while (i <= n) {
+            c = substr(s, i, 1)
+            if (c == "\\" && i < n) {
+              i++
+              c = substr(s, i, 1)
+              if (c == "n") out = out "\n"
+              else if (c == "r") out = out "\r"
+              else if (c == "t") out = out "\t"
+              else if (c == "\\") out = out "\\"
+              else if (c == q) out = out q
+              else if (c == "u") {
+                hex = tolower(substr(s, i + 1, 4))
+                if (hex == "001b") {
+                  out = out sprintf("%c", 27)
+                  i += 4
+                } else {
+                  out = out "u"
+                }
+              } else out = out c
+            } else {
+              out = out c
+            }
+            i++
+          }
+          return out
+        }
+        function quote_closed(s,    n, i, c, esc) {
+          if (substr(s, 1, 1) != q) return 0
+          n = length(s)
+          esc = 0
+          for (i = 2; i <= n; i++) {
+            c = substr(s, i, 1)
+            if (esc) { esc = 0; continue }
+            if (c == "\\") { esc = 1; continue }
+            if (c == q) return 1
+          }
+          return 0
+        }
+        function inner_quoted(s,    n, i, c, esc, start, end) {
+          n = length(s)
+          start = 2
+          esc = 0
+          end = 0
+          for (i = 2; i <= n; i++) {
+            c = substr(s, i, 1)
+            if (esc) { esc = 0; continue }
+            if (c == "\\") { esc = 1; continue }
+            if (c == q) { end = i - 1; break }
+          }
+          if (end < start) return ""
+          return substr(s, start, end - start + 1)
+        }
+        function write_field(raw) {
+          printf "%s", unescape(inner_quoted(raw)) > dest
+          close(dest)
+        }
+        BEGIN { collecting = 0; raw = "" }
+        {
+          if (!collecting) {
+            if (index($0, field ":") != 1) next
+            rest = $0
+            sub(/^[^:]+:[[:space:]]*/, "", rest)
+            if (substr(rest, 1, 1) == q) {
+              raw = rest
+              collecting = 1
+              if (quote_closed(raw)) {
+                write_field(raw)
+                exit
+              }
+              next
+            }
+            printf "%s\n", rest > dest
+            close(dest)
+            exit
+          }
+          raw = raw $0
+          if (quote_closed(raw)) {
+            write_field(raw)
+            exit
+          }
+        }
+        END {
+          if (collecting && length(raw) > 0 && !quote_closed(raw)) {
+            write_field(raw q)
+          }
+        }
+      ' "${src}"
+    }
+    extract_toon_quoted_field ocr "${toon}" "${ocr_file}"
+    extract_toon_quoted_field ansi "${toon}" "${ansi_file}"
+    if [[ ! -s "${ansi_file}" ]]; then
+      extract_toon_quoted_field rows "${toon}" "${ansi_file}"
+    fi
+    rows_file="${out_abs}/rows.txt"
+    extract_toon_quoted_field rows "${toon}" "${rows_file}"
+    png_exists=no
+    if [[ -f "${png}" ]]; then
+      png_exists=yes
+    fi
+    ocr_nonempty=no
+    if [[ -s "${ocr_file}" ]]; then
+      ocr_nonempty=yes
+    fi
+    landmark_hits=0
+    for w in "HB-13" "grok-oss" "Surmount" "check-remote"; do
+      if grep -Fqi -- "${w}" "${ocr_file}"; then
+        landmark_hits=$((landmark_hits + 1))
+      fi
+    done
+    overlap_pct=0
+    expected_n=0
+    overlap_n=0
+    if [[ -s "${rows_file}" ]]; then
+      expected_words="$(grep -oE '[A-Za-z0-9][A-Za-z0-9._-]{2,}' "${rows_file}" | tr '[:upper:]' '[:lower:]' | sort -u || true)"
+      while IFS= read -r w; do
+        [[ -z "${w}" ]] && continue
+        expected_n=$((expected_n + 1))
+        if grep -Fqi -- "${w}" "${ocr_file}"; then
+          overlap_n=$((overlap_n + 1))
+        fi
+      done <<< "${expected_words}"
+      if [[ "${expected_n}" -gt 0 ]]; then
+        overlap_pct=$((overlap_n * 100 / expected_n))
+      fi
+    fi
+    ocr_first="$(head -n 1 "${ocr_file}" 2>/dev/null || true)"
+    rows_first="$(head -n 1 "${rows_file}" 2>/dev/null || true)"
+    ansi_first="$(head -n 1 "${ansi_file}" 2>/dev/null || true)"
+    # Painted context counter is the used-side NNNK in header chrome NNNK / NNNK
+    # from rows.txt, then ansi, then screen.toon rows, not a baked token.
+    # Compare that used-side token to OCR.
+    counter_pat='[0-9]+[Kk][[:space:]]*/[[:space:]]*[0-9]+[Kk]'
+    screen_counter=""
+    if [[ -n "${rows_first}" ]]; then
+      screen_counter="$(grep -oE "${counter_pat}" <<<"${rows_first}" | head -n 1 || true)"
+    fi
+    if [[ -z "${screen_counter}" && -s "${rows_file}" ]]; then
+      screen_counter="$(grep -oE "${counter_pat}" "${rows_file}" | head -n 1 || true)"
+    fi
+    if [[ -z "${screen_counter}" && -n "${ansi_first}" ]]; then
+      screen_counter="$(grep -oE "${counter_pat}" <<<"${ansi_first}" | head -n 1 || true)"
+    fi
+    if [[ -z "${screen_counter}" && -s "${ansi_file}" ]]; then
+      screen_counter="$(grep -oE "${counter_pat}" "${ansi_file}" | head -n 1 || true)"
+    fi
+    ocr_counter=""
+    if [[ -n "${ocr_first}" ]]; then
+      ocr_counter="$(grep -oE "${counter_pat}" <<<"${ocr_first}" | head -n 1 || true)"
+    fi
+    if [[ -z "${ocr_counter}" && -s "${ocr_file}" ]]; then
+      ocr_counter="$(grep -oE "${counter_pat}" "${ocr_file}" | head -n 1 || true)"
+    fi
+    screen_used=""
+    ocr_used=""
+    if [[ -n "${screen_counter}" ]]; then
+      screen_used="$(grep -oE '[0-9]+[Kk]' <<<"${screen_counter}" | head -n 1 || true)"
+    fi
+    if [[ -n "${ocr_counter}" ]]; then
+      ocr_used="$(grep -oE '[0-9]+[Kk]' <<<"${ocr_counter}" | head -n 1 || true)"
+    fi
+    counter_ok=yes
+    if [[ -n "${screen_used}" ]]; then
+      if [[ -n "${ocr_used}" ]]; then
+        screen_used_lc="$(tr '[:upper:]' '[:lower:]' <<<"${screen_used}")"
+        ocr_used_lc="$(tr '[:upper:]' '[:lower:]' <<<"${ocr_used}")"
+        if [[ "${ocr_used_lc}" != "${screen_used_lc}" ]]; then
+          counter_ok=no
+        fi
+      elif ! grep -Fqi -- "${screen_used}" "${ocr_file}"; then
+        counter_ok=no
+      fi
+    fi
+    ocr_garbage=no
+    if [[ "${ocr_nonempty}" != yes ]]; then
+      ocr_garbage=yes
+    elif ! grep -Fqi -- "HB-13" <<<"${ocr_first}"; then
+      ocr_garbage=yes
+    elif [[ "${landmark_hits}" -lt 4 ]]; then
+      ocr_garbage=yes
+    elif [[ "${counter_ok}" != yes ]]; then
+      ocr_garbage=yes
+    elif [[ "${expected_n}" -gt 0 && "${overlap_pct}" -lt 30 ]]; then
+      ocr_garbage=yes
+    fi
+    ansi_rows="$(wc -l <"${ansi_file}" | tr -d ' ')"
+    echo "just sudax-eyes: validation"
+    echo "  png: ${png} exists=${png_exists}"
+    echo "  ocr: ${ocr_file} nonempty=${ocr_nonempty} landmarks=${landmark_hits} overlap=${overlap_pct}% counter=${screen_used:-none}->${ocr_used:-none} garbage=${ocr_garbage}"
+    echo "  ansi: ${ansi_file} rows=${ansi_rows}"
+    echo "  toon: ${toon}"
+    if [[ "${ocr_garbage}" == yes ]]; then
+      echo "just sudax-eyes: OCR is garbage (need HB-13 on the first OCR line, HB-13, grok-oss, Surmount, check-remote, a context counter matching the painted screen rows, and word overlap vs screen.toon rows)" >&2
+      exit 1
+    fi

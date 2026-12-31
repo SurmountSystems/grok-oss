@@ -15,7 +15,11 @@ doctest = false
 loom = ["dep:loom"]
 # Exposes `#[cfg(test)]`-only helpers to downstream crates' test targets.
 test-support = []
-default-bazel = ["test-support"]
+default-bazel = ["test-support", "anthropic", "google", "openrouter"]
+# First-class non-SpaceXSI providers. Not in cargo `default`.
+anthropic = []
+google = []
+openrouter = ["xai-grok-config-types/openrouter"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -58,6 +62,7 @@ urlencoding = { workspace = true }
 uuid = { workspace = true, features = ["v4", "v7"] }
 webbrowser = { workspace = true }
 xai-file-utils = { path = "../xai-file-utils" }
+grok-pool-limits = { workspace = true }
 xai-grok-auth = { workspace = true, features = ["middleware"] }
 xai-grok-config = { workspace = true }
 xai-grok-config-types = { workspace = true }

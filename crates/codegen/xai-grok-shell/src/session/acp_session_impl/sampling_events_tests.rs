@@ -226,6 +226,67 @@ async fn same_prompt_restart_accumulates_segments_via_handler() {
         .await;
 }
 
+/// Untagged turns (`current_prompt_id` unset) still receive `StreamStarted`. A hop must not
+/// `begin_turn` just because `prompt_id` stays None — that wiped the #360/#372 stall clock.
+#[tokio::test(flavor = "current_thread")]
+async fn untagged_same_turn_restart_keeps_stall_clock_and_attempt_count() {
+    use xai_grok_sampler::{RequestId, SamplingChannel, SamplingEvent};
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let fixture = make_replay_send_update_fixture().await;
+            let actor = Arc::new(fixture.actor);
+
+            let req = RequestId::random();
+            own_request(&actor, &req);
+            actor
+                .handle_sampling_event(SamplingEvent::StreamStarted {
+                    request_id: req.clone(),
+                    timestamp_ms: 1,
+                })
+                .await;
+            actor
+                .handle_sampling_event(SamplingEvent::ChannelToken {
+                    request_id: req.clone(),
+                    channel: SamplingChannel::Reasoning,
+                    text: "first gen reasoning".to_string(),
+                    chunk_index: 0,
+                })
+                .await;
+            let first_at = actor.streaming_turn_capture.lock().first_reasoning_at;
+            assert!(first_at.is_some(), "first reasoning stamps the stall clock");
+
+            actor
+                .handle_sampling_event(SamplingEvent::StreamStarted {
+                    request_id: req.clone(),
+                    timestamp_ms: 2,
+                })
+                .await;
+            actor
+                .handle_sampling_event(SamplingEvent::ChannelToken {
+                    request_id: req,
+                    channel: SamplingChannel::Reasoning,
+                    text: "second gen reasoning".to_string(),
+                    chunk_index: 0,
+                })
+                .await;
+
+            let cap = actor.streaming_turn_capture.lock().clone();
+            assert_eq!(
+                cap.first_reasoning_at, first_at,
+                "silent-idle hops must keep the first-reasoning stall clock"
+            );
+            assert_eq!(cap.attempt_count, 2, "both untagged generations counted");
+            assert_eq!(
+                cap.segments.len(),
+                1,
+                "the first generation must be folded, not wiped",
+            );
+            assert_eq!(cap.reasoning_text, "second gen reasoning");
+        })
+        .await;
+}
+
 /// On `SamplingEvent::Completed` the canonical response is committed via `record_assistant_response`.
 /// Its generation is discarded from the out-of-band capture: the in-progress slot is cleared, not folded into `segments`.
 /// Prior uncommitted same-turn generations are left intact.

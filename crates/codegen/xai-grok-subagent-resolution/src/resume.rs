@@ -6,29 +6,7 @@
 //! Extracted from `xai-grok-shell/src/agent/subagent/` resume validation block.
 
 use crate::types::ResumeSourceData;
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum ResumeValidationError {
-    /// The requested subagent_type differs from the source's type.
-    #[error(
-        "Cannot resume with subagent_type '{requested}': source subagent was '{source_value}'. \
-         Resumed sessions must use the same subagent type as the source."
-    )]
-    TypeMismatch {
-        requested: String,
-        source_value: String,
-    },
-
-    /// The requested persona differs from the source's persona.
-    #[error(
-        "Cannot resume with persona '{requested}': source subagent used {source_value:?}. \
-         Resumed sessions must use the same persona as the source."
-    )]
-    PersonaMismatch {
-        requested: String,
-        source_value: Option<String>,
-    },
-}
+pub use grok_subagent_core::resume::ResumeValidationError;
 
 /// Resume contract: the resumed child inherits the source's raw transcript, tool state, and model. Model overrides are
 /// not validated here; callers silently ignore them and pin the source model. Returns `Ok(())` if identity fields match,
@@ -38,25 +16,12 @@ pub fn validate_resume_identity(
     requested_persona: Option<&str>,
     source: &ResumeSourceData,
 ) -> Result<(), ResumeValidationError> {
-    // Check subagent type match
-    if requested_type != source.subagent_type {
-        return Err(ResumeValidationError::TypeMismatch {
-            requested: requested_type.to_string(),
-            source_value: source.subagent_type.clone(),
-        });
-    }
-
-    // Check persona match (only if explicitly requested)
-    if let Some(persona) = requested_persona
-        && source.persona.as_deref() != Some(persona)
-    {
-        return Err(ResumeValidationError::PersonaMismatch {
-            requested: persona.to_string(),
-            source_value: source.persona.clone(),
-        });
-    }
-
-    Ok(())
+    grok_subagent_core::resume::validate_resume_identity_fields(
+        requested_type,
+        requested_persona,
+        &source.subagent_type,
+        source.persona.as_deref(),
+    )
 }
 
 #[cfg(test)]

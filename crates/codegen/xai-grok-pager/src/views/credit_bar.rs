@@ -1098,14 +1098,27 @@ pub fn usage_warning_for_session_with_identity_principal_gap_and_postpaid(
     }
 
     if openrouter_model {
-        let or = openrouter?;
-        // Show remaining even at $0 so the user sees the balance was fetched.
-        let text = format!(
-            "OpenRouter credits left: {}",
-            fmt_dollars(or.balance_cents.abs())
-        );
-        let critical = or.balance_cents.abs() <= LOW_BALANCE_CENTS || or.balance_cents <= 0;
-        return Some((text, critical));
+        #[cfg(feature = "openrouter")]
+        {
+            xai_grok_config_types::require_non_spacexsi_feature(
+                xai_grok_config_types::NonSpaceXsiFeature::OpenRouter,
+            )
+            .ok()?;
+            let or = openrouter?;
+            // Show remaining even at $0 so the user sees the balance was fetched.
+            let text = format!(
+                "OpenRouter credits left: {}",
+                fmt_dollars(or.balance_cents.abs())
+            );
+            let critical = or.balance_cents.abs() <= LOW_BALANCE_CENTS || or.balance_cents <= 0;
+            return Some((text, critical));
+        }
+        #[cfg(not(feature = "openrouter"))]
+        {
+            let _ = openrouter;
+            // Fail closed: do not hop to SuperGrok / xAI meters for an OpenRouter model.
+            return None;
+        }
     }
 
     // Console / Business API key is live: do not show SuperGrok dollar credits

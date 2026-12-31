@@ -31,190 +31,15 @@ use super::allowance_exhaust_from_billing::{
 };
 use super::included_poll_history::record_included_poll_now;
 
-/// Snapshot JSON under `$GROK_HOME`.
-pub const SNAPSHOT_FILE_NAME: &str = "limits_snapshot.json";
-
-/// Exclusive file lock file under `$GROK_HOME` (not the JSON itself).
-pub const LOCK_FILE_NAME: &str = "limits_snapshot.lock";
-
-/// Alias of [`LOCK_FILE_NAME`] for callers that want the snapshot-prefixed name.
-pub const SNAPSHOT_LOCK_FILE_NAME: &str = LOCK_FILE_NAME;
-
-/// Shared snapshot freshness window for HonorTtl automatic/background checks.
-///
-/// One hour per machine: SuperGrok credits and Management credits APIs are
-/// checked at most once an hour unless the operator ForceRefresh (`/limits`,
-/// `/limits refresh`, `grok-oss limits`, `grok-oss limits refresh`). The
-/// limits leader hourly pool pass uses HonorTtl for that full pool meter
-/// check. This is not the Management in-process paint cache
-/// ([`super::xai_management::CONSOLE_TEAM_BILLING_METER_CACHE_TTL_SECS`], 60s).
-pub const SNAPSHOT_TTL_SECS: u64 = 3600;
-
-/// [`SNAPSHOT_TTL_SECS`] as a [`Duration`].
-pub const SNAPSHOT_TTL: Duration = Duration::from_secs(SNAPSHOT_TTL_SECS);
-
-/// Document schema version (integer; bump when fields change meaning).
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
-
-/// Poll outcome class stored on disk (never a secret).
-pub const POLL_OUTCOME_OK: &str = "ok";
-/// Auth-class credits poll fail. Not a rejected refresh grant.
-pub const POLL_OUTCOME_AUTH: &str = "auth";
-/// The identity provider rejected the refresh grant (`invalid_grant` / `invalid_client`).
-/// Not [`POLL_OUTCOME_AUTH`].
-pub const POLL_OUTCOME_REAUTH: &str = "reauth";
-/// Transport / timeout class.
-pub const POLL_OUTCOME_NETWORK: &str = "network";
-/// Other non-auth fail.
-pub const POLL_OUTCOME_OTHER: &str = "other";
-/// Never polled / unknown.
-pub const POLL_OUTCOME_NEVER: &str = "never";
-
-/// Whether this collect should bust a fresh snapshot when this process is leader.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LimitsSnapshotMode {
-    /// Background TUI poll: reuse a snapshot younger than [`SNAPSHOT_TTL`]
-    /// (one hour). Does not clear Management process caches.
-    HonorTtl,
-    /// Explicit `grok-oss limits` / `/limits`: fetch if this process holds
-    /// exclusive file lock without waiting, even when the snapshot is younger
-    /// than one hour. After waiting on a leader, reuse the just-written
-    /// snapshot unless it is still missing or stale.
-    ForceRefresh,
-    /// Successful login only. Fetch the included SuperGrok period limits
-    /// percent even when the snapshot is fresh and even when it is younger
-    /// than one minute. Does not clear console team prepaid caches.
-    LoginImmediateIncludedPeriodLimitsRefresh,
-}
-
-/// How this process obtained the snapshot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LimitsSnapshotRole {
-    /// This process held exclusive file lock and called the fetch callback.
-    LeaderFetched,
-    /// This process read a usable snapshot and did not HTTP.
-    FollowerRead,
-    /// [`grok_rate_limit::DISABLE_ENV`] is set: fetch without coordination.
-    UncoordinatedFetch,
-}
-
-/// One SuperGrok principal's meters in the shared snapshot (no tokens).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct LimitsSnapshotIdentity {
-    pub identity_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage_pct: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub period_end: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub period_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dollar_credits_cents: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub grok_build_usage_pct: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub is_unified_billing_user: Option<bool>,
-    /// `ok` / `auth` / `reauth` / `network` / `other` / `never`.
-    #[serde(default)]
-    pub poll_outcome: String,
-}
-
-/// One pool account row on the shared snapshot (no tokens). Snake_case so the
-/// list matches [`crate::auth::PoolUsageReport`] JSON. Old binaries ignore
-/// unknown `poolAccounts` list items.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-pub struct PoolSnapshotAccount {
-    #[serde(default)]
-    pub user_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub used_pct: Option<f64>,
-    #[serde(default)]
-    pub period: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_reset: Option<String>,
-    #[serde(default)]
-    pub poll_outcome: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fetched_at: Option<String>,
-}
-
-/// Optional console team prepaid / postpaid / series meters (no management key).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct LimitsSnapshotManagement {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub team_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prepaid_cents: Option<i64>,
-    /// Billing Credits card from GetAmountToPay remaining. Never filled from
-    /// [`Self::prepaid_cents`].
-    #[serde(default)]
-    pub billing_credits_card: xai_grok_sampling_types::BillingCreditsCard,
-    /// Remaining USD cents when [`Self::billing_credits_card`] is `fetched`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub billing_credits_cents: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub postpaid_period_total_cents: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub postpaid_oauth_class_cents: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub postpaid_api_class_cents: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub postpaid_other_class_cents: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub postpaid_default_credits_cents: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub postpaid_default_credits_issued_cents: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub postpaid_billing_cycle_year: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub postpaid_billing_cycle_month: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage_series_day_window: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage_series_start: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage_series_end: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage_series_timezone: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage_series_oauth_usd: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage_series_api_usd: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage_series_other_usd: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage_series_limit_reached: Option<bool>,
-}
-
-/// On-disk snapshot. Never includes JWTs or API keys.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct LimitsSnapshotDocument {
-    pub schema_version: u32,
-    pub fetched_at_unix_ms: u64,
-    #[serde(default)]
-    pub identities: Vec<LimitsSnapshotIdentity>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub management: Option<LimitsSnapshotManagement>,
-    /// Pool printout rows. `#[serde(default)]` so old snapshots still parse.
-    #[serde(default)]
-    pub pool_accounts: Vec<PoolSnapshotAccount>,
-}
-
-impl LimitsSnapshotDocument {
-    /// Empty document stamped at `fetched_at_unix_ms`.
-    pub fn empty(fetched_at_unix_ms: u64) -> Self {
-        Self {
-            schema_version: SNAPSHOT_SCHEMA_VERSION,
-            fetched_at_unix_ms,
-            identities: Vec::new(),
-            management: None,
-            pool_accounts: Vec::new(),
-        }
-    }
-}
+pub use grok_pool_limits::snapshot::{
+    LOCK_FILE_NAME, LimitsSnapshotDocument, LimitsSnapshotIdentity, LimitsSnapshotManagement,
+    LimitsSnapshotMode, LimitsSnapshotRole, POLL_OUTCOME_AUTH, POLL_OUTCOME_NETWORK,
+    POLL_OUTCOME_NEVER, POLL_OUTCOME_OK, POLL_OUTCOME_OTHER, POLL_OUTCOME_REAUTH,
+    PoolSnapshotAccount, SNAPSHOT_FILE_NAME, SNAPSHOT_LOCK_FILE_NAME, SNAPSHOT_SCHEMA_VERSION,
+    SNAPSHOT_TTL, SNAPSHOT_TTL_SECS, now_unix_ms, read_limits_snapshot_file, read_snapshot_at,
+    shared_limits_snapshot_disabled, snapshot_is_stale, snapshot_json_contains_secrets,
+    snapshot_paths, write_limits_snapshot_file, write_snapshot_atomic,
+};
 
 fn pool_snapshot_period(period_type: Option<&str>) -> String {
     let t = period_type.unwrap_or("");
@@ -251,51 +76,6 @@ fn identity_poll_failed(outcome: &str) -> bool {
         outcome,
         POLL_OUTCOME_AUTH | POLL_OUTCOME_REAUTH | POLL_OUTCOME_NETWORK | POLL_OUTCOME_OTHER
     )
-}
-
-/// Unix milliseconds (0 if the clock is before the epoch).
-pub fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-/// True when the snapshot is missing a usable timestamp or older than TTL.
-pub fn snapshot_is_stale(doc: &LimitsSnapshotDocument, now_unix_ms: u64) -> bool {
-    if doc.fetched_at_unix_ms == 0 {
-        return true;
-    }
-    now_unix_ms.saturating_sub(doc.fetched_at_unix_ms) >= SNAPSHOT_TTL.as_millis() as u64
-}
-
-/// Paths used by the hub under `grok_home`.
-pub fn snapshot_paths(grok_home: impl AsRef<Path>) -> (PathBuf, PathBuf) {
-    let home = grok_home.as_ref();
-    (home.join(SNAPSHOT_FILE_NAME), home.join(LOCK_FILE_NAME))
-}
-
-/// Whether shared snapshot coordination is disabled for this process.
-pub fn shared_limits_snapshot_disabled() -> bool {
-    grok_rate_limit::shared_rate_limits_disabled()
-}
-
-/// True when JSON looks like it stored a token, key, or a forbidden substring.
-pub fn snapshot_json_contains_secrets(json: &str, extra_forbidden: &[&str]) -> bool {
-    let lower = json.to_ascii_lowercase();
-    if lower.contains("access_token")
-        || lower.contains("accesstoken")
-        || lower.contains("authorization")
-        || lower.contains("\"jwt\"")
-        || lower.contains("api_key")
-        || lower.contains("apikey")
-        || lower.contains("bearer ")
-    {
-        return true;
-    }
-    extra_forbidden
-        .iter()
-        .any(|s| !s.is_empty() && json.contains(*s))
 }
 
 /// Apply a snapshot into the process included-billing maps (no HTTP).
@@ -521,23 +301,6 @@ pub async fn fetch_management_into_snapshot() -> Option<LimitsSnapshotManagement
         usage_series_other_usd: series.as_ref().map(|s| s.other_class_usd),
         usage_series_limit_reached: series.as_ref().map(|s| s.limit_reached),
     })
-}
-
-/// Write `doc` to `limits_snapshot.json` under `grok_home` (no file lock).
-pub fn write_limits_snapshot_file(
-    grok_home: impl AsRef<Path>,
-    doc: &LimitsSnapshotDocument,
-) -> io::Result<()> {
-    let home = grok_home.as_ref();
-    fs::create_dir_all(home)?;
-    let (snap_path, _) = snapshot_paths(home);
-    write_snapshot_atomic(&snap_path, doc)
-}
-
-/// Read the snapshot file when it parses; `None` if missing or corrupt.
-pub fn read_limits_snapshot_file(grok_home: impl AsRef<Path>) -> Option<LimitsSnapshotDocument> {
-    let (snap_path, _) = snapshot_paths(grok_home);
-    read_snapshot_at(&snap_path)
 }
 
 struct LiveAskSocket {
@@ -1195,29 +958,6 @@ where
     let write_shared = !shared_limits_snapshot_disabled();
     commit_fetched_limits_snapshot(generation, home, &doc, write_shared)?;
     Ok((LimitsSnapshotRole::LeaderFetched, doc))
-}
-
-fn write_snapshot_atomic(path: &Path, doc: &LimitsSnapshotDocument) -> io::Result<()> {
-    let data = serde_json::to_vec_pretty(doc)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let tmp = path.with_extension("json.tmp");
-    {
-        let mut file = File::create(&tmp)?;
-        file.write_all(&data)?;
-        file.sync_all()?;
-    }
-    fs::rename(&tmp, path)?;
-    Ok(())
-}
-
-fn read_snapshot_at(path: &Path) -> Option<LimitsSnapshotDocument> {
-    let mut file = File::open(path).ok()?;
-    let mut buf = String::new();
-    file.read_to_string(&mut buf).ok()?;
-    if buf.trim().is_empty() {
-        return None;
-    }
-    serde_json::from_str(buf.trim()).ok()
 }
 
 /// Serializes GROK_HOME + included-billing cache for hub tests.

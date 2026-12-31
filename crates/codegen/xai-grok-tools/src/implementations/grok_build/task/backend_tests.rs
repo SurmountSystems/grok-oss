@@ -181,6 +181,8 @@ async fn channel_backend_spawn_success() {
         cancel_token: tokio_util::sync::CancellationToken::new(),
         spawn_root: Default::default(),
         tool_call_id: None,
+        write_paths: None,
+        read_only: None,
     };
 
     let result = backend.spawn(request, None).await.unwrap();
@@ -215,6 +217,8 @@ async fn spawn_registered_returns_on_admit_before_the_child_finishes() {
         cancel_token: tokio_util::sync::CancellationToken::new(),
         spawn_root: Default::default(),
         tool_call_id: None,
+        write_paths: None,
+        read_only: None,
     };
 
     let handle = tokio::spawn(async move { backend.spawn_registered(request).await });
@@ -263,6 +267,8 @@ fn background_request(id: &str, description: &str) -> SubagentRequest {
         cancel_token: tokio_util::sync::CancellationToken::new(),
         spawn_root: Default::default(),
         tool_call_id: None,
+        write_paths: None,
+        read_only: None,
     }
 }
 
@@ -394,6 +400,8 @@ async fn channel_backend_spawn_closed_channel() {
         cancel_token: tokio_util::sync::CancellationToken::new(),
         spawn_root: Default::default(),
         tool_call_id: None,
+        write_paths: None,
+        read_only: None,
     };
 
     let err = backend.spawn(request, None).await.unwrap_err();
@@ -753,6 +761,8 @@ async fn workflow_spawn_future_drop_cancels_but_task_drop_does_not() {
             cancel_token: tokio_util::sync::CancellationToken::new(),
             spawn_root: Default::default(),
             tool_call_id: None,
+            write_paths: None,
+            read_only: None,
         }
     }
 
@@ -809,6 +819,8 @@ async fn channel_backend_spawn_result_dropped() {
         cancel_token: tokio_util::sync::CancellationToken::new(),
         spawn_root: Default::default(),
         tool_call_id: None,
+        write_paths: None,
+        read_only: None,
     };
 
     let err = backend.spawn(request, None).await.unwrap_err();

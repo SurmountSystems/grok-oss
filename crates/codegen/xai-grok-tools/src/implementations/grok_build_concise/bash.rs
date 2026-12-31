@@ -183,17 +183,57 @@ impl xai_tool_runtime::Tool for BashConciseTool {
         match result {
             // TODO: Add different concise message for auto backgrounded terminal task
             BashToolOutput::Foreground(mut bash) => {
-                let is_backgrounded = bash.signal.as_deref() == Some("backgrounded");
-                bash.output_for_prompt = if is_backgrounded {
-                    format_concise_background_prompt(&bash)
-                } else {
-                    format_concise_foreground_prompt(&bash)
-                };
+                apply_concise_output_for_prompt(&mut bash);
                 Ok(BashToolOutput::Foreground(bash))
             }
             bg @ BashToolOutput::Background(_) => Ok(bg),
         }
     }
+}
+
+const UNTRACKED_ROOT_NOTICE_PREFIX: &str =
+    "Newly created untracked files at the git working tree root:";
+const WRITE_SET_NOTICE_PREFIX: &str = "Subagent shell cannot write outside the assigned write set";
+const READ_ONLY_WORKTREE_NOTICE_PREFIX: &str =
+    "Read-only subagent shell cannot modify the git worktree:";
+
+/// Notices grok_build appends after `format_default_prompt`. Concise must keep them.
+const GROK_BUILD_NOTICE_MARKERS: &[&str] = &[
+    UNTRACKED_ROOT_NOTICE_PREFIX,
+    WRITE_SET_NOTICE_PREFIX,
+    READ_ONLY_WORKTREE_NOTICE_PREFIX,
+];
+
+/// Replace grok_build's DEFAULT `output_for_prompt` with the concise format.
+/// GitHub #367: keep grok_build stray-file and write-set notices after the overwrite.
+fn apply_concise_output_for_prompt(bash: &mut BashOutput) {
+    let grok_prompt = bash.output_for_prompt.clone();
+    let is_backgrounded = bash.signal.as_deref() == Some("backgrounded");
+    let mut concise = if is_backgrounded {
+        format_concise_background_prompt(bash)
+    } else {
+        format_concise_foreground_prompt(bash)
+    };
+    preserve_grok_build_notices(&grok_prompt, &mut concise);
+    bash.output_for_prompt = concise;
+}
+
+fn preserve_grok_build_notices(original_prompt: &str, concise: &mut String) {
+    let mut earliest: Option<usize> = None;
+    for marker in GROK_BUILD_NOTICE_MARKERS {
+        if let Some(idx) = original_prompt.find(marker) {
+            earliest = Some(earliest.map_or(idx, |e| e.min(idx)));
+        }
+    }
+    let Some(idx) = earliest else {
+        return;
+    };
+    let notice = original_prompt[idx..].trim_end();
+    if notice.is_empty() || concise.contains(notice) {
+        return;
+    }
+    concise.push('\n');
+    concise.push_str(notice);
 }
 
 #[cfg(test)]
@@ -315,6 +355,85 @@ mod tests {
             prompt.matches("exit:").count() + prompt.matches("Exit code:").count(),
             1,
             "Should have exactly one header, got: {prompt}"
+        );
+    }
+
+    fn default_prompt_with_notices(bash: &BashOutput, notices: &str) -> String {
+        format!(
+            "{}\n{notices}",
+            crate::implementations::grok_build::bash::format_default_prompt(
+                bash, /* append_noop_reminder */ false,
+            ),
+        )
+    }
+
+    // GitHub #367: grok_build appends a stray-file notice to output_for_prompt.
+    // Concise overwrites that field; this test fails if the overwrite drops it.
+    #[test]
+    fn concise_overwrite_preserves_untracked_root_notice() {
+        let mut bash = make_bash(1, "failed\n");
+        bash.output_for_prompt = default_prompt_with_notices(
+            &bash,
+            "Newly created untracked files at the git working tree root: then",
+        );
+        apply_concise_output_for_prompt(&mut bash);
+        let prompt = &bash.output_for_prompt;
+        assert!(
+            prompt.starts_with("Exit code: 1"),
+            "concise header must remain, got: {prompt}"
+        );
+        assert!(
+            prompt.contains("Newly created untracked files at the git working tree root: then"),
+            "concise overwrite must keep grok_build stray-file notice; got: {prompt}"
+        );
+    }
+
+    // Write-set / read-only notices can land with no untracked-root line (tracked edits).
+    #[test]
+    fn concise_overwrite_preserves_write_set_notice() {
+        let notices = [
+            "Subagent shell cannot write outside the assigned write set: then (allowed: src/allowed.rs). The files were left on disk.",
+            "Read-only subagent shell cannot modify the git worktree: then. The files were left on disk.",
+        ];
+        for notice in notices {
+            let mut bash = make_bash(1, "failed\n");
+            bash.output_for_prompt = default_prompt_with_notices(&bash, notice);
+            apply_concise_output_for_prompt(&mut bash);
+            let prompt = &bash.output_for_prompt;
+            assert!(
+                prompt.starts_with("Exit code: 1"),
+                "concise header must remain, got: {prompt}"
+            );
+            assert!(
+                prompt.contains(notice),
+                "concise overwrite must keep grok_build write-set notice; got: {prompt}"
+            );
+        }
+    }
+
+    #[test]
+    fn concise_overwrite_preserves_untracked_and_write_set_notices() {
+        let mut bash = make_bash(1, "failed\n");
+        bash.output_for_prompt = default_prompt_with_notices(
+            &bash,
+            "Newly created untracked files at the git working tree root: then\n\
+             Subagent shell cannot write outside the assigned write set: then (allowed: src/allowed.rs). The files were left on disk.",
+        );
+        apply_concise_output_for_prompt(&mut bash);
+        let prompt = &bash.output_for_prompt;
+        assert!(
+            prompt.starts_with("Exit code: 1"),
+            "concise header must remain, got: {prompt}"
+        );
+        assert!(
+            prompt.contains("Newly created untracked files at the git working tree root: then"),
+            "concise overwrite must keep grok_build stray-file notice; got: {prompt}"
+        );
+        assert!(
+            prompt.contains(
+                "Subagent shell cannot write outside the assigned write set: then (allowed: src/allowed.rs). The files were left on disk."
+            ),
+            "concise overwrite must keep grok_build write-set notice; got: {prompt}"
         );
     }
 }

@@ -43,11 +43,11 @@ pub(super) fn run_in_with_probe(
     command: &EyesCommand,
     probe: &mut SpawnProbe,
 ) -> Result<(), EyesError> {
-    if let EyesCommand::Screen { ansi, png } = command {
+    if let EyesCommand::Screen { ansi, png, ocr } = command {
         let Some(session_id) = first_l1_session_id(grok_home)? else {
             return Err(EyesError::new("error: no_session"));
         };
-        let result = run_bus_screen(&session_id, *ansi, png.as_deref());
+        let result = run_bus_screen(&session_id, *ansi, png.as_deref(), *ocr);
         probe.grok_oss_spawns = probe
             .grok_oss_spawns
             .saturating_add(super::session::take_grok_oss_spawns());
@@ -110,7 +110,12 @@ fn first_l1_session_id(grok_home: &Path) -> Result<Option<String>, EyesError> {
 }
 
 /// Read-only `screen` over the session bus. Does not start a PTY.
-fn run_bus_screen(session_id: &str, ansi: bool, png: Option<&Path>) -> Result<(), EyesError> {
+fn run_bus_screen(
+    session_id: &str,
+    ansi: bool,
+    png: Option<&Path>,
+    ocr: bool,
+) -> Result<(), EyesError> {
     let Some(xdg) = xdg_runtime_dir() else {
         return Err(EyesError::new("error: no_session"));
     };
@@ -118,6 +123,7 @@ fn run_bus_screen(session_id: &str, ansi: bool, png: Option<&Path>) -> Result<()
         ansi,
         png: png.map(Path::to_path_buf),
         subagent: None,
+        ocr,
     };
     match send_screen_request(&xdg, session_id, &request) {
         Ok(reply) => {
@@ -142,7 +148,9 @@ fn run_bus_client(
         EyesCommand::Look | EyesCommand::Expect { .. } | EyesCommand::Score => {
             run_bus_look(state, command)
         }
-        EyesCommand::Screen { ansi, png } => run_bus_screen(session_id, *ansi, png.as_deref()),
+        EyesCommand::Screen { ansi, png, ocr } => {
+            run_bus_screen(session_id, *ansi, png.as_deref(), *ocr)
+        }
         EyesCommand::Type { text } => run_bus_act(grok_home, session_id, "type", &text.join(" ")),
         EyesCommand::Key { key } => run_bus_act(grok_home, session_id, "key", key),
         EyesCommand::Touch { label } => run_bus_act(grok_home, session_id, "touch", label),

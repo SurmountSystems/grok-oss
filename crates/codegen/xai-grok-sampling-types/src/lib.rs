@@ -6,17 +6,23 @@
 
 #![deny(clippy::indexing_slicing)]
 
+pub mod anthropic_block;
 pub mod billing_credits_card;
 pub mod conversation;
 pub mod doom_loop;
 pub mod error;
 pub mod language_models;
+#[cfg(feature = "anthropic")]
 pub mod messages;
 pub mod provider_error;
 pub mod serde_helpers;
 pub mod tool_overrides;
 pub mod types;
 
+pub use self::anthropic_block::{
+    ANTHROPIC_BLOCKED_REASON, AnthropicBlockedError, is_blocked_anthropic_messages_backend,
+    is_blocked_anthropic_or_claude, reject_blocked_anthropic_or_claude,
+};
 pub use self::billing_credits_card::{
     BILLING_CREDITS_CARD_NAMED_FIELD, BillingCreditsCard,
     billing_credits_card_from_supergrok_prepaid_balance,
