@@ -1892,6 +1892,7 @@ async fn auth_401_emits_failed_immediately_no_retry() {
 // Anthropic Messages API: refusal stop_reason + mid-stream parse failure
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "anthropic")]
 fn messages_config(base_url: String) -> SamplerConfig {
     let mut cfg = test_config(base_url, "messages-compatible-model");
     cfg.api_backend = ApiBackend::Messages;
@@ -1900,6 +1901,7 @@ fn messages_config(base_url: String) -> SamplerConfig {
 
 /// Regression for the refusal-stop_reason incident.
 /// A well-formed stream terminated by `stop_reason: "refusal"` must produce a successful completion from EXACTLY ONE request, no retry storm.
+#[cfg(feature = "anthropic")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn messages_refusal_stream_completes_with_single_request() {
     let counter = Arc::new(AtomicU32::new(0));
@@ -1946,6 +1948,7 @@ async fn messages_refusal_stream_completes_with_single_request() {
 
 /// Empty-bodied refusal: `message_start → message_delta(refusal) → message_stop` with zero content blocks must complete from exactly one request.
 /// The content-less response must not be classified as a retryable EmptyResponse.
+#[cfg(feature = "anthropic")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn messages_empty_refusal_completes_without_retry() {
     let counter = Arc::new(AtomicU32::new(0));
@@ -1998,6 +2001,7 @@ async fn messages_empty_refusal_completes_without_retry() {
 
 /// A mid-stream event that fails serde (after a valid `message_start`) is a deterministic response-parse failure.
 /// It is Fatal on the first attempt and surfaces as a non-retryable Serialization error, never a retry storm.
+#[cfg(feature = "anthropic")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn messages_unparseable_event_is_fatal_without_retry() {
     let counter = Arc::new(AtomicU32::new(0));

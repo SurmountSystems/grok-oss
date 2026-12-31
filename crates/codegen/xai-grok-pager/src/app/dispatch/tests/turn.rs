@@ -3538,6 +3538,7 @@ fn plan_exit_or_cancel_of_dead_park_leaves_idle() {
             session_id: "test-session".into(),
             tool_call_id: "live-park".into(),
             plan_content: Some("# Live park\n".into()),
+            soft_plan_identity: None,
         };
         agent.plan_approval_view = Some(
             crate::views::plan_approval_view::PlanApprovalViewState::new(
@@ -3636,6 +3637,7 @@ fn cancel_dead_park_does_not_queued_after_cancel_rebuild_flush() {
             session_id: "test-session".into(),
             tool_call_id: "live-park-cancel-then-send".into(),
             plan_content: Some("# Live park\n".into()),
+            soft_plan_identity: None,
         };
         agent.plan_approval_view = Some(
             crate::views::plan_approval_view::PlanApprovalViewState::new(

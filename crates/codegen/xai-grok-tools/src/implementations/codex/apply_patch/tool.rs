@@ -431,6 +431,11 @@ impl xai_tool_runtime::Tool for ApplyPatchTool {
             {
                 return Err(xai_tool_runtime::ToolError::invalid_arguments(message));
             }
+            if let Some(message) =
+                crate::util::workspace_dot_grok::refuse_write_if_workspace_dot_grok(lock_path, &cwd)
+            {
+                return Err(xai_tool_runtime::ToolError::invalid_arguments(message));
+            }
         }
         let _write_locks =
             crate::implementations::editor_infra::per_path_write_lock::acquire_paths_for_tool(
@@ -1110,6 +1115,40 @@ mod tests {
         assert!(
             !tmp.path().join("libfixture.rmeta").exists(),
             "refused apply_patch must not create libfixture.rmeta at the workspace root"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_patch_refuses_workspace_dot_grok_reports_and_plans() {
+        let tmp = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let _guard = xai_dirs::set_thread_grok_home_for_tests(home.path());
+        let tool = ApplyPatchTool;
+        let resources = test_resources(tmp.path());
+        let patch = wrap_patch(
+            "*** Add File: .grok/reports/note.md\n+hello\n\
+             *** Add File: notes.txt\n+world",
+        );
+        let err = xai_tool_runtime::Tool::run(
+            &tool,
+            test_ctx(resources.into_shared()),
+            make_input(&patch),
+        )
+        .await
+        .expect_err("apply_patch must refuse a mixed hunk under <workspace>/.grok/");
+        assert_eq!(err.kind, xai_tool_runtime::ToolErrorKind::InvalidArguments);
+        assert!(
+            err.detail.contains("~/.agents/reports/") && err.detail.contains("~/.agents/plans/"),
+            "refuse must name ~/.agents/reports/ and ~/.agents/plans/: {}",
+            err.detail
+        );
+        assert!(
+            !tmp.path().join(".grok/reports/note.md").exists(),
+            "refused apply_patch must not create the .grok hunk"
+        );
+        assert!(
+            !tmp.path().join("notes.txt").exists(),
+            "refused apply_patch must not create the sibling hunk"
         );
     }
 }

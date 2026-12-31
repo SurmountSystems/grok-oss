@@ -2230,6 +2230,7 @@ fn present_new_exit_plan_mode(agent: &mut AgentView, body: &str) {
         session_id: "test-session".into(),
         tool_call_id: "call-1".into(),
         plan_content: Some(body.into()),
+        soft_plan_identity: None,
     };
     agent.plan_approval_view = Some(
         crate::views::plan_approval_view::PlanApprovalViewState::new(

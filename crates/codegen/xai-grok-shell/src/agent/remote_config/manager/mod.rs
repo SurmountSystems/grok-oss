@@ -15,7 +15,7 @@ use super::{
     resolve_catalog_key, resolve_default_model, resolve_model_catalog, resolve_models_cache_scope,
     task_model_error_for_catalog, validate_selectable,
 };
-use crate::agent::config::{self, ModelEntry, resolve_credentials, sampling_config_for_model};
+use crate::agent::config::{self, ModelEntry, resolve_credentials};
 use crate::agent::remote_config::task_model_policy::{
     CatalogAuthority, EligibleTaskModel, TaskModelCatalogSnapshot,
 };
@@ -1018,9 +1018,24 @@ impl ModelsManager {
 
     /// Build a `SamplingConfig` from the current model and auth state.
     pub fn sampling_config(&self) -> SamplingConfig {
+        self.sampling_config_for_send()
+            .unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// Live SEND sampling config. Rejects Anthropic/Claude and `api_backend = "messages"`.
+    pub fn sampling_config_for_send(
+        &self,
+    ) -> Result<SamplingConfig, xai_grok_sampling_types::AnthropicBlockedError> {
         let config = self.inner.cfg.read().clone();
         let auth_manager = self.inner.auth_manager.as_ref();
         let current_model_id = self.current_model_id();
+        crate::agent::config::reject_blocked_model_fields_for_send(
+            Some(current_model_id.0.as_ref()),
+            None,
+            None,
+            None,
+            None,
+        )?;
         let all_models = self.models();
         let fallback;
         let current_model = match all_models
@@ -1031,6 +1046,13 @@ impl ModelsManager {
             None => {
                 let current = Some(current_model_id.0.as_ref()).filter(|id| !id.is_empty());
                 let default_id = fallback_model_id(&config, current);
+                crate::agent::config::reject_blocked_model_fields_for_send(
+                    Some(&default_id),
+                    None,
+                    None,
+                    None,
+                    None,
+                )?;
                 tracing::warn!(model = %default_id, "no models available in catalog; using the fallback model id");
                 fallback = ModelEntry::fallback(&default_id, &config.endpoints);
                 &fallback
@@ -1041,7 +1063,7 @@ impl ModelsManager {
         let credentials =
             resolve_credentials(current_model, session_auth.as_ref().map(|a| a.key.as_str()));
 
-        sampling_config_for_model(
+        crate::agent::config::sampling_config_for_send(
             current_model,
             credentials,
             config.endpoints.alpha_test_key.clone(),

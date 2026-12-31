@@ -7,6 +7,8 @@ use xai_grok_tools::implementations::grok_build::task::types::{
     SubagentEvent, SubagentMarkUsageNotAppliedRequest, SubagentWaitPromptDrainedRequest,
 };
 use xai_grok_tools::types::tool::ToolKind;
+#[path = "soft_plan_draft.rs"]
+pub(super) mod soft_plan_draft;
 static TURNS_ACTIVE: xai_grok_telemetry::activity::ActivityGauge =
     xai_grok_telemetry::activity::ActivityGauge::work(
         xai_grok_telemetry::activity::TURNS_ACTIVE_KEY,
@@ -30,6 +32,19 @@ enum StructuredOutputStep {
     Proceed,
 }
 const TASK_ABORTED_CANCELLATION_CATEGORY: &str = "task_aborted";
+/// Clears Isolated Preview identity when Isolated Preview drafting's turn ends.
+/// Isolated Preview identity stays Some while Isolated Preview drafting is still running.
+struct ClearSoftPlanIdentityOnTurnEnd<'a> {
+    soft_plan_identity: &'a std::cell::RefCell<Option<String>>,
+    clear: bool,
+}
+impl Drop for ClearSoftPlanIdentityOnTurnEnd<'_> {
+    fn drop(&mut self) {
+        if self.clear {
+            self.soft_plan_identity.replace(None);
+        }
+    }
+}
 /// Outcome-specific fields of a `grok_code.turn_completed` row.
 struct TurnTelemetryOutcome {
     outcome: xai_grok_telemetry::events::Outcome,
@@ -557,6 +572,10 @@ impl SessionActor {
             unstick_retry,
             start_gate: _,
         } = request;
+        let _clear_soft_plan_identity = ClearSoftPlanIdentityOnTurnEnd {
+            soft_plan_identity: &self.soft_plan_identity,
+            clear: self.soft_plan_identity.borrow().is_some(),
+        };
         let prompt_id_owned = prompt_id;
         let prompt_id = prompt_id_owned.as_str();
         let handle_prompt_start = std::time::Instant::now();
@@ -3027,6 +3046,7 @@ impl SessionActor {
                 parameters: schema,
             });
         }
+        self.apply_isolated_preview_draft_tool_filter(&mut effective_tools);
         self.persist_tool_definitions_artifact(&effective_tools)
             .await;
         let build_req_start = std::time::Instant::now();
@@ -3127,6 +3147,21 @@ impl SessionActor {
             request: Box::new(request),
             turn_parked,
         })
+    }
+
+    /// Isolated Preview drafting advertises no write, edit, or shell tools.
+    /// Isolated Preview identity None is a primary plan and keeps the normal tool set.
+    fn apply_isolated_preview_draft_tool_filter(&self, tools: &mut Vec<ToolSpec>) {
+        let identity = self.soft_plan_identity.borrow();
+        if identity.is_none() {
+            return;
+        }
+        tools.retain(|spec| {
+            !soft_plan_draft::refuse_write_edit_or_shell_during_soft_plan_draft(
+                identity.as_deref(),
+                &spec.name,
+            )
+        });
     }
 
     /// Commit one sampled response and run its tools, or finish the turn.
@@ -4908,3 +4943,6 @@ mod last_sample_span_tests {
         assert_eq!(f.i64s.get("last_sample.output_tokens"), Some(&3));
     }
 }
+#[cfg(test)]
+#[path = "../acp_session_tests/turn/soft_plan_draft_tests.rs"]
+mod soft_plan_draft_tests;

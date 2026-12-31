@@ -14,6 +14,8 @@
 //! - `SubagentForegroundWait` — host wait-window guard factory (optional)
 //! - `TaskModelValidator` — validates explicit model slugs before spawn
 //! - `Params<TaskParams>` — whether the model may pick a child model (optional)
+//! - `SubagentWritePaths` — assigned spawn write_paths when non-empty (ephemeral; restored to the parent's prior facts when the child finishes)
+//! - `SubagentReadOnly` — `true` when capability is ReadOnly (ephemeral; restored to the parent's prior facts when the child finishes)
 
 mod active_message;
 pub mod admission;
@@ -33,11 +35,19 @@ use self::backend::SubagentBackendResource;
 use self::types::CurrentPromptIdResource;
 
 use self::types::*;
+use self::types::{
+    register_parent_write_set_restore, restore_parent_write_set_on_child_finish_async,
+    snapshot_parent_write_set,
+};
 use crate::types::output::ToolOutput;
 use crate::types::requirements::{Expr, ToolRequirement};
-use crate::types::resources::{SessionFolder, SharedResources};
+use crate::types::resources::{
+    SessionFolder, SharedResources, SubagentReadOnly, SubagentWritePaths,
+};
 use crate::types::tool::{ToolKind, ToolNamespace};
-use xai_tool_types::{SubagentCompletedOutput, SubagentIsolationMode, TaskToolInput};
+use xai_tool_types::{
+    SubagentCapabilityMode, SubagentCompletedOutput, SubagentIsolationMode, TaskToolInput,
+};
 
 pub const TASK_TOOL_NAME: &str = "task";
 
@@ -72,6 +82,43 @@ pub fn effective_max_subagent_depth(resources: &crate::types::resources::Resourc
         .get::<MaxSubagentDepth>()
         .map(|d| d.0)
         .unwrap_or(MAX_SUBAGENT_DEPTH)
+}
+
+/// Insert spawn-time worktree facts bash looks up on execute.
+/// Empty `write_paths` skips [`SubagentWritePaths`]. Non-ReadOnly skips [`SubagentReadOnly`].
+/// Assigning either fact drops prior spawn-time facts first so a leftover
+/// [`SubagentReadOnly`] cannot outlive a non-ReadOnly child.
+pub(crate) fn insert_subagent_spawn_resources(
+    resources: &mut crate::types::resources::Resources,
+    write_paths: impl IntoIterator<Item = impl AsRef<std::path::Path>>,
+    capability_mode: Option<SubagentCapabilityMode>,
+) {
+    let assigned: Vec<std::path::PathBuf> = write_paths
+        .into_iter()
+        .map(|path| path.as_ref().to_path_buf())
+        .filter(|path| !path.as_os_str().is_empty())
+        .collect();
+    let read_only = capability_mode == Some(SubagentCapabilityMode::ReadOnly);
+    if !assigned.is_empty() || read_only {
+        remove_subagent_spawn_resources(resources);
+    }
+    if !assigned.is_empty() {
+        resources.insert(SubagentWritePaths(assigned));
+    }
+    if read_only {
+        resources.insert(SubagentReadOnly(true));
+    }
+}
+
+/// Drop spawn-time worktree facts bash looks up on execute.
+/// Missing [`SubagentWritePaths`] / [`SubagentReadOnly`] is a no-op.
+pub(crate) fn remove_subagent_spawn_resources(resources: &mut crate::types::resources::Resources) {
+    let _ = resources.remove::<SubagentWritePaths>();
+    let _ = resources.remove::<SubagentReadOnly>();
+}
+
+async fn restore_parent_subagent_spawn_resources(child_id: &str) {
+    restore_parent_write_set_on_child_finish_async(child_id).await;
 }
 
 fn user_text_from_json(content: &serde_json::Value) -> String {
@@ -908,10 +955,21 @@ impl xai_tool_runtime::Tool for TaskTool {
             // Soft assignment: overlapping write_paths do not fail spawn.
             // Hard exclusive lock is only the in-flight edit-tool call.
             crate::implementations::editor_infra::per_path_write_lock::try_reserve_writes(
-                write_paths,
+                write_paths.iter().copied(),
                 &id,
             );
             write_claim = LiveWriteClaim::armed(id.clone());
+        }
+        {
+            let mut res = resources.lock().await;
+            let snapshot = snapshot_parent_write_set(&res);
+            insert_subagent_spawn_resources(
+                &mut res,
+                write_paths.iter().copied(),
+                input.capability_mode,
+            );
+            drop(res);
+            register_parent_write_set_restore(id.clone(), resources.clone(), snapshot);
         }
 
         let request = SubagentRequest {
@@ -956,6 +1014,9 @@ impl xai_tool_runtime::Tool for TaskTool {
             cancel_token: child_cancellation,
             spawn_root: SpawnRootSpan::new(spawn_root_span),
             tool_call_id: Some(ctx.call_id.as_str().to_owned()),
+            write_paths: Some(write_paths.iter().map(|path| path.to_string()).collect()),
+            read_only: (input.capability_mode == Some(SubagentCapabilityMode::ReadOnly))
+                .then_some(true),
         };
 
         // 4. Background mode: await registration (pending/queued), not the
@@ -982,6 +1043,7 @@ impl xai_tool_runtime::Tool for TaskTool {
                         terminal_already_logged = true;
                         true
                     } else {
+                        restore_parent_subagent_spawn_resources(&id).await;
                         return Err(background_spawn_reject_error(
                             &id,
                             &subagent_type,
@@ -991,19 +1053,12 @@ impl xai_tool_runtime::Tool for TaskTool {
                 }
             };
             if !registered {
+                restore_parent_subagent_spawn_resources(&id).await;
                 return Err(background_spawn_reject_error(
                     &id,
                     &subagent_type,
                     flatten_spawn_join(spawn_task.await),
                 ));
-            }
-            if !terminal_already_logged {
-                let log_id = id.clone();
-                let log_type = subagent_type.clone();
-                // Detached: started text is the model reply; `spawn()` is terminal.
-                tokio::spawn(async move {
-                    log_background_spawn_after_start(&log_id, &log_type, spawn_task.await);
-                });
             }
 
             let (task_output_tool, task_ids_param, timeout_ms_param) =
@@ -1016,6 +1071,22 @@ impl xai_tool_runtime::Tool for TaskTool {
 
             let continue_parent =
                 detect_continue_parent_work(&resources, &input.description, &input.prompt).await;
+            // Detached: started text is the model reply; `spawn()` is terminal.
+            // Restore parent write-set facts after spawn(), not before this return.
+            let restore_id = id.clone();
+            if terminal_already_logged {
+                drop(spawn_task);
+                tokio::spawn(async move {
+                    restore_parent_subagent_spawn_resources(&restore_id).await;
+                });
+            } else {
+                let log_id = id.clone();
+                let log_type = subagent_type.clone();
+                tokio::spawn(async move {
+                    log_background_spawn_after_start(&log_id, &log_type, spawn_task.await);
+                    restore_parent_subagent_spawn_resources(&restore_id).await;
+                });
+            }
             return Ok(ToolOutput::Text(
                 with_sibling_write_path_reminder(
                     xai_tool_types::format_subagent_started_background(
@@ -1032,11 +1103,16 @@ impl xai_tool_runtime::Tool for TaskTool {
 
         // 5. Blocking mode (default): spawn via backend and await result
         let resume_request = request.clone();
-        let result = backend.backend().spawn(request, None).await;
+        let result = match backend.backend().spawn(request, None).await {
+            Ok(result) => result,
+            Err(err) => {
+                restore_parent_subagent_spawn_resources(&id).await;
+                return Err(err);
+            }
+        };
         if let Some(forwarder) = cancellation_forwarder {
             forwarder.abort();
         }
-        let result = result?;
 
         // 5b. The await budget expired and the coordinator auto-backgrounded the
         // still-running child — return a task_id to poll, like the background
@@ -1069,7 +1145,17 @@ impl xai_tool_runtime::Tool for TaskTool {
 
         // 5c. Early L2 exit: resume that same id. Do not mark the early exit done.
         let result =
-            resume_same_l2_after_exit(&backend, &resources, resume_request, result, depth).await?;
+            match resume_same_l2_after_exit(&backend, &resources, resume_request, result, depth)
+                .await
+            {
+                Ok(result) => result,
+                Err(err) => {
+                    restore_parent_subagent_spawn_resources(&id).await;
+                    return Err(err);
+                }
+            };
+
+        restore_parent_subagent_spawn_resources(&id).await;
 
         // 6. Return result
         if result.success {
@@ -1176,7 +1262,7 @@ mod tests {
     use crate::implementations::grok_build::task::backend::{
         ChannelBackend, SubagentBackend, SubagentBackendResource,
     };
-    use crate::types::resources::Resources;
+    use crate::types::resources::{Resources, SubagentReadOnly, SubagentWritePaths};
     use crate::types::tool_metadata::test_ctx;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2871,6 +2957,226 @@ mod tests {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), run_a).await;
         let _ = tokio::time::timeout(std::time::Duration::from_millis(500), drain_b).await;
         crate::implementations::editor_infra::per_path_write_lock::release_holder(&first_id);
+    }
+
+    #[tokio::test]
+    async fn subagent_spawn_inserts_write_paths_and_readonly_resources() {
+        let (backend, rx) = make_backend();
+        let drain = drain_spawn_ok(rx);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let allowed = tmp.path().join("allowed.rs");
+        std::fs::write(&allowed, "fn x() {}\n").unwrap();
+        let allowed_s = allowed.to_string_lossy().into_owned();
+        let task_id = format!("spawn-resources-{}", allowed.display());
+
+        let mut input = task_input("explore", true);
+        input.task_id = Some(task_id.clone());
+        input.write_paths = vec![allowed_s.clone()];
+        input.capability_mode = Some(SubagentCapabilityMode::ReadOnly);
+
+        let resources = resources_for_task(backend);
+        let shared = resources.into_shared();
+        let result = xai_tool_runtime::Tool::run(&TaskTool, test_ctx(shared.clone()), input)
+            .await
+            .expect("spawn must succeed");
+        match result {
+            ToolOutput::Text(text) => {
+                assert!(
+                    text.text.contains("Subagent started in background")
+                        || text.text.contains(&task_id),
+                    "spawn must return a background notice, got {}",
+                    text.text
+                );
+            }
+            other => panic!("expected text output, got {other:?}"),
+        }
+
+        {
+            let locked = shared.lock().await;
+            let write_paths = locked
+                .get::<SubagentWritePaths>()
+                .expect("spawn with write_paths must insert SubagentWritePaths");
+            assert_eq!(
+                write_paths.0,
+                vec![std::path::PathBuf::from(&allowed_s)],
+                "SubagentWritePaths must match spawn write_paths"
+            );
+            let read_only = locked
+                .get::<SubagentReadOnly>()
+                .expect("ReadOnly spawn must insert SubagentReadOnly");
+            assert!(
+                read_only.0,
+                "SubagentReadOnly must be true when capability is ReadOnly"
+            );
+        }
+
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), drain).await;
+        crate::implementations::editor_infra::per_path_write_lock::release_holder(&task_id);
+    }
+
+    #[tokio::test]
+    async fn parent_spawn_resources_are_dropped_when_background_child_finishes() {
+        let (backend, rx) = make_backend();
+        let drain = drain_spawn_ok(rx);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let allowed = tmp.path().join("allowed.rs");
+        std::fs::write(&allowed, "fn x() {}\n").unwrap();
+        let allowed_s = allowed.to_string_lossy().into_owned();
+        let task_id = format!("parent-clear-{}", allowed.display());
+
+        let mut input = task_input("explore", true);
+        input.task_id = Some(task_id.clone());
+        input.write_paths = vec![allowed_s];
+        input.capability_mode = Some(SubagentCapabilityMode::ReadOnly);
+
+        let resources = resources_for_task(backend);
+        let shared = resources.into_shared();
+        xai_tool_runtime::Tool::run(&TaskTool, test_ctx(shared.clone()), input)
+            .await
+            .expect("spawn must succeed");
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), drain).await;
+        for _ in 0..16 {
+            {
+                let locked = shared.lock().await;
+                if locked.get::<SubagentWritePaths>().is_none()
+                    && locked.get::<SubagentReadOnly>().is_none()
+                {
+                    crate::implementations::editor_infra::per_path_write_lock::release_holder(
+                        &task_id,
+                    );
+                    return;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        let locked = shared.lock().await;
+        assert!(
+            locked.get::<SubagentWritePaths>().is_none(),
+            "parent bag must drop SubagentWritePaths when the child finishes"
+        );
+        assert!(
+            locked.get::<SubagentReadOnly>().is_none(),
+            "parent bag must drop SubagentReadOnly when the child finishes"
+        );
+        crate::implementations::editor_infra::per_path_write_lock::release_holder(&task_id);
+    }
+
+    #[tokio::test]
+    async fn parent_prior_write_set_is_restored_when_background_child_finishes() {
+        let (backend, rx) = make_backend();
+        let drain = drain_spawn_ok(rx);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let parent_allowed = tmp.path().join("parent.rs");
+        let child_allowed = tmp.path().join("child.rs");
+        std::fs::write(&parent_allowed, "fn p() {}\n").unwrap();
+        std::fs::write(&child_allowed, "fn c() {}\n").unwrap();
+        let task_id = format!("parent-restore-{}", child_allowed.display());
+
+        let mut resources = resources_for_task(backend);
+        resources.insert(SubagentWritePaths(vec![parent_allowed.clone()]));
+        let shared = resources.into_shared();
+
+        let mut input = task_input("explore", true);
+        input.task_id = Some(task_id.clone());
+        input.write_paths = vec![child_allowed.to_string_lossy().into_owned()];
+
+        xai_tool_runtime::Tool::run(&TaskTool, test_ctx(shared.clone()), input)
+            .await
+            .expect("spawn must succeed");
+        {
+            let locked = shared.lock().await;
+            assert_eq!(
+                locked
+                    .get::<SubagentWritePaths>()
+                    .map(|paths| paths.0.clone()),
+                Some(vec![child_allowed.clone()]),
+                "spawn must insert the child's write set on the parent bag"
+            );
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), drain).await;
+        for _ in 0..16 {
+            {
+                let locked = shared.lock().await;
+                if locked
+                    .get::<SubagentWritePaths>()
+                    .map(|paths| paths.0.as_slice())
+                    == Some(std::slice::from_ref(&parent_allowed))
+                {
+                    crate::implementations::editor_infra::per_path_write_lock::release_holder(
+                        &task_id,
+                    );
+                    return;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        let locked = shared.lock().await;
+        assert_eq!(
+            locked
+                .get::<SubagentWritePaths>()
+                .map(|paths| paths.0.clone()),
+            Some(vec![parent_allowed.clone()]),
+            "parent bag must restore prior SubagentWritePaths when the child finishes"
+        );
+        crate::implementations::editor_infra::per_path_write_lock::release_holder(&task_id);
+    }
+
+    #[test]
+    fn remove_subagent_spawn_resources_is_noop_when_missing() {
+        let mut resources = Resources::new();
+        super::remove_subagent_spawn_resources(&mut resources);
+        assert!(resources.get::<SubagentWritePaths>().is_none());
+        assert!(resources.get::<SubagentReadOnly>().is_none());
+    }
+
+    #[test]
+    fn remove_subagent_spawn_resources_drops_only_child_write_set_facts() {
+        let mut resources = Resources::new();
+        resources.insert(SessionIdResource("keep".to_string()));
+        super::insert_subagent_spawn_resources(
+            &mut resources,
+            [std::path::PathBuf::from("/tmp/allowed.rs")],
+            Some(SubagentCapabilityMode::ReadOnly),
+        );
+        super::remove_subagent_spawn_resources(&mut resources);
+        assert!(resources.get::<SubagentWritePaths>().is_none());
+        assert!(resources.get::<SubagentReadOnly>().is_none());
+        assert_eq!(
+            resources.get::<SessionIdResource>().map(|s| s.0.as_str()),
+            Some("keep"),
+            "unrelated parent resources must stay"
+        );
+    }
+
+    #[test]
+    fn insert_subagent_spawn_resources_drops_leftover_readonly_for_writable_child() {
+        let mut resources = Resources::new();
+        super::insert_subagent_spawn_resources(
+            &mut resources,
+            Vec::<std::path::PathBuf>::new(),
+            Some(SubagentCapabilityMode::ReadOnly),
+        );
+        assert!(
+            resources
+                .get::<SubagentReadOnly>()
+                .is_some_and(|flag| flag.0),
+            "ReadOnly spawn must insert SubagentReadOnly"
+        );
+        super::insert_subagent_spawn_resources(
+            &mut resources,
+            [std::path::PathBuf::from("/tmp/writable.rs")],
+            None,
+        );
+        assert_eq!(
+            resources
+                .get::<SubagentWritePaths>()
+                .map(|paths| paths.0.clone()),
+            Some(vec![std::path::PathBuf::from("/tmp/writable.rs")]),
+        );
+        assert!(
+            resources.get::<SubagentReadOnly>().is_none(),
+            "non-ReadOnly child must not keep a leftover SubagentReadOnly"
+        );
     }
 
     #[tokio::test]

@@ -91,7 +91,19 @@ const TMP_FILENAME: &str = "active_sessions.json.tmp";
 const LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Register a session as active (idempotent by session_id) and prune entries whose PID is dead.
+/// True when occupancy lists this session with a live PID that is not this process.
+/// A process-local inspect of None is then not proof of a crash orphan.
+pub fn session_held_by_other_live_process(root: &Path, session_id: &str) -> bool {
+    let self_pid = std::process::id();
+    match list_live_in(root) {
+        Ok(sessions) => sessions.iter().any(|session| {
+            session.session_id == acp::SessionId::new(session_id) && session.pid != self_pid
+        }),
+        Err(_) => false,
+    }
+}
+
+/// Register a session as active (idempotent by session_id for this PID) and prune entries whose PID is dead.
 /// Fails with [`io::ErrorKind::TimedOut`] if the lock is still held after `LOCK_ACQUIRE_TIMEOUT`.
 pub fn register(session: ActiveSession) -> io::Result<()> {
     register_in(&xai_grok_config::grok_home(), session)
@@ -105,14 +117,21 @@ pub fn try_unregister(session_id: &acp::SessionId) -> io::Result<bool> {
 
 pub fn register_in(root: &Path, session: ActiveSession) -> io::Result<()> {
     with_locked_state(root, LOCK_ACQUIRE_TIMEOUT, |sessions| {
-        sessions.retain(|s| s.session_id != session.session_id && is_pid_alive(s.pid));
+        sessions.retain(|s| {
+            if !is_pid_alive(s.pid) {
+                return false;
+            }
+            // Keep a live other-PID row for this session_id (do not replace a live holder).
+            s.session_id != session.session_id || s.pid != session.pid
+        });
         sessions.push(session);
     })
 }
 
 pub fn try_unregister_in(root: &Path, session_id: &acp::SessionId) -> io::Result<bool> {
     let outcome = with_locked_state(root, Duration::ZERO, |sessions| {
-        sessions.retain(|s| s.session_id != *session_id);
+        let self_pid = std::process::id();
+        sessions.retain(|s| s.session_id != *session_id || s.pid != self_pid);
     });
     match outcome {
         Ok(()) => Ok(true),
@@ -456,6 +475,34 @@ mod tests {
         register_in(dir.path(), s.clone()).unwrap();
         register_in(dir.path(), s).unwrap();
         assert_eq!(1, list_in(dir.path()).unwrap().len());
+    }
+
+    #[test]
+    fn register_in_keeps_a_live_other_pid_for_the_same_session() {
+        let dir = TempDir::new().unwrap();
+        let other = 1;
+        assert!(is_pid_alive(other), "pid 1 must be live on the builder");
+        assert_ne!(other, std::process::id());
+        register_in(dir.path(), make_session("s1", other)).unwrap();
+        register_in(dir.path(), make_session("s1", std::process::id())).unwrap();
+        let rows = list_in(dir.path()).unwrap();
+        assert_eq!(2, rows.len());
+        assert!(rows.iter().any(|s| s.pid == other));
+        assert!(rows.iter().any(|s| s.pid == std::process::id()));
+    }
+
+    #[test]
+    fn session_held_by_other_live_process_follows_occupancy() {
+        let dir = TempDir::new().unwrap();
+        let other = 1;
+        assert!(is_pid_alive(other), "pid 1 must be live on the builder");
+        register_in(dir.path(), make_session("s1", other)).unwrap();
+        assert!(session_held_by_other_live_process(dir.path(), "s1"));
+        assert!(!session_held_by_other_live_process(dir.path(), "s2"));
+        register_in(dir.path(), make_session("self-only", std::process::id())).unwrap();
+        assert!(!session_held_by_other_live_process(dir.path(), "self-only"));
+        register_in(dir.path(), make_session("dead", 2_000_000_000)).unwrap();
+        assert!(!session_held_by_other_live_process(dir.path(), "dead"));
     }
 
     #[test]

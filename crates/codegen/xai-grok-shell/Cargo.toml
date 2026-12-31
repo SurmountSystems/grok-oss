@@ -34,6 +34,29 @@ default-bazel = [
     "local-workspace",
     "test-support",
     "config-docs",
+    "anthropic",
+    "google",
+    "openrouter",
+]
+# First-class non-SpaceXSI providers. Independently toggleable. Not in cargo
+# `default`, so pager-bin `stock` (xai-grok-shell/default) stays SpaceXSI-only.
+anthropic = [
+    "xai-grok-sampler/anthropic",
+    "xai-grok-sampling-types/anthropic",
+    "xai-grok-config-types/anthropic",
+    "xai-grok-login/anthropic",
+]
+google = [
+    "xai-grok-sampler/google",
+    "xai-grok-sampling-types/google",
+    "xai-grok-config-types/google",
+    "xai-grok-login/google",
+]
+openrouter = [
+    "xai-grok-sampler/openrouter",
+    "xai-grok-sampling-types/openrouter",
+    "xai-grok-config-types/openrouter",
+    "xai-grok-login/openrouter",
 ]
 
 [dependencies]
@@ -114,7 +137,7 @@ futures-util = { workspace = true }
 urlencoding = { workspace = true }
 gethostname = { workspace = true }
 gcloud-storage = { workspace = true }
-git2 = { version = "0.21", default-features = false, features = [
+git2 = { version = "0.22", default-features = false, features = [
     "vendored-libgit2",
 ] }
 notify = { workspace = true }
@@ -167,6 +190,7 @@ xai-grok-workspace = { workspace = true }
 # Backs the compatibility-only `xai_grok_shell::foreign_sessions` re-export.
 xai-grok-foreign-sessions = { workspace = true }
 xai-grok-subagent-resolution = { path = "../xai-grok-subagent-resolution" }
+xai-grok-active-sessions = { workspace = true }
 xai-grok-agent = { path = "../xai-grok-agent" }
 xai-grok-bundle = { workspace = true }
 # Integration tests compile this crate without cfg(test). They call
@@ -191,7 +215,9 @@ xai-grok-telemetry = { workspace = true }
 xai-grok-http = { workspace = true }
 xai-grok-login = { workspace = true }
 xai-grok-models = { workspace = true }
+grok-pool-limits = { workspace = true }
 grok-rate-limit = { workspace = true }
+grok-session-bus-wire = { workspace = true }
 prod-mc-cli-chat-proxy-types = { path = "../../../prod/mc/cli-chat-proxy-types" }
 flate2 = { workspace = true }
 fs2 = { workspace = true }

@@ -181,6 +181,11 @@ pub(crate) async fn run_search_replace(
     {
         return Err(xai_tool_runtime::ToolError::invalid_arguments(message));
     }
+    if let Some(message) =
+        crate::util::workspace_dot_grok::refuse_write_if_workspace_dot_grok(&path, &cwd)
+    {
+        return Err(xai_tool_runtime::ToolError::invalid_arguments(message));
+    }
     if path.is_dir() {
         return Ok(SearchReplaceOutput::InvalidInput(
             "File path is a directory".to_owned(),
@@ -2188,6 +2193,29 @@ mod tests {
         assert!(
             !tmp.path().join("a.out").exists(),
             "refused search_replace must not create a.out at the workspace root"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_replace_refuses_workspace_dot_grok_reports_and_plans() {
+        let tmp = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let _guard = xai_dirs::set_thread_grok_home_for_tests(home.path());
+        let tool = SearchReplaceTool;
+        let resources = test_resources(tmp.path());
+        let input = make_input(".grok/plans/note.md", "", "note\n");
+        let err = xai_tool_runtime::Tool::run(&tool, test_ctx(resources.into_shared()), input)
+            .await
+            .expect_err("search_replace must refuse <workspace>/.grok/plans/");
+        assert_eq!(err.kind, xai_tool_runtime::ToolErrorKind::InvalidArguments);
+        assert!(
+            err.detail.contains("~/.agents/reports/") && err.detail.contains("~/.agents/plans/"),
+            "refuse must name ~/.agents/reports/ and ~/.agents/plans/: {}",
+            err.detail
+        );
+        assert!(
+            !tmp.path().join(".grok/plans/note.md").exists(),
+            "refused search_replace must not create the file"
         );
     }
 

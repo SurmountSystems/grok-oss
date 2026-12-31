@@ -495,6 +495,8 @@ pub(in crate::implementations::grok_build::task::coordinator) fn request(
         cancel_token: CancellationToken::new(),
         spawn_root: Default::default(),
         tool_call_id: Some(format!("call-{id}")),
+        write_paths: None,
+        read_only: None,
     }
 }
 

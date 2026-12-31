@@ -533,23 +533,28 @@ const CONTEXTUAL_HINTS_CHILDREN: &[&str] = &[
 
 /// Canonical string for the registry default (must match
 /// `xai_grok_shell::util::config::DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT`).
-pub(crate) const AUTO_COMPACT_THRESHOLD_DEFAULT_CANONICAL: &str = "95";
+pub(crate) const AUTO_COMPACT_THRESHOLD_DEFAULT_CANONICAL: &str = "80";
 
 const AUTO_COMPACT_THRESHOLD_CHOICES: &[EnumChoice] = &[
     EnumChoice {
+        canonical: "80",
+        display: "80%",
+        description: "Default. Compact when the context window is 80% full.",
+    },
+    EnumChoice {
         canonical: "85",
         display: "85%",
-        description: "Compact earlier. Frees context sooner, more frequent summaries.",
+        description: "Compact a bit later than the default.",
     },
     EnumChoice {
         canonical: "90",
         display: "90%",
-        description: "Compact a bit earlier than the default.",
+        description: "Compact later. Longer threads before summarising.",
     },
     EnumChoice {
         canonical: "95",
         display: "95%",
-        description: "Default. Compact when the context window is nearly full.",
+        description: "Compact when the context window is nearly full.",
     },
     EnumChoice {
         canonical: "98",
@@ -563,9 +568,16 @@ const AUTO_COMPACT_THRESHOLD_CHOICES: &[EnumChoice] = &[
                       Stay at short-context rates (entire request doubles above 200k).",
     },
     EnumChoice {
+        canonical: "400k",
+        display: "400k tokens",
+        description: "80% of the Grok 4.5 500k catalog window as an absolute budget. \
+                      Prefer when Economic mode is off; with Economic mode on the live \
+                      window is already 200k.",
+    },
+    EnumChoice {
         canonical: "475k",
         display: "475k tokens",
-        description: "95% of the Grok 4.5 500k catalog window as an absolute budget. \
+        description: "95% of the Grok 4.5 500k catalog window as an absolute late budget. \
                       With Economic mode on the effective window is already 200k, so \
                       prefer 200k tokens or a percent threshold instead.",
     },
@@ -2014,8 +2026,9 @@ pub fn default_settings() -> Vec<SettingMeta> {
                           turns to free space. Choose a % of the effective model context window \
                           (with Economic mode on, the window is soft-capped at 200k), or a \
                           fixed token count (Grok 4.5 card: 200k = long-context price cliff \
-                          where costs double for the entire request; 475k = 95% of 500k. \
-                          Useful when Economic mode is off). Applies to open sessions live.",
+                          where costs double for the entire request; 400k = 80% of 500k, \
+                          475k = 95% of 500k. Useful when Economic mode is off). Applies \
+                          to open sessions live.",
             keywords: &[
                 "auto",
                 "compact",
@@ -2029,6 +2042,7 @@ pub fn default_settings() -> Vec<SettingMeta> {
                 "tokens",
                 "percent",
                 "200k",
+                "400k",
                 "475k",
                 "price",
                 "cliff",
@@ -2036,6 +2050,7 @@ pub fn default_settings() -> Vec<SettingMeta> {
                 "95",
                 "90",
                 "85",
+                "80",
             ],
             kind: SettingKind::Enum {
                 default: AUTO_COMPACT_THRESHOLD_DEFAULT_CANONICAL,
@@ -2359,6 +2374,51 @@ pub fn default_settings() -> Vec<SettingMeta> {
             kind: SettingKind::Bool {
                 default: ui_default.contextual_hints.ssh_wrap.unwrap_or(true),
             },
+            restart_required: false,
+            hidden_in_minimal: false,
+        },
+        SettingMeta {
+            key: "anthropic",
+            category: SettingCategory::Models,
+            owner: SettingOwner::Shell,
+            label: "Anthropic",
+            description: "Allow Anthropic as a first-class provider. Persisted in \
+                          grok-oss.toml, never config.toml. Default on. Turning off \
+                          is fail-closed with no silent hop to another host.",
+            keywords: &["anthropic", "provider", "model", "grok-oss", "non-spacexsi"],
+            kind: SettingKind::Bool { default: true },
+            restart_required: false,
+            hidden_in_minimal: false,
+        },
+        SettingMeta {
+            key: "google",
+            category: SettingCategory::Models,
+            owner: SettingOwner::Shell,
+            label: "Google",
+            description: "Allow Google as a first-class provider. Persisted in \
+                          grok-oss.toml, never config.toml. Default on. Turning off \
+                          is fail-closed with no silent hop to another host.",
+            keywords: &["google", "provider", "model", "grok-oss", "non-spacexsi"],
+            kind: SettingKind::Bool { default: true },
+            restart_required: false,
+            hidden_in_minimal: false,
+        },
+        SettingMeta {
+            key: "openrouter",
+            category: SettingCategory::Models,
+            owner: SettingOwner::Shell,
+            label: "OpenRouter",
+            description: "Allow OpenRouter as a first-class provider. Persisted in \
+                          grok-oss.toml, never config.toml. Default on. Turning off \
+                          is fail-closed with no silent hop to another host.",
+            keywords: &[
+                "openrouter",
+                "provider",
+                "model",
+                "grok-oss",
+                "non-spacexsi",
+            ],
+            kind: SettingKind::Bool { default: true },
             restart_required: false,
             hidden_in_minimal: false,
         },

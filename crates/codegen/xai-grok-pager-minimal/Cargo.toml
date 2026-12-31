@@ -61,8 +61,13 @@ serial_test = { workspace = true }
 
 [features]
 # The pager's and the shell's defaults, unless a build turns them off.
+# Non-SpaceXSI providers stay out of `default` so pager-bin `stock` stays
+# SpaceXSI-only.
 default = ["xai-grok-pager/default", "xai-grok-shell/default"]
-default-bazel = []
+default-bazel = ["anthropic", "google", "openrouter"]
+anthropic = ["xai-grok-pager/anthropic", "xai-grok-shell/anthropic"]
+google = ["xai-grok-pager/google", "xai-grok-shell/google"]
+openrouter = ["xai-grok-pager/openrouter", "xai-grok-shell/openrouter"]
 
 [lints]
 workspace = true

@@ -29,6 +29,11 @@ pub(super) const MAX_TRANSIENT_RETRIES_PER_PROMPT: u32 = 10;
 pub(super) const TRANSIENT_RETRY_WINDOW_FLOOR: std::time::Duration =
     std::time::Duration::from_secs(10 * 60);
 
+/// GitHub #360: a reasoning-only main L1 stall must end before sixteen minutes.
+/// GitHub #372 hops at 180s inside this wall. Fifteen minutes absorbs capture Instant skew
+/// versus the sixteen-minute named test's server Instant.
+const REASONING_ONLY_STALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
 /// Checked at each failure; a stalled retry burns a detector cycle, so `2 * idle_timeout` keeps at least two admissible.
 pub(super) fn transient_retry_window(idle_timeout: std::time::Duration) -> std::time::Duration {
     TRANSIENT_RETRY_WINDOW_FLOOR.max(idle_timeout.saturating_mul(2))
@@ -157,9 +162,37 @@ pub(super) fn transient_backoff_delay(attempts_used: u32) -> std::time::Duration
 
 /// Stream stalls (never retried internally), transport errors, retryable 5xx.
 /// Vetoes mirror `is_retry_vetoed`. Status-less `Api` fails closed; other kinds keep their dedicated recovery or terminal path.
+/// GitHub #360 treated a 15-minute reasoning-only idle (`SILENT_REASONING_IDLE`) as
+/// terminal. GitHub #372: the live cap is shorter and retry-eligible via
+/// [`transient_retry_eligible`]; bounded retries hop another pool slot. Terminal
+/// only after those retries are exhausted. 3600s text-stream idle is not this cap.
+fn silent_reasoning_idle_timeout(error: &xai_grok_sampler::SamplingErrorInfo) -> bool {
+    use xai_grok_sampler::SamplingErrorKind;
+    if error.kind != SamplingErrorKind::IdleTimeout {
+        return false;
+    }
+    let cap = xai_grok_sampler::stream::SILENT_REASONING_IDLE.as_secs();
+    let message = error.message.as_str();
+    let elapsed = message
+        .strip_prefix("inference idle timeout after ")
+        .and_then(|rest| rest.strip_suffix("s with no chunks"))
+        .or_else(|| {
+            message
+                .strip_prefix("The model stopped responding after ")
+                .and_then(|rest| rest.strip_suffix("s."))
+        })
+        .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|value| value.parse::<u64>().ok());
+    elapsed == Some(cap)
+}
+
 pub(super) fn transient_retry_eligible(error: &xai_grok_sampler::SamplingErrorInfo) -> bool {
     use xai_grok_sampler::SamplingErrorKind;
-    if error.should_retry == Some(false)
+    // GitHub #372: silent mid-thinking idle is retry-eligible even when the
+    // sampler stamps should_retry=false (cap-length or reasoning-only stall).
+    // HTTP x-should-retry: false still vetoes. GitHub #360's 15-minute terminal
+    // veto on `silent_reasoning_idle_timeout` is gone.
+    if (error.should_retry == Some(false) && error.kind != SamplingErrorKind::IdleTimeout)
         || xai_grok_sampling_types::is_context_length_error(&error.message)
         // Deterministic rejection however the proxy wrapped it (400 or 500); the sampler's own classifier already stripped images and gave up
         || matches!(
@@ -552,9 +585,7 @@ impl SessionActor {
         self.chat_state_handle
             .get_sampling_config()
             .await
-            .is_some_and(|config| {
-                config.api_backend == xai_grok_sampling_types::ApiBackend::Messages
-            })
+            .is_some_and(|config| config.api_backend.is_messages())
     }
 
     pub(super) fn model_auth_facts(&self, model_id: &str) -> crate::agent::config::ModelAuthFacts {
@@ -987,7 +1018,7 @@ impl SessionActor {
             max_retries: cfg.max_retries.or(Some(self.max_retries)),
             rate_limit_retry_threshold: cfg.rate_limit_retry_threshold,
             stream_tool_calls: cfg.stream_tool_calls.unwrap_or(false),
-            idle_timeout_secs: None,
+            idle_timeout_secs: Some(self.inference_idle_timeout.as_secs()),
             client_identifier: self.client_identifier.clone(),
             deployment_id: xai_grok_cloud_config::managed_config::resolve_deployment_id(
                 xai_grok_cloud_config::managed_config::resolve_deployment_key().as_deref(),
@@ -1023,6 +1054,7 @@ impl SessionActor {
             pool_token_refresher: None,
             pool_event_observer: None,
             pool_health_probe: None,
+            pool_cooldown_probe: None,
             pool_headroom_order: None,
         };
         let ranked_auto_home = if use_bearer_resolver
@@ -1043,7 +1075,10 @@ impl SessionActor {
             ranked_auto_home.as_deref(),
             recovered_bearer.as_deref().and(live_sampler_jwt.as_deref()),
         );
-        if self.startup_hints.is_subagent {
+        // The current pool on disk wins: a subagent's spawn-time snapshot can
+        // hold tokens that have since been refreshed. Use that snapshot only
+        // when this reconstruct did not load a pool.
+        if self.startup_hints.is_subagent && sampling.auth_pool.is_empty() {
             self.inherit_pool_snapshot.apply_to(&mut sampling);
         }
         if sampling
@@ -1079,6 +1114,78 @@ impl SessionActor {
             );
         }
         sampling
+    }
+
+    /// GitHub #372: silent mid-thinking idle hops to another SuperGrok pool slot
+    /// so bounded `RetryTransient` does not reuse the hung slot. Walks `auth_pool`
+    /// like sampler `fail_over_to_healthy_slot` (IdleTimeout is not a
+    /// `classify_pool_failure` hop). Does not hop to a console key. Marks the hung
+    /// slot limited so reconstruct does not send it again. No-op when the pool
+    /// has fewer than two slots.
+    async fn hop_pooled_slot_after_idle_timeout(&self) {
+        let mut config = self.reconstruct_sampling_config(false).await;
+        if config.auth_pool.len() < 2 {
+            return;
+        }
+        let active = config.api_key.as_deref().unwrap_or("").trim().to_owned();
+        if active.is_empty() {
+            return;
+        }
+        let Some(from) = config
+            .auth_pool
+            .iter()
+            .position(|entry| entry.api_key.trim() == active)
+        else {
+            return;
+        };
+        let n = config.auth_pool.len();
+        let next = (from + 1..n).chain(0..from).find(|&idx| {
+            config
+                .auth_pool
+                .get(idx)
+                .is_some_and(|entry| !entry.api_key.trim().is_empty())
+        });
+        let Some(idx) = next else {
+            return;
+        };
+        let Some(next_key) = config.auth_pool.get(idx).map(|entry| entry.api_key.clone()) else {
+            return;
+        };
+        if let Some(user_id) = config
+            .auth_pool
+            .get(from)
+            .map(|entry| entry.user_id.clone())
+            .filter(|id| !id.trim().is_empty())
+        {
+            let _ = xai_grok_login::pool::SuperGrokPool::open(xai_dirs::grok_home())
+                .observe_limited_wait(
+                    &user_id,
+                    xai_grok_sampler::pool_failover::SERVER_ERROR_COOLDOWN,
+                );
+        }
+        config
+            .failover_api_keys
+            .retain(|key| key.trim() != next_key.trim());
+        config.api_key = Some(next_key);
+        if let Some(resolver) = config.bearer_resolver.take()
+            && config.stashed_bearer_resolver.is_none()
+        {
+            config.stashed_bearer_resolver = Some(resolver);
+        }
+        xai_grok_telemetry::unified_log::info(
+            "shell.turn.silent_idle_pool_hop",
+            Some(self.session_info.id.0.as_ref()),
+            Some(serde_json::json!({
+                "from_slot": from + 1,
+                "to_slot": idx + 1,
+                "slots": n,
+            })),
+        );
+        self.sampler_handle.update_config(config);
+        let _ = self.sampler_handle.active_count().await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
     }
 
     /// 1-based live slot in `auth_pool`, plus pool length. Slot numbers only.
@@ -1978,7 +2085,10 @@ impl SessionActor {
         // The drainer already recorded `record_error_typed` from the `SamplingEvent::Failed` event
         // Here we send the `RetryState::Failed` notification, which the drainer intentionally skips because it would fire mid-retry
         let detailed_message = if error.kind == SamplingErrorKind::IdleTimeout {
-            crate::sampling::error::idle_timeout_user_message(self.inference_idle_timeout.as_secs())
+            crate::sampling::error::idle_timeout_info_user_message(
+                &error,
+                self.inference_idle_timeout.as_secs(),
+            )
         } else {
             error.message.clone()
         };
@@ -2226,11 +2336,36 @@ impl SessionActor {
 
         // 4d. Bounded resubmit, after the auth arms, before the terminal paths.
         //     Budgeted workflow children stay terminal (guards above)
-        if transient_retry_eligible(&error) && transient.enabled {
-            if transient.budget_remaining(transient_retry_window(self.inference_idle_timeout)) {
+        if transient_retry_eligible(&error)
+            && if self.startup_hints.is_subagent {
+                self.transient_retry_enabled && error.status_code == Some(500)
+            } else {
+                transient.enabled
+            }
+        {
+            let reasoning_only_stall_deadline_hit =
+                matches!(error.kind, SamplingErrorKind::IdleTimeout) && {
+                    let cap = self.streaming_turn_capture.lock();
+                    let no_text = cap.response_text.is_empty()
+                        && cap.text_chunks == 0
+                        && cap.segments.iter().all(|segment| {
+                            segment.response_text.is_empty() && segment.text_chunks == 0
+                        });
+                    no_text
+                        && cap.first_reasoning_at.is_some_and(|started| {
+                            started.elapsed() >= REASONING_ONLY_STALL_DEADLINE
+                        })
+                };
+            if transient.budget_remaining(transient_retry_window(self.inference_idle_timeout))
+                && !reasoning_only_stall_deadline_hit
+            {
                 // Count intercepted attempts; section 5 sees only the final one.
                 if matches!(error.kind, SamplingErrorKind::IdleTimeout) {
                     self.signals_handle().record_idle_timeout();
+                    // GitHub #372: hop before RetryTransient so the next sample
+                    // is not the hung slot. Nested IdleTimeout never reaches
+                    // here (500-only gate). Exhausted budget stays terminal.
+                    self.hop_pooled_slot_after_idle_timeout().await;
                 }
                 return Ok(SamplerFailureRecovery::RetryTransient {
                     kind: error.kind,
@@ -3326,6 +3461,18 @@ fn resolve_configured_cutoff(
 #[cfg(test)]
 #[path = "sampler_turn_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../acp_session_tests/turn/nested_http_500_mid_edit_retry_tests.rs"]
+mod nested_http_500_mid_edit_retry_tests;
+
+#[cfg(test)]
+#[path = "../acp_session_tests/turn/nested_edit_plus_l2_thought_only_turn_does_not_wedge_tests.rs"]
+mod nested_edit_plus_l2_thought_only_turn_does_not_wedge_tests;
+
+#[cfg(test)]
+#[path = "../acp_session_tests/turn/silent_mid_thinking_idle_retry_tests.rs"]
+mod silent_mid_thinking_idle_retry_tests;
 
 #[cfg(test)]
 mod stream_drain_tests {

@@ -12,7 +12,9 @@
 //!   so that edits, bash commands, and file reads go through the same backends.
 #![deny(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 use crate::agent::config::{
-    resolve_credentials, resolve_credentials_preferring_with_rank, sampling_config_for_model,
+    reject_blocked_model_entry_for_send, resolve_credentials,
+    resolve_credentials_preferring_with_rank, resolve_subagent_model_id_for_send,
+    sampling_config_for_model,
 };
 use crate::agent::remote_config::resolve_catalog_key;
 use crate::extensions::notification::{SessionNotification, SessionUpdate};
@@ -783,6 +785,107 @@ async fn resolve_effective_model_config(
     }
     resolve_subagent_sampling_config(subagent_type, definition_model, ctx).await
 }
+
+fn inherited_parent_model_id(ctx: &SubagentSpawnContext) -> &str {
+    let sampling = ctx.sampling_config.model.trim();
+    if !sampling.is_empty() {
+        sampling
+    } else {
+        ctx.model_id.0.as_ref()
+    }
+}
+
+/// Live spawn path used by [`handle_request::run_shell_child`].
+/// Nested inherit or request of Anthropic/Claude must fail with [`xai_grok_sampling_types::ANTHROPIC_BLOCKED_REASON`]
+/// before [`sampling_config_for_model`] runs. Do not fall through to the parent xAI model.
+async fn resolve_effective_model_config_for_send(
+    runtime_override_model: Option<&str>,
+    subagent_type: &str,
+    definition_model: &xai_grok_agent::config::ModelOverride,
+    ctx: &SubagentSpawnContext,
+) -> Result<
+    (xai_grok_sampler::SamplerConfig, acp::SessionModeId),
+    xai_grok_sampling_types::AnthropicBlockedError,
+> {
+    let inherited = inherited_parent_model_id(ctx);
+    if let Some(model_id) = runtime_override_model {
+        resolve_subagent_model_id_for_send(Some(model_id), inherited)?;
+        if let Some(resolved) = resolve_model_override_to_config_for_send(model_id, ctx).await? {
+            return Ok(resolved);
+        }
+        tracing::warn!(
+            model_id,
+            "Runtime model override references unknown model, falling through"
+        );
+    }
+    resolve_subagent_sampling_config_for_send(subagent_type, definition_model, ctx).await
+}
+
+async fn resolve_subagent_sampling_config_for_send(
+    subagent_type: &str,
+    agent_model: &xai_grok_agent::config::ModelOverride,
+    ctx: &SubagentSpawnContext,
+) -> Result<
+    (xai_grok_sampler::SamplerConfig, acp::SessionModeId),
+    xai_grok_sampling_types::AnthropicBlockedError,
+> {
+    let agent_name = subagent_type;
+    let inherited = inherited_parent_model_id(ctx);
+    let (parent_config, parent_mid) = read_parent_sampling_config(ctx).await;
+    if let Some(model_id) = ctx.subagent_model_overrides.get(agent_name) {
+        resolve_subagent_model_id_for_send(Some(model_id.as_str()), inherited)?;
+        if let Some((config, canonical_id)) =
+            resolve_model_override_to_config_for_send(model_id, ctx).await?
+        {
+            log_subagent_model_resolution(
+                agent_name,
+                "config_override",
+                &config,
+                &canonical_id,
+                &parent_config,
+            );
+            return Ok((config, canonical_id));
+        }
+        tracing::warn!(
+            agent = agent_name,
+            model_id,
+            "Subagent model override references unknown model, falling through to inherit"
+        );
+    }
+    if let ModelOverride::Override(model_id) = agent_model {
+        resolve_subagent_model_id_for_send(Some(model_id.as_str()), inherited)?;
+        if let Some((config, canonical_id)) =
+            resolve_model_override_to_config_for_send(model_id, ctx).await?
+        {
+            log_subagent_model_resolution(
+                agent_name,
+                "agent_definition",
+                &config,
+                &canonical_id,
+                &parent_config,
+            );
+            return Ok((config, canonical_id));
+        }
+        tracing::warn!(
+            agent = agent_name,
+            model_id,
+            "Agent definition model references unknown model, falling through to inherit"
+        );
+    }
+    resolve_subagent_model_id_for_send(None, inherited)?;
+    if parent_config.model != inherited {
+        resolve_subagent_model_id_for_send(None, parent_config.model.as_str())?;
+    }
+    log_subagent_model_resolution(
+        agent_name,
+        "inherit_parent",
+        &parent_config,
+        &parent_mid,
+        &parent_config,
+    );
+    Ok((parent_config, parent_mid))
+}
+
 /// Last 12 chars of a bearer for logs, or a placeholder. JWTs share a header prefix.
 fn key_suffix(key: &Option<String>) -> String {
     match key {
@@ -997,6 +1100,7 @@ async fn read_parent_sampling_config(
                 pool_token_refresher: ctx.sampling_config.pool_token_refresher.clone(),
                 pool_event_observer: ctx.sampling_config.pool_event_observer.clone(),
                 pool_health_probe: ctx.sampling_config.pool_health_probe.clone(),
+                pool_cooldown_probe: ctx.sampling_config.pool_cooldown_probe.clone(),
                 pool_headroom_order: ctx.sampling_config.pool_headroom_order.clone(),
             };
             let model_id = ctx.model_id.clone();
@@ -1120,6 +1224,25 @@ pub(crate) fn subagent_override_auth_rank_flags(
         return (None, true);
     }
     (None, false)
+}
+
+/// Catalog lookup for live spawn. Reject Anthropic/Claude before
+/// [`sampling_config_for_model`]. Unknown non-Claude keys stay `Ok(None)` so
+/// inherit can continue; blocked keys must not fall through to the parent xAI model.
+async fn resolve_model_override_to_config_for_send(
+    model_id: &str,
+    ctx: &SubagentSpawnContext,
+) -> Result<
+    Option<(xai_grok_sampler::SamplerConfig, acp::SessionModeId)>,
+    xai_grok_sampling_types::AnthropicBlockedError,
+> {
+    let Some(entry) =
+        crate::agent::config::find_model_by_id(&ctx.available_models, model_id).cloned()
+    else {
+        return Ok(None);
+    };
+    reject_blocked_model_entry_for_send(Some(model_id), &entry)?;
+    Ok(resolve_model_override_to_config(model_id, ctx).await)
 }
 
 /// Resolve a model override string (config key or model ID) to a `(SamplerConfig, SessionModeId)` pair.
@@ -2913,12 +3036,19 @@ pub(crate) async fn reconcile_orphaned_subagents_with_backend(
             }
         }
     }
+    let occupancy_held_elsewhere = xai_grok_active_sessions::session_held_by_other_live_process(
+        &xai_grok_config::grok_home(),
+        parent_session_id,
+    );
     for (subagent_id, replayed_spawn) in candidates {
         let inspection = backend.inspect(&subagent_id).await;
         if inspection
             .as_ref()
             .is_some_and(|inspection| inspection.snapshot.is_running())
         {
+            continue;
+        }
+        if occupancy_held_elsewhere && inspection.is_none() {
             continue;
         }
         let subagent_dir = subagents_dir.join(&subagent_id);
@@ -3038,6 +3168,8 @@ pub(crate) async fn reconcile_live_orphaned_subagents(
     )
     .await;
 }
+#[cfg(test)]
+mod anthropic_block_tests;
 #[cfg(feature = "test-support")]
 pub(crate) mod isolated_spawn_e2e;
 #[cfg(test)]

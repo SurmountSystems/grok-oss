@@ -56,7 +56,7 @@ act_armed: false
 
 ## Rest of verbs
 
-Every verb takes the session as a name or id, or reads `GROK_BUS_SESSION`. Replies are TOON `v: 1` by default (`--format toon`). Errors are TOON `error: <code>` plus a nonzero exit. `--format json` prints one JSON object with the same fields and rows as TOON, including errors with the same error code. The rest verbs include `look`, `screen`, `sessions`, `connect`, `disconnect`, `type`, `key`, `touch`, `scroll`, `expect`, `wait`, `plan`, `limits`, `cancel`, `queue-list`, `queue-cancel`, `queue-edit`, `queue-send-now`, `queue-move`, `queue-clear`, `pause`, `soft-stop`, `controls`, and `press`. When the live TUI AppView is bound, `queue-list`, `controls`, and `press` call the live F1 helpers. `limits` stays a snapshot read and does not need AppView. `cancel` needs `[bus] allow_act` (`--child` optional). `transcript --child` reads a nested agent. This page does not claim those named tests green.
+Every verb takes the session as a name or id, or reads `GROK_BUS_SESSION`. Replies are TOON `v: 1` by default (`--format toon`). Errors are TOON `error: <code>` plus a nonzero exit. `--format json` prints one JSON object with the same fields and rows as TOON, including errors with the same error code. The rest verbs include `look`, `screen`, `sessions`, `connect`, `disconnect`, `type`, `key`, `touch`, `scroll`, `expect`, `wait`, `plan`, `limits`, `cancel`, `quit`, `queue-list`, `queue-cancel`, `queue-edit`, `queue-send-now`, `queue-move`, `queue-clear`, `pause`, `soft-stop`, `controls`, and `press`. When the live TUI AppView is bound, `queue-list`, `controls`, and `press` call the live F1 helpers. `limits` stays a snapshot read and does not need AppView. `cancel` needs `[bus] allow_act` (`--child` optional). `transcript --child` reads a nested agent. This page does not claim those named tests green.
 
 ### Output options
 
@@ -78,6 +78,7 @@ Quiet is a projection of what normal prints:
 - `subscribe`: `seq`
 - `events_since`: `seq` and the event seq numbers
 - `type`, `key`, `touch`, `interject`, `queue`, `connect`, `disconnect`, `scroll`, `approve`, `deny`: `ok` or `error` only
+- `quit`: `ok` or `error` only
 - `cancel`, `queue-cancel`, `queue-edit`, `queue-send-now`, `queue-move`, `queue-clear`, `pause`, `soft-stop`, `press`: `ok` or `error` only
 - `limits`: `mode` and `printout_not_billing_truth`
 - `queue-list`: queue ids
@@ -118,6 +119,7 @@ Each registered command names `--format` and `--verbosity` on one line. `look` a
 | `deny` | `--format` | `--verbosity` | format and verbosity only |
 | `limits` | `--format` | `--verbosity` | format and verbosity only |
 | `cancel` | `--format` | `--verbosity` | format and verbosity only |
+| `quit` | `--format` | `--verbosity` | format and verbosity only |
 | `queue-list` | `--format` | `--verbosity` | format and verbosity only |
 | `queue-cancel` | `--format` | `--verbosity` | format and verbosity only |
 | `queue-edit` | `--format` | `--verbosity` | format and verbosity only |
@@ -301,13 +303,14 @@ Act verbs need a connected session (`allow_act`, then `bus connect`). They send 
 
 | Verb | Command | Notes |
 |------|---------|-------|
-| `type` | `grok-oss bus type SESSION TEXT... --client NAME` | Insert text into the composer. Does not press Enter unless `--submit`. `--stdin` reads the typed text from stdin and keeps newlines byte-for-byte into the composer. Single-line type stays unchanged. Over the 64 KiB frame cap the CLI prints `text_too_large` and does not send. |
-| `key` | `grok-oss bus key SESSION KEY --client NAME` | Send one named key. Enter submits. Tab moves focus. Escape goes back. One Escape reports `cancel_needs_second_press`. It does not cancel the turn. Unknown key names are refused. `bus cancel` is the cancel path. |
+| `type` | `grok-oss bus type SESSION TEXT... --client NAME` | Insert text into the composer. Does not press Enter unless `--submit`. `--stdin` reads the typed text from stdin and keeps newlines byte-for-byte into the composer. Single-line type stays unchanged. Over the 64 KiB frame cap the CLI prints `text_too_large` and does not send. Composer `/new`, `/fork`, and `/resume` over type reply `error: slash_blocked_over_bus`. `--submit` refuses with `error: concurrent_workspace` when a sibling workspace already has a live turn, unless `--allow-concurrent-workspace`. |
+| `key` | `grok-oss bus key SESSION KEY --client NAME` | Send one named key. Enter submits. Tab moves focus. Escape goes back. One Escape reports `cancel_needs_second_press`. It does not cancel the turn. Unknown key names are refused. `bus cancel` is the cancel path. Quit keys ctrl+c, ctrl+shift+c, and ctrl+q quit every tab like `bus quit --all-tabs` and reply `effect: session_exiting`. Composer `/new`, `/fork`, and `/resume` on key Enter reply `error: slash_blocked_over_bus`. |
 | `touch` | `grok-oss bus touch SESSION LABEL --client NAME` | Activate a visible control. Plan labels are `revise`, `comment`, and `exit`. `approve` needs `[bus] allow_plan_approve = true`. Prefer `bus press` when a control id is listed. |
 | `scroll` | `grok-oss bus scroll SESSION N --client NAME` | Move the plan body or the transcript by a signed line count. |
 | `interject` | `grok-oss bus interject SESSION TEXT --client NAME` | Inject a follow-up into a live L1 or a watched L2. Keeps newlines the same way as `type --stdin`. Over the 64 KiB frame cap the CLI prints `text_too_large` and does not send. While nested agents run, a send that does not uniquely name a live L2 targets the L1 session. |
 | `queue` | `grok-oss bus queue SESSION TEXT --client NAME` | Queue a prompt on that session. Keeps newlines the same way as `type --stdin`. Over the 64 KiB frame cap the CLI prints `text_too_large` and does not send. On an idle L1 this starts a turn. While a turn is running the prompt waits until that turn ends. Existing `bus queue SESSION TEXT` is unchanged. |
-| `cancel` | `grok-oss bus cancel SESSION --client NAME [--child ID]` | Needs `[bus] allow_act`. Without `--child` it stops the L1 turn in one call, with no second press. `--child` kills that nested agent through the L1 socket. |
+| `cancel` | `grok-oss bus cancel SESSION --client NAME [--child ID]` | Needs `[bus] allow_act`. Without `--child` it stops the L1 turn in one call, with no second press. `--child` kills that nested agent through the L1 socket. An older live binary that does not know `cancel` replies `unknown_method`; the CLI prints `error: unsupported_by_session_version`. |
+| `quit` | `grok-oss bus quit SESSION --client NAME [--all-tabs]` | Needs `[bus] allow_act`. Closes the addressed tab and replies `effect: tab_closed`. `--all-tabs` sends TOON `text: all-tabs`, replies `effect: session_exiting`, then the process exits and its socket goes away. |
 | `queue-cancel` | `grok-oss bus queue-cancel SESSION INDEX\|ID --client NAME [--expect-id ID]` | Remove the displayed row, like the cancel button. Needs `[bus] allow_act`. Stale index is `queue_changed`. TOON and JSON examples are under Queue, pause, controls, and press. |
 | `queue-edit` | `grok-oss bus queue-edit SESSION INDEX\|ID TEXT --client NAME [--expect-id ID]` | Replace that row's text, like the edit button. Needs `[bus] allow_act`. `--stdin` keeps newlines. |
 | `queue-send-now` | `grok-oss bus queue-send-now SESSION INDEX\|ID --client NAME [--expect-id ID]` | Interject that row now, like the send-now button. Needs `[bus] allow_act`. |
@@ -317,9 +320,9 @@ Act verbs need a connected session (`allow_act`, then `bus connect`). They send 
 | `soft-stop` | `grok-oss bus soft-stop SESSION --client NAME on\|off` | Sets soft-stop. Does not toggle. Look shows `off`, `on`, or `holding`. |
 | `press` | `grok-oss bus press SESSION ID --client NAME` | Dispatch the same Action as a click on that control. Plan Approve needs `[bus] allow_plan_approve`. A tool-permission control needs `[bus] allow_approve`. An operator keystroke still preempts `press`. When AppView is bound, the CLI calls the live F1 helper. `applied` and `effect` come from that live result, not a hardcoded `key_sent`. Live press `effect` is `control_applied` or `none`. Empty live effects report `applied: false`. |
 
-Act replies wait for the TUI to apply the act (with a timeout) and report `applied: true` or `applied: false` and `effect`, one of: `typed`, `key_sent`, `cancel_needs_second_press`, `turn_cancelled`, `queued`, `turn_started`, `interjected`, `unknown_key`, `not_applied_timeout`. When AppView is bound, `press` and queue acts report `applied` from the live F1 result. Press `effect` is `control_applied` or `none`. Queue acts report `n_effects`. Press does not hardcode `applied: true` / `effect: key_sent`. Empty live effects report `applied: false`.
+Act replies wait for the TUI to apply the act (with a timeout) and report `applied: true` or `applied: false` and `effect`, one of: `typed`, `key_sent`, `cancel_needs_second_press`, `turn_cancelled`, `queued`, `turn_started`, `interjected`, `tab_closed`, `session_exiting`, `unknown_key`, `not_applied_timeout`. When AppView is bound, `press` and queue acts report `applied` from the live F1 result. Press `effect` is `control_applied` or `none`. Queue acts report `n_effects`. Press does not hardcode `applied: true` / `effect: key_sent`. Empty live effects report `applied: false`.
 
-`type` without `--submit` reports `typed`. `key` reports `key_sent` when the TUI applied the key. Escape once reports `cancel_needs_second_press`. `bus cancel` reports `turn_cancelled`. `queue` while a turn is running reports `queued`. `queue` on an idle L1 reports `turn_started`. `interject` reports `interjected`. An unknown key name is refused with `unknown_key` and `applied: false`. A timeout is `not_applied_timeout` with `applied: false`.
+`type` without `--submit` reports `typed`. `key` reports `key_sent` when the TUI applied the key. Escape once reports `cancel_needs_second_press`. `bus cancel` reports `turn_cancelled`. `bus quit` with two tabs reports `tab_closed` and leaves the other tab. `bus quit --all-tabs` reports `session_exiting` and exits the process. `queue` while a turn is running reports `queued`. `queue` on an idle L1 reports `turn_started`. `interject` reports `interjected`. An unknown key name is refused with `unknown_key` and `applied: false`. A timeout is `not_applied_timeout` with `applied: false`.
 
 ```
 v: 1
@@ -367,6 +370,14 @@ effect: not_applied_timeout
 
 `grok-oss bus type --stdin`, `interject`, and `queue` keep newlines.
 
+Composer `/new`, `/fork`, and `/resume` are blocked over the bus. `bus type` of those tokens, or `bus key Enter` while the composer starts with them, replies `error: slash_blocked_over_bus` and does not spawn. Other composer slashes are unchanged.
+
+`bus type --submit` refuses with `error: concurrent_workspace` when another live session in the same workspace already has a live turn. `--allow-concurrent-workspace` sends anyway.
+
+```text
+grok-oss bus type SESSION TEXT --client NAME --submit --allow-concurrent-workspace
+```
+
 ### Permission prompts
 
 | Verb | Command | Notes |
@@ -376,7 +387,7 @@ effect: not_applied_timeout
 
 Plan-panel Approve needs `[bus] allow_plan_approve = true`. Then `grok-oss bus touch SESSION approve --client NAME` or `grok-oss bus press SESSION plan.approve --client NAME` clicks Approve, including Isolated Preview after `/view-plan` of a parked plan.md. Default is false, so those acts are rejected. The Operator can still click Approve in the plan panel.
 
-`grok-oss bus` also has `resolve`, `subagents`, `transcript --since`, `transcript --child`, `owns`, `score`, `subscribe`, `events-since` (also `events_since`), `limits`, `cancel`, `queue-list`, `queue-cancel`, `queue-edit`, `queue-send-now`, `queue-move`, `queue-clear`, `pause`, `soft-stop`, `controls`, `press`, `approve`, and `deny`. Connect arms that session for that client. Plan-panel Approve needs `[bus] allow_plan_approve = true`; otherwise `touch approve` and `press` on plan Approve are rejected. Tool-permission `approve` and `deny`, and `press` on a tool-permission control, need `[bus] allow_approve` as well as the act gate. `grok-oss mcp-serve bus` is stdio JSON-RPC only.
+`grok-oss bus` also has `resolve`, `subagents`, `transcript --since`, `transcript --child`, `owns`, `score`, `subscribe`, `events-since` (also `events_since`), `limits`, `cancel`, `quit`, `queue-list`, `queue-cancel`, `queue-edit`, `queue-send-now`, `queue-move`, `queue-clear`, `pause`, `soft-stop`, `controls`, `press`, `approve`, and `deny`. Connect arms that session for that client. Plan-panel Approve needs `[bus] allow_plan_approve = true`; otherwise `touch approve` and `press` on plan Approve are rejected. Tool-permission `approve` and `deny`, and `press` on a tool-permission control, need `[bus] allow_approve` as well as the act gate. `grok-oss mcp-serve bus` is stdio JSON-RPC only.
 
 ### Limits, cancel, and nested transcript
 
@@ -406,7 +417,7 @@ accounts[2]{email_masked,used_pct,remaining_pct,pace,next_reset,how,is_live_key}
 
 `--refresh` asks the limits leader to poll now. `--format json` prints the same fields as TOON.
 
-`grok-oss bus cancel SESSION --client NAME` stops the L1 turn in one call. `--child ID` kills that nested agent through the L1 socket. Needs `[bus] allow_act`. `long_thinking` never auto-cancels a turn. It never sends a cancel act. `bus cancel` is the cancel path.
+`grok-oss bus cancel SESSION --client NAME` stops the L1 turn in one call. `--child ID` kills that nested agent through the L1 socket. Needs `[bus] allow_act`. `long_thinking` never auto-cancels a turn. It never sends a cancel act. `bus cancel` is the cancel path. An older live binary that does not know `cancel` replies `unknown_method`; the CLI prints `error: unsupported_by_session_version`.
 
 ```text
 grok-oss bus cancel SESSION --client NAME
@@ -450,6 +461,41 @@ effect: cancel_needs_second_press
 
 ```json
 {"v":1,"ok":"key","applied":true,"effect":"cancel_needs_second_press"}
+```
+
+#### `quit`
+
+`grok-oss bus quit SESSION --client NAME` closes the addressed tab. With two tabs open it replies `effect: tab_closed` and does not exit the process. `--all-tabs` sends TOON `text: all-tabs` on method `quit`, replies `effect: session_exiting`, then the process exits and its socket goes away. Quit keys ctrl+c, ctrl+shift+c, and ctrl+q over `bus key` take the `--all-tabs` path. Needs `[bus] allow_act`. The CLI prints the TUI `effect:` (`tab_closed` or `session_exiting`). It does not hardcode `session_exiting`.
+
+```text
+grok-oss bus quit SESSION --client NAME
+```
+
+```
+v: 1
+ok: quit
+applied: true
+effect: tab_closed
+```
+
+```json
+{"v":1,"ok":"quit","applied":true,"effect":"tab_closed"}
+```
+
+```text
+grok-oss bus quit SESSION --client NAME --all-tabs
+```
+
+```
+v: 1
+ok: quit
+applied: true
+effect: session_exiting
+note: the session is exiting
+```
+
+```json
+{"v":1,"ok":"quit","applied":true,"effect":"session_exiting","note":"the session is exiting"}
 ```
 
 `grok-oss bus transcript SESSION --child ID` reads that nested agent's turns, not the L1 dump.
@@ -1060,11 +1106,15 @@ error: not_found
 | `bad_frame` | The socket frame was not TOON `v: 1`, was malformed, or exceeded 64 KiB. |
 | `text_too_large` | `type`, `interject`, or `queue` text exceeded 64 KiB after encoding. The CLI prints this code and does not send. |
 | `transcript_too_large` | The transcript reply would exceed 64 KiB. `bus transcript` prints this code instead of `n: 0`. |
+| `look_too_large` | The look reply still could not fit under 64 KiB. `bus look` prints this code and does not fall back to a disk look. |
 | `unknown_turn` | `bus transcript --since` named a turn id that is not in the live transcript. The CLI prints this code instead of `n: 0`. |
 | `no_session` | No live session bus for that id. `bus transcript` prints this code instead of `n: 0`. |
 | `no_transcript` | The live session has no transcript. `bus transcript` prints this code instead of `n: 0`. |
 | `withheld` | A field is denied by the output-class default. The row is marked `<withheld:CLASS>` rather than leaked. |
 | `queue_changed` | A queue act used a stale displayed index. The row at that index is no longer that prompt. |
+| `slash_blocked_over_bus` | Composer `/new`, `/fork`, or `/resume` over `bus type` or `bus key Enter`. The slash does not spawn. |
+| `unsupported_by_session_version` | The live binary does not know that act. `bus cancel` maps socket `unknown_method` to this code. |
+| `concurrent_workspace` | `bus type --submit` while a sibling workspace session already has a live turn. `--allow-concurrent-workspace` sends anyway. |
 
 JSON errors are one object with the same error code, for example `{"v":1,"error":"text_too_large"}`.
 
@@ -1170,6 +1220,14 @@ Stream E:
 - `look_works_while_a_plan_is_shown`
 - `look_shows_pool_limits_line_from_shared_snapshot`
 - `bus_limits_is_a_read_method_without_allow_act`
+- `bus_quit_with_two_tabs_closes_only_the_addressed_tab`
+- `bus_quit_all_tabs_exits_the_process`
+- `bus_quit_reports_session_exiting_and_quits_the_tui`
+- `handle_socket_act_refuses_new_fork_resume_over_bus_type`
+- `handle_socket_act_refuses_composer_slash_on_key_enter`
+- `bus_cancel_unknown_method_is_unsupported_by_session_version`
+- `bus_type_submit_refuses_when_sibling_workspace_has_live_turn`
+- `bus_type_submit_allow_concurrent_workspace_sends`
 
 Stream F:
 

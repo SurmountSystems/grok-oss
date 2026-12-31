@@ -111,7 +111,8 @@ pub mod auth {
         record_included_poll_sample,
     };
     pub use limits_leader::{
-        ensure_limits_leader, limits_leader_report, pool_usage_snapshot_report,
+        NotifyNewPoolAccount, ensure_limits_leader, limits_leader_report,
+        notify_limits_leader_of_new_pool_account, pool_usage_snapshot_report,
     };
     pub use limits_snapshot_hub::{
         LimitsSnapshotDocument, LimitsSnapshotIdentity, LimitsSnapshotManagement,

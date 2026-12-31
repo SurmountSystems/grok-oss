@@ -35,6 +35,7 @@ fn agent_with_live_waiter() -> (
         session_id: "test-session".into(),
         tool_call_id: "call-plan-1".into(),
         plan_content: Some("# Plan\n\n## Step 1\nDo something\n".into()),
+        soft_plan_identity: None,
     };
     agent.plan_approval_view = Some(PlanApprovalViewState::new(
         request,
@@ -55,6 +56,7 @@ fn represent_live_waiter(
         session_id: "test-session".into(),
         tool_call_id: tool_call_id.into(),
         plan_content: Some("# Plan\n\n## Step 1\nRewritten after Revise\n".into()),
+        soft_plan_identity: None,
     };
     agent.plan_approval_view = Some(PlanApprovalViewState::new(
         request,
@@ -124,6 +126,7 @@ fn park_file_backed_isolated_preview_draft(
         session_id: session_id.into(),
         tool_call_id: tool_call_id.into(),
         plan_content: Some(body.to_owned()),
+        soft_plan_identity: None,
     };
     agent.plan_approval_view = Some(PlanApprovalViewState::with_source(
         request,

@@ -829,6 +829,7 @@ pub(crate) async fn generate_session_compact(
                 itl_max_ms: timing.itl_max_ms(),
             }
         }
+        #[cfg(feature = "anthropic")]
         ApiBackend::Messages => {
             // Messages API uses similar streaming to Responses.
             let request = ConversationRequest {
@@ -926,6 +927,17 @@ pub(crate) async fn generate_session_compact(
                 delta_count: timing.count,
                 itl_max_ms: timing.itl_max_ms(),
             }
+        }
+        #[cfg(feature = "google")]
+        ApiBackend::OpenCodeAcp => {
+            // Compact is HTTP SamplingClient only. Native ACP is OpenCodeAcpClient
+            // (stdio JSON-RPC) with spawn and a permission callback. This match
+            // is not that spawn site. Do not route to xAI HTTP.
+            return Err(CompactFailure::Deterministic(
+                acp::Error::internal_error().data(format!(
+                    "{COMPACT_FAILED_PREFIX}session compact has no OpenCode ACP stdio child; native dispatch is OpenCodeAcpClient and does not switch to xAI, Chat Completions, Responses, or Messages"
+                )),
+            ));
         }
     };
 

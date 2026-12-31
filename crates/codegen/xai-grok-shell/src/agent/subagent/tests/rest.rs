@@ -1505,6 +1505,56 @@ async fn reconcile_orphan_skips_shared_actor_live_child() {
         .unwrap();
     assert_eq!(reread.status, "running");
 }
+/// Occupancy: another live PID holds this parent. Inspect None is not a crash orphan.
+#[tokio::test(flavor = "current_thread")]
+async fn heal_orphaned_subagents_does_not_cancel_when_another_live_process_holds_the_session() {
+    use crate::test_support::lsp_runtime::test_gateway_with_receiver;
+    let grok_home = tempfile::TempDir::new().unwrap();
+    let _thread_home = xai_dirs::set_thread_grok_home_for_tests(grok_home.path());
+    let other_pid = live_other_pid();
+    xai_grok_active_sessions::register_in(
+            grok_home.path(),
+            xai_grok_active_sessions::ActiveSession::new(
+                acp::SessionId::new("parent-x"),
+                other_pid,
+                "/tmp",
+                jiff::Timestamp::now(),
+            ),
+        )
+        .unwrap();
+    let session_dir = tempfile::TempDir::new().unwrap();
+    let id = "sa-held-elsewhere";
+    let sub_dir = session_dir.path().join("subagents").join(id);
+    write_subagent_meta(&sub_dir, &running_test_meta(id, "parent-x"));
+    let (gateway, mut gateway_rx) = test_gateway_with_receiver();
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    reconcile_with_inspections(
+            &[],
+            HashMap::from([(id.to_string(), None)]),
+            session_dir.path(),
+            &gateway,
+            Some(&cmd_tx),
+        )
+        .await;
+    let reread: SubagentMeta = serde_json::from_str(
+            &std::fs::read_to_string(sub_dir.join("meta.json")).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(reread.status, "running");
+    assert_eq!(
+            drain_cancelled_finish_cmds(&mut cmd_rx, id, ORPHAN_RECONCILE_REASON),
+            0
+        );
+    assert_eq!(drain_cancelled_finish_broadcasts(&mut gateway_rx, id), 0);
+}
+fn live_other_pid() -> u32 {
+    let self_pid = std::process::id();
+    if self_pid != 1 && std::path::Path::new("/proc/1").exists() {
+        1
+    } else {
+        panic!("need a live pid other than this process");
+    }
+}
 #[tokio::test]
 async fn reconcile_reemits_shared_actor_terminal_outcome() {
     let session_dir = tempfile::TempDir::new().unwrap();

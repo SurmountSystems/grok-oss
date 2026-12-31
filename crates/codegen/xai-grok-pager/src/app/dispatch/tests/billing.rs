@@ -1854,3 +1854,195 @@ fn billing_error_surfaces_in_usage_modal_without_scrollback() {
     assert_eq!(state.billing_error.as_deref(), Some("billing boom"));
     assert_eq!(agent_scrollback_len(&app), before);
 }
+
+fn pooled_billing_pool(home: &std::path::Path, resets: [Option<i64>; 2]) {
+    let pool = xai_grok_login::SuperGrokPool::open(home);
+    for (n, reset) in resets.iter().enumerate() {
+        let user = format!("billing-pool-{n}");
+        pool.add_account(
+            &xai_grok_login::GrokAuth {
+                key: format!("billing-pool-key-{n}"),
+                auth_mode: xai_grok_login::AuthMode::Oidc,
+                user_id: user.clone(),
+                email: Some(format!("billing-pool-{n}@example.com")),
+                refresh_token: Some(format!("billing-pool-refresh-{n}")),
+                ..xai_grok_login::GrokAuth::test_default()
+            },
+            &[],
+        )
+        .unwrap();
+        if let Some(secs) = reset {
+            pool.observe_limited_wait(&user, std::time::Duration::from_secs(*secs as u64))
+                .unwrap();
+        }
+    }
+}
+
+fn pooled_billing_screen(app: &AppView) -> String {
+    let agent = app.agents.get(&AgentId(0)).unwrap();
+    let mut text = String::new();
+    if let Some(q) = agent.question_view.as_ref() {
+        for question in &q.questions {
+            text.push_str(&question.question);
+            text.push('\n');
+            for option in &question.options {
+                text.push_str(&option.label);
+                text.push('\n');
+            }
+        }
+    }
+    for idx in 0..agent.scrollback.len() {
+        if let Some(entry) = agent.scrollback.entry(idx) {
+            match &entry.block {
+                crate::scrollback::block::RenderBlock::System(s) => {
+                    text.push_str(&s.text);
+                    text.push('\n');
+                }
+                crate::scrollback::block::RenderBlock::CreditLimit(c) => {
+                    text.push_str(&format!("CREDIT CARD {c:?}\n"));
+                }
+                _ => {}
+            }
+        }
+    }
+    text
+}
+
+fn pooled_billing_fail(app: &mut AppView, error: &str, max_tier: bool) -> Vec<Effect> {
+    if max_tier {
+        app.subscription_tier = Some("SuperGrok Heavy".into());
+    }
+    let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+    agent.session.state = AgentState::TurnRunning;
+    agent.turn_started_at = Some(std::time::Instant::now());
+    agent.session.in_flight_prompt = Some(test_stashed_prompt("revise the plan"));
+    agent.plan_feedback_in_flight =
+        Some(crate::views::plan_approval_view::PlanFeedbackInFlight::Revising);
+    dispatch(
+        Action::TaskComplete(TaskResult::PromptResponse {
+            agent_id: AgentId(0),
+            result: Err(error.to_string()),
+            http_status: Some(402),
+            prompt_id: None,
+        }),
+        app,
+    )
+}
+
+#[test]
+fn pooled_402_never_shows_single_seat_weekly_limit() {
+    let cases: [(&str, [Option<i64>; 2], &str); 4] = [
+        (
+            "healthy",
+            [Some(3600), None],
+            "Request failed (402): monthly additional usage limit",
+        ),
+        (
+            "cooling",
+            [Some(3600), Some(30)],
+            "Request failed (402): Every pool slot is out (2 of 2; last: exhausted). Wait for a limit to reset, or sign in to a pool slot again with grok-oss login --pool.",
+        ),
+        (
+            "all cooling",
+            [Some(20), Some(30)],
+            "Request failed (402): monthly additional usage limit",
+        ),
+        (
+            "exhausted",
+            [Some(3600), Some(3600)],
+            "Request failed (402): Every pool slot is out (2 of 2; last: exhausted). Wait for a limit to reset, or sign in to a pool slot again with grok-oss login --pool.",
+        ),
+    ];
+    for (name, resets, error) in cases {
+        for max_tier in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let _home = xai_dirs::set_thread_grok_home_for_tests(home.path());
+            pooled_billing_pool(home.path(), resets);
+            let mut app = test_app_with_agent();
+            let effects = pooled_billing_fail(&mut app, error, max_tier);
+            let before = pooled_billing_screen(&app);
+            assert!(
+                !before.contains("You hit your weekly limit.")
+                    && !before.contains("Buy more credits"),
+                "{name}: {before}"
+            );
+            if effects
+                .iter()
+                .any(|e| matches!(e, Effect::CreditLimitRecheck { .. }))
+            {
+                dispatch(
+                    Action::TaskComplete(TaskResult::CreditLimitRecheckComplete {
+                        agent_id: AgentId(0),
+                        meta: None,
+                    }),
+                    &mut app,
+                );
+            }
+            let screen = pooled_billing_screen(&app);
+            assert!(
+                !screen.contains("You hit your weekly limit.")
+                    && !screen.contains("Buy more credits")
+                    && !screen.contains("CREDIT CARD"),
+                "{name}, max_tier={max_tier}: pooled mode showed single-seat copy: {screen}"
+            );
+            assert!(
+                screen.to_lowercase().contains("pool"),
+                "{name}, max_tier={max_tier}: expected a pool-specific message: {screen}"
+            );
+            let agent = app.agents.get(&AgentId(0)).unwrap();
+            assert_eq!(
+                agent
+                    .credit_limit_stashed_prompt
+                    .as_ref()
+                    .map(|p| p.text.as_str()),
+                Some("revise the plan"),
+                "{name}: the failed prompt must remain available to retry"
+            );
+        }
+    }
+}
+
+#[test]
+fn pooled_402_single_login_keeps_weekly_limit_card() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = xai_dirs::set_thread_grok_home_for_tests(home.path());
+    let mut app = test_app_with_agent();
+    let effects = pooled_billing_fail(
+        &mut app,
+        "Request failed (402): monthly additional usage limit",
+        false,
+    );
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::CreditLimitRecheck { .. }))
+    );
+    dispatch(
+        Action::TaskComplete(TaskResult::CreditLimitRecheckComplete {
+            agent_id: AgentId(0),
+            meta: None,
+        }),
+        &mut app,
+    );
+    let screen = pooled_billing_screen(&app);
+    assert!(screen.contains("You hit your weekly limit."), "{screen}");
+    assert!(screen.contains("Buy more credits"), "{screen}");
+}
+
+#[test]
+fn pooled_402_terminal_failure_clears_revising_plan_status() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = xai_dirs::set_thread_grok_home_for_tests(home.path());
+    let mut app = test_app_with_agent();
+    pooled_billing_fail(
+        &mut app,
+        "Request failed (402): monthly additional usage limit",
+        false,
+    );
+    let agent = app.agents.get(&AgentId(0)).unwrap();
+    assert_ne!(
+        agent.plan_loop_status_label(),
+        Some(crate::views::plan_approval_view::PLAN_REVISING_STATUS),
+        "a terminally failed revision must not keep saying it is revising"
+    );
+}

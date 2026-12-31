@@ -754,6 +754,8 @@ pub(crate) struct SessionActor {
     /// Start of the current transient-recovery episode (first failed attempt; cleared on a successful sample).
     /// Prompt-scoped with the counter above.
     pub(crate) transient_episode_start: std::cell::Cell<Option<tokio::time::Instant>>,
+    /// Isolated Preview identity for this prompt. Some means Isolated Preview drafting.
+    pub(crate) soft_plan_identity: std::cell::RefCell<Option<String>>,
     /// Normal sessions hold a clone of `MvpAgent::auth_method_id`.
     /// Subagents instead get a fresh, isolated handle seeded once at spawn (frozen for their lifetime).
     /// `None` until the agent has selected a method.
@@ -1198,6 +1200,7 @@ pub(crate) struct InheritPoolSnapshot {
     pub pool_token_refresher: Option<xai_grok_sampler::pool_failover::SharedPoolTokenRefresher>,
     pub pool_event_observer: Option<xai_grok_sampler::pool_failover::SharedPoolEventObserver>,
     pub pool_health_probe: Option<xai_grok_sampler::pool_failover::SharedPoolHealthProbe>,
+    pub pool_cooldown_probe: Option<xai_grok_sampler::pool_failover::SharedPoolCooldownProbe>,
     pub pool_headroom_order: Option<xai_grok_sampler::pool_failover::SharedPoolHeadroomOrder>,
     pub pool_limited_wait_observer: Option<xai_grok_sampler::auth::SharedPoolLimitedWaitObserver>,
 }
@@ -1209,6 +1212,7 @@ impl InheritPoolSnapshot {
             pool_token_refresher: config.pool_token_refresher.clone(),
             pool_event_observer: config.pool_event_observer.clone(),
             pool_health_probe: config.pool_health_probe.clone(),
+            pool_cooldown_probe: config.pool_cooldown_probe.clone(),
             pool_headroom_order: config.pool_headroom_order.clone(),
             pool_limited_wait_observer: config.pool_limited_wait_observer.clone(),
         }
@@ -1222,6 +1226,7 @@ impl InheritPoolSnapshot {
         config.pool_token_refresher = self.pool_token_refresher.clone();
         config.pool_event_observer = self.pool_event_observer.clone();
         config.pool_health_probe = self.pool_health_probe.clone();
+        config.pool_cooldown_probe = self.pool_cooldown_probe.clone();
         config.pool_headroom_order = self.pool_headroom_order.clone();
         config.pool_limited_wait_observer = self.pool_limited_wait_observer.clone();
     }
@@ -2070,6 +2075,9 @@ mod feedback_turn_lookup_tests;
 #[path = "acp_session_tests/idle_resume_tests.rs"]
 mod idle_resume_tests;
 #[cfg(test)]
+#[path = "acp_session_tests/turn/idle_timeout_refresh_tests.rs"]
+mod idle_timeout_refresh_tests;
+#[cfg(test)]
 #[path = "acp_session_tests/image_strip_tests.rs"]
 mod image_strip_tests;
 #[cfg(test)]
@@ -2123,6 +2131,9 @@ mod prompt_context_persistence_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/turn/rate_limit_backoff_tests.rs"]
 mod rate_limit_backoff_tests;
+#[cfg(test)]
+#[path = "acp_session_tests/turn/reasoning_stall_main_turn_tests.rs"]
+mod reasoning_stall_main_turn_tests;
 /// Nested reconstruct inherit pool, post-output cap API suffix, and 1-based pool_slot logs.
 #[cfg(test)]
 #[path = "acp_session_tests/turn/reconstruct_pool_suffix_tests.rs"]

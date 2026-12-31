@@ -619,6 +619,12 @@ pub enum Action {
     /// Commit the `auto_update` preference. Persisted to `[cli].auto_update`.
     /// Restart-required: auto-update check fires once at startup.
     SetAutoUpdate(bool),
+    /// Persist anthropic / google / openrouter to `$GROK_HOME/grok-oss.toml`.
+    /// Never `config.toml` / `Effect::PersistSetting`. Default on.
+    SetNonSpaceXsiFeature {
+        key: &'static str,
+        enabled: bool,
+    },
     /// Hide the session header. SHELL-owned: cache and `[ui].hide_header`.
     SetHideHeader(bool),
     /// Composer Enter inserts a newline. SHELL-owned: cache and `[ui].composer_multiline`.

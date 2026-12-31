@@ -48,7 +48,7 @@ pub(crate) const ENV_AUTO_COMPACT_THRESHOLD_PERCENT: &str = "GROK_AUTO_COMPACT_T
 /// Precedence (highest first): env `GROK_AUTO_COMPACT_THRESHOLD_PERCENT` user TOML `[model.<id>].auto_compact_threshold_percent` (`cfg.config_models`, the merge of user and managed `[model.<id>]` sections) user TOML `[session].auto_compact_threshold_percent` remote settings per-model `ModelInfo.auto_compact_threshold_percent` (kept out of `ConfigModelOverride::apply` so the user and remote per-model tiers stay distinct) remote settings global `RemoteSettings.auto_compact_threshold_percent` default `DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT`
 /// Session token count wins over a session percent. Otherwise the percent
 /// resolver applies, so an unset session stays at
-/// [`DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT`] (95).
+/// [`DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT`] (80).
 pub(crate) fn resolve_auto_compact_threshold(
     cfg: &crate::agent::config::Config,
     model_id: &str,
@@ -208,16 +208,16 @@ mod resolve_auto_compact_threshold_dual_mode_tests {
         Config::default()
     }
 
-    /// Product contract: when nothing is configured, preference is 95%.
+    /// Product contract: when nothing is configured, preference is 80%.
     #[test]
-    fn default_is_95_percent() {
+    fn default_is_80_percent() {
         let cfg = bare_cfg();
-        assert_eq!(DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT, 95);
+        assert_eq!(DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT, 80);
         assert_eq!(
             resolve_auto_compact_threshold(&cfg, "any", None),
-            AutoCompactThreshold::Percent(95)
+            AutoCompactThreshold::Percent(80)
         );
-        assert_eq!(GROK_45_DEFAULT_AUTO_COMPACT_TOKENS, 475_000);
+        assert_eq!(GROK_45_DEFAULT_AUTO_COMPACT_TOKENS, 400_000);
         assert_eq!(GROK_45_LONG_CONTEXT_PRICE_THRESHOLD_TOKENS, 200_000);
     }
 

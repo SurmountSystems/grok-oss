@@ -34,51 +34,10 @@ use super::supergrok_identity_rank::{
     SupergrokAccountRole, SupergrokIdentityPin, SupergrokSessionCandidate,
 };
 
-/// Filename under `$GROK_HOME`. Sibling of `exhausted_credits/`.
-pub const LIMITS_PINS_FILE: &str = "limits_pins.json";
-
-/// Meter chrome / `/limits` emphasis. Wire strings for G3 later.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum MeterSource {
-    Included,
-    DollarCredits,
-    Console,
-    Combined,
-}
-
-impl MeterSource {
-    /// Plain American English name for compact `/limits` chrome.
-    ///
-    /// Combined is only honest when remaining is across distinct SuperGrok
-    /// identities. grok-oss limits JSON is a client printout, not xAI billing
-    /// truth. Do not invent remaining. Do not call any pool used up.
-    pub fn as_human(self) -> &'static str {
-        match self {
-            Self::Included => "included SuperGrok period limits",
-            Self::DollarCredits => "SuperGrok dollar credits",
-            Self::Console => "console team prepaid / console API credits",
-            Self::Combined => "combined",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct LimitsPins {
-    /// When true, reconstruct keeps SuperGrok as sampler. Missing file or key = false.
-    #[serde(default)]
-    pub stay_supergrok: bool,
-    /// When true, the operator asked for the console key (sidecar, not `[auth]`).
-    #[serde(default)]
-    pub use_console: bool,
-    /// Which meter chrome should emphasize. None = no pin.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub meter_source: Option<MeterSource>,
-    /// Operator SuperGrok paying identity (`use-personal` / `use-business`).
-    /// Unset means default rank. Not a `[auth]` key.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supergrok_identity: Option<SupergrokIdentityPin>,
-}
+pub use grok_pool_limits::pins::{
+    LIMITS_PINS_FILE, LimitsPins, MeterSource, StaySupergrokApply, limits_pins_path,
+    load_limits_pins, load_limits_pins_under, save_limits_pins, save_limits_pins_under,
+};
 
 fn grok_home_path() -> PathBuf {
     if let Some(home) = xai_dirs::thread_grok_home_for_tests() {
@@ -89,32 +48,6 @@ fn grok_home_path() -> PathBuf {
     }
     let home = xai_dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     home.join(".grok")
-}
-
-/// `$GROK_HOME/limits_pins.json`. Reads `GROK_HOME` each call (not OnceLock).
-pub fn limits_pins_path() -> PathBuf {
-    grok_home_path().join(LIMITS_PINS_FILE)
-}
-
-/// Missing, empty, or unreadable file → [`LimitsPins::default`]. Never errors.
-pub fn load_limits_pins() -> LimitsPins {
-    load_limits_pins_under(&grok_home_path())
-}
-
-/// Same as [`load_limits_pins`], under an explicit home (unit tests).
-pub fn load_limits_pins_under(grok_home: &Path) -> LimitsPins {
-    let path = grok_home.join(LIMITS_PINS_FILE);
-    let Ok(mut file) = File::open(&path) else {
-        return LimitsPins::default();
-    };
-    let mut buf = String::new();
-    if file.read_to_string(&mut buf).is_err() {
-        return LimitsPins::default();
-    }
-    if buf.trim().is_empty() {
-        return LimitsPins::default();
-    }
-    serde_json::from_str(buf.trim()).unwrap_or_default()
 }
 
 /// Persist stay SuperGrok and clear a false exhaust memo so SuperGrok is used
@@ -130,16 +63,6 @@ pub fn apply_stay_supergrok() -> Result<StaySupergrokApply, std::io::Error> {
     save_limits_pins(&pins)?;
     xai_grok_sampler::clear_all_including_durable();
     Ok(StaySupergrokApply::Applied)
-}
-
-/// Outcome of [`apply_stay_supergrok`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StaySupergrokApply {
-    /// Sidecar `stay_supergrok` is true and exhaust memos were cleared.
-    Applied,
-    /// Stock `[auth] preferred_method = "api_key"` pins console. Command does
-    /// not override that key.
-    BlockedByPreferredApiKey,
 }
 
 /// Persist personal SuperGrok as the paying identity (sidecar, not `[auth]`).
@@ -1319,7 +1242,9 @@ fn pool_key_rate_limit_remaining(
 /// First not-limited pool account is the live `api_key`. Remaining pool
 /// accounts stay in order as failover. Console keys are last. Pooled mode
 /// has no primary: this does not overwrite `session_identity_key`. SuperGrok
-/// is paid.
+/// is paid. When every slot currently has a short reset_time, still pick a
+/// usable pool slot so a ranked auth.json login is not the live key. Do not
+/// hop to a stored console key.
 ///
 /// Live failover between pool slots runs in the sampler
 /// ([xai_grok_sampler::pool_failover]): this fills auth_pool with every
@@ -1349,7 +1274,16 @@ fn apply_pooled_live_and_failover(config: &mut xai_grok_sampler::SamplerConfig) 
                 && !pool_account_is_limited(account, config, now)
         })
         .map(|account| account.key.clone())
-        .or_else(|| first_not_limited_pool_key(config));
+        .or_else(|| first_not_limited_pool_key(config))
+        .or_else(|| {
+            ordered
+                .iter()
+                .find(|account| {
+                    !account.key.trim().is_empty()
+                        && !xai_grok_login::pool::slot_is_dead(&account.slot)
+                })
+                .map(|account| account.key.clone())
+        });
     if let Some(live) = live {
         config.api_key = Some(live);
         if let Some(resolver) = config.bearer_resolver.take()
@@ -1423,6 +1357,22 @@ fn install_pooled_live_failover(
                     slot.user_id == user_id && slot.reset_time.is_some_and(|reset| reset > now)
                 })
             })
+    })));
+    let cooldown_home = home.to_path_buf();
+    config.pool_cooldown_probe = Some(std::sync::Arc::new(Box::new(move |user_id: &str| {
+        let now = jiff::Timestamp::now();
+        super::SuperGrokPool::open(&cooldown_home)
+            .load_slots()
+            .ok()
+            .and_then(|slots| {
+                slots
+                    .iter()
+                    .find(|slot| slot.user_id == user_id)
+                    .and_then(|slot| slot.reset_time)
+            })
+            .filter(|reset| *reset > now)
+            .and_then(|reset| std::time::Duration::try_from(reset.duration_since(now)).ok())
+            .unwrap_or(std::time::Duration::ZERO)
     })));
     // Mid-turn failover order: most headroom first, read when it is needed.
     let headroom_home = home.to_path_buf();
@@ -1871,36 +1821,6 @@ fn disk_preferred_is_console_primary() -> bool {
         .and_then(|t| t.get("preferred_method"))
         .and_then(|v| v.as_str());
     matches!(method, Some("api_key"))
-}
-
-/// Best-effort atomic write (temp + rename), like exhaust memos.
-pub fn save_limits_pins(pins: &LimitsPins) -> std::io::Result<()> {
-    save_limits_pins_under(&grok_home_path(), pins)
-}
-
-/// Same as [`save_limits_pins`], under an explicit home (unit tests).
-pub fn save_limits_pins_under(grok_home: &Path, pins: &LimitsPins) -> std::io::Result<()> {
-    fs::create_dir_all(grok_home)?;
-    let path = grok_home.join(LIMITS_PINS_FILE);
-    let data = serde_json::to_vec_pretty(pins)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    // Same as exhaust memos: `.with_extension("json.tmp")` replaces `.json`.
-    let tmp = path.with_extension("json.tmp");
-    let write = (|| {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
-        f.write_all(&data)?;
-        let _ = f.sync_all();
-        drop(f);
-        fs::rename(&tmp, &path)
-    })();
-    if write.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    write
 }
 
 #[cfg(test)]
@@ -2659,6 +2579,103 @@ preferred_method = "api_key"
             !config.failover_api_keys.iter().any(|k| k == "console-key"),
             "the stored console key is not in pooled failover"
         );
+    }
+
+    /// Grok OSS: pooled mode keeps a pool slot on api_key even when every
+    /// slot currently has a short reset_time, so a ranked auth.json login is
+    /// not the live key. Nested reconstruct must not replace that slot.
+    #[test]
+    #[serial_test::serial]
+    fn pooled_mode_keeps_a_pool_slot_when_ranked_login_is_not_in_the_pool() {
+        let home = TempDir::new().expect("temp grok home");
+        let _env = EnvGuard::set("GROK_HOME", home.path());
+        let _force = EnvGuard::set(crate::auth::credentials_store::FORCE_FILE_ENV, "1");
+        let _xai = EnvGuard::unset("XAI_API_KEY");
+        let _legacy = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
+        let _base = EnvGuard::unset("GROK_API_BASE");
+        let _grok_key = EnvGuard::unset("GROK_API_KEY");
+        let ranked = "ranked-auth-json-login";
+        let pool_keys = ["tok-1", "tok-2", "tok-3", "tok-4"];
+        for (i, key) in pool_keys.iter().enumerate() {
+            let n = i + 1;
+            seed_pool_account(
+                home.path(),
+                &format!("pool-{n}"),
+                &format!("pool-{n}@example.com"),
+                key,
+            );
+        }
+        let pool = crate::auth::SuperGrokPool::open(home.path());
+        for n in 1..=4 {
+            pool.observe_limited_wait(
+                &format!("pool-{n}"),
+                xai_grok_sampler::pool_failover::SERVER_ERROR_COOLDOWN,
+            )
+            .expect("mark pool slot limited");
+        }
+        let store = crate::auth::credentials_store::CredentialsStore::at_grok_home(home.path());
+        crate::auth::store_console_api_key(&store, "console-key").expect("store console");
+        seed_ranked_login_auth_json(home.path(), ranked);
+
+        let mut config = dual_auth_sampler(ranked, "console-key");
+        config.api_key = Some(ranked.into());
+        config.console_api_key = Some("console-key".into());
+        apply_limits_pins_to_sampler_config(&mut config);
+        assert!(
+            pool_keys
+                .iter()
+                .any(|key| config.api_key.as_deref() == Some(*key)),
+            "pooled mode must keep a pool slot live, got {:?}",
+            config.api_key
+        );
+        assert_ne!(
+            config.api_key.as_deref(),
+            Some(ranked),
+            "ranked auth.json login must not stay live because every slot has a short reset_time"
+        );
+        assert_eq!(
+            config.console_api_key, None,
+            "pooled mode must not hop to a stored console key"
+        );
+        assert_eq!(config.auth_pool.len(), 4);
+
+        crate::agent::inference_override::apply_reconstruct_turn_credentials(
+            &mut config,
+            Some(home.path()),
+        );
+        assert!(
+            pool_keys
+                .iter()
+                .any(|key| config.api_key.as_deref() == Some(*key)),
+            "nested reconstruct must not replace a pool slot with the ranked login, got {:?}",
+            config.api_key
+        );
+        assert_ne!(config.api_key.as_deref(), Some(ranked));
+        assert_eq!(config.console_api_key, None);
+    }
+
+    fn seed_ranked_login_auth_json(home: &std::path::Path, token: &str) {
+        use crate::auth::{AuthMode, GrokAuth, upsert_supergrok_session};
+        let live = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(7 * 24);
+        let mut map = std::collections::BTreeMap::new();
+        upsert_supergrok_session(
+            &mut map,
+            "https://auth.x.ai::ranked-login-not-in-pool",
+            GrokAuth {
+                key: token.into(),
+                auth_mode: AuthMode::Oidc,
+                user_id: "u-ranked-login".into(),
+                principal_type: Some("User".into()),
+                principal_id: Some("u-ranked-login".into()),
+                expires_at: Some(live),
+                ..GrokAuth::default()
+            },
+        );
+        fs::write(
+            home.join("auth.json"),
+            serde_json::to_vec_pretty(&map).expect("auth.json"),
+        )
+        .expect("write auth.json");
     }
 
     /// Named contract: inject_stored_console_keys_into_failover skips keys

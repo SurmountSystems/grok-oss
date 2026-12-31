@@ -3,7 +3,10 @@
 
 use jiff::Timestamp;
 use tempfile::TempDir;
-use xai_grok_active_sessions::{ActiveSession, list_in, register_in, try_unregister_in};
+use xai_grok_active_sessions::{
+    ActiveSession, is_pid_alive, list_in, register_in, session_held_by_other_live_process,
+    try_unregister_in,
+};
 
 fn session(id: &str, pid: u32) -> ActiveSession {
     ActiveSession::new(
@@ -35,4 +38,21 @@ fn full_lifecycle() {
         .map(|s| s.session_id)
         .collect();
     assert_eq!(vec![sid("alive")], ids);
+}
+
+#[test]
+fn occupancy_keeps_live_holder_and_names_other_process() {
+    let dir = TempDir::new().unwrap();
+    let r = dir.path();
+    let other = 1;
+    assert!(is_pid_alive(other), "pid 1 must be live on the builder");
+    assert_ne!(other, std::process::id());
+    register_in(r, session("s1", other)).unwrap();
+    assert!(session_held_by_other_live_process(r, "s1"));
+    register_in(r, session("s1", std::process::id())).unwrap();
+    let rows = list_in(r).unwrap();
+    assert_eq!(2, rows.len());
+    assert!(rows.iter().any(|s| s.pid == other));
+    assert!(rows.iter().any(|s| s.pid == std::process::id()));
+    assert!(session_held_by_other_live_process(r, "s1"));
 }

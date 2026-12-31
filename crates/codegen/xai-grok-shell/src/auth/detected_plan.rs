@@ -1,54 +1,8 @@
 //! Detect a per-account plan name from a JWT, then from the pool slot label.
 //!
-//! JWT `tier` is not a plan name. CCP `subscription_tier_display` is not a plan name.
+//! Delegated to [`grok_pool_limits::detected_plan`].
 
-/// Plan name for this account's own token, then the optional pool `plan_label`.
-///
-/// Claim order on the unverified JWT payload: `plan_name`, `planName`, `plan`.
-/// Each claim is used only when it is a non-empty trimmed string.
-/// `config_label` is the slot's `plan_label` (trimmed, non-empty).
-pub fn detect_plan(jwt: &str, config_label: Option<&str>) -> Option<String> {
-    if let Some(name) = plan_name_from_jwt(jwt) {
-        return Some(name);
-    }
-    trimmed_non_empty(config_label)
-}
-
-fn trimmed_non_empty(value: Option<&str>) -> Option<String> {
-    value
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
-
-fn plan_name_from_jwt(jwt: &str) -> Option<String> {
-    let claims = jwt_payload_claims(jwt)?;
-    for key in ["plan_name", "planName", "plan"] {
-        if let Some(value) = claims.get(key)
-            && let Some(name) = json_string_non_empty(value)
-        {
-            return Some(name);
-        }
-    }
-    None
-}
-
-fn json_string_non_empty(value: &serde_json::Value) -> Option<String> {
-    value
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
-
-fn jwt_payload_claims(jwt: &str) -> Option<serde_json::Value> {
-    use base64::Engine;
-    let payload_b64 = jwt.split('.').nth(1)?;
-    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload_b64.trim_end_matches('='))
-        .ok()?;
-    serde_json::from_slice(&payload).ok()
-}
+pub use grok_pool_limits::detected_plan::detect_plan;
 
 #[cfg(test)]
 mod tests {

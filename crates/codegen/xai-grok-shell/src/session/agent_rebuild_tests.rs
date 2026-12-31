@@ -9,6 +9,7 @@ use xai_grok_tools::implementations::grok_build::task::types::{
     AgentMessageSenderResource, SubagentDescribeOutcome, SubagentOwner, SubagentRequest,
     SubagentValidateTypeOutcome,
 };
+use xai_grok_tools::types::resources::{SubagentReadOnly, SubagentWritePaths};
 use xai_grok_tools::types::tool::ToolKind;
 
 struct SenderProbeRunner(tokio::sync::mpsc::UnboundedSender<Option<AgentMessageSender>>);
@@ -90,6 +91,8 @@ async fn mint_test_sender(owner: SubagentOwner) -> Option<AgentMessageSender> {
                     cancel_token: tokio_util::sync::CancellationToken::new(),
                     spawn_root: Default::default(),
                     tool_call_id: None,
+                    write_paths: None,
+                    read_only: None,
                 },
                 None,
             )
@@ -294,6 +297,81 @@ async fn child_rebuild_message_authority_respects_grant_workflow_and_capability_
                 true,
             );
             assert_no_child_messaging(&child_agent(definition, Some(sender), true).await).await;
+        })
+        .await;
+}
+
+/// Production nested spawn must copy `request.write_paths` / `request.read_only`
+/// through `spawn_session_on_thread` into `AgentRebuildSpec`. Hardcoded `None`
+/// empties the child bag.
+#[test]
+fn production_spawn_threads_write_paths_and_read_only_into_agent_rebuild_spec() {
+    let handle_request = include_str!("../agent/subagent/handle_request.rs");
+    let spawn_idx = handle_request
+        .find("session::spawn_session_on_thread")
+        .expect("run_shell_child must call session::spawn_session_on_thread");
+    let spawn_tail = &handle_request[spawn_idx..];
+    let await_idx = spawn_tail
+        .find(".await")
+        .expect("spawn_session_on_thread must be awaited");
+    let spawn_call = &spawn_tail[..await_idx];
+    assert!(
+        spawn_call.contains("request.write_paths.clone()")
+            || spawn_call.contains("request.write_paths"),
+        "production nested spawn must pass request.write_paths into spawn_session_on_thread; dropping it empties the child bag"
+    );
+    assert!(
+        spawn_call.contains("request.read_only"),
+        "production nested spawn must pass request.read_only into spawn_session_on_thread; dropping it empties the child bag"
+    );
+
+    let spawn = include_str!("acp_session_impl/spawn.rs");
+    let spec_idx = spawn
+        .find("crate::session::agent_rebuild::AgentRebuildSpec {")
+        .expect("spawn_session_actor must construct AgentRebuildSpec");
+    let spec_tail = &spawn[spec_idx..];
+    let spec_end = spec_tail
+        .find("\n    });")
+        .expect("AgentRebuildSpec literal must close");
+    let spec_body = &spec_tail[..spec_end];
+    let copies_write_paths =
+        spec_body.contains("write_paths,") || spec_body.contains("write_paths: write_paths");
+    let copies_read_only =
+        spec_body.contains("read_only,") || spec_body.contains("read_only: read_only");
+    assert!(
+        copies_write_paths && !spec_body.contains("write_paths: None"),
+        "production spawn_session_actor must copy write_paths into AgentRebuildSpec; hardcoded None empties the child bag"
+    );
+    assert!(
+        copies_read_only && !spec_body.contains("read_only: None"),
+        "production spawn_session_actor must copy read_only into AgentRebuildSpec; hardcoded None empties the child bag"
+    );
+}
+
+/// `AgentRebuildSpec` with `write_paths: None` / `read_only: None` must not
+/// insert scoped-refuse facts. That is the empty-bag failure mode when
+/// production spawn drops the fields.
+#[tokio::test(flavor = "current_thread")]
+async fn rebuild_spec_none_write_paths_leaves_child_bag_without_subagent_write_paths() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let agent = child_agent(AgentDefinition::default_grok_build(), None, false).await;
+            assert!(
+                agent
+                    .tool_bridge()
+                    .read_resource::<SubagentWritePaths>()
+                    .await
+                    .is_none(),
+                "None write_paths must leave the child bag without SubagentWritePaths; an empty bag is a no-op refuse"
+            );
+            assert!(
+                agent
+                    .tool_bridge()
+                    .read_resource::<SubagentReadOnly>()
+                    .await
+                    .is_none(),
+                "None read_only must leave the child bag without SubagentReadOnly"
+            );
         })
         .await;
 }

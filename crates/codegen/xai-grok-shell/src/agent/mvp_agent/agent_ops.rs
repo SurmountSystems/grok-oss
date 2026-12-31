@@ -2086,6 +2086,16 @@ impl MvpAgent {
         model: &ModelEntry,
         origin_client: Option<crate::http::OriginClientInfo>,
     ) -> SamplingConfig {
+        self.prepare_sampling_config_for_send(model, origin_client)
+            .unwrap_or_else(|err| panic!("{err}"))
+    }
+    /// Live SEND sampling config. Rejects Anthropic/Claude and `api_backend = "messages"`.
+    /// Catalog inherit-bytes inspect still uses `sampling_config_for_model`.
+    pub(crate) fn prepare_sampling_config_for_send(
+        &self,
+        model: &ModelEntry,
+        origin_client: Option<crate::http::OriginClientInfo>,
+    ) -> Result<SamplingConfig, xai_grok_sampling_types::AnthropicBlockedError> {
         let (preferred, auto_use_included_limits) = {
             let cfg = self.cfg.borrow();
             (
@@ -2190,16 +2200,16 @@ impl MvpAgent {
             .current_or_expired()
             .filter(|a| a.is_xai_auth())
             .map(|a| a.user_id);
-        let mut config = crate::agent::config::sampling_config_for_model(
+        let mut config = crate::agent::config::sampling_config_for_send(
             model,
             credentials,
             alpha_test_key,
             client_version,
             deployment_id,
             user_id,
-        );
+        )?;
         config.origin_client = origin_client;
-        config
+        Ok(config)
     }
     /// Resolve sampling config for a model by ID, falling back to the global default on resolution failure.
     /// API-key auth then routes to the public API (via resolve_credentials) instead of the global config's cli-chat-proxy base_url.
@@ -2208,12 +2218,28 @@ impl MvpAgent {
         model_id: &acp::SessionModeId,
         origin_client: Option<crate::http::OriginClientInfo>,
     ) -> SamplingConfig {
+        self.resolve_sampling_config_for_send(model_id, origin_client)
+            .unwrap_or_else(|err| panic!("{err}"))
+    }
+    /// Live SEND resolve. A catalog-miss Claude slug must not seed Chat Completions.
+    pub(crate) fn resolve_sampling_config_for_send(
+        &self,
+        model_id: &acp::SessionModeId,
+        origin_client: Option<crate::http::OriginClientInfo>,
+    ) -> Result<SamplingConfig, xai_grok_sampling_types::AnthropicBlockedError> {
+        crate::agent::config::reject_blocked_model_fields_for_send(
+            Some(model_id.0.as_ref()),
+            None,
+            None,
+            None,
+            None,
+        )?;
         if let Ok(model) = self.resolve_model_id(model_id) {
-            self.prepare_sampling_config_for_model(&model, origin_client.clone())
+            self.prepare_sampling_config_for_send(&model, origin_client)
         } else {
             let endpoints = self.cfg.borrow().endpoints.clone();
             let fallback = ModelEntry::fallback(model_id.0.as_ref(), &endpoints);
-            self.prepare_sampling_config_for_model(&fallback, origin_client)
+            self.prepare_sampling_config_for_send(&fallback, origin_client)
         }
     }
     /// Apply a profile's pinned-model override to the session's sampling config.
@@ -2225,16 +2251,16 @@ impl MvpAgent {
         default_model_id: acp::SessionModeId,
         default_sampling: SamplingConfig,
         origin_client: Option<crate::http::OriginClientInfo>,
-    ) -> (acp::SessionModeId, SamplingConfig) {
+    ) -> Result<(acp::SessionModeId, SamplingConfig), xai_grok_sampling_types::AnthropicBlockedError> {
         let Some((id, model)) = pinned_model else {
-            return (default_model_id, default_sampling);
+            return Ok((default_model_id, default_sampling));
         };
-        let new_config = self.prepare_sampling_config_for_model(model, origin_client);
+        let new_config = self.prepare_sampling_config_for_send(model, origin_client)?;
         tracing::info!(
             model = %id.0,
             "agent profile model override applied to parent session"
         );
-        (id.clone(), new_config)
+        Ok((id.clone(), new_config))
     }
     /// Whether the current session is a personal grok.com account on a gated tier (free / X Basic). The Imagine tools stay advertised to the model but are flagged tier-restricted.
     /// They then short-circuit at call time with the SuperGrok upsell prose (see `ImageGenConfig`/`VideoGenConfig`'s `tier_restricted`).
@@ -4456,7 +4482,8 @@ impl MvpAgent {
         let telemetry_enabled = self.product_analytics_enabled();
         let origin_client = self.origin_client_info_from_meta(init.meta.as_ref());
         let sampling_config = self
-            .resolve_sampling_config_for_model(&session_model_id, origin_client.clone());
+            .resolve_sampling_config_for_send(&session_model_id, origin_client.clone())
+            .map_err(crate::agent::config::anthropic_blocked_to_acp)?;
         if self.auth_method_id.load().is_none() {
             return Err(acp::Error::auth_required().data("no auth method id provided"));
         }
@@ -4583,7 +4610,8 @@ impl MvpAgent {
                 session_model_id,
                 sampling_config,
                 origin_client.clone(),
-            );
+            )
+            .map_err(crate::agent::config::anthropic_blocked_to_acp)?;
         let (auto_compact_threshold_percent, system_prompt_label) = {
             let cfg = self.cfg.borrow();
             let models = self.models_manager.models();
@@ -5057,6 +5085,8 @@ impl MvpAgent {
                     None,
                     None,
                     spawn_trace,
+                    None,
+                    None,
                 ))
                 .await?
         };
@@ -5341,3 +5371,6 @@ impl Drop for LocalWorkspaceReapGuard {
         }
     }
 }
+#[cfg(test)]
+#[path = "agent_ops_anthropic_block_tests.rs"]
+mod anthropic_block_live_send_tests;

@@ -9,9 +9,10 @@ use std::time::SystemTime;
 /// Crockford alphabet: 26 chars after `plan-` and before `.md`.
 const PLAN_ULID_CROCKFORD: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
-/// Basename `plan.md`, or `plan-` plus 26 Crockford ULID chars plus `.md`.
+/// Basename `plan.md`, `plan-<26 Crockford ULID>.md`, or two to six hyphenated
+/// ASCII-alphanumeric words plus a Crockford ULID and `.md`.
 pub fn is_session_plan_basename(name: &str) -> bool {
-    name == "plan.md" || is_plan_ulid_basename(name)
+    name == "plan.md" || is_plan_ulid_basename(name) || is_descriptive_soft_plan_basename(name)
 }
 
 /// `plan-<26 Crockford chars>.md`. Alphabet `0123456789ABCDEFGHJKMNPQRSTVWXYZ`.
@@ -25,6 +26,38 @@ pub fn is_plan_ulid_basename(name: &str) -> bool {
     is_crockford_ulid(rest)
 }
 
+/// Equal-mtime rank: descriptive Isolated Preview identity, then `plan-<ULID>.md`,
+/// then `plan.md`.
+pub fn plan_basename_rank(name: &str) -> u8 {
+    if is_descriptive_soft_plan_basename(name) {
+        2
+    } else if is_plan_ulid_basename(name) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Two to six hyphenated ASCII-alphanumeric words, a hyphen, a 26-character
+/// Crockford ULID, and `.md`. Matches Isolated Preview `is_soft_plan_identity`
+/// besides the `plan-<ULID>.md` case covered by [`is_plan_ulid_basename`].
+fn is_descriptive_soft_plan_basename(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".md") else {
+        return false;
+    };
+    let Some((prefix, ulid)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    if !is_crockford_ulid(ulid) {
+        return false;
+    }
+    let words: Vec<&str> = prefix.split('-').collect();
+    (2..=6).contains(&words.len())
+        && words
+            .iter()
+            .all(|word| !word.is_empty() && word.chars().all(|ch| ch.is_ascii_alphanumeric()))
+}
+
 pub(crate) fn is_crockford_ulid(text: &str) -> bool {
     text.len() == 26 && text.bytes().all(|b| PLAN_ULID_CROCKFORD.contains(&b))
 }
@@ -32,10 +65,11 @@ pub(crate) fn is_crockford_ulid(text: &str) -> bool {
 /// Existing session plan path, or `session_dir/plan.md` when none exist.
 ///
 /// Order:
-/// 1. `plan_mode.json` `plan_file` basename `plan.md` or `plan-<ulid>.md` when
-///    that path is a file.
-/// 2. Existing `plan.md` and `plan-<ulid>.md`. Newest mtime wins. Tie-break by
-///    basename.
+/// 1. `plan_mode.json` `plan_file` when that basename is a session plan file
+///    on disk, unless `state` is `Inactive` or `plan_decision_resolved` is true.
+/// 2. Existing session plan files. Newest mtime wins. Equal mtime prefers
+///    descriptive Isolated Preview identity over `plan-<ULID>.md` over `plan.md`,
+///    then basename.
 /// 3. `session_dir.join("plan.md")` with no create.
 pub fn resolve_session_plan_file(session_dir: &Path) -> PathBuf {
     if let Some(pinned) = pinned_plan_file(session_dir) {
@@ -48,11 +82,22 @@ pub fn resolve_session_plan_file(session_dir: &Path) -> PathBuf {
 struct PlanFilePin {
     #[serde(default)]
     plan_file: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    plan_decision_resolved: Option<bool>,
+}
+
+fn pin_is_inactive_or_resolved(pin: &PlanFilePin) -> bool {
+    pin.state.as_deref() == Some("Inactive") || pin.plan_decision_resolved == Some(true)
 }
 
 fn pinned_plan_file(session_dir: &Path) -> Option<PathBuf> {
     let bytes = std::fs::read(session_dir.join("plan_mode.json")).ok()?;
     let pin: PlanFilePin = serde_json::from_slice(&bytes).ok()?;
+    if pin_is_inactive_or_resolved(&pin) {
+        return None;
+    }
     let name = pin.plan_file?;
     if !is_session_plan_basename(&name) {
         return None;
@@ -63,7 +108,7 @@ fn pinned_plan_file(session_dir: &Path) -> Option<PathBuf> {
 
 fn newest_existing_plan_file(session_dir: &Path) -> Option<PathBuf> {
     let entries = std::fs::read_dir(session_dir).ok()?;
-    let mut best: Option<(SystemTime, String, PathBuf)> = None;
+    let mut best: Option<(SystemTime, u8, String, PathBuf)> = None;
     for entry in entries.flatten() {
         let Ok(name) = entry.file_name().into_string() else {
             continue;
@@ -81,12 +126,13 @@ fn newest_existing_plan_file(session_dir: &Path) -> Option<PathBuf> {
         let Ok(mtime) = meta.modified() else {
             continue;
         };
-        let candidate = (mtime, name, path);
+        let rank = plan_basename_rank(&name);
+        let candidate = (mtime, rank, name, path);
         if best.as_ref().is_none_or(|cur| candidate > *cur) {
             best = Some(candidate);
         }
     }
-    best.map(|(_, _, path)| path)
+    best.map(|(_, _, _, path)| path)
 }
 
 #[cfg(test)]
@@ -117,11 +163,17 @@ mod tests {
     fn is_plan_ulid_basename_accepts_crockford_and_rejects_decoys() {
         assert!(is_plan_ulid_basename(&format!("plan-{NEWER_ULID}.md")));
         assert!(is_session_plan_basename("plan.md"));
+        assert!(is_session_plan_basename(&format!(
+            "implement-three-updates-{NEWER_ULID}.md"
+        )));
         assert!(!is_plan_ulid_basename("plan.md"));
         assert!(!is_plan_ulid_basename("plan-not-a-ulid.md"));
         assert!(!is_plan_ulid_basename("plan-01M4EQ09QMP7BG3MK6TNEKNT9.md"));
         assert!(!is_plan_ulid_basename("plan-01M4EQ09QMP7BG3MK6TNEKNT9I.md"));
         assert!(!is_session_plan_basename("PLAN.md"));
+        assert!(!is_session_plan_basename("plan-not-a-ulid.md"));
+        assert!(!is_session_plan_basename("notes.md"));
+        assert!(!is_session_plan_basename("secondary-plan.md"));
     }
 
     #[test]
@@ -156,6 +208,31 @@ mod tests {
         )
         .expect("json");
         assert_eq!(resolve_session_plan_file(dir.path()), ulid_path);
+    }
+
+    #[test]
+    fn inactive_resolved_plan_mode_pin_does_not_override_newer_descriptive_soft_plan() {
+        let dir = tempfile::tempdir().expect("session dir");
+        let older_name = format!("plan-{OLDER_ULID}.md");
+        let older_path = dir.path().join(&older_name);
+        let newer_name = format!("implement-three-updates-{NEWER_ULID}.md");
+        let newer_path = dir.path().join(&newer_name);
+        fs::write(&older_path, "inactive pinned\n").expect("older");
+        fs::write(&newer_path, "newer descriptive soft plan\n").expect("newer");
+        fs::write(dir.path().join("plan-not-a-ulid.md"), "decoy\n").expect("not ulid");
+        fs::write(dir.path().join("notes.md"), "notes\n").expect("notes");
+        fs::write(dir.path().join("secondary-plan.md"), "secondary\n").expect("secondary");
+        fs::write(dir.path().join("PLAN.md"), "uppercase\n").expect("PLAN.md");
+        set_mtime(&older_path, false);
+        set_mtime(&newer_path, true);
+        fs::write(
+            dir.path().join("plan_mode.json"),
+            format!(
+                r#"{{"plan_file":"{older_name}","state":"Inactive","plan_decision_resolved":true}}"#
+            ),
+        )
+        .expect("json");
+        assert_eq!(resolve_session_plan_file(dir.path()), newer_path);
     }
 
     #[test]

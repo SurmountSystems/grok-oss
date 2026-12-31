@@ -80,6 +80,7 @@ pub(super) async fn create_test_actor(
         transient_retry_enabled: true,
         transient_retries_prompt_total: std::cell::Cell::new(0),
         transient_episode_start: std::cell::Cell::new(None),
+        soft_plan_identity: std::cell::RefCell::new(None),
         status_wake: Default::default(),
         unattributed_background_usage: std::sync::atomic::AtomicBool::new(false),
         session_info: SessionInfo {
@@ -1161,6 +1162,100 @@ async fn e2e_auto_compact_413_steps_ladder_then_sticky_size_suppress() {
                     assert!(
                         error.contains("too large to compact"),
                         "413 exhaustion must surface the size notification, got: {error}"
+                    );
+                    saw_size_notification = true;
+                }
+            }
+            assert!(
+                saw_size_notification,
+                "expected the size AutoCompactFailed notification"
+            );
+        })
+        .await;
+}
+/// HTTP 500 `Internal error during token generation` must walk the input
+/// ladder — verbatim → verbatim_fitted → lossy — and must not retry the
+/// same `request_turns`. Fixture 85 stays on this 200k auto-compact actor.
+#[tokio::test(flavor = "current_thread")]
+async fn compaction_token_generation_internal_error_steps_the_input_ladder() {
+    use crate::extensions::notification::SessionUpdate as XaiSessionUpdate;
+    use crate::session::compaction_config::SUPPRESS_STICKY;
+    use crate::session::storage::SessionUpdate;
+    use std::sync::atomic::Ordering::Relaxed;
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+            let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel();
+            let actor =
+                Arc::new(create_test_actor(180_000, 200_000, 85, gateway_tx, persistence_tx).await);
+            let (base_url, requests) = spawn_capturing_status_body_server(
+                500,
+                r#"{"error":{"type":"internal_error","message":"Internal error during token generation"}}"#,
+            )
+            .await;
+            let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            cfg.base_url = base_url;
+            // Compact must step the ladder, not retry the same payload at transport.
+            cfg.max_retries = Some(0);
+            actor.chat_state_handle.update_sampling_config(cfg);
+            actor.chat_state_handle.replace_conversation(vec![
+                ConversationItem::system("sys"),
+                ConversationItem::user("hello"),
+                ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
+                    id: std::sync::Arc::<str>::from("call_1"),
+                    name: "run_terminal_command".to_string(),
+                    arguments: std::sync::Arc::<str>::from(r#"{"command":"ls"}"#),
+                }]),
+                ConversationItem::ToolResult(xai_grok_sampling_types::ToolResultItem {
+                    tool_call_id: "call_1".to_string(),
+                    content: std::sync::Arc::<str>::from("file listing"),
+                    images: Vec::new(),
+                }),
+                ConversationItem::assistant("hi"),
+                ConversationItem::user("compact me"),
+            ]);
+            actor.chat_state_handle.record_token_usage(180_000);
+            actor
+                .run_compact_only(
+                    AutoCompactTriggerInfo {
+                        tokens_used: 180_000,
+                        context_window: 200_000,
+                        percentage: 90,
+                        reason_override: None,
+                    },
+                    false,
+                )
+                .await
+                .expect_err("token-generation 500 mock must fail auto-compact");
+            let bodies = requests.lock().unwrap().clone();
+            assert_eq!(
+                bodies.len(),
+                3,
+                "token-generation 500 must step the input ladder exactly once per stage, not retry the same request_turns"
+            );
+            assert!(
+                !at(&bodies, 0).is_empty(),
+                "server must capture request bodies"
+            );
+            assert_ne!(
+                at(&bodies, 2),
+                at(&bodies, 0),
+                "lossy stage must send a degraded input, not the verbatim payload"
+            );
+            assert_eq!(
+                actor.compaction.auto_compact_suppressed.load(Relaxed),
+                SUPPRESS_STICKY,
+                "ladder exhaustion on token-generation 500 must suppress as sticky size"
+            );
+            let mut saw_size_notification = false;
+            while let Ok(msg) = persistence_rx.try_recv() {
+                if let PersistenceMsg::Update(SessionUpdate::Xai(notif)) = msg
+                    && let XaiSessionUpdate::AutoCompactFailed { error } = &notif.update
+                {
+                    assert!(
+                        error.contains("too large to compact"),
+                        "token-generation 500 exhaustion must surface the size notification, got: {error}"
                     );
                     saw_size_notification = true;
                 }
@@ -2441,9 +2536,10 @@ fn set_session_age_secs(actor: &mut SessionActor, secs: u64) {
         .expect("session age fits");
 }
 
-/// L2 nested sessions still AUTO compact at 95% of the live window.
-/// Nested catalog stays 200k. Nested live is that same 200k cap, not 40%
-/// of it (80k). Compact fires at 95% of live (190k). GitHub issue 238 / 221.
+/// L2 nested sessions still AUTO compact when the actor percent is 95 of
+/// the live window. Nested catalog stays 200k. Nested live is that same
+/// 200k cap, not 40% of it (80k). This fixture is the 95 picker, not the
+/// crate default (80% of live, 160k). GitHub issue 238 / 221.
 /// The session is at least 60 seconds old. A younger nested session must
 /// not enter compaction.
 #[tokio::test(flavor = "current_thread")]

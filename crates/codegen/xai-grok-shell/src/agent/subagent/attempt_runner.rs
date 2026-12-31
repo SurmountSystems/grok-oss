@@ -152,6 +152,7 @@ pub(super) async fn run_one_turn_attempt(
         prompt_admitted: Some(input.prompt_admitted),
         persist_ack: None,
         parsed_prompt_tx: None,
+        soft_plan_identity: None,
     });
     let mut turn_token_totals = None;
     let wait_outcome =

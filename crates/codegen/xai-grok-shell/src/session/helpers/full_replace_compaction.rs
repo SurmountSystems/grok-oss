@@ -445,8 +445,13 @@ fn log_compact_hop(session_id: &acp::SessionId, config: &SamplingConfig) {
 }
 
 /// Map grok-build's [`CompactFailure`] onto the shared engine's [`CompactionSampleError`].
-/// `Overflow` → [`CompactionSampleError::ContextOverflow`] — sets the.
-/// `false`), so the engine retries it.
+/// `Overflow` maps to [`CompactionSampleError::ContextOverflow`] and sets
+/// `context_overflow`. Transient (`Other`) is not overflow, so the engine
+/// retries it.
+/// Token-generation internals (`Internal error during token generation`)
+/// stay `Other`; the sampler loop treats them as overflow-like for this
+/// input so the L5 verbatim -> fitted -> lossy ladder can shrink instead of
+/// retrying the same payload.
 fn compact_failure_to_sample_error(failure: CompactFailure) -> CompactionSampleError {
     match failure {
         CompactFailure::Overflow(err) => {

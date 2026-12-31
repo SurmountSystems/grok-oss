@@ -75,6 +75,11 @@ pub(super) fn loop_fire_mode_from_env() -> xai_grok_tools::implementations::grok
     }
 }
 
+/// Nested spawn follows configuration only. Do not AND `!is_subagent`.
+pub(crate) fn spawn_transient_retry_enabled(remote_turn_transient_retry: Option<bool>) -> bool {
+    crate::util::config::resolve_turn_transient_retry(remote_turn_transient_retry)
+}
+
 fn drop_cli_catchall_allows(
     rules: Vec<xai_grok_workspace::permission::types::PermissionRule>,
     policy_block: Option<&'static str>,
@@ -372,6 +377,10 @@ pub(crate) async fn spawn_session_actor(
     is_chat_kind: bool,
     spawn_ctx: Option<xai_grok_telemetry::subagent_spawn::SpawnPhaseContext>,
     sampling_gate: Option<Arc<tokio::sync::Semaphore>>,
+    // Assigned nested spawn write set. Parent / unassigned ACP spawn passes None.
+    write_paths: Option<Vec<String>>,
+    // Assigned nested spawn ReadOnly flag. Parent / unassigned ACP spawn passes None.
+    read_only: Option<bool>,
 ) -> Result<(SessionInitResult, tokio::sync::oneshot::Receiver<()>), xai_grok_agent::AgentBuildError>
 {
     if max_turns == Some(0) {
@@ -1300,6 +1309,8 @@ pub(crate) async fn spawn_session_actor(
         } else {
             None
         },
+        write_paths,
+        read_only,
     });
     use xai_grok_telemetry::subagent_spawn::SubagentSpawnPhase;
     let builder_started_at = std::time::Instant::now();
@@ -1845,14 +1856,14 @@ pub(crate) async fn spawn_session_actor(
     let session = Arc::new_cyclic(|weak: &std::sync::Weak<SessionActor>| SessionActor {
         status_wake: Default::default(),
         session_info: session_info.clone(),
-        transient_retry_enabled: !startup_hints.is_subagent
-            && crate::util::config::resolve_turn_transient_retry(
-                remote_settings
-                    .as_ref()
-                    .and_then(|r| r.turn_transient_retry),
-            ),
+        transient_retry_enabled: spawn_transient_retry_enabled(
+            remote_settings
+                .as_ref()
+                .and_then(|r| r.turn_transient_retry),
+        ),
         transient_retries_prompt_total: std::cell::Cell::new(0),
         transient_episode_start: std::cell::Cell::new(None),
+        soft_plan_identity: std::cell::RefCell::new(None),
         auth_method_id,
         model_auth_memo: std::cell::RefCell::new(None),
         attribution_callback,
@@ -3012,6 +3023,10 @@ pub(crate) async fn spawn_session_on_thread(
     spawn_ctx: Option<xai_grok_telemetry::subagent_spawn::SpawnPhaseContext>,
     sampling_gate: Option<Arc<tokio::sync::Semaphore>>,
     spawn_trace: Option<xai_grok_telemetry::startup::SpawnTraceContext>,
+    // Assigned nested spawn write set. Parent / unassigned ACP spawn passes None.
+    write_paths: Option<Vec<String>>,
+    // Assigned nested spawn ReadOnly flag. Parent / unassigned ACP spawn passes None.
+    read_only: Option<bool>,
 ) -> Result<(SessionInitResult, SessionThread), acp::Error> {
     let (init_tx, init_rx) = tokio::sync::oneshot::channel::<
         Result<SessionInitResult, xai_grok_agent::AgentBuildError>,
@@ -3219,6 +3234,8 @@ pub(crate) async fn spawn_session_on_thread(
                     is_chat_kind,
                     spawn_ctx,
                     sampling_gate,
+                    write_paths,
+                    read_only,
                 );
                 let actor_result = actor_fut.instrument(session_spawn_span).await;
                 let (init, session_done_rx) = match actor_result {

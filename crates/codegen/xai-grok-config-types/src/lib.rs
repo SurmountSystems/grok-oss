@@ -18,6 +18,8 @@ mod privacy;
 pub use privacy::{PrivacyMode, SharedPrivacyMode};
 mod sandbox;
 pub use sandbox::*;
+mod grok_oss_toml;
+pub use grok_oss_toml::*;
 
 pub use xai_grok_config::{
     CampaignOverride, ConsentGate, ContextualHintsRemote, DisplayRefreshSettings,

@@ -61,6 +61,10 @@ pub(crate) struct StreamingTurnCapture {
     /// Request owning the in-progress generation. Never uploaded.
     #[serde(skip)]
     pub(crate) current_request_id: Option<String>,
+    /// First reasoning chunk of this turn on the tokio clock (paused tests can drive it).
+    /// GitHub #360: a reasoning-only stall must end before sixteen minutes, including GitHub #372 hops.
+    #[serde(skip)]
+    pub(crate) first_reasoning_at: Option<tokio::time::Instant>,
     /// `promptId` of the turn that produced this capture.
     pub(crate) prompt_id: Option<String>,
     /// Turn number for the trace artifact path.
@@ -138,6 +142,25 @@ impl StreamingTurnCapture {
             turn_number,
             ..Self::default()
         };
+    }
+
+    /// Count this generation when `StreamStarted` never arrived. No-op if a stream is already open.
+    ///
+    /// Unset `prompt_id` is not a new turn. Calling [`Self::begin_turn`] for that treated every
+    /// GitHub #372 hop as a dropped `StreamStarted` and wiped [`Self::first_reasoning_at`], so
+    /// the GitHub #360 stall cap never fired.
+    pub(crate) fn recover_dropped_stream_started(
+        &mut self,
+        prompt_id: Option<String>,
+        turn_number: u64,
+    ) {
+        if self.current_request_id.is_some() {
+            return;
+        }
+        if prompt_id.is_some() && self.prompt_id.as_deref() != prompt_id.as_deref() {
+            self.begin_turn(prompt_id, turn_number);
+        }
+        self.attempt_count += 1;
     }
 
     /// Open a fresh in-progress generation within the current turn.
@@ -292,6 +315,9 @@ impl StreamingTurnCapture {
         } else {
             CapturePhase::ResponseText
         };
+        if channel_is_reasoning && self.first_reasoning_at.is_none() {
+            self.first_reasoning_at = Some(tokio::time::Instant::now());
+        }
         // Already capped: skip the O(segments) byte recount on the rest of a runaway turn's chunks
         if self.truncated {
             return;
@@ -632,6 +658,61 @@ mod streaming_turn_capture_tests {
         assert_eq!(cap.attempt_count, 1);
         assert!(cap.reasoning_text.contains("second turn reasoning"));
         assert!(!cap.reasoning_text.contains("first turn"));
+    }
+
+    #[test]
+    fn recover_dropped_stream_started_does_not_wipe_an_open_generation() {
+        let mut cap = StreamingTurnCapture::default();
+        cap.start_request_stream("r1", 1);
+        cap.append(true, "weighing the next step");
+        let first = cap.first_reasoning_at;
+        let attempts = cap.attempt_count;
+        assert!(first.is_some());
+        cap.recover_dropped_stream_started(None, 0);
+        assert_eq!(
+            cap.first_reasoning_at, first,
+            "an open stream is not a dropped StreamStarted"
+        );
+        assert_eq!(cap.attempt_count, attempts);
+        assert_eq!(cap.reasoning_text, "weighing the next step");
+    }
+
+    #[test]
+    fn recover_dropped_stream_started_does_not_wipe_untagged_stall_clock() {
+        let mut cap = StreamingTurnCapture::default();
+        cap.start_request_stream("r1", 1);
+        cap.append(true, "weighing the next step");
+        let first = cap.first_reasoning_at;
+        let attempts = cap.attempt_count;
+        assert!(first.is_some());
+        cap.current_request_id = None;
+        cap.recover_dropped_stream_started(None, 0);
+        assert_eq!(
+            cap.first_reasoning_at, first,
+            "untagged hop must keep the first-reasoning stall clock"
+        );
+        assert_eq!(cap.attempt_count, attempts + 1);
+        assert_eq!(cap.reasoning_text, "weighing the next step");
+    }
+
+    #[test]
+    fn recover_dropped_stream_started_unset_prompt_id_must_not_reset_stall_clock() {
+        let mut cap = StreamingTurnCapture::default();
+        cap.begin_turn(Some("p1".to_owned()), 1);
+        cap.start_request_stream("r1", 1);
+        cap.append(true, "weighing the next step");
+        let first = cap.first_reasoning_at;
+        let attempts = cap.attempt_count;
+        assert!(first.is_some());
+        cap.current_request_id = None;
+        cap.recover_dropped_stream_started(None, 0);
+        assert_eq!(
+            cap.first_reasoning_at, first,
+            "unset prompt id must not reset the stall clock"
+        );
+        assert_eq!(cap.attempt_count, attempts + 1);
+        assert_eq!(cap.prompt_id.as_deref(), Some("p1"));
+        assert_eq!(cap.reasoning_text, "weighing the next step");
     }
 
     #[test]

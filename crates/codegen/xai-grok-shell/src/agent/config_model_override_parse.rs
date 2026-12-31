@@ -734,7 +734,7 @@ mod tests {
             max_completion_tokens: Some(1024),
             temperature: Some(0.5),
             top_p: Some(0.9),
-            api_backend: Some(ApiBackend::Messages),
+            api_backend: Some(ApiBackend::Responses),
             extra_headers: [("x-team".to_owned(), "codegen".to_owned())]
                 .into_iter()
                 .collect(),

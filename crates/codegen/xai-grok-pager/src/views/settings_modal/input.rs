@@ -5,7 +5,7 @@ use super::render::int_step_sizes;
 use super::state::{
     RowEntry, SettingsKeyOutcome, SettingsModalState, SettingsMode, SettingsModeKind,
     action_for_bool, action_for_enum, action_for_enum_commit, action_for_int, action_for_string,
-    effective_enum_choices, group_children, validate_string,
+    effective_enum_choices, group_children, toggle_focused_non_spacexsi, validate_string,
 };
 use crate::app::actions::Action;
 use crate::input::line_editor::LineEditOutcome;
@@ -625,7 +625,9 @@ fn handle_browse(state: &mut SettingsModalState, key: &KeyEvent) -> SettingsKeyO
             SettingsKeyOutcome::Unchanged
         }
         KeyCode::Char(' ') => {
-            if let Some(action) = state.toggle_focused_bool() {
+            if toggle_focused_non_spacexsi(state) {
+                SettingsKeyOutcome::Changed
+            } else if let Some(action) = state.toggle_focused_bool() {
                 SettingsKeyOutcome::from_typed_setter(action)
             } else {
                 SettingsKeyOutcome::Unchanged
@@ -637,6 +639,9 @@ fn handle_browse(state: &mut SettingsModalState, key: &KeyEvent) -> SettingsKeyO
                 return SettingsKeyOutcome::Changed;
             }
             // For Bool, Enter behaves like Space: both keys toggle
+            if toggle_focused_non_spacexsi(state) {
+                return SettingsKeyOutcome::Changed;
+            }
             if let Some(action) = state.toggle_focused_bool() {
                 return SettingsKeyOutcome::from_typed_setter(action);
             }
@@ -902,6 +907,9 @@ pub fn handle_settings_mouse(
 
             if on_value || was_selected_already {
                 if state.try_enter_picking_group() {
+                    return SettingsKeyOutcome::Changed;
+                }
+                if toggle_focused_non_spacexsi(state) {
                     return SettingsKeyOutcome::Changed;
                 }
                 if let Some(action) = state.toggle_focused_bool() {

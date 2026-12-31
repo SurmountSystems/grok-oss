@@ -1210,6 +1210,7 @@ mod tests {
             &EyesCommand::Screen {
                 ansi: false,
                 png: None,
+                ocr: false,
             },
         )
         .expect_err("screen over PTY is a TOON error");

@@ -31,190 +31,15 @@ use super::allowance_exhaust_from_billing::{
 };
 use super::included_poll_history::record_included_poll_now;
 
-/// Snapshot JSON under `$GROK_HOME`.
-pub const SNAPSHOT_FILE_NAME: &str = "limits_snapshot.json";
-
-/// Exclusive file lock file under `$GROK_HOME` (not the JSON itself).
-pub const LOCK_FILE_NAME: &str = "limits_snapshot.lock";
-
-/// Alias of [`LOCK_FILE_NAME`] for callers that want the snapshot-prefixed name.
-pub const SNAPSHOT_LOCK_FILE_NAME: &str = LOCK_FILE_NAME;
-
-/// Shared snapshot freshness window for HonorTtl automatic/background checks.
-///
-/// One hour per machine: SuperGrok credits and Management credits APIs are
-/// checked at most once an hour unless the operator ForceRefresh (`/limits`,
-/// `/limits refresh`, `grok-oss limits`, `grok-oss limits refresh`). The
-/// limits leader hourly pool pass uses HonorTtl for that full pool meter
-/// check. This is not the Management in-process paint cache
-/// ([`super::xai_management::CONSOLE_TEAM_BILLING_METER_CACHE_TTL_SECS`], 60s).
-pub const SNAPSHOT_TTL_SECS: u64 = 3600;
-
-/// [`SNAPSHOT_TTL_SECS`] as a [`Duration`].
-pub const SNAPSHOT_TTL: Duration = Duration::from_secs(SNAPSHOT_TTL_SECS);
-
-/// Document schema version (integer; bump when fields change meaning).
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
-
-/// Poll outcome class stored on disk (never a secret).
-pub const POLL_OUTCOME_OK: &str = "ok";
-/// Auth-class credits poll fail. Not a rejected refresh grant.
-pub const POLL_OUTCOME_AUTH: &str = "auth";
-/// The identity provider rejected the refresh grant (`invalid_grant` / `invalid_client`).
-/// Not [`POLL_OUTCOME_AUTH`].
-pub const POLL_OUTCOME_REAUTH: &str = "reauth";
-/// Transport / timeout class.
-pub const POLL_OUTCOME_NETWORK: &str = "network";
-/// Other non-auth fail.
-pub const POLL_OUTCOME_OTHER: &str = "other";
-/// Never polled / unknown.
-pub const POLL_OUTCOME_NEVER: &str = "never";
-
-/// Whether this collect should bust a fresh snapshot when this process is leader.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LimitsSnapshotMode {
-    /// Background TUI poll: reuse a snapshot younger than [`SNAPSHOT_TTL`]
-    /// (one hour). Does not clear Management process caches.
-    HonorTtl,
-    /// Explicit `grok-oss limits` / `/limits`: fetch if this process holds
-    /// exclusive file lock without waiting, even when the snapshot is younger
-    /// than one hour. After waiting on a leader, reuse the just-written
-    /// snapshot unless it is still missing or stale.
-    ForceRefresh,
-    /// Successful login only. Fetch the included SuperGrok period limits
-    /// percent even when the snapshot is fresh and even when it is younger
-    /// than one minute. Does not clear console team prepaid caches.
-    LoginImmediateIncludedPeriodLimitsRefresh,
-}
-
-/// How this process obtained the snapshot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LimitsSnapshotRole {
-    /// This process held exclusive file lock and called the fetch callback.
-    LeaderFetched,
-    /// This process read a usable snapshot and did not HTTP.
-    FollowerRead,
-    /// [`grok_rate_limit::DISABLE_ENV`] is set: fetch without coordination.
-    UncoordinatedFetch,
-}
-
-/// One SuperGrok principal's meters in the shared snapshot (no tokens).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct LimitsSnapshotIdentity {
-    pub identity_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage_pct: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub period_end: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub period_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dollar_credits_cents: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub grok_build_usage_pct: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub is_unified_billing_user: Option<bool>,
-    /// `ok` / `auth` / `reauth` / `network` / `other` / `never`.
-    #[serde(default)]
-    pub poll_outcome: String,
-}
-
-/// One pool account row on the shared snapshot (no tokens). Snake_case so the
-/// list matches [`crate::auth::PoolUsageReport`] JSON. Old binaries ignore
-/// unknown `poolAccounts` list items.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-pub struct PoolSnapshotAccount {
-    #[serde(default)]
-    pub user_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub used_pct: Option<f64>,
-    #[serde(default)]
-    pub period: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_reset: Option<String>,
-    #[serde(default)]
-    pub poll_outcome: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fetched_at: Option<String>,
-}
-
-/// Optional console team prepaid / postpaid / series meters (no management key).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct LimitsSnapshotManagement {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub team_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prepaid_cents: Option<i64>,
-    /// Billing Credits card from GetAmountToPay remaining. Never filled from
-    /// [`Self::prepaid_cents`].
-    #[serde(default)]
-    pub billing_credits_card: xai_grok_sampling_types::BillingCreditsCard,
-    /// Remaining USD cents when [`Self::billing_credits_card`] is `fetched`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub billing_credits_cents: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub postpaid_period_total_cents: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub postpaid_oauth_class_cents: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub postpaid_api_class_cents: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub postpaid_other_class_cents: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub postpaid_default_credits_cents: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub postpaid_default_credits_issued_cents: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub postpaid_billing_cycle_year: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub postpaid_billing_cycle_month: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage_series_day_window: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage_series_start: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage_series_end: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage_series_timezone: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage_series_oauth_usd: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage_series_api_usd: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage_series_other_usd: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage_series_limit_reached: Option<bool>,
-}
-
-/// On-disk snapshot. Never includes JWTs or API keys.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct LimitsSnapshotDocument {
-    pub schema_version: u32,
-    pub fetched_at_unix_ms: u64,
-    #[serde(default)]
-    pub identities: Vec<LimitsSnapshotIdentity>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub management: Option<LimitsSnapshotManagement>,
-    /// Pool printout rows. `#[serde(default)]` so old snapshots still parse.
-    #[serde(default)]
-    pub pool_accounts: Vec<PoolSnapshotAccount>,
-}
-
-impl LimitsSnapshotDocument {
-    /// Empty document stamped at `fetched_at_unix_ms`.
-    pub fn empty(fetched_at_unix_ms: u64) -> Self {
-        Self {
-            schema_version: SNAPSHOT_SCHEMA_VERSION,
-            fetched_at_unix_ms,
-            identities: Vec::new(),
-            management: None,
-            pool_accounts: Vec::new(),
-        }
-    }
-}
+pub use grok_pool_limits::snapshot::{
+    LOCK_FILE_NAME, LimitsSnapshotDocument, LimitsSnapshotIdentity, LimitsSnapshotManagement,
+    LimitsSnapshotMode, LimitsSnapshotRole, POLL_OUTCOME_AUTH, POLL_OUTCOME_NETWORK,
+    POLL_OUTCOME_NEVER, POLL_OUTCOME_OK, POLL_OUTCOME_OTHER, POLL_OUTCOME_REAUTH,
+    PoolSnapshotAccount, SNAPSHOT_FILE_NAME, SNAPSHOT_LOCK_FILE_NAME, SNAPSHOT_SCHEMA_VERSION,
+    SNAPSHOT_TTL, SNAPSHOT_TTL_SECS, now_unix_ms, read_limits_snapshot_file, read_snapshot_at,
+    shared_limits_snapshot_disabled, snapshot_is_stale, snapshot_json_contains_secrets,
+    snapshot_paths, write_limits_snapshot_file, write_snapshot_atomic,
+};
 
 fn pool_snapshot_period(period_type: Option<&str>) -> String {
     let t = period_type.unwrap_or("");
@@ -251,51 +76,6 @@ fn identity_poll_failed(outcome: &str) -> bool {
         outcome,
         POLL_OUTCOME_AUTH | POLL_OUTCOME_REAUTH | POLL_OUTCOME_NETWORK | POLL_OUTCOME_OTHER
     )
-}
-
-/// Unix milliseconds (0 if the clock is before the epoch).
-pub fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-/// True when the snapshot is missing a usable timestamp or older than TTL.
-pub fn snapshot_is_stale(doc: &LimitsSnapshotDocument, now_unix_ms: u64) -> bool {
-    if doc.fetched_at_unix_ms == 0 {
-        return true;
-    }
-    now_unix_ms.saturating_sub(doc.fetched_at_unix_ms) >= SNAPSHOT_TTL.as_millis() as u64
-}
-
-/// Paths used by the hub under `grok_home`.
-pub fn snapshot_paths(grok_home: impl AsRef<Path>) -> (PathBuf, PathBuf) {
-    let home = grok_home.as_ref();
-    (home.join(SNAPSHOT_FILE_NAME), home.join(LOCK_FILE_NAME))
-}
-
-/// Whether shared snapshot coordination is disabled for this process.
-pub fn shared_limits_snapshot_disabled() -> bool {
-    grok_rate_limit::shared_rate_limits_disabled()
-}
-
-/// True when JSON looks like it stored a token, key, or a forbidden substring.
-pub fn snapshot_json_contains_secrets(json: &str, extra_forbidden: &[&str]) -> bool {
-    let lower = json.to_ascii_lowercase();
-    if lower.contains("access_token")
-        || lower.contains("accesstoken")
-        || lower.contains("authorization")
-        || lower.contains("\"jwt\"")
-        || lower.contains("api_key")
-        || lower.contains("apikey")
-        || lower.contains("bearer ")
-    {
-        return true;
-    }
-    extra_forbidden
-        .iter()
-        .any(|s| !s.is_empty() && json.contains(*s))
 }
 
 /// Apply a snapshot into the process included-billing maps (no HTTP).
@@ -523,23 +303,6 @@ pub async fn fetch_management_into_snapshot() -> Option<LimitsSnapshotManagement
     })
 }
 
-/// Write `doc` to `limits_snapshot.json` under `grok_home` (no file lock).
-pub fn write_limits_snapshot_file(
-    grok_home: impl AsRef<Path>,
-    doc: &LimitsSnapshotDocument,
-) -> io::Result<()> {
-    let home = grok_home.as_ref();
-    fs::create_dir_all(home)?;
-    let (snap_path, _) = snapshot_paths(home);
-    write_snapshot_atomic(&snap_path, doc)
-}
-
-/// Read the snapshot file when it parses; `None` if missing or corrupt.
-pub fn read_limits_snapshot_file(grok_home: impl AsRef<Path>) -> Option<LimitsSnapshotDocument> {
-    let (snap_path, _) = snapshot_paths(grok_home);
-    read_snapshot_at(&snap_path)
-}
-
 struct LiveAskSocket {
     path: PathBuf,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -550,6 +313,20 @@ fn live_ask_socket() -> &'static std::sync::Mutex<Option<LiveAskSocket>> {
     static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<LiveAskSocket>>> =
         std::sync::OnceLock::new();
     SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn limits_billing_ask_socket_path(home: &Path) -> PathBuf {
+    home.join("limits_billing_ask.sock")
+}
+
+/// True when this process already published `limits_billing_ask.sock` for `home`.
+/// The leader must not ask itself.
+fn this_process_owns_live_ask_socket(home: &Path) -> bool {
+    let path = limits_billing_ask_socket_path(home);
+    live_ask_socket()
+        .lock()
+        .map(|slot| slot.as_ref().is_some_and(|live| live.path == path))
+        .unwrap_or(true)
 }
 
 type LimitsPoolAskHandler = std::sync::Arc<dyn Fn(bool) -> Vec<u8> + Send + Sync>;
@@ -576,6 +353,15 @@ pub fn install_limits_pool_ask_handler(
 /// Old binaries connect and read with no body. A long read would hang them.
 const LIMITS_ASK_READ_TIMEOUT: Duration = Duration::from_millis(100);
 const LIMITS_ASK_READ_MAX: usize = 4096;
+
+/// Follower write timeout when asking `$GROK_HOME/limits_billing_ask.sock`.
+const LIMITS_FOLLOWER_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Follower read timeout. Tests use a short bound so they cannot hang.
+const LIMITS_FOLLOWER_READ_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    Duration::from_secs(32)
+};
 
 fn read_limits_ask_request(stream: &mut std::os::unix::net::UnixStream) -> Vec<u8> {
     let _ = stream.set_read_timeout(Some(LIMITS_ASK_READ_TIMEOUT));
@@ -626,6 +412,11 @@ fn snapshot_doc_bytes(doc: &std::sync::Mutex<LimitsSnapshotDocument>) -> Vec<u8>
         .unwrap_or_else(|| b"{}".to_vec())
 }
 
+/// First ForceRefresh / pool-usage reply when no handler is installed.
+/// `schema_version` is a string so this body is not a [`LimitsSnapshotDocument`].
+const DEFAULT_POOL_USAGE_ASK_REPLY: &[u8] =
+    br#"{"kind":"supergrok_pool_usage","schema_version":"1"}"#;
+
 fn reply_for_limits_ask(req: &[u8], doc: &std::sync::Mutex<LimitsSnapshotDocument>) -> Vec<u8> {
     let Some(refresh) = limits_ask_refresh_flag(req) else {
         return snapshot_doc_bytes(doc);
@@ -638,13 +429,41 @@ fn reply_for_limits_ask(req: &[u8], doc: &std::sync::Mutex<LimitsSnapshotDocumen
         Some(handler) => {
             let bytes = handler(refresh);
             if bytes.is_empty() {
-                snapshot_doc_bytes(doc)
+                DEFAULT_POOL_USAGE_ASK_REPLY.to_vec()
             } else {
                 bytes
             }
         }
-        None => snapshot_doc_bytes(doc),
+        None => DEFAULT_POOL_USAGE_ASK_REPLY.to_vec(),
     }
+}
+
+/// Bind `$GROK_HOME/limits_billing_ask.sock`.
+///
+/// A leftover regular file or a unix socket that does not accept is not a live
+/// leader: remove it and bind. A path that accepts is a live leader: do not
+/// steal it.
+fn bind_limits_billing_ask_listener(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let is_socket = fs::metadata(path)
+        .map(|meta| meta.file_type().is_socket())
+        .unwrap_or(false);
+    if is_socket {
+        if UnixStream::connect(path).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "limits billing ask socket already has a live leader",
+            ));
+        }
+        let _ = fs::remove_file(path);
+    } else if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    let listener = UnixListener::bind(path)?;
+    listener.set_nonblocking(false)?;
+    Ok(listener)
 }
 
 /// Bind `$GROK_HOME/limits_billing_ask.sock` when this process is the limits
@@ -660,14 +479,15 @@ pub fn ensure_limits_billing_ask_socket(home: &Path) -> io::Result<()> {
 ///
 /// Not `leader.sock`. The listener stays up after this call returns so another
 /// process can ask. `{"refresh":true}` and `{"get":"pool_usage"}` call the
-/// installed pool handler. Empty or unparsed bodies write this snapshot
-/// document so old binaries still parse identities.
+/// installed pool handler, or a `supergrok_pool_usage` stub when none is
+/// installed. Empty or unparsed bodies write this snapshot document so old
+/// binaries still parse identities.
 fn publish_limits_billing_ask_socket(home: &Path, doc: &LimitsSnapshotDocument) -> io::Result<()> {
     use std::io::Write;
-    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::os::unix::net::UnixStream;
     use std::sync::atomic::Ordering;
 
-    let path = home.join("limits_billing_ask.sock");
+    let path = limits_billing_ask_socket_path(home);
     let mut slot = live_ask_socket()
         .lock()
         .map_err(|err| io::Error::other(err.to_string()))?;
@@ -686,18 +506,7 @@ fn publish_limits_billing_ask_socket(home: &Path, doc: &LimitsSnapshotDocument) 
         live.stop.store(true, Ordering::SeqCst);
         let _ = UnixStream::connect(&live.path);
     }
-    let listener = match UnixListener::bind(&path) {
-        Ok(listener) => listener,
-        Err(bind_err) => {
-            // A path that does not accept is a leftover file, not a live leader.
-            if UnixStream::connect(&path).is_ok() {
-                return Err(bind_err);
-            }
-            let _ = std::fs::remove_file(&path);
-            UnixListener::bind(&path)?
-        }
-    };
-    listener.set_nonblocking(true)?;
+    let listener = bind_limits_billing_ask_listener(&path)?;
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
@@ -719,7 +528,14 @@ fn publish_limits_billing_ask_socket(home: &Path, doc: &LimitsSnapshotDocument) 
                     let bytes = reply_for_limits_ask(&req, &doc_thread);
                     let _ = stream.write_all(&bytes);
                 }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                            | io::ErrorKind::TimedOut
+                    ) =>
+                {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 Err(_) => break,
@@ -849,6 +665,126 @@ fn serve_last_snapshot_after_lock_timeout(
     }
 }
 
+fn map_limits_ask_timeout(err: io::Error) -> io::Error {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ) {
+        io::Error::new(io::ErrorKind::TimedOut, "limits ask socket timed out")
+    } else {
+        err
+    }
+}
+
+fn transact_limits_billing_ask(
+    mut stream: std::os::unix::net::UnixStream,
+    request: Option<&[u8]>,
+) -> io::Result<Vec<u8>> {
+    stream.set_write_timeout(Some(LIMITS_FOLLOWER_WRITE_TIMEOUT))?;
+    stream.set_read_timeout(Some(LIMITS_FOLLOWER_READ_TIMEOUT))?;
+    if let Some(bytes) = request {
+        stream.write_all(bytes).map_err(map_limits_ask_timeout)?;
+    }
+    stream
+        .shutdown(std::net::Shutdown::Write)
+        .map_err(map_limits_ask_timeout)?;
+    let mut buf = Vec::new();
+    stream
+        .read_to_end(&mut buf)
+        .map_err(map_limits_ask_timeout)?;
+    if buf.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "limits ask socket returned an empty reply",
+        ));
+    }
+    Ok(buf)
+}
+
+fn parse_ask_pool_usage_kind(buf: &[u8]) -> io::Result<()> {
+    let value: serde_json::Value = serde_json::from_slice(buf).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("limits ask first reply is unreadable: {err}"),
+        )
+    })?;
+    match value.get("kind").and_then(|v| v.as_str()) {
+        Some("supergrok_pool_usage") => Ok(()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "limits ask first reply is not supergrok_pool_usage",
+        )),
+    }
+}
+
+fn parse_ask_snapshot(buf: &[u8]) -> io::Result<LimitsSnapshotDocument> {
+    serde_json::from_slice(buf).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("limits ask snapshot reply is unreadable: {err}"),
+        )
+    })
+}
+
+/// Ask a live `$GROK_HOME/limits_billing_ask.sock`. `Ok(None)` means connect
+/// failed, so the caller keeps lock/fetch/publish. Timeout or an unreadable
+/// reply is `Err` and must not fetch.
+fn ask_live_ask_socket(
+    home: &Path,
+    mode: LimitsSnapshotMode,
+) -> io::Result<Option<LimitsSnapshotDocument>> {
+    use std::os::unix::net::UnixStream;
+
+    let path = limits_billing_ask_socket_path(home);
+    let first = match UnixStream::connect(&path) {
+        Ok(stream) => stream,
+        Err(_) => return Ok(None),
+    };
+    match mode {
+        LimitsSnapshotMode::HonorTtl => {
+            let buf = transact_limits_billing_ask(first, None)?;
+            Ok(Some(parse_ask_snapshot(&buf)?))
+        }
+        LimitsSnapshotMode::ForceRefresh
+        | LimitsSnapshotMode::LoginImmediateIncludedPeriodLimitsRefresh => {
+            let buf = transact_limits_billing_ask(first, Some(b"{\"refresh\":true}\n"))?;
+            parse_ask_pool_usage_kind(&buf)?;
+            let second = UnixStream::connect(&path).map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!("limits ask second connection failed: {err}"),
+                )
+            })?;
+            let buf = transact_limits_billing_ask(second, None)?;
+            Ok(Some(parse_ask_snapshot(&buf)?))
+        }
+    }
+}
+
+/// Ask a live leader. `Ok(None)` means connect failed or this process owns the
+/// socket. Timeout or an unreadable reply is `Err`.
+async fn follow_live_ask_socket_if_present(
+    home: &Path,
+    mode: LimitsSnapshotMode,
+    generation: u64,
+) -> io::Result<Option<LimitsSnapshotDocument>> {
+    if this_process_owns_live_ask_socket(home) {
+        return Ok(None);
+    }
+    let home_owned = home.to_path_buf();
+    let asked = tokio::task::spawn_blocking(move || ask_live_ask_socket(&home_owned, mode))
+        .await
+        .map_err(|join| io::Error::other(join.to_string()))?;
+    match asked {
+        Ok(Some(doc)) => {
+            apply_read_snapshot_if_current(generation, &doc)?;
+            Ok(Some(doc))
+        }
+        Ok(None) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 /// Coordinate: only the exclusive-file-lock holder may invoke `fetch`.
 ///
 /// `fetch` must not include JWTs or API keys in the returned document.
@@ -877,6 +813,14 @@ where
 
     fs::create_dir_all(home)?;
     let (snap_path, lock_path) = snapshot_paths(home);
+
+    // Ask a live leader before taking the snapshot file lock. The process that
+    // owns this home's ask socket keeps fetch/publish and does not connect to
+    // itself. Connect fail falls through to lock/fetch/publish.
+    if let Some(doc) = follow_live_ask_socket_if_present(home, mode, generation).await? {
+        return Ok((LimitsSnapshotRole::FollowerRead, doc));
+    }
+
     let wait = snapshot_lock_wait();
     let deadline = tokio::time::Instant::now() + wait;
 
@@ -920,6 +864,12 @@ where
                         "limits snapshot: file lock still held by another process; serving the last snapshot"
                     );
                     return serve_last_snapshot_after_lock_timeout(generation, &snap_path);
+                }
+                // Successor may have published while we waited. Ask it instead
+                // of binding after the lock.
+                if let Some(doc) = follow_live_ask_socket_if_present(home, mode, generation).await?
+                {
+                    return Ok((LimitsSnapshotRole::FollowerRead, doc));
                 }
                 let step = SNAPSHOT_LOCK_RETRY_STEP.min(deadline - now);
                 tokio::time::sleep(step).await;
@@ -1008,29 +958,6 @@ where
     let write_shared = !shared_limits_snapshot_disabled();
     commit_fetched_limits_snapshot(generation, home, &doc, write_shared)?;
     Ok((LimitsSnapshotRole::LeaderFetched, doc))
-}
-
-fn write_snapshot_atomic(path: &Path, doc: &LimitsSnapshotDocument) -> io::Result<()> {
-    let data = serde_json::to_vec_pretty(doc)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let tmp = path.with_extension("json.tmp");
-    {
-        let mut file = File::create(&tmp)?;
-        file.write_all(&data)?;
-        file.sync_all()?;
-    }
-    fs::rename(&tmp, path)?;
-    Ok(())
-}
-
-fn read_snapshot_at(path: &Path) -> Option<LimitsSnapshotDocument> {
-    let mut file = File::open(path).ok()?;
-    let mut buf = String::new();
-    file.read_to_string(&mut buf).ok()?;
-    if buf.trim().is_empty() {
-        return None;
-    }
-    serde_json::from_str(buf.trim()).ok()
 }
 
 /// Serializes GROK_HOME + included-billing cache for hub tests.
@@ -1732,7 +1659,7 @@ mod tests {
     }
 
     #[test]
-    // Grok OSS: #302. Two overlapping limits polls in one process must not deadlock on the snapshot file lock. This diverges from upstream xAI because the snapshot hub shares one file lock across every process and session.
+    // Grok OSS: #302. Two overlapping limits polls in one process must not deadlock on the snapshot file lock. This diverges from upstream xAI because the snapshot hub shares one file lock across every process and session. Live-ask-before-lock means one overlapping caller may follow a live leader. tokio::join! poll order does not pick which caller is LeaderFetched.
     #[serial_test::serial]
     fn coordinate_limits_snapshot_twice_in_one_process_does_not_deadlock() {
         let tmp = tempfile::TempDir::new().expect("temp home");
@@ -1775,7 +1702,9 @@ mod tests {
                 );
                 let (first, second) = tokio::join!(first, second);
                 (
-                    first.map(|(role, _)| role).map_err(|e| e.to_string()),
+                    first
+                        .map(|(role, doc)| (role, doc.identities[0].usage_pct))
+                        .map_err(|e| e.to_string()),
                     second
                         .map(|(role, doc)| (role, doc.identities[0].usage_pct))
                         .map_err(|e| e.to_string()),
@@ -1785,25 +1714,54 @@ mod tests {
         let (first, second) = outcome.expect(
             "two overlapping coordinate_limits_snapshot calls in one process must finish, not deadlock on the snapshot file lock",
         );
-        assert_eq!(
-            first.expect("first call"),
-            LimitsSnapshotRole::LeaderFetched
+        let (first_role, first_pct) = first.expect("first call");
+        let (second_role, second_pct) = second.expect("second call");
+        assert!(
+            matches!(
+                first_role,
+                LimitsSnapshotRole::LeaderFetched | LimitsSnapshotRole::FollowerRead
+            ),
+            "first overlapping caller finished as leader or follower, not uncoordinated: {first_role:?}"
         );
-        // The second call was issued (newer generation) while the first
-        // held the lock, so the first call's commit is dropped as stale and
-        // the second call fetches and commits its own, newer reading. The
-        // contract here is that both finish instead of deadlocking.
-        let (role, pct) = second.expect("second call");
-        assert_eq!(role, LimitsSnapshotRole::LeaderFetched);
-        assert_eq!(pct, Some(99.0), "the newest call's reading wins");
-        assert_eq!(
-            http.load(Ordering::SeqCst),
-            2,
-            "one fetch per call, in turn"
+        assert!(
+            matches!(
+                second_role,
+                LimitsSnapshotRole::LeaderFetched | LimitsSnapshotRole::FollowerRead
+            ),
+            "second overlapping caller finished as leader or follower, not uncoordinated: {second_role:?}"
         );
+        assert!(
+            first_role == LimitsSnapshotRole::LeaderFetched
+                || second_role == LimitsSnapshotRole::LeaderFetched,
+            "at least one overlapping caller must fetch; tokio::join! poll order does not pick which one is LeaderFetched"
+        );
+        let hits = http.load(Ordering::SeqCst);
+        if first_role == LimitsSnapshotRole::FollowerRead
+            || second_role == LimitsSnapshotRole::FollowerRead
+        {
+            assert_eq!(
+                hits, 1,
+                "a follower that read the live leader must not force a second HTTP fetch"
+            );
+        } else {
+            assert_eq!(
+                hits, 2,
+                "when neither overlapping caller followed, each fetch runs in turn"
+            );
+        }
         let (snap_path, _) = snapshot_paths(tmp.path());
         let on_disk = read_snapshot_at(&snap_path).expect("snapshot on disk");
-        assert_eq!(on_disk.identities[0].usage_pct, Some(99.0));
+        let disk_pct = on_disk.identities[0].usage_pct;
+        if first_role == LimitsSnapshotRole::FollowerRead {
+            assert_eq!(first_pct, disk_pct, "follower read the published snapshot");
+        }
+        if second_role == LimitsSnapshotRole::FollowerRead {
+            assert_eq!(second_pct, disk_pct, "follower read the published snapshot");
+        }
+        assert!(
+            disk_pct == Some(12.0) || disk_pct == Some(99.0),
+            "the committed snapshot is one of the overlapping fetch readings, not a third value: {disk_pct:?}"
+        );
     }
 
     #[test]
@@ -1989,6 +1947,106 @@ mod tests {
         assert!(
             !raw.contains("stale-id@example.com"),
             "stale id must not remain in the snapshot JSON: {raw}"
+        );
+    }
+
+    /// Standalone `grok-oss limits` (ForceRefresh) must ask a live
+    /// `limits_billing_ask.sock` instead of binding that path.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn standalone_limits_collect_follows_live_ask_socket_when_bind_returns_address_already_in_use()
+     {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path().to_path_buf();
+        let _env = SharedSnapshotEnvGuard::acquire(&home);
+        clear_included_billing_cache();
+
+        let sock = home.join("limits_billing_ask.sock");
+        let listener = UnixListener::bind(&sock).expect("fake live ask socket");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking fake live ask socket");
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut served = 0usize;
+            while served < 2 && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                        let mut req = Vec::new();
+                        let _ = stream.read_to_end(&mut req);
+                        let body = String::from_utf8_lossy(&req);
+                        if body.contains("\"refresh\":true") {
+                            // snake_case pool-usage JSON. schema_version is a
+                            // string so this body must not parse as
+                            // LimitsSnapshotDocument.
+                            let reply = br#"{"schema_version":"1","kind":"supergrok_pool_usage"}"#;
+                            let _ = stream.write_all(reply);
+                        } else {
+                            let reply = br#"{"schemaVersion":1,"fetchedAtUnixMs":1700000000000,"identities":[{"identityId":"leader-fixture-identity","usagePct":13.0}]}"#;
+                            let _ = stream.write_all(reply);
+                        }
+                        served += 1;
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        });
+
+        let fetch = Arc::new(AtomicU32::new(0));
+        let fetch_cb = Arc::clone(&fetch);
+        let result = coordinate_limits_snapshot(
+            &home,
+            LimitsSnapshotMode::ForceRefresh,
+            1_700_000_000_000,
+            move || {
+                let fetch_cb = Arc::clone(&fetch_cb);
+                async move {
+                    fetch_cb.fetch_add(1, Ordering::SeqCst);
+                    sample_doc(1_700_000_000_000, 99.0)
+                }
+            },
+        )
+        .await;
+
+        // Unblock the fixture listener if coordinate did not take both connections.
+        for _ in 0..2 {
+            if let Ok(stream) =
+                std::os::unix::net::UnixStream::connect(home.join("limits_billing_ask.sock"))
+            {
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        }
+        let _ = server.join();
+
+        assert!(
+            result.is_ok(),
+            "standalone limits must follow the live ask socket, not bind: {result:?}"
+        );
+        let doc = result.expect("ok after follow").1;
+        assert_eq!(
+            doc.identities[0].identity_id, "leader-fixture-identity",
+            "ForceRefresh must apply the leader snapshot identities[0].identityId"
+        );
+        assert_eq!(
+            doc.identities[0].usage_pct,
+            Some(13.0),
+            "ForceRefresh must apply the leader snapshot identities[0].usagePct"
+        );
+        assert_eq!(
+            fetch.load(Ordering::SeqCst),
+            0,
+            "a follower must not call fetch"
+        );
+        assert!(
+            !home.join(SNAPSHOT_FILE_NAME).exists(),
+            "a follower must not write limits_snapshot.json"
         );
     }
 }

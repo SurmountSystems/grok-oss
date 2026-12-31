@@ -368,6 +368,16 @@ pub(super) fn handle_exit_plan_mode(
         agent.prompt.set_text("");
     }
 
+    // Isolated Preview identity first (GitHub #163). Isolated Preview present
+    // persists unique descriptive ULID markdown under workspace docs/features
+    // via persist_inline_isolated_preview_body_for. Isolated Preview identity
+    // None is exclusive /plan and writes session plan.md. A primary plan must
+    // not be saved into a docs/features Isolated Preview file.
+    let isolated_preview_identity = params
+        .soft_plan_identity
+        .clone()
+        .filter(|identity| !identity.is_empty());
+
     let state = PlanApprovalViewState::with_source(params, source, session_draft, ext.response_tx);
 
     agent.plan_comments.clear();
@@ -387,15 +397,31 @@ pub(super) fn handle_exit_plan_mode(
     } else {
         agent.clear_kept_plan();
     }
-    if let Some(ref body) = state.plan_content {
-        if agent.isolated_preview_shows_secondary_plan && source == PlanReviewSource::Inline {
-            agent.persist_inline_isolated_preview_body(body);
-        } else {
-            if source == PlanReviewSource::FileBacked {
-                agent.isolated_preview_shows_secondary_plan = false;
-            }
-            agent.persist_session_plan_body(body);
+    if let Some(ref identity) = isolated_preview_identity {
+        if let Some(ref body) = state.plan_content {
+            agent.persist_inline_isolated_preview_body_for(identity, body);
         }
+        // Isolated Preview present ends Isolated Preview drafting. Drop a
+        // late Isolated Preview model draft for this Isolated Preview identity.
+        if agent
+            .soft_plan_draft_in_flight
+            .as_ref()
+            .is_some_and(|draft| draft.identity == *identity)
+        {
+            agent.soft_plan_draft_in_flight = None;
+        }
+        agent
+            .soft_plan_draft_by_prompt_id
+            .retain(|_, draft| draft.identity != *identity);
+        agent
+            .soft_plan_draft_queue
+            .retain(|draft| draft.identity != *identity);
+        agent.isolated_preview_shows_secondary_plan = true;
+    } else if let Some(ref body) = state.plan_content {
+        if source == PlanReviewSource::FileBacked {
+            agent.isolated_preview_shows_secondary_plan = false;
+        }
+        agent.persist_session_plan_body(body);
     }
     // Live present re-arms decision CTAs after a prior Approve/Quit and
     // clears Revise/Clarify in-flight so CTAs arm once. Restore must not

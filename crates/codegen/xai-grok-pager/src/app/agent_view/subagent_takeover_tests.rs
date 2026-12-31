@@ -91,12 +91,28 @@ fn viewer_keys_open_the_linked_child_from_subagent_and_message_rows() {
     ] {
         for chord in [&enter, &ctrl_f] {
             let mut parent = parent_selecting(block.clone(), owns_child);
-            let outcome = parent.handle_scrollback_key(chord, &registry);
+            let collapsed_tool = parent
+                .scrollback
+                .selected()
+                .and_then(|idx| parent.scrollback.entry(idx))
+                .is_some_and(|e| e.display_mode != DisplayMode::Expanded && e.block.is_tool_call());
+            let mut outcome = parent.handle_scrollback_key(chord, &registry);
             assert_eq!(
                 opens.then_some(CHILD_SID),
                 parent.active_subagent.as_deref(),
                 "{case}: {chord:?}"
             );
+            // Enter first expands a collapsed tool row in place. Once expanded,
+            // Enter opens the viewer, as Ctrl-F does directly.
+            if !opens && collapsed_tool && chord.code == KeyCode::Enter {
+                assert!(
+                    matches!(outcome, InputOutcome::Action(Action::Expand)),
+                    "{case}: {chord:?} gave {outcome:?}"
+                );
+                parent.expand_selected_hidden();
+                outcome = parent.handle_scrollback_key(chord, &registry);
+                assert_eq!(parent.active_subagent.as_deref(), None, "{case}: {chord:?}");
+            }
             assert!(
                 matches!(
                     (opens, &outcome),
@@ -320,8 +336,8 @@ fn takeover_draw_forwards_pending_hint_and_child_cursor() {
             .height
     );
 }
-/// A child view paints no `[L0]` button, even when its own registry could dispatch `/dashboard`.
-/// Inside the dashboard overlay the button stays as the way back.
+/// A nested child view paints no `[L0]` and no `[L1]`, even when its own registry could dispatch `/dashboard`.
+/// Inside the dashboard overlay the button stays as the way back and paints `[L1]`.
 #[test]
 fn takeover_shows_dashboard_button_only_inside_the_overlay() {
     let registry = ActionRegistry::defaults();
@@ -351,8 +367,12 @@ fn takeover_shows_dashboard_button_only_inside_the_overlay() {
         let text = buffer_text(&buf, area);
         assert_eq!(
             expect_button,
-            text.contains("[L0]"),
-            "in_overlay={in_overlay}: {text}"
+            text.contains("[L1]"),
+            "in_overlay={in_overlay}: overlay interior paints [L1]; nested child view paints no [L0] and no [L1]. {text}"
+        );
+        assert!(
+            !text.contains("[L0]"),
+            "in_overlay={in_overlay}: nested child view paints no [L0]. {text}"
         );
         let child = parent.subagent_view("child").expect("child view");
         assert_eq!(

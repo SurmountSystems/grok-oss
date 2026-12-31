@@ -264,7 +264,7 @@ fn init_tracing_simple(app_entrypoint: &'static str) {
             xai_grok_telemetry::otel_layer::OtelClientInfo {
                 client_name: "grok-pager",
                 client_version: xai_grok_version::VERSION,
-                service_version: env!("VERSION_WITH_COMMIT"),
+                service_version: startup_binary_identity::binary_version(),
                 app_entrypoint,
             },
             xai_grok_shell::agent::init::build_default_otel_layer_config(),
@@ -273,7 +273,7 @@ fn init_tracing_simple(app_entrypoint: &'static str) {
     xai_grok_telemetry::external::init(
         xai_grok_shell::agent::config::resolve_external_otel_config(
             xai_grok_telemetry::external::config::ExternalClientInfo {
-                service_version: env!("VERSION_WITH_COMMIT").to_owned(),
+                service_version: startup_binary_identity::binary_version().to_owned(),
                 client_version: xai_grok_version::VERSION.to_owned(),
                 app_entrypoint: app_entrypoint.to_owned(),
             },
@@ -1286,7 +1286,7 @@ async fn run_agent_command(
         eprintln!(
             "Grok OSS - v{}",
             xai_grok_version::display_version_with_commit(
-                env!("VERSION_WITH_COMMIT"),
+                startup_binary_identity::binary_version(),
                 xai_grok_update::channel_label(),
             )
         );
@@ -2033,7 +2033,7 @@ fn install_heap_profile_hooks() {
 fn print_cli_version(json: bool) -> Result<()> {
     if json {
         let payload = serde_json::json!(
-            { "currentVersion" : env!("VERSION_WITH_COMMIT"), "channel" :
+            { "currentVersion" : startup_binary_identity::binary_version(), "channel" :
             xai_grok_update::channel_name().unwrap_or("unknown"), }
         );
         println!("{}", serde_json::to_string(&payload)?);
@@ -2041,7 +2041,7 @@ fn print_cli_version(json: bool) -> Result<()> {
         println!(
             "{}",
             xai_grok_pager::client_identity::product_version_line(
-                env!("VERSION_WITH_COMMIT"),
+                startup_binary_identity::binary_version(),
                 xai_grok_update::channel_label(),
             )
         );
@@ -2120,7 +2120,7 @@ fn dispatch_doctor_if_requested(args: &PagerArgs) -> bool {
     true
 }
 fn main() {
-    xai_grok_version::set_full_version(env!("VERSION_WITH_COMMIT"));
+    xai_grok_version::set_full_version(startup_binary_identity::binary_version());
     xai_grok_shell::session_bus::listen::set_process_binary_identity(
         startup_binary_identity::binary_version(),
         startup_binary_identity::binary_built_at(),
@@ -2177,7 +2177,7 @@ fn main() {
     let _sentry_guard = xai_grok_telemetry::sentry::init(xai_grok_telemetry::sentry::Config {
         client: "grok-pager",
         client_version: PAGER_CLIENT_VERSION,
-        release: env!("VERSION_WITH_COMMIT"),
+        release: startup_binary_identity::binary_version(),
         disabled: xai_grok_shell::agent::config::is_error_reporting_disabled_sync(),
     });
     xai_grok_pager::docs::extract_user_guide_docs_for_command(
@@ -2195,7 +2195,7 @@ fn main() {
             eprintln!();
         }
         if !xai_crash_handler::install(xai_crash_handler::CrashHandlerConfig {
-            app_version: env!("VERSION_WITH_COMMIT").to_string(),
+            app_version: startup_binary_identity::binary_version().to_string(),
             crash_dir: crash_dir.clone(),
         }) {
             eprintln!(
@@ -2506,7 +2506,11 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
             Command::Login(login) => {
                 init_tracing_simple("cli");
                 let _otel_guard = xai_grok_telemetry::otel_layer::otel_guard();
+                #[cfg(feature = "openrouter")]
                 if login.openrouter {
+                    login
+                        .require_openrouter_feature()
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
                     let grok_home = xai_grok_shell::util::grok_home::grok_home();
                     xai_grok_shell::auth::openrouter::run_openrouter_login(
                         &grok_home,
@@ -2541,6 +2545,25 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
                         &refused,
                     )
                     .map_err(|err| anyhow::anyhow!("{err}"))?;
+                    match xai_grok_shell::auth::notify_limits_leader_of_new_pool_account(&grok_home)
+                    {
+                        xai_grok_shell::auth::NotifyNewPoolAccount::LeaderAccepted => {
+                            println!("The limits leader accepted the refresh for the new account.");
+                        }
+                        xai_grok_shell::auth::NotifyNewPoolAccount::NoLeaderRunning => {
+                            println!(
+                                "No limits leader is running. The new account will be polled when a grok-oss TUI starts."
+                            );
+                        }
+                        xai_grok_shell::auth::NotifyNewPoolAccount::TimedOut => {
+                            println!("The poll timed out. Login still succeeded.");
+                        }
+                        xai_grok_shell::auth::NotifyNewPoolAccount::UnreadableReply => {
+                            println!(
+                                "The limits leader reply could not be read. Login still succeeded."
+                            );
+                        }
+                    }
                     println!();
                     xai_grok_shell::instrumentation::finalize_and_exit(0);
                 }
@@ -2554,7 +2577,11 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
             }
             Command::Logout(logout) => {
                 init_tracing_simple("cli");
+                #[cfg(feature = "openrouter")]
                 if logout.openrouter {
+                    logout
+                        .require_openrouter_feature()
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
                     let grok_home = xai_grok_shell::util::grok_home::grok_home();
                     xai_grok_shell::auth::openrouter::run_openrouter_logout(&grok_home)
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -2948,7 +2975,10 @@ async fn run_update_command(
     );
     println!(
         "Grok OSS  {}",
-        xai_grok_update::format_build_id(env!("CARGO_PKG_VERSION"), env!("GROK_GIT_SHA"))
+        xai_grok_update::format_build_id(
+            env!("CARGO_PKG_VERSION"),
+            startup_binary_identity::git_sha(),
+        )
     );
     println!();
     println!("This fork does not auto-install updates (no SpaceXAI release channel).");

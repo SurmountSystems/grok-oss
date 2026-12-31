@@ -469,13 +469,14 @@ async fn messages_backend_advertises_inline_only_use_tool() {
 
             for backend in [
                 ApiBackend::Responses,
+                #[cfg(feature = "anthropic")]
                 ApiBackend::Messages,
                 ApiBackend::ChatCompletions,
             ] {
                 let mut config = actor.chat_state_handle.get_sampling_config().await.unwrap();
                 config.api_backend = backend.clone();
                 actor.chat_state_handle.update_sampling_config(config);
-                let hidden = backend == ApiBackend::Messages;
+                let hidden = backend.is_messages();
 
                 let definitions = actor.prepare_tool_definitions_inner().await;
                 let tool = &definitions

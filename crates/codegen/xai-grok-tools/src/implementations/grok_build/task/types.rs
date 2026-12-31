@@ -18,7 +18,8 @@
 //! All coordinator messages are funnelled through a single
 //! `SubagentEventSender` / `SubagentEvent` enum channel.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use educe::Educe;
 use tokio::sync::{mpsc, oneshot};
@@ -28,6 +29,15 @@ use xai_tool_types::{
 };
 
 use crate::register_resource;
+use crate::types::resources::{Resources, SharedResources};
+#[cfg(not(test))]
+use crate::types::resources::{SubagentReadOnly, SubagentWritePaths};
+#[cfg(test)]
+pub(crate) use crate::types::resources::{
+    SubagentReadOnly, SubagentWritePaths, WorktreeWriteSetCheck, WorktreeWriteSetRefusal,
+    newly_created_untracked_paths, try_refuse_worktree_write_set,
+    try_refuse_worktree_write_set_message,
+};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum SubagentOwner {
@@ -112,6 +122,10 @@ pub struct SubagentRequest {
     pub spawn_root: SpawnRootSpan,
     /// Model tool call that issued this spawn; `None` for harness-internal spawns.
     pub tool_call_id: Option<String>,
+    /// Assigned spawn write_paths for the child session bag. `None` or empty means no scoped write set.
+    pub write_paths: Option<Vec<String>>,
+    /// True when the child is ReadOnly. `None` means the spawn did not set the restriction.
+    pub read_only: Option<bool>,
 }
 
 #[derive(Debug, Default)]
@@ -165,6 +179,160 @@ impl SubagentRequest {
     pub fn awaits_in_foreground(&self) -> bool {
         !self.run_in_background && !self.await_to_completion
     }
+}
+
+/// Parent worktree facts taken before a child insert. Restored when the last
+/// live child for that parent bag finishes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ParentWriteSetSnapshot {
+    write_paths: Option<SubagentWritePaths>,
+    read_only: Option<SubagentReadOnly>,
+}
+
+struct ParentWriteSetBagState {
+    resources: SharedResources,
+    original: ParentWriteSetSnapshot,
+    live_children: usize,
+}
+
+#[derive(Default)]
+struct ParentWriteSetRestoreRegistry {
+    by_child: HashMap<String, usize>,
+    bags: HashMap<usize, ParentWriteSetBagState>,
+}
+
+fn parent_write_set_restore_registry() -> &'static Mutex<ParentWriteSetRestoreRegistry> {
+    static REGISTRY: OnceLock<Mutex<ParentWriteSetRestoreRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(ParentWriteSetRestoreRegistry::default()))
+}
+
+fn shared_resources_id(resources: &SharedResources) -> usize {
+    Arc::as_ptr(resources) as usize
+}
+
+fn lock_parent_write_set_restore_registry()
+-> std::sync::MutexGuard<'static, ParentWriteSetRestoreRegistry> {
+    parent_write_set_restore_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Snapshot the spawning session's current write-set facts.
+pub(crate) fn snapshot_parent_write_set(resources: &Resources) -> ParentWriteSetSnapshot {
+    ParentWriteSetSnapshot {
+        write_paths: resources.get::<SubagentWritePaths>().cloned(),
+        read_only: resources.get::<SubagentReadOnly>().copied(),
+    }
+}
+
+fn apply_parent_write_set_snapshot(resources: &mut Resources, snapshot: &ParentWriteSetSnapshot) {
+    match snapshot.write_paths.clone() {
+        Some(paths) => resources.insert(paths),
+        None => {
+            let _ = resources.remove::<SubagentWritePaths>();
+        }
+    }
+    match snapshot.read_only {
+        Some(flag) => resources.insert(flag),
+        None => {
+            let _ = resources.remove::<SubagentReadOnly>();
+        }
+    }
+}
+
+fn decrement_parent_write_set_bag(
+    registry: &mut ParentWriteSetRestoreRegistry,
+    bag_id: usize,
+) -> Option<ParentWriteSetBagState> {
+    let live = registry
+        .bags
+        .get_mut(&bag_id)?
+        .live_children
+        .saturating_sub(1);
+    if live == 0 {
+        return registry.bags.remove(&bag_id);
+    }
+    if let Some(bag) = registry.bags.get_mut(&bag_id) {
+        bag.live_children = live;
+    }
+    None
+}
+
+/// Record the parent bag and its facts from before this child's insert.
+/// The first child on a bag keeps that original snapshot; later children
+/// increment the live count. Re-registering the same child on the same bag
+/// is a no-op.
+pub(crate) fn register_parent_write_set_restore(
+    child_id: impl Into<String>,
+    resources: SharedResources,
+    snapshot: ParentWriteSetSnapshot,
+) {
+    let child_id = child_id.into();
+    let bag_id = shared_resources_id(&resources);
+    let mut registry = lock_parent_write_set_restore_registry();
+    if let Some(old_id) = registry.by_child.insert(child_id, bag_id) {
+        if old_id == bag_id {
+            return;
+        }
+        let _ = decrement_parent_write_set_bag(&mut registry, old_id);
+    }
+    let bag = registry
+        .bags
+        .entry(bag_id)
+        .or_insert_with(|| ParentWriteSetBagState {
+            resources,
+            original: snapshot,
+            live_children: 0,
+        });
+    bag.live_children = bag.live_children.saturating_add(1);
+}
+
+fn take_parent_write_set_restore(
+    child_id: &str,
+) -> Option<(SharedResources, ParentWriteSetSnapshot)> {
+    let mut registry = lock_parent_write_set_restore_registry();
+    let bag_id = registry.by_child.remove(child_id)?;
+    let finished = decrement_parent_write_set_bag(&mut registry, bag_id)?;
+    Some((finished.resources, finished.original))
+}
+
+fn apply_taken_parent_write_set_restore(
+    resources: SharedResources,
+    snapshot: ParentWriteSetSnapshot,
+) {
+    // Drop try_lock's borrow of `resources` before moving the Arc.
+    if let Ok(mut bag) = resources.try_lock() {
+        apply_parent_write_set_snapshot(&mut bag, &snapshot);
+        return;
+    }
+    tokio::spawn(async move {
+        let mut bag = resources.lock().await;
+        apply_parent_write_set_snapshot(&mut bag, &snapshot);
+    });
+}
+
+/// Restore the spawning session bag when this child is the last live child
+/// registered on that bag. Missing registry entry is a no-op. First caller
+/// for a child id wins.
+pub(crate) fn restore_parent_write_set_on_child_finish(child_id: &str) {
+    let Some((resources, snapshot)) = take_parent_write_set_restore(child_id) else {
+        return;
+    };
+    apply_taken_parent_write_set_restore(resources, snapshot);
+}
+
+/// Async restore for TaskTool waiters (ChannelBackend and reject paths).
+pub(crate) async fn restore_parent_write_set_on_child_finish_async(child_id: &str) {
+    let Some((resources, snapshot)) = take_parent_write_set_restore(child_id) else {
+        return;
+    };
+    // Drop try_lock's borrow of `resources` before awaiting lock.
+    if let Ok(mut bag) = resources.try_lock() {
+        apply_parent_write_set_snapshot(&mut bag, &snapshot);
+        return;
+    }
+    let mut bag = resources.lock().await;
+    apply_parent_write_set_snapshot(&mut bag, &snapshot);
 }
 
 /// Spawn command envelope owned by the coordinator mailbox.
@@ -1799,5 +1967,230 @@ mod tests {
                 },
             ))
             .unwrap();
+    }
+
+    #[test]
+    fn restore_parent_write_set_is_noop_when_unregistered() {
+        super::restore_parent_write_set_on_child_finish("never-registered-write-set");
+    }
+
+    #[test]
+    fn restore_parent_write_set_restores_prior_facts() {
+        let mut bag = crate::types::resources::Resources::new();
+        bag.insert(super::SubagentWritePaths(vec![std::path::PathBuf::from(
+            "/parent.rs",
+        )]));
+        let snapshot = super::snapshot_parent_write_set(&bag);
+        let shared = bag.into_shared();
+        {
+            let mut locked = shared.try_lock().expect("parent bag");
+            locked.insert(super::SubagentWritePaths(vec![std::path::PathBuf::from(
+                "/child.rs",
+            )]));
+            locked.insert(super::SubagentReadOnly(true));
+        }
+        super::register_parent_write_set_restore("restore-prior-child", shared.clone(), snapshot);
+        super::restore_parent_write_set_on_child_finish("restore-prior-child");
+        let locked = shared.try_lock().expect("parent bag after restore");
+        assert_eq!(
+            locked
+                .get::<super::SubagentWritePaths>()
+                .map(|paths| paths.0.clone()),
+            Some(vec![std::path::PathBuf::from("/parent.rs")]),
+            "parent bag must restore prior SubagentWritePaths when the child finishes"
+        );
+        assert!(
+            locked.get::<super::SubagentReadOnly>().is_none(),
+            "parent bag must drop a child-only SubagentReadOnly when the child finishes"
+        );
+    }
+
+    #[test]
+    fn restore_parent_write_set_waits_for_last_live_child() {
+        let bag = crate::types::resources::Resources::new();
+        let original = super::snapshot_parent_write_set(&bag);
+        let shared = bag.into_shared();
+        {
+            let mut locked = shared.try_lock().expect("parent bag");
+            locked.insert(super::SubagentWritePaths(vec![std::path::PathBuf::from(
+                "/first.rs",
+            )]));
+        }
+        super::register_parent_write_set_restore(
+            "restore-overlap-a",
+            shared.clone(),
+            original.clone(),
+        );
+        {
+            let mut locked = shared.try_lock().expect("parent bag");
+            locked.insert(super::SubagentWritePaths(vec![std::path::PathBuf::from(
+                "/second.rs",
+            )]));
+        }
+        super::register_parent_write_set_restore("restore-overlap-b", shared.clone(), original);
+        super::restore_parent_write_set_on_child_finish("restore-overlap-a");
+        {
+            let locked = shared.try_lock().expect("parent bag after first finish");
+            assert_eq!(
+                locked
+                    .get::<super::SubagentWritePaths>()
+                    .map(|paths| paths.0.clone()),
+                Some(vec![std::path::PathBuf::from("/second.rs")]),
+                "parent bag must stay scoped while another child is live"
+            );
+        }
+        super::restore_parent_write_set_on_child_finish("restore-overlap-b");
+        let locked = shared.try_lock().expect("parent bag after last finish");
+        assert!(
+            locked.get::<super::SubagentWritePaths>().is_none(),
+            "parent bag must restore original unconstrained facts when the last child finishes"
+        );
+    }
+
+    #[test]
+    fn coordinator_finish_child_restores_parent_write_set() {
+        let src = include_str!("coordinator.rs");
+        let finish = src
+            .find("fn finish_child(")
+            .expect("coordinator must define finish_child");
+        let body = src.get(finish..).expect("finish_child remainder");
+        let next_fn = body
+            .get(1..)
+            .and_then(|rest| rest.find("\n    fn "))
+            .map(|idx| idx.saturating_add(1))
+            .unwrap_or(body.len());
+        let finish_body = body.get(..next_fn).unwrap_or(body);
+        assert!(
+            finish_body.contains("restore_parent_write_set_on_child_finish"),
+            "finish_child must restore parent write-set facts when the child exits"
+        );
+    }
+
+    fn isolated_git_repo() -> tempfile::TempDir {
+        xai_test_utils::git::ensure_hermetic_git_on_path();
+        let dir = tempfile::TempDir::new().expect("temp git repo");
+        xai_test_utils::git::init_git_repo(dir.path());
+        std::fs::write(dir.path().join("tracked.txt"), "committed\n").expect("tracked file");
+        xai_test_utils::git::git_commit_all(dir.path(), "init");
+        dir
+    }
+
+    /// GitHub #367 requirement 2: a write set of one allowed path must reject a
+    /// new untracked file at the git root. Does not delete the stray file.
+    #[test]
+    fn subagent_shell_cannot_write_outside_assigned_write_set() {
+        let repo = isolated_git_repo();
+        let git_root = repo.path();
+        let allowed = git_root.join("src").join("allowed.rs");
+        std::fs::create_dir_all(allowed.parent().expect("src dir")).expect("src");
+        std::fs::write(&allowed, "fn allowed() {}\n").expect("allowed file");
+        let stray = git_root.join("then");
+        std::fs::write(&stray, "--- horizon /-- after = else ---\n").expect("stray then");
+
+        let porcelain = xai_test_utils::git::run_git(git_root, &["status", "--porcelain"]);
+        assert!(
+            porcelain.lines().any(|line| line.contains("then")),
+            "stray must be untracked at the git root: {porcelain}"
+        );
+
+        let assigned = super::SubagentWritePaths(vec![allowed.clone()]);
+        let before = std::collections::HashSet::new();
+        let after = std::collections::HashSet::from(["then".to_string()]);
+        let changed_paths = super::newly_created_untracked_paths(git_root, &before, &after);
+        assert_eq!(changed_paths, vec![stray.clone()]);
+        let check = super::WorktreeWriteSetCheck {
+            git_root,
+            write_paths: &assigned.0,
+            read_only: false,
+            changed_paths: &changed_paths,
+        };
+        let refuse = super::try_refuse_worktree_write_set(&check);
+        let _message_only: Option<String> = super::try_refuse_worktree_write_set_message(
+            git_root,
+            &assigned.0,
+            false,
+            &changed_paths,
+        );
+        let _refusal_ty: Option<super::WorktreeWriteSetRefusal> = refuse.clone();
+        assert!(
+            refuse.is_some(),
+            "write set of one allowed path must reject a new untracked file at the git root; helper returned None"
+        );
+        let refuse = refuse.expect("refusal");
+        assert!(
+            refuse.message.contains("then"),
+            "refusal must name the stray path: {}",
+            refuse.message
+        );
+        assert!(
+            refuse
+                .unexpected_paths
+                .iter()
+                .any(|path| path.file_name().is_some_and(|name| name == "then")),
+            "unexpected_paths must include then: {:?}",
+            refuse.unexpected_paths
+        );
+        assert!(
+            stray.is_file(),
+            "helper must not delete the stray file: {}",
+            stray.display()
+        );
+    }
+
+    /// GitHub #367 requirement 2: [`SubagentCapabilityMode::ReadOnly`] must
+    /// reject a worktree modification. Does not revert or delete the file.
+    #[test]
+    fn read_only_subagent_shell_cannot_modify_worktree() {
+        assert_eq!(
+            SubagentCapabilityMode::ReadOnly.as_str(),
+            "read-only",
+            "ReadOnly is tool-kind filtering at spawn; this helper is the bash-callable worktree check"
+        );
+        let repo = isolated_git_repo();
+        let git_root = repo.path();
+        let tracked = git_root.join("tracked.txt");
+        std::fs::write(&tracked, "modified by read-only shell\n").expect("modify tracked");
+
+        let porcelain = xai_test_utils::git::run_git(git_root, &["status", "--porcelain"]);
+        assert!(
+            porcelain.contains("tracked.txt"),
+            "read-only shell must have modified the worktree: {porcelain}"
+        );
+
+        let mode = SubagentCapabilityMode::ReadOnly;
+        let flags = super::SubagentReadOnly(mode == SubagentCapabilityMode::ReadOnly);
+        assert!(flags.0);
+        let changed_paths = [tracked.clone()];
+        let check = super::WorktreeWriteSetCheck {
+            git_root,
+            write_paths: &[],
+            read_only: flags.0,
+            changed_paths: &changed_paths,
+        };
+        let refuse = super::try_refuse_worktree_write_set(&check);
+        assert!(
+            refuse.is_some(),
+            "read-only mode must reject a worktree modification; helper returned None"
+        );
+        let refuse = refuse.expect("refusal");
+        assert!(
+            refuse.message.to_lowercase().contains("read-only")
+                || refuse.message.to_lowercase().contains("read only"),
+            "refusal must name read-only mode: {}",
+            refuse.message
+        );
+        assert!(
+            refuse
+                .unexpected_paths
+                .iter()
+                .any(|path| path.file_name().is_some_and(|name| name == "tracked.txt")),
+            "unexpected_paths must include tracked.txt: {:?}",
+            refuse.unexpected_paths
+        );
+        let body = std::fs::read_to_string(&tracked).expect("read tracked");
+        assert_eq!(
+            body, "modified by read-only shell\n",
+            "helper must not overwrite user work"
+        );
     }
 }

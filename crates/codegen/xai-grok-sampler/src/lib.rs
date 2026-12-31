@@ -25,6 +25,8 @@ pub mod exhausted_identity;
 pub mod handle;
 pub mod limits;
 pub mod metrics;
+#[cfg(feature = "google")]
+pub mod opencode_acp;
 pub mod pool_failover;
 pub mod prefer_live_primary;
 mod prewarm;
@@ -75,8 +77,8 @@ pub use retry::{
     retry_after_or_backoff, retry_backoff_with_jitter,
 };
 pub use sampling_log::AuthInfo;
-pub use stream::{
-    collect_response, first_token_wait, stream_chat_completions, stream_messages, stream_responses,
-};
+#[cfg(feature = "anthropic")]
+pub use stream::stream_messages;
+pub use stream::{collect_response, first_token_wait, stream_chat_completions, stream_responses};
 pub use types::RequestId;
 pub use xai_grok_sampling_types::ConversationGroupId;

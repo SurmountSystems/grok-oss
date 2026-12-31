@@ -348,11 +348,23 @@ impl From<&SamplingError> for SamplingErrorInfo {
             _ => None,
         };
 
+        // A reasoning-only stall at `crate::stream::SILENT_REASONING_IDLE` must
+        // not be resubmitted: another open stream would sit thinking past
+        // sixteen minutes. Text-stream idle (3600s) is not this bound.
+        let should_retry = match err {
+            SamplingError::IdleTimeout { elapsed_secs }
+                if *elapsed_secs == crate::stream::SILENT_REASONING_IDLE.as_secs() =>
+            {
+                Some(false)
+            }
+            _ => err.should_retry_header(),
+        };
+
         Self {
             kind,
             status_code,
             message,
-            should_retry: err.should_retry_header(),
+            should_retry,
             error_code,
             is_retryable,
             retry_after_secs,
@@ -579,6 +591,21 @@ mod tests {
         assert_eq!(info.kind, SamplingErrorKind::IdleTimeout);
         assert!(!info.is_retryable);
         assert!(info.message.contains("300s"));
+        assert_eq!(info.should_retry, None);
+    }
+
+    #[test]
+    fn fifteen_minute_reasoning_idle_timeout_sets_should_retry_false() {
+        let err = SamplingError::IdleTimeout {
+            elapsed_secs: crate::stream::SILENT_REASONING_IDLE.as_secs(),
+        };
+        let info = SamplingErrorInfo::from(&err);
+        assert_eq!(info.kind, SamplingErrorKind::IdleTimeout);
+        assert_eq!(
+            info.should_retry,
+            Some(false),
+            "a 15-minute reasoning-only idle must not be resubmitted"
+        );
     }
 
     #[test]

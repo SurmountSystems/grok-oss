@@ -27,17 +27,17 @@ const PAGER_E2E_ARGS: &[&str] = &["--yolo", "--trust", "--no-leader"];
 const SETUP_SENTINEL: &str = "GBT3703SETUP";
 const IMPLEMENT_SENTINEL: &str = "GBT3703IMPLEMENTED";
 
-/// Word-only approval footer (separator `"  |  "` from fullscreen paint).
-/// Unique vs card prose (`to approve,`) and vs a lone `"approve"`.
-const LABELED_APPROVE_CTA: &str = "approve  |  comment";
-/// Soft side pane footer. One space on each side of the pipe.
-const LABELED_APPROVE_CTA_SINGLE: &str = "approve | comment";
+/// Word-only approval footer (four spaces between words from fullscreen paint).
+/// Unique vs card prose (`to approve,`) and vs a lone `"Approve"`.
+const LABELED_APPROVE_CTA: &str = "Approve    Comment";
+/// Soft side pane footer. Two spaces between words, no pipe.
+const LABELED_APPROVE_CTA_SINGLE: &str = "Approve  Comment";
 /// Full four-CTA strip when the right pane is wide enough for separators.
-const LABELED_FOOTER_STRIP: &str = "approve  |  comment  |  revise  |  exit";
+const LABELED_FOOTER_STRIP: &str = "Approve    Comment    Revise    Exit";
 /// Soft side pane four-CTA strip.
-const LABELED_FOOTER_STRIP_SINGLE: &str = "approve | comment | revise | exit";
+const LABELED_FOOTER_STRIP_SINGLE: &str = "Approve  Comment  Revise  Exit";
 /// Narrow dock drops separators; still word-only, no letter prefixes.
-const NARROW_FOOTER_STRIP: &str = "approve comment revise exit";
+const NARROW_FOOTER_STRIP: &str = "Approve Comment Revise Exit";
 
 const PLAN_BODY: &str = "\
 # Plan GBT3703Repro
@@ -151,7 +151,7 @@ pub async fn assert_plan_approval_restored_after_resume() -> Result<()> {
         }
     }
     let screen = resumed.screen_contents();
-    if !screen.contains("approve") {
+    if !screen.contains("Approve") {
         bail!("expected approval primary action after resume\n{screen}");
     }
     // History was seeded before quit; plan body from disk is a stronger signal that the session was restored when chrome already covers the transcript
@@ -230,7 +230,7 @@ fn click_plan_approve_cta(harness: &mut PtyHarness) -> Result<()> {
         bail!("old letter-prefixed plan CTAs must not paint\n{screen}");
     }
     if screen.contains(LABELED_APPROVE_CTA_SINGLE) {
-        // Inset one cell into "approve" so the hit lands in the button rect.
+        // Inset one cell into "Approve" so the hit lands in the button rect.
         return click_screen_text(harness, LABELED_APPROVE_CTA_SINGLE, 0, 1)
             .context("click labeled Approve word");
     }

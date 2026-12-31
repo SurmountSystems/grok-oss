@@ -120,6 +120,22 @@ impl LimitsModalState {
         now: Timestamp,
         meter_source: Option<xai_grok_shell::auth::limits_pins::MeterSource>,
     ) -> Vec<String> {
+        let business_tab = self.window.active_tab == CREDITS_TAB;
+        let role = if business_tab {
+            xai_grok_shell::auth::SupergrokAccountRole::Business
+        } else {
+            xai_grok_shell::auth::SupergrokAccountRole::Personal
+        };
+        let fields = account_billing_fields(role);
+        if pooled_business_layout(&self.snapshot, business_tab) {
+            let mut lines = overview_section_lines(role, Some(&self.snapshot), &fields, now);
+            if let Some(report) = self.snapshot.pool_usage.as_ref() {
+                lines.extend(super::accounts_tab::accounts_tab_lines_from_pool_seats(
+                    pooled_business_seat_rows(report, now),
+                ));
+            }
+            return lines;
+        }
         let mut body = format_limits_detail_with_meter_source(&self.snapshot, meter_source);
         if let Some(reset) = earliest_reset_at(&self.snapshot) {
             let countdown = format_reset_countdown(now, reset);
@@ -136,9 +152,15 @@ impl LimitsModalState {
                 }
             })
             .collect();
+        lines.extend(overview_section_lines(
+            role,
+            Some(&self.snapshot),
+            &fields,
+            now,
+        ));
         lines.extend(super_grok_pool_section_lines(
             &self.snapshot,
-            self.window.active_tab == CREDITS_TAB,
+            business_tab,
             now,
         ));
         lines
@@ -196,6 +218,7 @@ fn super_grok_pool_section_lines(
     let include_plan_on_rows = heading == "Account pool:";
     let total = tab_pool_total(report, &accounts);
     let header_reset = accounts.iter().filter_map(|acct| acct.next_reset).min();
+    let email_width = pool_email_width(&accounts);
     let mut lines = vec![
         String::new(),
         heading,
@@ -215,6 +238,7 @@ fn super_grok_pool_section_lines(
                 include_plan_on_rows,
                 now,
                 header_reset,
+                email_width,
             ));
         }
     }
@@ -383,18 +407,17 @@ fn remaining_percent_from_used(used_pct: Option<f64>) -> Option<u8> {
     Some(100u8.saturating_sub(used))
 }
 
-fn compact_pool_bar(used_pct: Option<f64>) -> String {
-    const WIDTH: u16 = 8;
+fn pool_bar_cells(used_pct: Option<f64>, width: u16) -> String {
     let fill = used_pct
         .filter(|pct| pct.is_finite())
         .map(|pct| (pct as f32 / 100.0).clamp(0.0, 1.0))
         .unwrap_or(0.0);
-    let total_eighths = (fill * f32::from(WIDTH) * 8.0).round() as u16;
-    let full = (total_eighths / 8).min(WIDTH);
+    let total_eighths = (fill * f32::from(width) * 8.0).round() as u16;
+    let full = (total_eighths / 8).min(width);
     let remainder = (total_eighths % 8) as usize;
     const BLOCKS: [&str; 9] = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"];
     let mut inner = String::new();
-    for i in 0..WIDTH {
+    for i in 0..width {
         if i < full {
             inner.push('█');
         } else if i == full && remainder > 0 {
@@ -404,7 +427,202 @@ fn compact_pool_bar(used_pct: Option<f64>) -> String {
             inner.push('░');
         }
     }
-    format!("[{inner}]")
+    inner
+}
+
+fn compact_pool_bar(used_pct: Option<f64>) -> String {
+    format!("[{}]", pool_bar_cells(used_pct, 8))
+}
+
+fn overview_used_bar(used_pct: Option<f64>, expected_pct: Option<f64>) -> String {
+    const WIDTH: u16 = 20;
+    let mut inner: Vec<char> = pool_bar_cells(used_pct, WIDTH).chars().collect();
+    if let Some(expected) = expected_pct.filter(|pct| pct.is_finite()) {
+        let tick = (expected / 100.0 * f64::from(WIDTH)).round() as usize;
+        if let Some(cell) = inner.get_mut(tick) {
+            *cell = '|';
+        }
+    }
+    format!("[{}]", inner.iter().collect::<String>())
+}
+
+fn overview_bar_line(
+    used_pct: Option<f64>,
+    expected_pct: Option<f64>,
+    used_and_remaining: bool,
+) -> String {
+    let bar = overview_used_bar(used_pct, expected_pct);
+    match remaining_percent_from_used(used_pct) {
+        Some(remaining) if used_and_remaining => {
+            let used = used_pct
+                .filter(|pct| pct.is_finite())
+                .map(|pct| pct.round() as i64)
+                .unwrap_or(0);
+            format!("{bar}  {used}% used · {remaining}% remaining")
+        }
+        Some(pct) => format!("{bar}  {pct}% remaining"),
+        None => bar,
+    }
+}
+
+/// Pooled Business tab body: Overview then Accounts (N pooled). No dump, no
+/// Account-pool section.
+fn pooled_business_layout(snap: &LimitsSnapshot, business_tab: bool) -> bool {
+    business_tab
+        && snap
+            .pool_usage
+            .as_ref()
+            .is_some_and(|report| report.mode == "pooled")
+}
+
+fn period_word_from_accounts(
+    accounts: &[&xai_grok_shell::auth::PoolAccountUsage],
+) -> Option<&'static str> {
+    if accounts.is_empty() {
+        return None;
+    }
+    let weekly = accounts.iter().all(|acct| acct.period == "weekly");
+    let monthly = accounts.iter().all(|acct| acct.period == "monthly");
+    if weekly {
+        Some("week")
+    } else if monthly {
+        Some("month")
+    } else {
+        None
+    }
+}
+
+fn format_pace_line(
+    pace: &str,
+    pace_points: Option<i64>,
+    expected_pct: Option<f64>,
+    period_word: Option<&str>,
+) -> Option<String> {
+    let expected = expected_pct.filter(|pct| pct.is_finite())?;
+    if pace == "unknown" {
+        return None;
+    }
+    let elapsed = expected.round().clamp(0.0, 100.0) as i64;
+    let elapsed_clause = match period_word {
+        Some(period) => format!("{elapsed}% of {period} elapsed"),
+        None => format!("{elapsed}% elapsed"),
+    };
+    let n = pace_points.unwrap_or(0);
+    let body = if n == 0 || pace == "on_pace" {
+        format!("Pace: on pace ({elapsed_clause})")
+    } else if pace == "ahead" {
+        format!("Pace: {n}% ahead of pace ({elapsed_clause})")
+    } else if pace == "behind" {
+        format!("Pace: {n}% under pace ({elapsed_clause})")
+    } else {
+        return None;
+    };
+    Some(body)
+}
+
+fn overview_section_lines(
+    role: xai_grok_shell::auth::SupergrokAccountRole,
+    snap: Option<&LimitsSnapshot>,
+    fields: &AccountBillingFields,
+    now: Timestamp,
+) -> Vec<String> {
+    let business = role == xai_grok_shell::auth::SupergrokAccountRole::Business;
+    let pooled = snap.is_some_and(|s| pooled_business_layout(s, business));
+    let (used_pct, expected_pct, pace, pace_points, period_word) = if business {
+        match snap
+            .and_then(|s| s.pool_usage.as_ref())
+            .filter(|r| r.mode == "pooled")
+        {
+            Some(report) => {
+                let accounts: Vec<&xai_grok_shell::auth::PoolAccountUsage> = report
+                    .accounts
+                    .iter()
+                    .filter(|acct| pool_account_belongs_on_tab(acct, true))
+                    .collect();
+                if accounts.is_empty() {
+                    (fields.usage_pct, None, "unknown", None, None)
+                } else {
+                    let total = tab_pool_total(report, &accounts);
+                    (
+                        total.used_pct.or(fields.usage_pct),
+                        total.expected_pct,
+                        total.pace,
+                        total.pace_points,
+                        period_word_from_accounts(&accounts),
+                    )
+                }
+            }
+            None => (fields.usage_pct, None, "unknown", None, None),
+        }
+    } else {
+        (fields.usage_pct, None, "unknown", None, None)
+    };
+    if used_pct.is_none() && expected_pct.is_none() {
+        return Vec::new();
+    }
+    // Unknown pace keeps the 20-cell used bar and omits the elapsed tick.
+    let tick_pct = if pace == "unknown" {
+        None
+    } else {
+        expected_pct
+    };
+    let mut lines = vec![
+        "Overview".to_string(),
+        overview_bar_line(used_pct, tick_pct, pooled),
+    ];
+    if let Some(pace_line) = format_pace_line(pace, pace_points, expected_pct, period_word) {
+        lines.push(pace_line);
+    }
+    if pooled {
+        if let Some(reset) = snap.and_then(|s| pool_header_reset_for_tab(s, true)) {
+            lines.push(format!("Resets in: {}", format_reset_countdown(now, reset)));
+        }
+        if let Some(cents) = fields.prepaid_cents {
+            lines.push(format!(
+                "Prepaid balance: {}",
+                format_heavy_row_prepaid_dollars(cents)
+            ));
+        }
+    }
+    lines
+}
+
+fn format_compact_reset(now: Timestamp, reset_at: Timestamp) -> String {
+    let remaining = reset_at - now;
+    let total_secs = remaining.as_secs().max(0) as u64;
+    let days = total_secs / 86_400;
+    let hours = (total_secs % 86_400) / 3_600;
+    format!("{days}d {hours}h")
+}
+
+fn pool_email_width(accounts: &[&xai_grok_shell::auth::PoolAccountUsage]) -> usize {
+    accounts
+        .iter()
+        .map(|acct| acct.account.chars().count())
+        .max()
+        .unwrap_or(0)
+}
+
+fn pad_email(email: &str, width: usize) -> String {
+    let w = email.chars().count();
+    if w >= width {
+        email.to_string()
+    } else {
+        format!("{email}{}", " ".repeat(width - w))
+    }
+}
+
+fn seat_remaining_n(acct: &xai_grok_shell::auth::PoolAccountUsage) -> Option<i64> {
+    match acct.remaining_pct {
+        Some(pct) => Some(pct),
+        None => remaining_percent_from_used(acct.used_pct).map(i64::from),
+    }
+}
+
+fn seat_used_n(used_pct: Option<f64>) -> Option<i64> {
+    used_pct
+        .filter(|pct| pct.is_finite())
+        .map(|pct| pct.round() as i64)
 }
 
 fn format_pool_account_row(
@@ -412,37 +630,58 @@ fn format_pool_account_row(
     include_plan: bool,
     now: Timestamp,
     header_reset: Option<Timestamp>,
+    email_width: usize,
 ) -> String {
-    let used = pool_used_phrase(acct.used_pct);
-    let remaining = match acct.remaining_pct {
-        Some(_) => pool_remaining_phrase(acct.remaining_pct),
-        None => remaining_percent_from_used(acct.used_pct)
-            .map(|pct| format!("{pct}% remaining"))
-            .unwrap_or_else(|| pool_remaining_phrase(None)),
-    };
+    let marker = if acct.live { '▸' } else { ' ' };
+    let email = pad_email(&acct.account, email_width);
     let bar = compact_pool_bar(acct.used_pct);
-    let plan_bit = if include_plan {
+    let prefix = format!("{marker}{}  {email}  {bar}", acct.order);
+    let remaining_n = seat_remaining_n(acct);
+    let remaining_uniform = match remaining_n {
+        Some(pct) => format!("{pct}% remaining"),
+        None => pool_remaining_phrase(None),
+    };
+    let remaining_compact = match remaining_n {
+        Some(pct) => format!("{pct}% left"),
+        None => pool_remaining_phrase(None),
+    };
+    let used_uniform = pool_used_phrase(acct.used_pct);
+    let used_compact = match seat_used_n(acct.used_pct) {
+        Some(pct) => format!("{pct}%"),
+        None => "used unknown".to_string(),
+    };
+    let plan_label = if include_plan {
         acct.plan
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|plan| format!("  {plan}"))
-            .unwrap_or_default()
     } else {
-        String::new()
+        None
     };
-    let current = if acct.live { "  (current)" } else { "" };
-    let reset_bit = match (acct.next_reset, header_reset) {
-        (Some(seat), Some(header)) if seat != header => {
-            format!("  {}", format_reset_countdown(now, seat))
+    let extra_reset = match (acct.next_reset, header_reset) {
+        (Some(seat), Some(header)) if seat != header => Some(format_compact_reset(now, seat)),
+        (Some(seat), None) => Some(format_compact_reset(now, seat)),
+        _ => None,
+    };
+    let compact = plan_label.is_some() || extra_reset.is_some();
+    if compact {
+        let mut tail = format!(" {remaining_compact} {used_compact}");
+        if acct.live {
+            tail.push_str(" (current)");
         }
-        (Some(seat), None) => format!("  {}", format_reset_countdown(now, seat)),
-        _ => String::new(),
-    };
-    format!(
-        "  {}  {}{current}{plan_bit} {bar} {used} {remaining}{reset_bit}",
-        acct.order, acct.account
-    )
+        if let Some(plan) = plan_label {
+            tail.push(' ');
+            tail.push_str(plan);
+        }
+        if let Some(reset) = extra_reset {
+            tail.push(' ');
+            tail.push_str(&reset);
+        }
+        format!("{prefix}{tail}")
+    } else {
+        let current = if acct.live { "  (current)" } else { "" };
+        format!("{prefix}  {remaining_uniform}  {used_uniform}{current}")
+    }
 }
 
 /// Business-tab Accounts seat lines. Same `format_pool_account_row` as the
@@ -459,25 +698,24 @@ fn pooled_business_seat_rows(
     let plans: Vec<Option<&str>> = accounts.iter().map(|acct| acct.plan.as_deref()).collect();
     let include_plan = pool_heading(&plans) == "Account pool:";
     let header_reset = accounts.iter().filter_map(|acct| acct.next_reset).min();
+    let email_width = pool_email_width(&accounts);
     accounts
         .into_iter()
-        .map(|acct| format_pool_account_row(acct, include_plan, now, header_reset))
+        .map(|acct| format_pool_account_row(acct, include_plan, now, header_reset, email_width))
         .collect()
 }
 
 fn format_pool_total_row(total: &xai_grok_shell::auth::PoolTotalUsage) -> String {
     let used = pool_used_phrase(total.used_pct);
-    let remaining = remaining_percent_from_used(total.used_pct)
-        .map(|pct| format!("{pct}% remaining"))
-        .unwrap_or_else(|| "remaining unknown".to_string());
-    format!(
-        "  total  {} known  {used}  {remaining}",
-        total.known_accounts
-    )
+    format!("  total  {} known  {used}", total.known_accounts)
 }
 
 fn is_pool_seat_row(text: &str) -> bool {
     let rest = text.trim_start();
+    let rest = rest
+        .strip_prefix('▸')
+        .or_else(|| rest.strip_prefix('>'))
+        .unwrap_or(rest);
     rest.starts_with(|c: char| c.is_ascii_digit())
         && rest.contains('@')
         && rest.contains('[')
@@ -625,8 +863,8 @@ pub(crate) fn format_remaining_cents_as_dollars(cents: i64) -> String {
     if negative { format!("-{body}") } else { body }
 }
 
-/// SuperGrok dollar credits on the Heavy row. Known zero is `$0.00`.
-/// A missing reading is not painted and is not `$0`.
+/// SuperGrok dollar credits on the Heavy row and Credits prepaid line.
+/// Known zero is `$0.00`. A missing reading is not painted and is not `$0`.
 fn format_heavy_row_prepaid_dollars(cents: i64) -> String {
     let negative = cents < 0;
     let abs_cents = cents.unsigned_abs();
@@ -1169,17 +1407,24 @@ fn heavy_row_line(
 ) -> String {
     let plan = detected_plan_for_account_tab(role);
     let mut line = account_plan_row_title(role, plan.as_deref());
-    let usage = if role == xai_grok_shell::auth::SupergrokAccountRole::Business {
+    let is_business = role == xai_grok_shell::auth::SupergrokAccountRole::Business;
+    let usage = if is_business {
         pooled_used_pct.or(fields.usage_pct)
     } else {
         fields.usage_pct
     };
-    if let Some(remaining) = remaining_percent_from_used(usage) {
-        line.push_str(&format!("  {remaining}% remaining"));
+    let overview_owns_remaining = is_business && usage.is_some();
+    let credits_owns_dollars = is_business && fields.prepaid_cents.is_some();
+    if !overview_owns_remaining {
+        if let Some(remaining) = remaining_percent_from_used(usage) {
+            line.push_str(&format!("  {remaining}% remaining"));
+        }
     }
-    if let Some(cents) = fields.prepaid_cents {
-        line.push_str("  ");
-        line.push_str(&format_heavy_row_prepaid_dollars(cents));
+    if !credits_owns_dollars {
+        if let Some(cents) = fields.prepaid_cents {
+            line.push_str("  ");
+            line.push_str(&format_heavy_row_prepaid_dollars(cents));
+        }
     }
     line
 }
@@ -1197,7 +1442,17 @@ fn account_section_lines(
             None
         }
     });
-    let mut lines = vec!["Limits".to_string()];
+    let mut lines = overview_section_lines(role, snap, &fields, now);
+    let pooled_business = snap.is_some_and(|s| {
+        pooled_business_layout(
+            s,
+            role == xai_grok_shell::auth::SupergrokAccountRole::Business,
+        )
+    });
+    if pooled_business {
+        return lines;
+    }
+    lines.push("Limits".to_string());
     if !account_has_live_session(role) {
         lines.push(missing_session_line(role).to_string());
     }
@@ -1222,8 +1477,12 @@ fn account_section_lines(
             ));
         }
     }
-    if let Some(figure) = limits_percent_figure(pooled.or(fields.usage_pct)) {
-        lines.push(format!("  Included usage: {figure}"));
+    let pooled_business =
+        role == xai_grok_shell::auth::SupergrokAccountRole::Business && pooled.is_some();
+    if !pooled_business {
+        if let Some(figure) = limits_percent_figure(pooled.or(fields.usage_pct)) {
+            lines.push(format!("  Included usage: {figure}"));
+        }
     }
     if let Some(flag) = fields.unified {
         lines.push(format!("  is_unified_billing_user: {flag}"));
@@ -1232,7 +1491,7 @@ fn account_section_lines(
     if let Some(cents) = fields.prepaid_cents {
         lines.push(format!(
             "  Prepaid balance: {}",
-            format_remaining_cents_as_dollars(cents)
+            format_heavy_row_prepaid_dollars(cents)
         ));
     }
     lines
@@ -1833,26 +2092,13 @@ pub fn render_limits_modal(
         sizing,
         fold_info: None,
     };
-    let Some(mca) = modal_window::render_modal_window(buf, area, &mut state.window, &config, theme)
-    else {
-        state.use_limits_hit = None;
-        return;
-    };
-    // Record the footer letters, not only the shortcut id. `Use credits`
-    // shares that id. `Using limits` is a status, not this control. A click
-    // that already asked for included limits, when this request cannot draw
-    // them, takes the control off the card.
-    state.use_limits_hit = use_limits_control_rect(buf, &shortcuts, &state.window.shortcut_hits);
-    let content = mca.content;
-    if content.width == 0 || content.height == 0 {
-        return;
-    }
+    let wrap_width = modal_window::modal_content_wrap_width(area, &sizing);
 
     // Word-wrap plain content to content width so long notes do not mid-word
     // truncate at the chrome edge (dogfood: shared-pool note cut at "person").
     // Detect the included-allowance meter on the unwrapped line: wrap can
     // split "Included ... allowance:" from "% used" and would skip the bar.
-    let width = content.width as usize;
+    let width = wrap_width;
     // Header chip, footer, used percent, and remaining bar share this
     // predicate. An Included pin is true even beside a Team JWT. Without
     // that pin, a Team JWT with no live personal SuperGrok session is false.
@@ -1902,12 +2148,7 @@ pub fn render_limits_modal(
     } else {
         None
     };
-    let pooled_credits = on_credits_tab
-        && state
-            .snapshot
-            .pool_usage
-            .as_ref()
-            .is_some_and(|report| report.mode == "pooled");
+    let pooled_credits = pooled_business_layout(&state.snapshot, on_credits_tab);
     let account_lines = if on_credits_tab {
         match state.snapshot.pool_usage.as_ref() {
             Some(report) if report.mode == "pooled" => {
@@ -1921,26 +2162,32 @@ pub fn render_limits_modal(
         super::accounts_tab::accounts_tab_lines_from_home()
     };
     let account_count = account_lines.len();
-    let mut body = account_lines;
-    body.append(&mut sections);
-    if !draws_included {
-        body.insert(
-            account_count + section_count,
-            "Included limits are not being drawn for the next request.".to_string(),
-        );
-    }
-    let mut pool_lines = super_grok_pool_section_lines(&state.snapshot, on_credits_tab, now);
-    if pooled_credits {
-        // Accounts already lists each seat once. Repeating them under
-        // Account pool wraps the same email onto a second painted row.
-        pool_lines.retain(|line| !is_pool_seat_row(line));
-    }
-    body.extend(pool_lines);
-    let mut account_display_len = 0usize;
-    let mut section_display_len = 0usize;
+    let mut body = if pooled_credits {
+        let mut body = sections;
+        body.extend(account_lines);
+        body
+    } else {
+        let mut body = account_lines;
+        body.append(&mut sections);
+        if !draws_included {
+            body.insert(
+                account_count + section_count,
+                "Included limits are not being drawn for the next request.".to_string(),
+            );
+        }
+        let pool_lines = super_grok_pool_section_lines(&state.snapshot, on_credits_tab, now);
+        body.extend(pool_lines);
+        body
+    };
+    let mut section_display_start = 0usize;
+    let mut section_display_end = 0usize;
+    let mut saw_section = false;
     for (index, raw) in body.into_iter().enumerate() {
-        let is_account = index < account_count;
-        let is_section = index >= account_count && index < account_count + section_count;
+        let is_section = if pooled_credits {
+            index < section_count
+        } else {
+            index >= account_count && index < account_count + section_count
+        };
         let is_allowance_meter = is_included_allowance_used_line(&raw);
         let is_included_usage = raw.contains("Included usage:");
         // The fail-open printout note is required in CLI / JSON notes before
@@ -1954,10 +2201,8 @@ pub fn render_limits_modal(
         } else {
             raw
         };
+        let before = display_lines.len();
         display_lines.extend(wrap_plain_line(&display_src, width));
-        if is_account {
-            account_display_len = display_lines.len();
-        }
         // The bar follows included usage on the Limits tab. The Credits tab
         // does not get the track. Remaining fraction is what primary_bar stores.
         if primary_bar.is_some()
@@ -1969,8 +2214,34 @@ pub fn render_limits_modal(
             injected_bar = true;
         }
         if is_section {
-            section_display_len = display_lines.len();
+            if !saw_section {
+                section_display_start = before;
+                saw_section = true;
+            }
+            section_display_end = display_lines.len();
         }
+    }
+
+    let content_rows = u16::try_from(display_lines.len()).unwrap_or(u16::MAX);
+    let Some(mca) = modal_window::render_modal_window_for_content(
+        buf,
+        area,
+        &mut state.window,
+        &config,
+        theme,
+        content_rows,
+    ) else {
+        state.use_limits_hit = None;
+        return;
+    };
+    // Record the footer letters, not only the shortcut id. `Use credits`
+    // shares that id. `Using limits` is a status, not this control. A click
+    // that already asked for included limits, when this request cannot draw
+    // them, takes the control off the card.
+    state.use_limits_hit = use_limits_control_rect(buf, &shortcuts, &state.window.shortcut_hits);
+    let content = mca.content;
+    if content.width == 0 || content.height == 0 {
+        return;
     }
 
     if state.open_to_pool {
@@ -1998,7 +2269,7 @@ pub fn render_limits_modal(
             break;
         }
         let section_row =
-            display_index >= account_display_len && display_index < section_display_len;
+            display_index >= section_display_start && display_index < section_display_end;
         display_index = display_index.saturating_add(1);
         if section_row {
             section_rows.push(y);
@@ -2184,7 +2455,7 @@ mod tests {
         let mut in_accounts = false;
         for line in painted.lines() {
             let inner = inner_card_line(line);
-            if inner == "Accounts" {
+            if inner == "Accounts" || inner.starts_with("Accounts (") {
                 in_accounts = true;
                 out.push(inner.to_string());
                 continue;
@@ -2413,13 +2684,14 @@ mod tests {
         assert!(
             row2.contains("2  bo...@example.com")
                 && has_compact_progress_bar(row2)
-                && row2.contains("50% used")
+                && row2.contains("50% left")
                 && row2.contains("50%")
+                && !row2.contains("50% used")
                 && !row2.contains("(current)")
                 && !row2.contains("live")
                 && !row2.contains("on pace")
                 && !has_raw_iso_timestamp(row2),
-            "second account row must be compact and must not be marked current: {row2}"
+            "second account row must be compact 50% left 50% and must not be marked current: {row2}"
         );
         let pool = pool_section_text(&joined);
         assert!(
@@ -2431,8 +2703,8 @@ mod tests {
             "the seat that matches the header reset must not repeat it: {row1}"
         );
         assert!(
-            row2.contains("13d 12h 0m 0s"),
-            "the seat whose reset differs from the header must show its own relative countdown: {row2}"
+            row2.contains("13d 12h") && !row2.contains("13d 12h 0m 0s"),
+            "the seat whose reset differs from the header must show compact 13d 12h: {row2}"
         );
         assert!(
             joined.contains("total  2 known")
@@ -2465,16 +2737,6 @@ mod tests {
                 .with_pool_usage(report);
         let state = LimitsModalState::new(snap);
         let lines = state.content_lines(now);
-        let joined = lines.join("\n");
-        let heading = lines
-            .iter()
-            .position(|line| line.contains(" pool:"))
-            .expect("pool heading");
-        assert_eq!(
-            lines[heading].trim(),
-            "Account pool:",
-            "mixed config labels show Account pool: {joined}"
-        );
         let row1 = lines
             .iter()
             .find(|line| line.contains("al...@example.com"))
@@ -2499,6 +2761,64 @@ mod tests {
             !row2.contains("Cursor Ultra"),
             "second row must not carry the other slot's plan: {row2}"
         );
+        let live_bar = compact_pool_bar(Some(62.0));
+        let other_bar = compact_pool_bar(Some(50.0));
+        let live_expected =
+            format!("▸1  al...@example.com  {live_bar} 38% left 62% (current) Cursor Ultra");
+        let other_expected =
+            format!(" 2  bo...@example.com  {other_bar} 50% left 50% SuperGrok Heavy 13d 12h");
+        assert_eq!(
+            live_expected.chars().count(),
+            69,
+            "mixed live compact row is 69 chars: {live_expected:?}"
+        );
+        assert_eq!(
+            other_expected.chars().count(),
+            70,
+            "mixed non-live compact row is 70 chars: {other_expected:?}"
+        );
+        assert_eq!(
+            row1.as_str(),
+            live_expected.as_str(),
+            "mixed live compact row must match the 69-char string: {row1}"
+        );
+        assert_eq!(
+            row2.as_str(),
+            other_expected.as_str(),
+            "mixed non-live compact row must match the 70-char string: {row2}"
+        );
+        let mut team_report = fixture_pooled_report();
+        team_report.accounts[0].plan = Some("Cursor Ultra".into());
+        team_report.accounts[1].plan = Some("SuperGrok Heavy".into());
+        for acct in &mut team_report.accounts {
+            acct.principal_type = Some("Team".into());
+            acct.team_id = Some(EXAMPLE_BUSINESS_TEAM_ID.into());
+        }
+        let (paint_snap, paint_now) = snapshot_with_pool(team_report);
+        for width in [80_u16, 88, 93] {
+            let mut paint_state = LimitsModalState::new(paint_snap.clone());
+            let painted =
+                paint_limits_tab_at_size(&mut paint_state, CREDITS_TAB, paint_now, width, 50);
+            assert!(
+                painted.contains(&live_expected),
+                "mixed live compact row must paint at {width}: {live_expected}\n{painted}"
+            );
+            assert!(
+                painted.contains(&other_expected),
+                "mixed non-live compact row must paint at {width}: {other_expected}\n{painted}"
+            );
+            for account in ["al...@example.com", "bo...@example.com"] {
+                let hits: Vec<&str> = painted
+                    .lines()
+                    .filter(|line| line.contains(account))
+                    .collect();
+                assert_eq!(
+                    hits.len(),
+                    1,
+                    "mixed seat {account} must be one line at {width}:\n{painted}"
+                );
+            }
+        }
     }
 
     const EXAMPLE_BUSINESS_TEAM_ID: &str = "team-example-1";
@@ -2572,6 +2892,22 @@ mod tests {
             Some(start) => lines[start..].join("\n"),
             None => String::new(),
         }
+    }
+
+    /// Seat rows from Personal pool dump or Business `Accounts (N pooled)`.
+    fn content_seat_list(text: &str) -> String {
+        text.lines()
+            .filter(|line| is_pool_seat_row(inner_card_line(line)))
+            .map(|line| inner_card_line(line).to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Display column of `needle`. `▸` is unicode-width 1 in this crate, so
+    /// each char is one column. `str::find` is a UTF-8 byte index (`▸` is
+    /// three bytes, space is one) and must not be used to align `[`.
+    fn display_col_of(line: &str, needle: char) -> Option<usize> {
+        line.chars().position(|ch| ch == needle)
     }
 
     fn has_compact_progress_bar(line: &str) -> bool {
@@ -2676,7 +3012,7 @@ mod tests {
     fn business_tab_omits_personal_pool_rows() {
         let (snap, now) = snapshot_with_pool(mixed_personal_and_team_pool_report());
         let mut state = LimitsModalState::new(snap);
-        let owed = "the Business tab lists pool rows whose principal_type is Team or that carry a team_id, omits the personal User row, and totals only those Business rows";
+        let owed = "the Business tab lists pool rows whose principal_type is Team or that carry a team_id, omits the personal User row, and proves the filter with Accounts (N pooled) rather than a total-known line";
         let content = content_for_tab(&mut state, CREDITS_TAB, now);
         assert!(
             content.contains(TEAM_POOL_ACCOUNT),
@@ -2687,8 +3023,8 @@ mod tests {
             "{owed}. content_lines must omit the personal User row:\n{content}"
         );
         assert!(
-            content.contains("total  1 known"),
-            "{owed}. content_lines total uses only Business rows, not the full pool:\n{content}"
+            content.contains("Accounts (1 pooled)"),
+            "{owed}. content_lines proves the Business filter via Accounts (1 pooled):\n{content}"
         );
         assert!(
             !content.contains("total  2 known"),
@@ -2704,8 +3040,8 @@ mod tests {
             "{owed}. painted Business tab must omit the personal User row:\n{painted}"
         );
         assert!(
-            painted.contains("total  1 known"),
-            "{owed}. painted total uses only Business rows:\n{painted}"
+            painted.contains("Accounts (1 pooled)"),
+            "{owed}. painted Business tab proves the filter via Accounts (1 pooled):\n{painted}"
         );
         assert!(
             !painted.contains("total  2 known"),
@@ -2721,30 +3057,30 @@ mod tests {
         let owed = "Personal and Business tabs are not identical copies of the full pool. Each tab lists only its own pool rows.";
         let personal_content = content_for_tab(&mut state, LIMITS_TAB, now);
         let business_content = content_for_tab(&mut state, CREDITS_TAB, now);
-        let personal_pool = pool_section_text(&personal_content);
-        let business_pool = pool_section_text(&business_content);
+        let personal_seats = content_seat_list(&personal_content);
+        let business_seats = content_seat_list(&business_content);
         assert!(
-            !personal_pool.is_empty() && !business_pool.is_empty(),
-            "{owed}. both tabs must still have a pool section:\npersonal:\n{personal_content}\nbusiness:\n{business_content}"
+            !personal_seats.is_empty() && !business_seats.is_empty(),
+            "{owed}. both tabs must still list seats:\npersonal:\n{personal_content}\nbusiness:\n{business_content}"
         );
         assert_ne!(
-            personal_pool, business_pool,
-            "{owed}. content_lines pool sections must differ:\npersonal:\n{personal_pool}\nbusiness:\n{business_pool}"
+            personal_seats, business_seats,
+            "{owed}. content_lines seat lists must differ:\npersonal:\n{personal_seats}\nbusiness:\n{business_seats}"
         );
         assert!(
-            personal_pool.contains(PERSONAL_POOL_ACCOUNT)
-                && !personal_pool.contains(TEAM_POOL_ACCOUNT)
-                && business_pool.contains(TEAM_POOL_ACCOUNT)
-                && !business_pool.contains(PERSONAL_POOL_ACCOUNT),
-            "{owed}. content_lines Personal keeps {PERSONAL_POOL_ACCOUNT} and omits {TEAM_POOL_ACCOUNT}; Business is the reverse:\npersonal:\n{personal_pool}\nbusiness:\n{business_pool}"
+            personal_seats.contains(PERSONAL_POOL_ACCOUNT)
+                && !personal_seats.contains(TEAM_POOL_ACCOUNT)
+                && business_seats.contains(TEAM_POOL_ACCOUNT)
+                && !business_seats.contains(PERSONAL_POOL_ACCOUNT),
+            "{owed}. content_lines Personal keeps {PERSONAL_POOL_ACCOUNT} and omits {TEAM_POOL_ACCOUNT}; Business is the reverse:\npersonal:\n{personal_seats}\nbusiness:\n{business_seats}"
         );
         let personal_painted = paint_limits_tab(&mut state, LIMITS_TAB, now);
         let business_painted = paint_limits_tab(&mut state, CREDITS_TAB, now);
-        let personal_painted_pool = pool_section_text(&personal_painted);
-        let business_painted_pool = pool_section_text(&business_painted);
+        let personal_painted_seats = content_seat_list(&personal_painted);
+        let business_painted_seats = content_seat_list(&business_painted);
         assert_ne!(
-            personal_painted_pool, business_painted_pool,
-            "{owed}. painted pool sections must differ:\npersonal:\n{personal_painted_pool}\nbusiness:\n{business_painted_pool}"
+            personal_painted_seats, business_painted_seats,
+            "{owed}. painted seat lists must differ:\npersonal:\n{personal_painted_seats}\nbusiness:\n{business_painted_seats}"
         );
         assert!(
             personal_painted.contains(PERSONAL_POOL_ACCOUNT)
@@ -2878,6 +3214,82 @@ mod tests {
         );
     }
 
+    fn heading_line_index(text: &str, heading: &str) -> Option<usize> {
+        text.lines()
+            .position(|line| inner_card_line(line) == heading)
+    }
+
+    /// Pooled Business tab: Overview at the top, then Accounts (N pooled).
+    /// Paint and content_lines share that order. Stray old headings stay off.
+    #[test]
+    fn pooled_business_tab_overview_renders_above_accounts_without_stray_headings() {
+        let (snap, now) = snapshot_with_pool(four_ok_team_slots_own_percent_report());
+        let mut state = LimitsModalState::new(snap);
+        let content = content_for_tab(&mut state, CREDITS_TAB, now);
+        let painted = paint_limits_tab(&mut state, CREDITS_TAB, now);
+        let owed = "pooled Business tab shows Overview above Accounts (4 pooled) without stray Limits / Business / Credits / Account pool headings; Overview keeps Pace once, one 20-cell bar, and used · remaining";
+        for (label, text) in [
+            ("content_lines", content.as_str()),
+            ("paint", painted.as_str()),
+        ] {
+            let overview_at = heading_line_index(text, "Overview")
+                .unwrap_or_else(|| panic!("{owed}. {label} must contain Overview:\n{text}"));
+            let accounts_at =
+                heading_line_index(text, "Accounts (4 pooled)").unwrap_or_else(|| {
+                    panic!("{owed}. {label} must contain Accounts (4 pooled):\n{text}")
+                });
+            assert!(
+                overview_at < accounts_at,
+                "{owed}. {label} Overview must appear before Accounts (4 pooled) (overview line {overview_at}, accounts line {accounts_at}):\n{text}"
+            );
+            let after_overview: String = text
+                .lines()
+                .skip(overview_at)
+                .map(|line| inner_card_line(line).to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            for stray in ["Limits", "Business", "Credits"] {
+                assert!(
+                    !after_overview.lines().any(|line| line == stray),
+                    "{owed}. {label} must not keep a bare {stray} heading after Overview:\n{text}"
+                );
+            }
+            assert!(
+                !text.contains("Account pool:"),
+                "{owed}. {label} must not keep Account pool:\n{text}"
+            );
+            assert!(
+                !text.contains("pooled mode"),
+                "{owed}. {label} must not keep pooled mode:\n{text}"
+            );
+            assert!(
+                !text.contains("total  4 known"),
+                "{owed}. {label} must not keep total  4 known:\n{text}"
+            );
+            assert_eq!(
+                text.matches("Pace:").count(),
+                1,
+                "{owed}. {label} Pace: must appear once:\n{text}"
+            );
+            assert!(
+                text.contains("10% used · 90% remaining"),
+                "{owed}. {label} Overview must show used · remaining:\n{text}"
+            );
+        }
+        let bars = twenty_cell_bar_inners(&painted);
+        assert_eq!(
+            bars.len(),
+            1,
+            "{owed}. painted Business tab must contain one 20-cell [... ] bar:\n{painted}"
+        );
+        let content_bars = twenty_cell_bar_inners(&content);
+        assert_eq!(
+            content_bars.len(),
+            1,
+            "{owed}. content_lines must contain one 20-cell [... ] bar:\n{content}"
+        );
+    }
+
     #[test]
     fn business_tab_seat_rows_are_single_line_at_modal_width() {
         let (snap, now) = snapshot_with_pool(four_ok_team_slots_own_percent_report());
@@ -2936,7 +3348,7 @@ mod tests {
     fn business_tab_omits_shared_snapshot_and_raw_iso_timestamps() {
         let (snap, now) = snapshot_with_pool(shared_team_pool_report());
         let mut state = LimitsModalState::new(snap);
-        let owed = "the Business tab omits read from shared snapshot, raw T..Z timestamps, and pace points; relative reset is once in the header, and a per-row reset only when that seat differs";
+        let owed = "the Business tab omits read from shared snapshot, raw T..Z timestamps, and pace points; Pace: uses under pace; relative reset is once in the header, and a per-row reset only when that seat differs";
         let content = content_for_tab(&mut state, CREDITS_TAB, now);
         let painted = paint_limits_tab(&mut state, CREDITS_TAB, now);
         for text in [&content, &painted] {
@@ -2952,18 +3364,22 @@ mod tests {
                 "{owed}. Business tab must not print raw T..Z timestamps:\n{text}"
             );
         }
-        let pool = pool_section_text(&content);
-        let reset_lines = pool
+        assert!(
+            content.contains("Pace: 40% under pace (50% of week elapsed)")
+                && painted.contains("Pace: 40% under pace (50% of week elapsed)"),
+            "{owed}. Pace line uses under pace, not points behind:\n{content}\n{painted}"
+        );
+        let reset_lines = content
             .lines()
             .filter(|line| line.contains("Resets in:"))
             .count();
         assert_eq!(
             reset_lines, 1,
-            "{owed}. relative reset belongs once in the pool header when every seat shares it: {pool}"
+            "{owed}. relative reset belongs once in Overview / full Business content_lines when every seat shares it:\n{content}"
         );
         assert!(
-            pool.contains("Resets in: 13d 12h 0m 0s"),
-            "{owed}. shared team reset is 13d 12h from this now: {pool}"
+            content.contains("Resets in: 13d 12h 0m 0s"),
+            "{owed}. shared team reset is 13d 12h from this now:\n{content}"
         );
         for account in [
             "t1...@example.com",
@@ -2986,19 +3402,18 @@ mod tests {
             !has_raw_iso_timestamp(&later_content) && !has_raw_iso_timestamp(&later_painted),
             "{owed}. a per-row reset is still a relative countdown, not ISO:\n{later_content}\n{later_painted}"
         );
-        let later_pool = pool_section_text(&later_content);
-        let later_header_resets = later_pool
+        let later_header_resets = later_content
             .lines()
             .filter(|line| line.contains("Resets in:"))
             .count();
         assert_eq!(
             later_header_resets, 1,
-            "{owed}. header still prints the common reset once when one seat differs: {later_pool}"
+            "{owed}. Overview / full Business content_lines still prints the common reset once when one seat differs:\n{later_content}"
         );
         let t3 = row_for_account(&later_content, "t3...@example.com");
         assert!(
-            t3.contains("20d 12h 0m 0s"),
-            "{owed}. the later seat shows its own relative countdown: {t3}"
+            t3.contains("20d 12h") && !t3.contains("20d 12h 0m 0s"),
+            "{owed}. the later seat shows compact 20d 12h: {t3}"
         );
         for account in [
             "t1...@example.com",
@@ -3007,7 +3422,7 @@ mod tests {
         ] {
             let row = row_for_account(&later_content, account);
             assert!(
-                !row.contains("20d 12h 0m 0s") && !row.contains("Resets in:"),
+                !row.contains("20d 12h") && !row.contains("Resets in:"),
                 "{owed}. seats that match the header reset stay silent: {row}"
             );
         }
@@ -3024,12 +3439,11 @@ mod tests {
             .lines()
             .find(|line| {
                 let inner = inner_card_line(line);
-                inner.starts_with("Business")
-                    && inner.contains("% remaining")
+                inner.contains("90% remaining")
                     && !inner.contains('@')
                     && !inner.contains("has no session")
             })
-            .expect("Business heading with pooled remaining");
+            .expect("overview/heading with pooled remaining");
         let heading_inner = inner_card_line(heading);
         assert!(
             heading_inner.contains("90% remaining")
@@ -3037,10 +3451,15 @@ mod tests {
                 && !heading_inner.contains("20%"),
             "{owed}. heading remaining is the pooled total, not a seat: {heading_inner}\n{painted}"
         );
+        assert_eq!(
+            heading_remaining_hits(&painted, "90% remaining"),
+            1,
+            "{owed}. 90% remaining once at overview/heading:\n{painted}"
+        );
         let pool = pool_section_text(&content);
         assert!(
-            pool.contains("90% remaining"),
-            "{owed}. pool summary describes the same pooled remaining: {pool}"
+            !pool.contains("90% remaining"),
+            "{owed}. pool summary must not repeat 90% remaining: {pool}"
         );
         let t1 = row_for_account(&content, "t1...@example.com");
         let t3 = row_for_account(&content, "t3...@example.com");
@@ -3112,8 +3531,8 @@ mod tests {
     #[test]
     fn business_tab_seat_row_full_text_fits_80_and_93_columns() {
         let (snap, now) = snapshot_with_pool(four_ok_team_slots_own_percent_report());
-        let owed = "Business tab seat rows at 80-column and 93-column terminals keep the full remaining percent and (current) on the live seat, with no cut text such as 100% remain";
-        for width in [80_u16, 93] {
+        let owed = "Business tab seat rows at 80, 88, and 93-column terminals keep the full remaining percent and (current) on the live seat, with no cut text such as 100% remain";
+        for width in [80_u16, 88, 93] {
             let mut state = LimitsModalState::new(snap.clone());
             let painted = paint_limits_tab_at_size(&mut state, CREDITS_TAB, now, width, 50);
             for (account, remaining, used, is_current) in [
@@ -3139,8 +3558,8 @@ mod tests {
                 );
                 if is_current {
                     assert!(
-                        seat.contains("(current)"),
-                        "{owed}. {width}-column live seat must show (current) in full: {seat}\n{painted}"
+                        seat.contains("▸") && seat.contains("(current)"),
+                        "{owed}. {width}-column live seat must show ▸ and (current) in full: {seat}\n{painted}"
                     );
                 } else {
                     assert!(
@@ -3162,8 +3581,14 @@ mod tests {
             .filter_map(|acct| acct.next_reset)
             .min();
         let owed = "each Account pool row wraps to exactly one line at 93 columns, and each seat occupies one display line on the Business tab at width 93";
+        let email_width = report
+            .accounts
+            .iter()
+            .map(|acct| acct.account.chars().count())
+            .max()
+            .unwrap_or(0);
         for acct in &report.accounts {
-            let row = format_pool_account_row(acct, true, now, header_reset);
+            let row = format_pool_account_row(acct, true, now, header_reset, email_width);
             let wrapped = wrap_plain_line(&row, 93);
             assert_eq!(
                 wrapped.len(),
@@ -3204,6 +3629,294 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn twenty_cell_bar_inners(painted: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for line in painted.lines() {
+            let chars: Vec<char> = line.chars().collect();
+            let mut i = 0;
+            while i < chars.len() {
+                if chars[i] == '[' {
+                    if let Some(rel) = chars[i + 1..].iter().position(|&c| c == ']') {
+                        if rel == 20 {
+                            out.push(chars[i + 1..i + 1 + 20].iter().collect());
+                        }
+                        i += rel + 1;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn heading_remaining_hits(painted: &str, phrase: &str) -> usize {
+        painted
+            .lines()
+            .filter(|line| {
+                let inner = inner_card_line(line);
+                inner.contains(phrase) && !inner.contains('@')
+            })
+            .count()
+    }
+
+    fn uneven_email_team_report() -> xai_grok_shell::auth::PoolUsageReport {
+        let mut report = fixture_pooled_report();
+        report.accounts[0].account = "al...@example.com".into();
+        report.accounts[1].account = "longer.name...@example.com".into();
+        for acct in &mut report.accounts {
+            acct.principal_type = Some("Team".into());
+            acct.team_id = Some(EXAMPLE_BUSINESS_TEAM_ID.into());
+        }
+        report.total.shared_team_id = Some(EXAMPLE_BUSINESS_TEAM_ID.into());
+        report.total.distinct_pools = 1;
+        report
+    }
+
+    #[test]
+    fn business_overview_shows_pace_line_elapsed_percent_and_20_cell_tick() {
+        let mut report = four_ok_team_slots_own_percent_report();
+        report.total.used_pct = Some(62.0);
+        report.total.expected_pct = Some(40.0);
+        report.total.pace = "ahead";
+        report.total.pace_points = Some(20);
+        for acct in &mut report.accounts {
+            acct.period = "weekly";
+        }
+        let (snap, now) = snapshot_with_pool(report);
+        let mut state = LimitsModalState::new(snap);
+        let painted = paint_limits_tab(&mut state, CREDITS_TAB, now);
+        let owed = "Business Overview shows a 20-cell used bar with an elapsed tick, Pace: 20% ahead of pace (40% of week elapsed) once, and remaining percent once at overview/heading";
+        let pace = "Pace: 20% ahead of pace (40% of week elapsed)";
+        assert_eq!(
+            painted.matches(pace).count(),
+            1,
+            "{owed}. Pace line must appear once:\n{painted}"
+        );
+        let bars = twenty_cell_bar_inners(&painted);
+        assert_eq!(
+            bars.len(),
+            1,
+            "{owed}. painted Business tab must contain one 20-cell [... ] bar:\n{painted}"
+        );
+        let inner: Vec<char> = bars[0].chars().collect();
+        assert_eq!(
+            inner.len(),
+            20,
+            "{owed}. overview bar inner must be 20 cells: {:?}\n{painted}",
+            bars[0]
+        );
+        let tick_cell = (40.0f64 / 100.0 * 20.0).round() as usize;
+        assert_eq!(
+            inner.get(tick_cell),
+            Some(&'|'),
+            "{owed}. ASCII | must sit at the expected-pct cell {tick_cell}: {:?}\n{painted}",
+            bars[0]
+        );
+        assert_eq!(
+            heading_remaining_hits(&painted, "38% remaining"),
+            1,
+            "{owed}. 38% remaining (100 minus used 62) must appear once at overview/heading:\n{painted}"
+        );
+    }
+
+    #[test]
+    fn pool_seat_bars_align_with_active_marker_and_trailing_current() {
+        let (snap, now) = snapshot_with_pool(uneven_email_team_report());
+        let mut state = LimitsModalState::new(snap);
+        let painted = paint_limits_tab(&mut state, CREDITS_TAB, now);
+        let owed = "two Business seats with different masked-email widths keep [ in the same column, live ▸ immediately left of the seat number, a reserved space marker on the non-live seat, (current) after used-remaining, and each email once";
+        let live_email = "al...@example.com";
+        let other_email = "longer.name...@example.com";
+        let live = painted
+            .lines()
+            .find(|line| line.contains(live_email))
+            .unwrap_or_else(|| panic!("{owed}. missing live seat {live_email}:\n{painted}"));
+        let other = painted
+            .lines()
+            .find(|line| line.contains(other_email))
+            .unwrap_or_else(|| panic!("{owed}. missing non-live seat {other_email}:\n{painted}"));
+        assert_eq!(
+            display_col_of(live, '['),
+            display_col_of(other, '['),
+            "{owed}. [ columns must match:\nlive={live}\nother={other}\n{painted}"
+        );
+        let live_num = live
+            .find(live_email)
+            .and_then(|at| live[..at].rfind('1'))
+            .expect("live seat number");
+        assert!(
+            live_num > 0,
+            "{owed}. live seat number must have a marker column: {live}"
+        );
+        let marker = live[..live_num].chars().last();
+        assert_eq!(
+            marker,
+            Some('▸'),
+            "{owed}. live ▸ must sit immediately left of the seat number: {live}"
+        );
+        let other_num = other
+            .find(other_email)
+            .and_then(|at| other[..at].rfind('2'))
+            .expect("non-live seat number");
+        assert!(
+            other_num > 0,
+            "{owed}. non-live seat must keep a marker column: {other}"
+        );
+        assert_eq!(
+            other[..other_num].chars().last(),
+            Some(' '),
+            "{owed}. non-live marker column is a space, not a missing column: {other}"
+        );
+        let email_end = live.find(live_email).expect("live email") + live_email.len();
+        let bar_at = live.find('[').expect("live bar");
+        let current_at = live.find("(current)").expect("live (current)");
+        assert!(
+            current_at > bar_at,
+            "{owed}. (current) must follow used-remaining, not sit between email and [: {live}"
+        );
+        assert!(
+            !live[email_end..bar_at].contains("(current)"),
+            "{owed}. (current) must not sit between email and [: {live}"
+        );
+        assert_eq!(
+            painted.matches(live_email).count(),
+            1,
+            "{owed}. live email once:\n{painted}"
+        );
+        assert_eq!(
+            painted.matches(other_email).count(),
+            1,
+            "{owed}. non-live email once:\n{painted}"
+        );
+    }
+
+    #[test]
+    fn business_tab_seat_rows_are_single_line_at_80_88_and_93_columns() {
+        let (snap, now) = snapshot_with_pool(four_ok_team_slots_own_percent_report());
+        let owed = "at widths 80, 88, and 93, each Business seat email appears on exactly one painted line that also contains remaining, used, and the compact bar";
+        for width in [80_u16, 88, 93] {
+            let mut state = LimitsModalState::new(snap.clone());
+            let painted = paint_limits_tab_at_size(&mut state, CREDITS_TAB, now, width, 50);
+            for account in [
+                "t1...@example.com",
+                "t2...@example.com",
+                "t3...@example.com",
+                "t4...@example.com",
+            ] {
+                let hits: Vec<&str> = painted
+                    .lines()
+                    .filter(|line| line.contains(account))
+                    .collect();
+                assert_eq!(
+                    hits.len(),
+                    1,
+                    "{owed}. {width}-column seat {account} must occupy one painted line:\n{painted}"
+                );
+                let line = hits[0];
+                assert!(
+                    has_compact_progress_bar(line)
+                        && (line.contains("remaining") || line.contains("left"))
+                        && line.contains('%'),
+                    "{owed}. {width}-column seat {account} must keep remaining, used, and the compact bar on that line: {line}\n{painted}"
+                );
+                assert!(
+                    line.contains("used") || line.contains("% left") || line.contains("%  "),
+                    "{owed}. {width}-column seat {account} must keep used percent on that line: {line}\n{painted}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn business_tab_remaining_and_prepaid_appear_once() {
+        let fixture = seed_dual_heavy_identities();
+        remember_ready_account_billing(
+            &fixture.business_id,
+            AccountBillingFields {
+                usage_pct: Some(60.0),
+                prepaid_cents: Some(8420),
+                unified: None,
+                period_end: None,
+            },
+        );
+        let mut report = four_ok_team_slots_own_percent_report();
+        report.total.used_pct = Some(60.0);
+        let snap = dual_heavy_snapshot(fixture.personal_end).with_pool_usage(report);
+        let mut state = LimitsModalState::new(snap);
+        let painted = paint_limits_tab(&mut state, CREDITS_TAB, fixture.now);
+        let owed = "pooled Business remaining 40% appears once at overview/heading, prepaid $84.20 appears once, Included usage is absent, the Heavy block does not repeat $84.20, and each seat email appears once";
+        assert_eq!(
+            heading_remaining_hits(&painted, "40% remaining"),
+            1,
+            "{owed}. 40% remaining once at overview/heading:\n{painted}"
+        );
+        assert_eq!(
+            painted.matches("$84.20").count(),
+            1,
+            "{owed}. $84.20 once:\n{painted}"
+        );
+        assert!(
+            !painted.contains("Included usage:"),
+            "{owed}. Included usage must be absent:\n{painted}"
+        );
+        let heavy = heavy_block(&painted, "Business SuperGrok Heavy");
+        assert!(
+            !heavy.contains("$84.20"),
+            "{owed}. Heavy block must not contain $84.20:\n{heavy}\n{painted}"
+        );
+        for account in [
+            "t1...@example.com",
+            "t2...@example.com",
+            "t3...@example.com",
+            "t4...@example.com",
+        ] {
+            assert_eq!(
+                painted.matches(account).count(),
+                1,
+                "{owed}. seat {account} once:\n{painted}"
+            );
+        }
+    }
+
+    #[test]
+    fn limits_modal_height_fits_content_on_a_tall_terminal() {
+        let (snap, now) = snapshot_with_pool(four_ok_team_slots_own_percent_report());
+        let mut state = LimitsModalState::new(snap);
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 80, 40);
+        state.window.active_tab = CREDITS_TAB;
+        let mut buf = Buffer::empty(area);
+        render_limits_modal(&mut buf, area, &mut state, &theme, false, now);
+        let painted = painted_lines(&buf, area).join("\n");
+        let owed = "on a 40-row terminal the Limits popup from render_modal_window_for_content is shorter than area.height minus 6 when content is short, keeps outer borders, and still shows Esc close";
+        let popup = state
+            .window
+            .popup_area
+            .expect("drawn popup from render_modal_window_for_content");
+        assert!(
+            popup.height < area.height.saturating_sub(6),
+            "{owed}. popup height {} must be less than {}: \n{painted}",
+            popup.height,
+            area.height.saturating_sub(6)
+        );
+        let top = buf[(popup.x, popup.y)].symbol();
+        let bottom = buf[(
+            popup.x,
+            popup.y.saturating_add(popup.height.saturating_sub(1)),
+        )]
+            .symbol();
+        assert!(
+            is_box_frame_glyph(top) && is_box_frame_glyph(bottom),
+            "{owed}. outer borders must be present at the drawn popup, top={top:?} bottom={bottom:?}\n{painted}"
+        );
+        assert!(
+            painted.contains("Esc close"),
+            "{owed}. footer Esc close must stay visible:\n{painted}"
+        );
     }
 
     #[test]
@@ -3337,8 +4050,8 @@ mod tests {
         let owed = "pooled Business tab Accounts lists each pool seat with the same masked labels as Account pool rows and marks the live seat (current)";
         let accounts = painted_accounts_section(&painted);
         assert!(
-            accounts.lines().next() == Some("Accounts"),
-            "{owed}. heading is Accounts:\n{accounts}\n{painted}"
+            accounts.lines().next() == Some("Accounts (4 pooled)"),
+            "{owed}. heading is Accounts (4 pooled):\n{accounts}\n{painted}"
         );
         assert!(
             !accounts.contains("t3user@example.com - business"),
@@ -3392,14 +4105,19 @@ mod tests {
         let snap = dual_heavy_snapshot(fixture.personal_end).with_pool_usage(report);
         let mut state = LimitsModalState::new(snap);
         let painted = paint_limits_tab(&mut state, CREDITS_TAB, fixture.now);
-        let owed = "on the Business tab, when pooled usage is known, Included usage uses the pooled total remaining percent in the limits N% remaining label, matching 84% remaining on the pool total";
+        let owed = "on the pooled Business tab, Included usage is absent, 84% remaining appears once at overview/heading, and used percent stays on seats or overview";
         assert!(
-            painted.contains("Included usage: limits 84%"),
-            "{owed}. Included usage must be limits 84% remaining, not the seat billing remaining:\n{painted}"
+            !painted.contains("Included usage:"),
+            "{owed}. Included usage must be absent:\n{painted}"
+        );
+        assert_eq!(
+            heading_remaining_hits(&painted, "84% remaining"),
+            1,
+            "{owed}. 84% remaining once at overview/heading:\n{painted}"
         );
         assert!(
-            painted.contains("16% used") && painted.contains("84% remaining"),
-            "{owed}. pool total must keep 16% used 84% remaining:\n{painted}"
+            painted.contains("16% used"),
+            "{owed}. used percent must stay visible:\n{painted}"
         );
         assert!(
             !painted.contains("Included usage: limits 37%"),
@@ -8562,13 +9280,23 @@ mod tests {
         let fixture = seed_dual_heavy_identities();
         let mut state = LimitsModalState::new(dual_heavy_snapshot(fixture.personal_end));
         let card = paint_limits_tab(&mut state, CREDITS_TAB, fixture.now);
-        let owed = "with the Business tab selected, the card contains Business SuperGrok Heavy and does not contain Personal SuperGrok Heavy. Remaining on that row is 80%. SuperGrok dollar credits on that row are $0.00 when that business prepaid reading is known zero. The reset line names days and hours from the business identity's own period_end. It does not contain the personal remaining 0% Heavy row.";
+        let owed = "with the Business tab selected, the card contains Business SuperGrok Heavy and does not contain Personal SuperGrok Heavy. 80% remaining appears once on the card. $0.00 appears once under Credits, not in the Heavy block. The reset line names days and hours from the business identity's own period_end. It does not contain the personal remaining 0% Heavy row.";
         assert!(card.contains("Business SuperGrok Heavy"), "{owed}\n{card}");
         assert!(!card.contains("Personal SuperGrok Heavy"), "{owed}\n{card}");
         let heavy = heavy_block(&card, "Business SuperGrok Heavy");
         assert!(
-            heavy.contains("80% remaining") && heavy.contains("$0.00"),
-            "{owed}\nheavy block:\n{heavy}\n{card}"
+            !heavy.contains("80% remaining") && !heavy.contains("$0.00"),
+            "{owed}\nheavy block must not own remaining or dollars:\n{heavy}\n{card}"
+        );
+        assert_eq!(
+            heading_remaining_hits(&card, "80% remaining"),
+            1,
+            "{owed}. 80% remaining once on the card:\n{card}"
+        );
+        assert_eq!(
+            card.matches("$0.00").count(),
+            1,
+            "{owed}. $0.00 once under Credits:\n{card}"
         );
         assert!(card.contains("Resets in: 6d 11h"), "{owed}\n{card}");
         assert!(!card.contains("Resets in: 6d 3h"), "{owed}\n{card}");

@@ -1,11 +1,15 @@
 //! HTTP client for the xAI sampling APIs.
 //!
 //! Owns the `reqwest::Client`, default request headers, and per-method defaults.
-//! Talks to three backend shapes:
+//! Talks to three HTTP backend shapes:
 //!
 //! * Chat Completions (`/chat/completions`)
 //! * Responses API (`/responses`)
 //! * Anthropic Messages API (`/messages`)
+//!
+//! [`ApiBackend::OpenCodeAcp`] is native stdio JSON-RPC via
+//! [`crate::opencode_acp::OpenCodeAcpClient`], not an HTTP route on this client.
+//! Collect and actor matches return unavailable rather than switching to xAI.
 //!
 //! All trace-upload and URL-based header injection is intentionally *not* here.
 //! The session puts per-request headers (proxy auth, OTel context, etc.) into [`SamplerConfig::extra_headers`] before constructing the client.
@@ -29,27 +33,123 @@ use xai_grok_sampling_types::error::{
     user_facing_api_error_message,
 };
 use xai_grok_sampling_types::{
-    ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ConversationRequest,
-    ConversationResponse, CreateResponseWrapper, DEFAULT_EXACT_REPETITION_MIN_TOKENS,
-    DOOM_LOOP_CHECK_HEADER, EXACT_REPETITION_CHECK_HEADER, MessagesRequestWrapper,
-    ResponseModelMetadata, Result, SamplingError, SentCredential, build_messages_request,
-    is_check_event, messages, rs,
+    ANTHROPIC_BLOCKED_REASON, AnthropicBlockedError, ChatCompletionChunk, ChatCompletionRequest,
+    ChatCompletionResponse, ConversationRequest, ConversationResponse, CreateResponseWrapper,
+    DEFAULT_EXACT_REPETITION_MIN_TOKENS, DOOM_LOOP_CHECK_HEADER, EXACT_REPETITION_CHECK_HEADER,
+    ResponseModelMetadata, Result, SamplingError, SentCredential,
+    is_blocked_anthropic_messages_backend, is_blocked_anthropic_or_claude, is_check_event,
+    reject_blocked_anthropic_or_claude, rs,
 };
+#[cfg(feature = "anthropic")]
+use xai_grok_sampling_types::{MessagesRequestWrapper, build_messages_request, messages};
 
 use crate::config::{AuthScheme, OriginClientInfo, RequestCompression, SamplerConfig};
 use crate::events::SamplingErrorInfo;
 use crate::request_compression::{compress_body, should_compress};
 use crate::span_timing::{ERROR, STATUS_CODE, SUCCESS, StreamSpanTiming};
-use crate::stream_classify::{chat_chunk_class, message_event_class, responses_event_class};
+#[cfg(feature = "anthropic")]
+use crate::stream_classify::message_event_class;
+use crate::stream_classify::{chat_chunk_class, responses_event_class};
 use xai_grok_auth::bearer_suffix;
 
 pub use xai_grok_sampling_types::ApiBackend;
+
+fn api_backend_wire_name(backend: &ApiBackend) -> Option<&'static str> {
+    Some(match backend {
+        ApiBackend::ChatCompletions => "chat_completions",
+        ApiBackend::Responses => "responses",
+        #[cfg(feature = "anthropic")]
+        ApiBackend::Messages => "messages",
+        #[cfg(feature = "google")]
+        ApiBackend::OpenCodeAcp => "opencode_acp",
+    })
+}
+
+fn sampling_error_from_anthropic_block(_err: AnthropicBlockedError) -> SamplingError {
+    SamplingError::InvalidConfiguration(ANTHROPIC_BLOCKED_REASON)
+}
+
+#[cfg(any(feature = "anthropic", feature = "google"))]
+fn sampling_error_from_feature_disabled(
+    err: xai_grok_config_types::NonSpaceXsiFeatureDisabled,
+) -> SamplingError {
+    use xai_grok_config_types::{NonSpaceXsiFeature, NonSpaceXsiFeatureDisabled};
+    let reason: &'static str = match err {
+        NonSpaceXsiFeatureDisabled::CompiledOut(NonSpaceXsiFeature::Anthropic) => {
+            "anthropic is compiled out of this grok-oss binary"
+        }
+        NonSpaceXsiFeatureDisabled::CompiledOut(NonSpaceXsiFeature::Google) => {
+            "google is compiled out of this grok-oss binary"
+        }
+        NonSpaceXsiFeatureDisabled::CompiledOut(NonSpaceXsiFeature::OpenRouter) => {
+            "openrouter is compiled out of this grok-oss binary"
+        }
+        NonSpaceXsiFeatureDisabled::RuntimeOff(NonSpaceXsiFeature::Anthropic) => {
+            "anthropic is turned off in grok-oss.toml"
+        }
+        NonSpaceXsiFeatureDisabled::RuntimeOff(NonSpaceXsiFeature::Google) => {
+            "google is turned off in grok-oss.toml"
+        }
+        NonSpaceXsiFeatureDisabled::RuntimeOff(NonSpaceXsiFeature::OpenRouter) => {
+            "openrouter is turned off in grok-oss.toml"
+        }
+    };
+    SamplingError::InvalidConfiguration(reason)
+}
+
+/// Runtime gate before Messages / OpenCodeAcp send. Fail closed. No silent xAI hop.
+fn require_backend_runtime(backend: &ApiBackend) -> Result<()> {
+    match backend {
+        ApiBackend::ChatCompletions | ApiBackend::Responses => Ok(()),
+        #[cfg(feature = "anthropic")]
+        ApiBackend::Messages => xai_grok_config_types::require_non_spacexsi_feature(
+            xai_grok_config_types::NonSpaceXsiFeature::Anthropic,
+        )
+        .map_err(sampling_error_from_feature_disabled),
+        #[cfg(feature = "google")]
+        ApiBackend::OpenCodeAcp => xai_grok_config_types::require_non_spacexsi_feature(
+            xai_grok_config_types::NonSpaceXsiFeature::Google,
+        )
+        .map_err(sampling_error_from_feature_disabled),
+    }
+}
+
+/// Fail-closed second fence: no sampler HTTP or equivalent send for Anthropic/Claude.
+/// OpenCodeAcp stays an explicit reject, not a hop to xAI Chat Completions or Gemini.
+pub(crate) fn reject_blocked_sampler_http(
+    model: Option<&str>,
+    backend: &ApiBackend,
+    base_url: &str,
+) -> Result<()> {
+    require_backend_runtime(backend)?;
+    let url = (!base_url.trim().is_empty()).then_some(base_url);
+    // Every backend, including OpenCodeAcp, explicit-errors a blocked Claude
+    // model. There is no silent switch to xAI Chat Completions or Gemini.
+    let blocked = is_blocked_anthropic_or_claude(model, None, None, url);
+    // Consult the Messages-backend predicate. A messages-compatible xAI model
+    // is not refused solely because the wire shape is Messages. Combined with a
+    // blocked Claude/Anthropic model or URL it is already refused below.
+    let _messages_backend = is_blocked_anthropic_messages_backend(api_backend_wire_name(backend));
+    if blocked || (_messages_backend && blocked) {
+        return Err(sampling_error_from_anthropic_block(
+            match reject_blocked_anthropic_or_claude(model, None, None, url) {
+                Err(err) => err,
+                Ok(()) => AnthropicBlockedError {
+                    reason: ANTHROPIC_BLOCKED_REASON.to_owned(),
+                },
+            },
+        ));
+    }
+    reject_blocked_anthropic_or_claude(model, None, None, url)
+        .map_err(sampling_error_from_anthropic_block)
+}
 
 /// Process-level fallback for the `x-grok-client-identifier` header.
 const DEFAULT_CLIENT_IDENTIFIER: &str = "grok-shell";
 
 /// Product identifier baked into User-Agent strings.
 const AGENT_PRODUCT: &str = "grok-shell";
+#[cfg(feature = "anthropic")]
 const ANTHROPIC_DEFAULT_MAX_TOKENS: u32 = 128_000;
 
 /// Per-request `x-grok-*` headers. Optional fields are skipped when empty/`None`.
@@ -541,6 +641,11 @@ impl SamplingClient {
     /// Uses an identity-specific client for configured mTLS; otherwise grabs the process-wide shared client.
     /// This does not perform any network I/O.
     pub fn new(config: SamplerConfig) -> Result<Self> {
+        reject_blocked_sampler_http(
+            Some(config.model.as_str()),
+            &config.api_backend,
+            &config.base_url,
+        )?;
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         if let Some(api_key) = config
@@ -713,6 +818,15 @@ impl SamplingClient {
 
     pub fn api_backend(&self) -> ApiBackend {
         self.defaults.api_backend.clone()
+    }
+
+    /// HTTP/send fence using this client's backend, base URL, and the request model.
+    pub(crate) fn reject_blocked_send(&self, request_model: Option<&str>) -> Result<()> {
+        let model = request_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.defaults.model.as_str());
+        reject_blocked_sampler_http(Some(model), &self.defaults.api_backend, &self.base_url)
     }
 
     /// Give the bearer resolver its pre-send hook before [`Self::post`] reads it.
@@ -941,6 +1055,7 @@ impl SamplingClient {
             request.top_p = self.defaults.top_p;
         }
 
+        self.reject_blocked_send(request.model.as_deref())?;
         Ok(request)
     }
 
@@ -1095,6 +1210,7 @@ impl SamplingClient {
     }
 
     async fn send(&self, request: reqwest::Request) -> Result<reqwest::Response> {
+        self.reject_blocked_send(None)?;
         self.http
             .execute(request)
             .await
@@ -1107,6 +1223,7 @@ impl SamplingClient {
         built_request: reqwest::Request,
         span_timing: &mut StreamSpanTiming,
     ) -> Result<reqwest::Response> {
+        self.reject_blocked_send(None)?;
         span_timing.record_request_build();
         let headers_budget = stream_headers_timeout();
         let response =
@@ -1369,6 +1486,7 @@ impl SamplingClient {
             includes.push(rs::IncludeEnum::ReasoningEncryptedContent);
         }
 
+        self.reject_blocked_send(request.inner.model.as_deref())?;
         Ok(())
     }
 
@@ -1729,6 +1847,7 @@ impl SamplingClient {
     // Anthropic Messages API
     // =========================================================================
 
+    #[cfg(feature = "anthropic")]
     fn apply_message_defaults(&self, request: &mut MessagesRequestWrapper) -> Result<()> {
         if request.inner.model.is_empty() {
             request.inner.model = self.defaults.model.clone();
@@ -1749,10 +1868,12 @@ impl SamplingClient {
             request.inner.top_p = self.defaults.top_p;
         }
 
+        self.reject_blocked_send(Some(request.inner.model.as_str()))?;
         Ok(())
     }
 
     /// Create a message using the Anthropic Messages API (non-streaming).
+    #[cfg(feature = "anthropic")]
     pub async fn create_message(
         &self,
         mut request: MessagesRequestWrapper,
@@ -1863,6 +1984,7 @@ impl SamplingClient {
     }
 
     /// Create a streaming message using the Anthropic Messages API.
+    #[cfg(feature = "anthropic")]
     pub async fn create_message_stream(
         &self,
         request: MessagesRequestWrapper,
@@ -1886,6 +2008,7 @@ impl SamplingClient {
         }
     }
 
+    #[cfg(feature = "anthropic")]
     async fn create_message_stream_inner(
         &self,
         mut request: MessagesRequestWrapper,
@@ -2083,6 +2206,7 @@ impl SamplingClient {
             request.max_output_tokens = self.defaults.max_completion_tokens;
         }
 
+        self.reject_blocked_send(request.model.as_deref())?;
         Ok(())
     }
 
@@ -2202,6 +2326,7 @@ impl SamplingClient {
     }
 
     /// Send a conversation request using the Anthropic Messages API (streaming).
+    #[cfg(feature = "anthropic")]
     pub async fn conversation_stream_messages(
         &self,
         mut request: ConversationRequest,
@@ -2238,6 +2363,7 @@ impl SamplingClient {
     }
 
     /// Send a conversation request using the Anthropic Messages API (non-streaming).
+    #[cfg(feature = "anthropic")]
     pub async fn conversation_messages(
         &self,
         mut request: ConversationRequest,
@@ -2288,6 +2414,7 @@ impl SamplingClient {
     ) -> Result<ConversationResponse> {
         let request_id = crate::types::RequestId::random();
         let length_policy = request.length_policy;
+        self.reject_blocked_send(request.model.as_deref())?;
         let result = match self.api_backend() {
             ApiBackend::ChatCompletions => {
                 let (raw, meta) = self.conversation_stream(request).await?;
@@ -2301,10 +2428,18 @@ impl SamplingClient {
                     crate::stream::stream_responses(raw, meta, request_id, idle_timeout, doom_loop);
                 crate::stream::collect_response(events).await
             }
+            #[cfg(feature = "anthropic")]
             ApiBackend::Messages => {
                 let (raw, meta) = self.conversation_stream_messages(request).await?;
                 let events = crate::stream::stream_messages(raw, meta, request_id, idle_timeout);
                 crate::stream::collect_response(events).await
+            }
+            #[cfg(feature = "google")]
+            ApiBackend::OpenCodeAcp => {
+                // Native ACP is stdio JSON-RPC (`OpenCodeAcpClient`). This HTTP
+                // client has no child, spawn config, or permission callback.
+                // A blocked Claude model already failed above. Do not hop to xAI.
+                return Err(opencode_acp_unavailable_on_http_client());
             }
         };
         let response = result
@@ -2312,6 +2447,23 @@ impl SamplingClient {
             .map_err(|info| stream_collect_error(*info))?;
         apply_length_policy(length_policy, response)
     }
+}
+
+/// HTTP [`SamplingClient`] has no ACP child, spawn config, or grok-oss permission callback.
+/// Native dispatch is [`crate::opencode_acp::OpenCodeAcpClient`]. Provider stays OpenCode/Gemini.
+#[cfg(feature = "google")]
+pub(crate) fn opencode_acp_unavailable_on_http_client() -> SamplingError {
+    let provider = crate::opencode_acp::limits::OpenCodeProvider::default_gemini();
+    let event = crate::opencode_acp::limits::limit_event(
+        provider,
+        crate::opencode_acp::OpenCodeLimitKind::ModelUnavailable,
+        "HTTP SamplingClient has no OpenCode ACP stdio child; native dispatch is OpenCodeAcpClient and does not switch to xAI, Chat Completions, Responses, or Messages",
+    );
+    debug_assert!(
+        !event.switched_provider,
+        "OpenCode ACP unavailable must not mark a silent xAI switch"
+    );
+    crate::opencode_acp::limits::sampling_error_for_limit(&event)
 }
 
 /// Applies the request's [`xai_grok_sampling_types::LengthPolicy`] to a collected response.
@@ -2730,6 +2882,7 @@ mod tests {
 
     const EMPTY_CHAT_COMPLETION_JSON: &str =
         r#"{"id":"chat","object":"chat.completion","created":0,"model":"test-model","choices":[]}"#;
+    #[cfg(feature = "anthropic")]
     const EMPTY_MESSAGE_JSON: &str = r#"{"id":"msg","type":"message","role":"assistant","content":[],"model":"test-model","stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0}}"#;
 
     /// One conversation request through `backend` (unary or SSE) against a mock
@@ -2748,7 +2901,12 @@ mod tests {
             (false, ApiBackend::ChatCompletions) => {
                 ("application/json", EMPTY_CHAT_COMPLETION_JSON)
             }
+            #[cfg(feature = "anthropic")]
             (false, ApiBackend::Messages) => ("application/json", EMPTY_MESSAGE_JSON),
+            #[cfg(feature = "google")]
+            (false, ApiBackend::OpenCodeAcp) => {
+                panic!("OpenCode ACP is stdio JSON-RPC, not an HTTP capture backend")
+            }
         };
         let (tx, rx) = oneshot::channel();
         let tx = Arc::new(std::sync::Mutex::new(Some(tx)));
@@ -2799,9 +2957,15 @@ mod tests {
                 .conversation_stream_responses(request)
                 .await
                 .map(drop),
+            #[cfg(feature = "anthropic")]
             (false, ApiBackend::Messages) => client.conversation_messages(request).await.map(drop),
+            #[cfg(feature = "anthropic")]
             (true, ApiBackend::Messages) => {
                 client.conversation_stream_messages(request).await.map(drop)
+            }
+            #[cfg(feature = "google")]
+            (_, ApiBackend::OpenCodeAcp) => {
+                panic!("OpenCode ACP is stdio JSON-RPC, not an HTTP chat route")
             }
         };
         sent.unwrap_or_else(|e| panic!("{backend:?} streaming={streaming}: {e}"));
@@ -2824,6 +2988,7 @@ mod tests {
         for backend in [
             ApiBackend::ChatCompletions,
             ApiBackend::Responses,
+            #[cfg(feature = "anthropic")]
             ApiBackend::Messages,
         ] {
             for streaming in [false, true] {
@@ -3022,6 +3187,43 @@ mod tests {
         assert_eq!(client.api_backend(), ApiBackend::ChatCompletions);
     }
 
+    #[cfg(feature = "google")]
+    #[tokio::test]
+    async fn opencode_acp_collect_is_unavailable_without_switching_http_provider() {
+        let client = SamplingClient::new(SamplerConfig {
+            api_backend: ApiBackend::OpenCodeAcp,
+            ..minimal_config()
+        })
+        .expect("HTTP client may construct; collect must refuse OpenCode ACP");
+        let err = client
+            .conversation_collect(ConversationRequest {
+                items: vec![xai_grok_sampling_types::ConversationItem::user("hi")],
+                ..Default::default()
+            })
+            .await
+            .expect_err("OpenCode ACP must not succeed on the HTTP client");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("OpenCode ACP"),
+            "unavailable must name OpenCode ACP, got {msg}"
+        );
+        assert!(
+            msg.contains("does not switch") && msg.contains("provider stays"),
+            "unavailable must refuse a silent provider switch, got {msg}"
+        );
+        match err {
+            SamplingError::Api {
+                should_retry,
+                status,
+                ..
+            } => {
+                assert_eq!(should_retry, Some(false));
+                assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+            }
+            other => panic!("expected OpenCode ACP ModelUnavailable Api error, got {other:?}"),
+        }
+    }
+
     #[test]
     fn apply_env_http_headers_resolves_trims_skips_and_overrides() {
         let mut map = IndexMap::new();
@@ -3072,6 +3274,7 @@ mod tests {
         assert!(!url.contains("x/responses"), "url: {url}");
     }
 
+    #[cfg(feature = "anthropic")]
     #[test]
     fn messages_plus_anthropic_api_key_uses_x_api_key_and_not_authorization() {
         let cfg = SamplerConfig {
@@ -3094,6 +3297,7 @@ mod tests {
         assert!(client.default_headers.get(AUTHORIZATION).is_none());
     }
 
+    #[cfg(feature = "anthropic")]
     #[test]
     fn messages_plus_bearer_uses_authorization_and_not_x_api_key() {
         let cfg = SamplerConfig {
@@ -3195,14 +3399,20 @@ mod tests {
         assert!(refused.is_err(), "chat completions: port 1 refuses");
         let refused = client.conversation_stream_responses(request()).await;
         assert!(refused.is_err(), "responses: port 1 refuses");
-        let refused = client.conversation_stream_messages(request()).await;
-        assert!(refused.is_err(), "messages: port 1 refuses");
+        #[cfg(feature = "anthropic")]
+        {
+            let refused = client.conversation_stream_messages(request()).await;
+            assert!(refused.is_err(), "messages: port 1 refuses");
+        }
 
         let mut seen = Vec::new();
         while let Ok(tp) = seen_rx.try_recv() {
             seen.push(tp);
         }
+        #[cfg(feature = "anthropic")]
         assert_eq!(vec![traceparent; 3], seen);
+        #[cfg(not(feature = "anthropic"))]
+        assert_eq!(vec![traceparent; 2], seen);
     }
 
     #[test]
@@ -3292,6 +3502,7 @@ mod tests {
     }
 
     /// `post()` captures `x-api-key` for Messages-API backends and keeps the value's tail fragment.
+    #[cfg(feature = "anthropic")]
     #[test]
     fn post_captures_x_api_key_tail_for_messages() {
         let cfg = SamplerConfig {
@@ -3380,6 +3591,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "anthropic")]
     #[test]
     fn live_bearer_resolver_uses_authorization_for_messages_plus_bearer() {
         let cfg = SamplerConfig {
@@ -3441,6 +3653,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "anthropic")]
     #[test]
     fn live_bearer_resolver_uses_x_api_key_for_messages_plus_anthropic_api_key() {
         let cfg = SamplerConfig {

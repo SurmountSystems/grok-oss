@@ -1,19 +1,19 @@
 //! Tests for settings setters, toggles, resets, and rollback.
 use super::*;
-/// Product contract: built-in default preference is 95 percent, not a token preset.
+/// Product contract: built-in default preference is 80 percent, not a token preset.
 #[test]
-fn auto_compact_threshold_default_is_95_percent() {
+fn auto_compact_threshold_default_is_80_percent() {
     use crate::settings::{
         AutoCompactThresholdChoice, SettingValue, canonical_auto_compact_threshold,
     };
     assert_eq!(
         xai_grok_shell::util::config::DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
-        95
+        80
     );
-    assert_eq!(canonical_auto_compact_threshold(None, None), "95");
+    assert_eq!(canonical_auto_compact_threshold(None, None), "80");
     assert_eq!(
         crate::settings::defs::AUTO_COMPACT_THRESHOLD_DEFAULT_CANONICAL,
-        "95"
+        "80"
     );
     let mut app = test_app_with_agent();
     let _ = dispatch(
@@ -1283,6 +1283,8 @@ fn dispatch_open_reset_confirm_no_op_in_release_when_no_settings_modal() {
 fn every_setting_has_action_for_reset_arm() {
     use crate::settings::current_value_for;
     with_theme_test_env(|| {
+        let grok_home = tempfile::tempdir().expect("temp grok home");
+        let _home = xai_dirs::set_thread_grok_home_for_tests(grok_home.path());
         let reg = crate::settings::SettingsRegistry::defaults();
         for meta in reg.all() {
             if matches!(meta.kind, crate::settings::SettingKind::Group { .. }) {
@@ -1319,6 +1321,8 @@ fn every_setting_has_action_for_reset_arm() {
 #[test]
 fn every_persisting_setting_has_rollback_arm() {
     with_theme_test_env(|| {
+        let grok_home = tempfile::tempdir().expect("temp grok home");
+        let _home = xai_dirs::set_thread_grok_home_for_tests(grok_home.path());
         let reg = crate::settings::SettingsRegistry::defaults();
         for meta in reg.all() {
             let default_value = crate::settings::default_value_for(meta);
@@ -2025,6 +2029,15 @@ fn move_setting_away_from_default(app: &mut AppView, key: crate::settings::Setti
         }
         "default_reasoning_effort" => {
             let _ = dispatch(Action::SetDefaultReasoningEffort("high".to_string()), app);
+        }
+        "anthropic" | "google" | "openrouter" => {
+            let _ = dispatch(
+                Action::SetNonSpaceXsiFeature {
+                    key,
+                    enabled: false,
+                },
+                app,
+            );
         }
         "fork_secondary_model" => {
             use agent_client_protocol::v1::schema as acp;

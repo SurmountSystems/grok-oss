@@ -1273,7 +1273,31 @@ impl AgentView {
                                         true
                                     }
                                     2 => {
-                                        self.select_word_at(&hit);
+                                        let previous = self.scrollback.selected();
+                                        let expand = if hit.entry_idx != BTW_OVERLAY_ENTRY_IDX {
+                                            self.scrollback.set_selected(Some(hit.entry_idx));
+                                            self.selected_hidden_foldable()
+                                        } else {
+                                            false
+                                        };
+                                        if expand {
+                                            self.persistent_text_selection = None;
+                                            self.table_selection_geometry = None;
+                                            self.selection_created_at = None;
+                                            self.expand_selected_hidden();
+                                            if self
+                                                .scrollback
+                                                .entry(hit.entry_idx)
+                                                .is_some_and(|e| e.block.is_user_prompt())
+                                            {
+                                                self.scrollback.scroll_to_entry_top(hit.entry_idx);
+                                            }
+                                        } else {
+                                            if hit.entry_idx != BTW_OVERLAY_ENTRY_IDX {
+                                                self.scrollback.set_selected(previous);
+                                            }
+                                            self.select_word_at(&hit);
+                                        }
                                         true
                                     }
                                     3 => {

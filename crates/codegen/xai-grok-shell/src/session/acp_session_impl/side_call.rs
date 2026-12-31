@@ -92,7 +92,7 @@ pub(super) fn should_strip_side_call_reasoning(
     backend: crate::sampling::ApiBackend,
     reasoning_effort: Option<xai_grok_sampling_types::ReasoningEffort>,
 ) -> bool {
-    matches!(backend, crate::sampling::ApiBackend::Messages)
+    backend.is_messages()
         && reasoning_effort
             .and_then(|effort| effort.to_messages_api())
             .is_none()

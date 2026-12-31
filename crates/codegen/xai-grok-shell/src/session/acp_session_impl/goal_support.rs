@@ -1422,6 +1422,13 @@ impl SessionActor {
                                 progress_len,
                             )
                         }
+                        // No plan was written. Record the failure, but keep
+                        // the goal active so the requested work continues.
+                        None if reason
+                            == crate::session::events::GoalPlannerFailClosedReason::MissingPlan =>
+                        {
+                            false
+                        }
                         None => true,
                     };
                     // History reads "Planning failed" + "Paused: planner", not a bare pause.

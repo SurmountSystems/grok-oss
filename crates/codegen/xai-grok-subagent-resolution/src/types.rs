@@ -1,47 +1,7 @@
 use std::path::PathBuf;
 
 use crate::resume::ResumeValidationError;
-
-/// How the child session's initial context was bootstrapped.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ContextSource {
-    /// Fresh session with no inherited history.
-    New,
-    /// Resumed from a previously completed peer subagent.
-    /// The child inherits the source's raw transcript, tool state, and model.
-    /// System prompt and prompt context are freshly rendered.
-    Resumed,
-}
-
-/// Resolved effective runtime configuration for a child agent.
-///
-/// Precedence: explicit spawn-time override > role default > persona default > parent inheritance (None).
-#[derive(Debug, Clone, Default)]
-pub struct EffectiveRuntimeConfig {
-    /// Resolved model ID override (if any).
-    pub model: Option<String>,
-    /// Resolved reasoning effort (e.g. "low", "medium", "high").
-    // TODO: consider a typed `ReasoningEffort` enum to prevent typos
-    // It stays a plain string for compatibility with the shell's existing API
-    pub reasoning_effort: Option<String>,
-    /// Resolved capability mode controlling tool access.
-    pub capability_mode: Option<xai_tool_types::SubagentCapabilityMode>,
-    /// Resolved persona name (for metadata/observability).
-    pub persona: Option<String>,
-    /// Resolved persona instructions text (for prompt assembly).
-    pub persona_instructions: Option<String>,
-    /// Role prompt_file content (loaded at resolve time).
-    pub role_prompt: Option<String>,
-    /// Warning when role prompt_file failed to load (soft degradation).
-    pub role_prompt_warning: Option<String>,
-    /// Resolved role name (the key that matched in subagent_roles lookup).
-    pub role_name: Option<String>,
-    /// Error from persona resolution (file unreadable, not found, empty).
-    /// Unlike role prompts, persona errors are fatal: spawn is aborted.
-    pub persona_error: Option<String>,
-    /// Isolation mode for the child execution environment.
-    pub isolation: xai_tool_types::SubagentIsolationMode,
-}
+pub use grok_subagent_core::resume::{ContextSource, EffectiveRuntimeConfig};
 
 /// Data about a completed source subagent, needed to validate a resume and to spawn the resumed child.
 #[derive(Debug, Clone)]

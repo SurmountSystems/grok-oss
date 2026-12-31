@@ -240,6 +240,9 @@ pub fn encode_screen_subagent_frame_request(request: &super::screen::ScreenReque
         payload.push_str(&toon_line_value(&path.display().to_string()));
         payload.push('\n');
     }
+    if request.ocr {
+        payload.push_str("ocr: true\n");
+    }
     if let Some(id) = &request.subagent {
         payload.push_str("subagent: ");
         payload.push_str(&toon_line_value(id));
@@ -563,6 +566,17 @@ pub fn encode_act_ok_frame(method: &str) -> Vec<u8> {
     length_prefixed(format!("v: 1\nkind: {method}.ok\n").as_bytes())
 }
 
+/// Typed-act success with `effect:` and `complete:` (drain finished or not).
+#[must_use]
+pub fn encode_act_ok_frame_with_status(method: &str, effect: &str, complete: bool) -> Vec<u8> {
+    let method = toon_line_value(method);
+    let effect = toon_line_value(effect);
+    let complete = if complete { "true" } else { "false" };
+    length_prefixed(
+        format!("v: 1\nkind: {method}.ok\neffect: {effect}\ncomplete: {complete}\n").as_bytes(),
+    )
+}
+
 /// True when `bytes` is a complete `{method}.ok` reply frame.
 #[must_use]
 pub fn is_act_ok_frame(bytes: &[u8], method: &str) -> bool {
@@ -690,10 +704,10 @@ fn frame_kind_is(bytes: &[u8], expected: &str) -> bool {
 mod connect_frame_tests {
     use super::{
         act_error_code_from_frame, act_from_frame, connect_client_from_frame,
-        encode_act_error_frame, encode_act_frame, encode_act_ok_frame, encode_connect_frame,
-        encode_expect_frame, encode_expect_ok_frame, encode_look_frame, encode_look_ok_frame,
-        expect_needles_from_frame, is_act_ok_frame, is_expect_frame, is_expect_ok_frame,
-        is_look_frame, is_look_ok_frame,
+        encode_act_error_frame, encode_act_frame, encode_act_ok_frame,
+        encode_act_ok_frame_with_status, encode_connect_frame, encode_expect_frame,
+        encode_expect_ok_frame, encode_look_frame, encode_look_ok_frame, expect_needles_from_frame,
+        is_act_ok_frame, is_expect_frame, is_expect_ok_frame, is_look_frame, is_look_ok_frame,
     };
 
     #[test]
@@ -764,6 +778,30 @@ mod connect_frame_tests {
             Some("not_armed")
         );
     }
+
+    #[test]
+    fn encode_act_ok_frame_includes_effect_and_complete() {
+        let closed = encode_act_ok_frame_with_status("quit", "tab_closed", true);
+        let payload = std::str::from_utf8(&closed[4..]).expect("utf8 payload");
+        assert!(
+            is_act_ok_frame(&closed, "quit"),
+            "closed-tab reply must stay quit.ok, got {payload}"
+        );
+        assert!(
+            payload.contains("effect: tab_closed"),
+            "closed-tab act.ok must name effect tab_closed, got {payload}"
+        );
+        assert!(
+            payload.contains("complete: true"),
+            "closed-tab act.ok must set complete true, got {payload}"
+        );
+        let pending = encode_act_ok_frame_with_status("quit", "tab_closed", false);
+        let pending_payload = std::str::from_utf8(&pending[4..]).expect("utf8 payload");
+        assert!(
+            pending_payload.contains("complete: false"),
+            "act.ok before drain must set complete false, got {pending_payload}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -795,6 +833,7 @@ mod screen_subagent_frame_tests {
             ansi: true,
             png: Some(PathBuf::from("/tmp/out.png")),
             subagent: Some("l3-child".into()),
+            ocr: false,
         };
         let bytes = encode_screen_subagent_frame_request(&request);
         assert!(

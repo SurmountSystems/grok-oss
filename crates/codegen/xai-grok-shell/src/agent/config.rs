@@ -17,10 +17,12 @@ use xai_grok_config::{Capability, Distribution};
 use xai_grok_login::AuthManager;
 use xai_grok_sampler::{AuthScheme, SamplerConfig};
 use xai_grok_sampling_types::{
-    CONTEXT_WINDOWS_META_KEY, CompactionAtTokens, CompactionsRemaining, MODEL_NOTICE_META_KEY,
-    ModelNotice, REASONING_EFFORT_META_KEY, REASONING_EFFORTS_META_KEY, ReasoningEffort,
-    ReasoningEffortOption, ReasoningSummary, context_windows_meta_value,
-    reasoning_effort_meta_value, reasoning_efforts_meta_value,
+    ANTHROPIC_BLOCKED_REASON, AnthropicBlockedError, CONTEXT_WINDOWS_META_KEY, CompactionAtTokens,
+    CompactionsRemaining, MODEL_NOTICE_META_KEY, ModelNotice, REASONING_EFFORT_META_KEY,
+    REASONING_EFFORTS_META_KEY, ReasoningEffort, ReasoningEffortOption, ReasoningSummary,
+    context_windows_meta_value, is_blocked_anthropic_messages_backend,
+    is_blocked_anthropic_or_claude, reasoning_effort_meta_value, reasoning_efforts_meta_value,
+    reject_blocked_anthropic_or_claude,
 };
 use xai_grok_tools::types::compat::{CompatConfig, CompatConfigToml};
 /// Determines behavior like relay sync enablement.
@@ -3356,13 +3358,22 @@ fn default_models(endpoints: &EndpointsConfig) -> IndexMap<String, ModelEntryCon
         .collect();
     // Additive OpenRouter option (not the default). OpenRouter does not host
     // Composer-class models — keep this separate from native xAI catalog entries.
-    let openrouter = openrouter_grok_45_default_entry();
-    map.entry(crate::auth::openrouter::OPENROUTER_GROK_45_CATALOG_ID.to_owned())
-        .or_insert(openrouter);
+    // Compiled-out or grok-oss.toml-off OpenRouter is omitted. Never hops to xAI.
+    #[cfg(feature = "openrouter")]
+    if xai_grok_config_types::require_non_spacexsi_feature(
+        xai_grok_config_types::NonSpaceXsiFeature::OpenRouter,
+    )
+    .is_ok()
+    {
+        let openrouter = openrouter_grok_45_default_entry();
+        map.entry(crate::auth::openrouter::OPENROUTER_GROK_45_CATALOG_ID.to_owned())
+            .or_insert(openrouter);
+    }
     map
 }
 
 /// Built-in OpenRouter Grok 4.5 catalog entry (chat completions, BYOK).
+#[cfg(feature = "openrouter")]
 fn openrouter_grok_45_default_entry() -> ModelEntryConfig {
     use crate::auth::openrouter::{
         OPENROUTER_API_KEY_ENV, OPENROUTER_API_URL, OPENROUTER_CATEGORIES,
@@ -3640,6 +3651,7 @@ pub struct ConfigModelOverride {
     pub max_completion_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
+    /// Optional protocol. `opencode_acp` / `opencode` select native ACP. Absent keeps the model default (Chat Completions).
     pub api_backend: Option<ApiBackend>,
     #[serde(default)]
     pub extra_headers: IndexMap<String, String>,
@@ -3776,9 +3788,7 @@ impl ConfigModelOverride {
         }
         if let Some(v) = self.supports_reasoning_effort {
             entry.info.supports_reasoning_effort = v;
-        } else if !entry.info.supports_reasoning_effort
-            && matches!(entry.info.api_backend, ApiBackend::Messages)
-        {
+        } else if !entry.info.supports_reasoning_effort && entry.info.api_backend.is_messages() {
             entry.info.supports_reasoning_effort = true;
         }
         if !self.reasoning_efforts.is_empty() {
@@ -5464,11 +5474,172 @@ pub(crate) fn sampling_config_for_model(
         pool_token_refresher: None,
         pool_event_observer: None,
         pool_health_probe: None,
+        pool_cooldown_probe: None,
         pool_headroom_order: None,
     };
     crate::agent::inference_override::overlay_inference_model(&mut sampling.model);
     sampling
 }
+
+fn api_backend_wire_name(backend: &ApiBackend) -> &'static str {
+    match backend {
+        ApiBackend::ChatCompletions => "chat_completions",
+        ApiBackend::Responses => "responses",
+        #[cfg(feature = "anthropic")]
+        ApiBackend::Messages => "messages",
+        #[cfg(feature = "google")]
+        ApiBackend::OpenCodeAcp => "opencode_acp",
+    }
+}
+
+/// Runtime gate before a compiled-in Messages or OpenCodeAcp backend is used.
+/// Fail closed. Never hops to xAI Chat Completions or Gemini.
+pub(crate) fn require_non_spacexsi_for_backend(
+    backend: &ApiBackend,
+) -> Result<(), xai_grok_config_types::NonSpaceXsiFeatureDisabled> {
+    match backend {
+        ApiBackend::ChatCompletions | ApiBackend::Responses => Ok(()),
+        #[cfg(feature = "anthropic")]
+        ApiBackend::Messages => xai_grok_config_types::require_non_spacexsi_feature(
+            xai_grok_config_types::NonSpaceXsiFeature::Anthropic,
+        ),
+        #[cfg(feature = "google")]
+        ApiBackend::OpenCodeAcp => xai_grok_config_types::require_non_spacexsi_feature(
+            xai_grok_config_types::NonSpaceXsiFeature::Google,
+        ),
+    }
+}
+
+/// Fail closed for `openrouter-*` catalog ids, including when OpenRouter is compiled out.
+/// Does not seed Chat Completions on xAI.
+pub(crate) fn require_non_spacexsi_for_openrouter_slug(
+    slug: &str,
+) -> Result<(), xai_grok_config_types::NonSpaceXsiFeatureDisabled> {
+    let id = slug.trim();
+    if id.eq_ignore_ascii_case(crate::auth::openrouter::OPENROUTER_GROK_45_CATALOG_ID)
+        || id.to_ascii_lowercase().starts_with("openrouter-")
+    {
+        return xai_grok_config_types::require_non_spacexsi_feature(
+            xai_grok_config_types::NonSpaceXsiFeature::OpenRouter,
+        );
+    }
+    Ok(())
+}
+
+/// Runtime gate before a catalog entry's compiled-in non-SpaceXSI backend is used.
+pub(crate) fn require_non_spacexsi_for_model_entry(
+    entry: &ModelEntry,
+) -> Result<(), xai_grok_config_types::NonSpaceXsiFeatureDisabled> {
+    require_non_spacexsi_for_backend(&entry.info.api_backend)?;
+    if let Some(id) = entry.info.id.as_deref() {
+        require_non_spacexsi_for_openrouter_slug(id)?;
+    }
+    require_non_spacexsi_for_openrouter_slug(&entry.info.model)?;
+    if crate::auth::openrouter::is_openrouter_base_url(&entry.info.base_url) {
+        xai_grok_config_types::require_non_spacexsi_feature(
+            xai_grok_config_types::NonSpaceXsiFeature::OpenRouter,
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn non_spacexsi_disabled_to_acp(
+    err: xai_grok_config_types::NonSpaceXsiFeatureDisabled,
+) -> acp::Error {
+    acp::Error::new(acp::ErrorCode::InvalidRequest.into(), err.to_string())
+}
+
+/// Fail closed before a sampling turn is sent from these resolved fields.
+/// `api_backend = "messages"` is the Anthropic Messages protocol and is blocked even when the slug is not Claude.
+pub(crate) fn reject_blocked_model_fields_for_send(
+    model_id: Option<&str>,
+    display_name: Option<&str>,
+    provider_id: Option<&str>,
+    base_url: Option<&str>,
+    api_backend: Option<&str>,
+) -> Result<(), AnthropicBlockedError> {
+    if is_blocked_anthropic_messages_backend(api_backend) {
+        return Err(AnthropicBlockedError {
+            reason: ANTHROPIC_BLOCKED_REASON.to_owned(),
+        });
+    }
+    if is_blocked_anthropic_or_claude(model_id, display_name, provider_id, base_url) {
+        return reject_blocked_anthropic_or_claude(model_id, display_name, provider_id, base_url);
+    }
+    reject_blocked_anthropic_or_claude(model_id, display_name, provider_id, base_url)
+}
+
+/// Fail closed before a resolved catalog entry can send a turn.
+pub(crate) fn reject_blocked_model_entry_for_send(
+    catalog_key: Option<&str>,
+    entry: &ModelEntry,
+) -> Result<(), AnthropicBlockedError> {
+    let info = entry.info();
+    let backend = api_backend_wire_name(&info.api_backend);
+    let url = (!info.base_url.is_empty()).then_some(info.base_url.as_str());
+    if let Some(key) = catalog_key {
+        reject_blocked_model_fields_for_send(Some(key), None, None, None, None)?;
+    }
+    if let Some(id) = info.id.as_deref() {
+        reject_blocked_model_fields_for_send(Some(id), None, None, None, None)?;
+    }
+    reject_blocked_model_fields_for_send(
+        Some(info.model.as_str()),
+        info.name.as_deref(),
+        info.model_family.as_deref(),
+        url,
+        Some(backend),
+    )
+}
+
+/// Build sampling config for a send. Catalog inherit-bytes still uses [`sampling_config_for_model`].
+pub(crate) fn sampling_config_for_send(
+    model: &ModelEntry,
+    credentials: ResolvedCredentials,
+    alpha_test_key: Option<String>,
+    client_version: Option<String>,
+    deployment_id: Option<String>,
+    user_id: Option<String>,
+) -> Result<SamplerConfig, AnthropicBlockedError> {
+    reject_blocked_model_entry_for_send(None, model)?;
+    require_non_spacexsi_for_model_entry(model).map_err(|err| AnthropicBlockedError {
+        reason: err.to_string(),
+    })?;
+    let sampling = sampling_config_for_model(
+        model,
+        credentials,
+        alpha_test_key,
+        client_version,
+        deployment_id,
+        user_id,
+    );
+    reject_blocked_model_fields_for_send(
+        Some(sampling.model.as_str()),
+        None,
+        None,
+        Some(sampling.base_url.as_str()),
+        Some(api_backend_wire_name(&sampling.api_backend)),
+    )?;
+    Ok(sampling)
+}
+
+/// Subagent pin (request) or parent model (inherit) cannot send a Claude turn.
+pub(crate) fn resolve_subagent_model_id_for_send(
+    requested: Option<&str>,
+    inherited_parent: &str,
+) -> Result<String, AnthropicBlockedError> {
+    reject_blocked_model_fields_for_send(Some(inherited_parent), None, None, None, None)?;
+    if let Some(requested) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        reject_blocked_model_fields_for_send(Some(requested), None, None, None, None)?;
+        return Ok(requested.to_owned());
+    }
+    Ok(inherited_parent.to_owned())
+}
+
+pub(crate) fn anthropic_blocked_to_acp(err: AnthropicBlockedError) -> acp::Error {
+    acp::Error::new(acp::ErrorCode::InvalidRequest.into(), err.reason)
+}
+
 /// Fold URL-derived headers into `extra_headers`. The sampler crate is intentionally URL-agnostic: it does not inspect `base_url` to decide which auth or staging headers to add.
 /// Replicate the URL-derived header logic at the shell boundary so callers downstream see a single homogenous header bag. cli-chat-proxy bases (grok.com and `cli-chat-proxy.x.ai`) get `X-XAI-Token-Auth` and `x-authenticateresponse` headers.
 /// This mirrors the inline match in the legacy `sampling::Client::new` on `is_cli_chat_proxy_url`. Existing entries are never overwritten so callers can pre-set a value.
@@ -5846,6 +6017,9 @@ impl ModelSwitchIncompatibleAgentError {
         )
     }
 }
+#[cfg(test)]
+#[path = "config_anthropic_block_tests.rs"]
+mod anthropic_block_send_tests;
 #[cfg(test)]
 #[path = "config_tests.rs"]
 mod tests;

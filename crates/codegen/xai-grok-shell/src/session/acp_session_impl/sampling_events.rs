@@ -181,16 +181,16 @@ impl SessionActor {
                     // See `StreamingTurnCapture` for how the capture begins and ends
                     {
                         let mut cap = self.streaming_turn_capture.lock();
-                        if cap.prompt_id.is_none() {
+                        if cap.current_request_id.is_none() {
                             let prompt_id = self
                                 .current_prompt_id
                                 .lock()
                                 .expect("current_prompt_id mutex poisoned")
                                 .clone();
-                            cap.begin_turn(prompt_id, self.current_turn_number.get());
-                            // `StreamStarted` was dropped; count this generation so `attempt_count` matches the path where `StreamStarted` arrived
-                            // No timestamp is available, so none is stamped
-                            cap.attempt_count += 1;
+                            cap.recover_dropped_stream_started(
+                                prompt_id,
+                                self.current_turn_number.get(),
+                            );
                         }
                         cap.claim_current_request(request_id.as_str());
                         cap.append(false, &text);
@@ -217,16 +217,16 @@ impl SessionActor {
                     // Append to the out-of-band trace accumulator; it never enters chat_state
                     {
                         let mut cap = self.streaming_turn_capture.lock();
-                        if cap.prompt_id.is_none() {
+                        if cap.current_request_id.is_none() {
                             let prompt_id = self
                                 .current_prompt_id
                                 .lock()
                                 .expect("current_prompt_id mutex poisoned")
                                 .clone();
-                            cap.begin_turn(prompt_id, self.current_turn_number.get());
-                            // `StreamStarted` was dropped; count this generation so `attempt_count` matches the path where `StreamStarted` arrived
-                            // No timestamp is available, so none is stamped
-                            cap.attempt_count += 1;
+                            cap.recover_dropped_stream_started(
+                                prompt_id,
+                                self.current_turn_number.get(),
+                            );
                         }
                         cap.claim_current_request(request_id.as_str());
                         cap.append(true, &text);

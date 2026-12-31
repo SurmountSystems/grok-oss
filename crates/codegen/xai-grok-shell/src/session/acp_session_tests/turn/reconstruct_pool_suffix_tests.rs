@@ -149,6 +149,7 @@ fn inherit_nested_sampling_config() -> xai_grok_sampler::SamplerConfig {
         pool_token_refresher: Some(refresher),
         pool_event_observer: Some(observer),
         pool_health_probe: Some(probe),
+        pool_cooldown_probe: None,
         pool_headroom_order: Some(order),
         pool_limited_wait_observer: Some(wait),
         ..Default::default()

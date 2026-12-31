@@ -1,6 +1,7 @@
 //! Individual setting setters with persistence effects and toasts.
 
 use super::super::ctx::with_scrollback;
+use super::super::status::toast_persist_failure;
 use super::ui::{refresh_open_settings_modals, save_success_toast};
 use crate::app::actions::{Effect, ModelChoice};
 use crate::app::app_view::{ActiveView, AppView};
@@ -2949,3 +2950,51 @@ pub(in crate::app::dispatch) fn set_display_refresh_auto_cadence(
         rollback_value: crate::settings::SettingValue::Bool(prev_effective),
     }]
 }
+
+/// Persist anthropic / google / openrouter to `$GROK_HOME/grok-oss.toml`.
+/// Never `Effect::PersistSetting` / `config.toml`.
+pub(in crate::app::dispatch) fn set_non_spacexsi_feature(
+    app: &mut AppView,
+    key: &'static str,
+    enabled: bool,
+) -> Vec<Effect> {
+    let Some(feature) = xai_grok_config_types::NonSpaceXsiFeature::from_name(key) else {
+        tracing::error!(
+            target: "settings",
+            key,
+            "SetNonSpaceXsiFeature for an unknown grok-oss.toml key"
+        );
+        return vec![];
+    };
+    match xai_grok_config_types::set_non_spacexsi_feature_runtime(feature, enabled) {
+        Ok(_) => {
+            refresh_open_settings_modals(app);
+            tracing::info!(target: "settings", key, value = enabled, "setting changed");
+            app.show_toast(&save_success_toast(feature.as_str(), enabled));
+        }
+        Err(xai_grok_config_types::SetNonSpaceXsiFeatureError::Disabled(err)) => {
+            refresh_open_settings_modals(app);
+            tracing::info!(
+                target: "settings",
+                key,
+                error = %err,
+                "setting persisted; feature remains disabled"
+            );
+            app.show_toast(&save_success_toast(feature.as_str(), enabled));
+        }
+        Err(xai_grok_config_types::SetNonSpaceXsiFeatureError::Save(err)) => {
+            tracing::warn!(
+                target: "settings",
+                key,
+                error = %err,
+                "setting persist failed"
+            );
+            toast_persist_failure(app, key, &err.to_string());
+        }
+    }
+    vec![]
+}
+
+#[cfg(test)]
+#[path = "setters_tests.rs"]
+mod tests;

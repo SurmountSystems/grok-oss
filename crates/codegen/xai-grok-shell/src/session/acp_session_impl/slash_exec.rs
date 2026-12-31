@@ -901,48 +901,117 @@ impl SessionActor {
                 unreachable!("GoalResume is intercepted in handle_prompt")
             }
             BuiltinAction::GoalClear => {
-                let give_up = self.clear_actor_goal_plan();
-                if !give_up.text.is_empty()
-                    && !give_up
-                        .text
-                        .to_ascii_lowercase()
-                        .contains(crate::session::goal_plan::NO_CURRENT_GOALS)
-                {
-                    self.send_host_turn_slash_command_output(&give_up.text)
-                        .await;
-                    return ok_end_turn(0, None);
-                }
-                let (respond_to, deleted) = tokio::sync::oneshot::channel();
-                if self
-                    .notifications
-                    .persistence_tx
-                    .send(PersistenceMsg::DeleteGoalModeState { respond_to })
-                    .is_err()
-                    || !matches!(deleted.await, Ok(Ok(())))
-                {
-                    self.send_host_turn_slash_command_output(
-                        "Could not durably clear the goal. The goal remains loaded; retry /goal clear.",
-                    )
-                    .await;
-                    return ok_end_turn(0, None);
-                }
-                self.goal_tracker.lock().clear();
-                self.goal_continuation_streak
-                    .store(0, std::sync::atomic::Ordering::Relaxed);
-                self.goal_repeat_stop_retries
-                    .store(0, std::sync::atomic::Ordering::Relaxed);
-                self.goal_blocked_streak
-                    .store(0, std::sync::atomic::Ordering::Relaxed);
-                self.goal_turn_task_ids.lock().clear();
-                self.subagent_token_records.lock().clear();
-                self.clear_pending_classifier_completions();
-                self.send_xai_notification(crate::session::goal_orchestrator::build_goal_cleared())
-                    .await;
-                self.send_host_turn_slash_command_output("Goal cleared.")
-                    .await;
+                let output = self.clear_goal_state().await;
+                self.send_goal_clear_output(output).await;
                 ok_end_turn(0, None)
             }
         }
+    }
+
+    /// Clear the goal state without touching the running turn.
+    /// Returns whether the goal was cleared and the text to show the user.
+    async fn clear_goal_state(&self) -> (bool, String) {
+        let give_up = self.clear_actor_goal_plan();
+        if !give_up.text.is_empty()
+            && !give_up
+                .text
+                .to_ascii_lowercase()
+                .contains(crate::session::goal_plan::NO_CURRENT_GOALS)
+        {
+            return (false, give_up.text);
+        }
+        let (respond_to, deleted) = tokio::sync::oneshot::channel();
+        if self
+            .notifications
+            .persistence_tx
+            .send(PersistenceMsg::DeleteGoalModeState { respond_to })
+            .is_err()
+            || !matches!(deleted.await, Ok(Ok(())))
+        {
+            return (
+                false,
+                "Could not durably clear the goal. The goal remains loaded; retry /goal clear."
+                    .to_string(),
+            );
+        }
+        self.goal_tracker.lock().clear();
+        self.goal_continuation_streak
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.goal_repeat_stop_retries
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.goal_blocked_streak
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.goal_turn_task_ids.lock().clear();
+        self.subagent_token_records.lock().clear();
+        self.clear_pending_classifier_completions();
+        (true, "Goal cleared.".to_string())
+    }
+
+    async fn send_goal_clear_output(&self, (cleared, text): (bool, String)) {
+        if cleared {
+            self.send_xai_notification(crate::session::goal_orchestrator::build_goal_cleared())
+                .await;
+        }
+        self.send_host_turn_slash_command_output(&text).await;
+    }
+
+    /// Whether this incoming prompt is a human /goal clear that would otherwise
+    /// wait behind a running turn or other queued work.
+    pub(super) async fn is_mid_turn_goal_clear(
+        &self,
+        origin: &PromptOrigin,
+        prompt_blocks: &[acp::ContentBlock],
+    ) -> bool {
+        if !matches!(origin, PromptOrigin::User) || !self.goal_enabled {
+            return false;
+        }
+        if !prompt_blocks
+            .iter()
+            .all(|block| matches!(block, acp::ContentBlock::Text(_)))
+        {
+            return false;
+        }
+        let Some((name, args)) = crate::session::slash_authority::parse_slash_prefix(prompt_blocks)
+        else {
+            return false;
+        };
+        if name.to_lowercase() != "goal" || args.to_lowercase() != "clear" {
+            return false;
+        }
+        let state = self.state.lock().await;
+        state.running_task.is_some()
+            || state.finalization_gate.is_active()
+            || !state.pending_inputs.is_empty()
+            || crate::session::pending_interaction::has_parked_plan_approval(
+                &self.pending_interactions,
+            )
+    }
+
+    /// Execute /goal clear beside the running turn. The turn, nested work, and
+    /// the queue are left alone.
+    pub(super) async fn clear_goal_mid_turn(
+        self: &Arc<Self>,
+        prompt_id: &str,
+        respond_to: tokio::sync::oneshot::Sender<PromptTurnResult>,
+    ) {
+        xai_grok_telemetry::session_ctx::log_event(xai_grok_telemetry::events::SlashCommandUsed {
+            command: BuiltinAction::GoalClear.command_name().to_string(),
+            args_provided: BuiltinAction::GoalClear.args_provided(),
+        });
+        self.persist_host_turn_user_echo("/goal clear", prompt_id);
+        let output = self.clear_goal_state().await;
+        // Delivering the output waits for the session loop to flush its replay
+        // buffer, so finish in a separate task and let the loop continue.
+        let session = Arc::clone(self);
+        tokio::task::spawn_local(async move {
+            session.send_goal_clear_output(output).await;
+            let mut result = ok_end_turn(0, None);
+            if let Ok(ok) = result.as_mut() {
+                ok.completion_kind =
+                    crate::session::commands::PromptCompletionKind::SideChannelCompleted;
+            }
+            let _ = respond_to.send(result);
+        });
     }
 
     async fn execute_feedback_command(self: &Arc<Self>, text: String) -> PromptTurnResult {

@@ -14,8 +14,10 @@
 //!    pool slot is out.
 //!
 //! Each step goes to [SamplerConfig::pool_event_observer] (slot order and
-//! reason, never a key). Single-login mode (an empty auth_pool, or a live key
-//! that is not a pool key) is [PooledStep::NotPooled] and nothing changes.
+//! reason, never a key). Single-login mode (an empty auth_pool) is
+//! [PooledStep::NotPooled] and nothing changes. A live key that is not a
+//! pool slot, with a filled auth_pool, fails over to the first healthy pool
+//! slot in headroom order and does not mark a pool slot unhealthy.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -285,12 +287,14 @@ pub async fn handle_pooled_failure(config: &mut SamplerConfig, err: &SamplingErr
         return PooledStep::NotPooled;
     };
     let active = config.api_key.as_deref().unwrap_or("").trim().to_owned();
-    let Some(from) = config
+    let from = config
         .auth_pool
         .iter()
-        .position(|entry| !active.is_empty() && entry.api_key.trim() == active)
-    else {
-        return PooledStep::NotPooled;
+        .position(|entry| !active.is_empty() && entry.api_key.trim() == active);
+    let Some(from) = from else {
+        // Live key is not a pool slot. Fail over without marking a pool slot
+        // unhealthy for this failure.
+        return fail_over_to_healthy_slot(config, None, failure);
     };
     let slots = config.auth_pool.len();
     let Some(failed) = config.auth_pool.get(from).cloned() else {
@@ -331,13 +335,26 @@ pub async fn handle_pooled_failure(config: &mut SamplerConfig, err: &SamplingErr
     }
 
     mark_unhealthy(config, &failed, cooldown_for(failure, err));
+    fail_over_to_healthy_slot(config, Some(from), failure)
+}
 
-    let next = failover_candidates(config, from).into_iter().find(|&idx| {
+/// Move the live key to the first healthy pool slot in headroom order.
+/// `from` is the 0-based failing pool slot, or None when the live key is
+/// not a pool slot (event from_slot is then 0; no pool slot is marked).
+fn fail_over_to_healthy_slot(
+    config: &mut SamplerConfig,
+    from: Option<usize>,
+    failure: PoolFailure,
+) -> PooledStep {
+    let slots = config.auth_pool.len();
+    let skip = from.unwrap_or(slots);
+    let next = failover_candidates(config, skip).into_iter().find(|&idx| {
         config
             .auth_pool
             .get(idx)
             .is_some_and(|entry| is_healthy(config, entry))
     });
+    let from_slot = from.map(|idx| idx + 1).unwrap_or(0);
     match next {
         Some(idx) => {
             let key = config
@@ -352,7 +369,7 @@ pub async fn handle_pooled_failure(config: &mut SamplerConfig, err: &SamplingErr
                 config,
                 PoolFailoverEvent {
                     action: "failed_over",
-                    from_slot: from + 1,
+                    from_slot,
                     to_slot: Some(idx + 1),
                     reason: failure.as_str(),
                     slots,
@@ -361,7 +378,7 @@ pub async fn handle_pooled_failure(config: &mut SamplerConfig, err: &SamplingErr
             PooledStep::Retry {
                 reason: format!(
                     "pool slot {} {}; trying pool slot {}",
-                    from + 1,
+                    from_slot,
                     failure.as_str().replace('_', " "),
                     idx + 1
                 ),
@@ -372,7 +389,7 @@ pub async fn handle_pooled_failure(config: &mut SamplerConfig, err: &SamplingErr
                 config,
                 PoolFailoverEvent {
                     action: "all_slots_out",
-                    from_slot: from + 1,
+                    from_slot,
                     to_slot: None,
                     reason: failure.as_str(),
                     slots,
@@ -381,10 +398,12 @@ pub async fn handle_pooled_failure(config: &mut SamplerConfig, err: &SamplingErr
             // A caller that explicitly set console_api_key opted into console
             // last (the sampler's own pooled tests). The shell never sets it
             // in pooled mode, so a stale auth.json console key is never used.
-            if config
-                .console_api_key
-                .as_deref()
-                .is_some_and(|k| !k.trim().is_empty())
+            // A non-pool live key never hops to console.
+            if from.is_some()
+                && config
+                    .console_api_key
+                    .as_deref()
+                    .is_some_and(|k| !k.trim().is_empty())
             {
                 return PooledStep::NotPooled;
             }
@@ -392,6 +411,133 @@ pub async fn handle_pooled_failure(config: &mut SamplerConfig, err: &SamplingErr
                 message: all_slots_out_message(slots, failure),
             }
         }
+    }
+}
+
+/// Longest cooldown a pooled request waits for before giving up.
+pub const SHORT_POOL_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Remaining shared cooldown of a pool slot by user id.
+pub type SharedPoolCooldownProbe = Arc<Box<dyn Fn(&str) -> Duration + Send + Sync>>;
+
+/// Remaining cooldown for one slot, or None when the slot cannot be used again
+/// soon (empty key or a credential recorded as exhausted).
+fn slot_cooldown_remaining(
+    config: &SamplerConfig,
+    entry: &crate::auth::AuthEntry,
+) -> Option<Duration> {
+    let key = entry.api_key.trim();
+    if key.is_empty() || crate::exhausted_identity::is_credential_exhausted(key) {
+        return None;
+    }
+    let mut remaining = crate::limits::store_for_config(config)
+        .remaining(&crate::limits::provider_key_for_secret(config, key));
+    if let Ok(map) = health().lock()
+        && let Some(until) = map.get(&slot_health_key(config, entry))
+    {
+        remaining = remaining.max(until.saturating_duration_since(Instant::now()));
+    }
+    let user = entry.user_id.trim();
+    if !user.is_empty() {
+        if let Some(probe) = config.pool_cooldown_probe.as_ref() {
+            remaining = remaining.max(probe(user));
+        } else if config
+            .pool_health_probe
+            .as_ref()
+            .is_some_and(|probe| probe(user))
+        {
+            // The shared probe only says the slot is out; its reset is unknown.
+            return None;
+        }
+    }
+    Some(remaining)
+}
+
+/// The slot whose cooldown ends first, when that cooldown is short.
+fn earliest_short_cooldown(config: &SamplerConfig) -> Option<(usize, Duration)> {
+    config
+        .auth_pool
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, entry)| {
+            slot_cooldown_remaining(config, entry)
+                .filter(|wait| *wait <= SHORT_POOL_COOLDOWN)
+                .map(|wait| (idx, wait))
+        })
+        .min_by_key(|(_, wait)| *wait)
+}
+
+/// Outcome of waiting for a briefly cooling pool slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PoolCooldownWait {
+    /// The live key is now a pool slot that can take the request.
+    Retry { reason: String },
+    /// No slot becomes available soon.
+    Unavailable,
+    /// The request was cancelled while waiting.
+    Cancelled,
+}
+
+/// After AllSlotsOut, wait for the earliest short cooldown and select that slot.
+/// Long cooldowns (exhausted credits, rejected credentials) are not waited for.
+pub async fn wait_for_short_pool_cooldown(
+    config: &mut SamplerConfig,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> PoolCooldownWait {
+    if config.auth_pool.is_empty() {
+        return PoolCooldownWait::Unavailable;
+    }
+    let Some((_, wait)) = earliest_short_cooldown(config) else {
+        return PoolCooldownWait::Unavailable;
+    };
+    if !wait.is_zero() {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return PoolCooldownWait::Cancelled,
+            _ = tokio::time::sleep(wait + Duration::from_millis(5)) => {}
+        }
+    }
+    if cancel.is_cancelled() {
+        return PoolCooldownWait::Cancelled;
+    }
+    let mut order: Vec<usize> = (0..config.auth_pool.len()).collect();
+    if let Some(headroom) = config.pool_headroom_order.as_ref() {
+        let ranked = headroom();
+        order.sort_by_key(|&idx| {
+            config
+                .auth_pool
+                .get(idx)
+                .and_then(|entry| ranked.iter().position(|id| id == entry.user_id.trim()))
+                .unwrap_or(usize::MAX)
+        });
+    }
+    let Some(idx) = order.into_iter().find(|&idx| {
+        config
+            .auth_pool
+            .get(idx)
+            .is_some_and(|e| is_healthy(config, e))
+    }) else {
+        return PoolCooldownWait::Unavailable;
+    };
+    let Some(entry) = config.auth_pool.get(idx) else {
+        return PoolCooldownWait::Unavailable;
+    };
+    let key = entry.api_key.trim().to_owned();
+    config.failover_api_keys.retain(|k| k.trim() != key);
+    config.api_key = Some(key);
+    clear_bearer_resolver_for_pool_slot(config);
+    emit(
+        config,
+        PoolFailoverEvent {
+            action: "failed_over",
+            from_slot: 0,
+            to_slot: Some(idx + 1),
+            reason: "cooldown_reset",
+            slots: config.auth_pool.len(),
+        },
+    );
+    PoolCooldownWait::Retry {
+        reason: format!("pool cooldown ended; trying pool slot {}", idx + 1),
     }
 }
 
@@ -594,6 +740,81 @@ mod tests {
         assert_eq!(
             config.api_key.as_deref(),
             Some("http-500-rotate-pool-key-2")
+        );
+    }
+
+    /// Grok OSS: HTTP 402 on a non-pool fallback key with a filled auth_pool
+    /// fails over to the first healthy pool slot in headroom order. The
+    /// failing key is not a pool slot, so from_slot is 0 and no pool slot is
+    /// marked unhealthy for that 402.
+    #[tokio::test]
+    async fn pooled_http_402_on_non_pool_key_fails_over_to_healthy_pool_slot() {
+        let err = api_err(402, "monthly additional usage limit");
+        assert!(err.is_credit_exhausted());
+        assert_eq!(classify_pool_failure(&err), Some(PoolFailure::Exhausted));
+
+        let mut config = pooled_config("non-pool-402", 4);
+        let fallback = "non-pool-fallback-key";
+        let console = "non-pool-402-console-key";
+        config.api_key = Some(fallback.into());
+        config.console_api_key = Some(console.into());
+        config.failover_api_keys.push(console.into());
+        config.pool_headroom_order = Some(Arc::new(Box::new(|| {
+            vec![
+                "non-pool-402-pool-user-2".to_owned(),
+                "non-pool-402-pool-user-4".to_owned(),
+                "non-pool-402-pool-user-1".to_owned(),
+                "non-pool-402-pool-user-3".to_owned(),
+            ]
+        })));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        config.pool_event_observer = Some(Arc::new(move |event: &PoolFailoverEvent| {
+            sink.lock().expect("events").push(event.clone());
+        }));
+
+        let step = handle_pooled_failure(&mut config, &err).await;
+        assert!(
+            matches!(step, PooledStep::Retry { .. }),
+            "non-pool 402 in pooled mode must Retry, got {step:?}"
+        );
+        assert_eq!(
+            config.api_key.as_deref(),
+            Some("non-pool-402-pool-key-2"),
+            "first healthy pool slot in headroom order"
+        );
+        assert_ne!(
+            config.api_key.as_deref(),
+            Some(fallback),
+            "must leave the non-pool fallback"
+        );
+        assert_ne!(
+            config.api_key.as_deref(),
+            Some(console),
+            "must not hop to a console key"
+        );
+        let events = events.lock().expect("events").clone();
+        assert_eq!(
+            events,
+            vec![PoolFailoverEvent {
+                action: "failed_over",
+                from_slot: 0,
+                to_slot: Some(2),
+                reason: "exhausted",
+                slots: 4,
+            }]
+        );
+
+        // The 402 on the non-pool key must not mark a pool slot unhealthy.
+        let step = handle_pooled_failure(&mut config, &err).await;
+        assert!(
+            matches!(step, PooledStep::Retry { .. }),
+            "all four pool slots stay healthy after a non-pool 402, got {step:?}"
+        );
+        assert_eq!(
+            config.api_key.as_deref(),
+            Some("non-pool-402-pool-key-4"),
+            "next headroom slot after the live pool slot is marked"
         );
     }
 

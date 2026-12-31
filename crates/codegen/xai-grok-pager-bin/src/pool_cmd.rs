@@ -18,6 +18,22 @@ pub fn run(args: PoolArgs) -> Result<()> {
                 bail!("pool add-current-login did not copy the current login");
             }
             println!("Copied the current login into the SuperGrok pool as a peer.");
+            match xai_grok_shell::auth::notify_limits_leader_of_new_pool_account(&grok_home) {
+                xai_grok_shell::auth::NotifyNewPoolAccount::LeaderAccepted => {
+                    println!("The limits leader accepted the refresh for the new account.");
+                }
+                xai_grok_shell::auth::NotifyNewPoolAccount::NoLeaderRunning => {
+                    println!(
+                        "No limits leader is running. The new account will be polled when a grok-oss TUI starts."
+                    );
+                }
+                xai_grok_shell::auth::NotifyNewPoolAccount::TimedOut => {
+                    println!("The poll timed out. Login still succeeded.");
+                }
+                xai_grok_shell::auth::NotifyNewPoolAccount::UnreadableReply => {
+                    println!("The limits leader reply could not be read. Login still succeeded.");
+                }
+            }
             Ok(())
         }
     }

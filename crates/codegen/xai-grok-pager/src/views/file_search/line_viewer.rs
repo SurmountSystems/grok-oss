@@ -713,12 +713,12 @@ fn selected_cta_marks_index(
 /// Operator: "plan search works very well, but the buttons are mushed too
 /// close together. Make them a little bigger and spaced out better."
 pub(crate) const PLAN_APPROVAL_ACTION_PAD: &str = " ";
-/// Pipe between padded actions. With the pad cells, each side of the pipe
-/// has two spaces.
-pub(crate) const PLAN_APPROVAL_ACTION_BETWEEN: &str = " | ";
+/// Two spaces between padded actions. With the pad cells, that is four
+/// spaces between words. No pipe.
+pub(crate) const PLAN_APPROVAL_ACTION_BETWEEN: &str = "  ";
 
-/// Wide idle row. Approve, comment, revise, exit:
-/// ` approve  |  comment  |  revise  |  exit `
+/// Wide idle row. Approve, Comment, Revise, Exit:
+/// ` Approve    Comment    Revise    Exit `
 pub(crate) fn plan_approval_spaced_action_row(labels: [&str; 4]) -> String {
     let padded: Vec<String> = labels
         .iter()
@@ -1713,7 +1713,7 @@ fn plan_header_control_style(theme: &Theme, hovered: bool) -> Style {
 ///
 /// Each label is 3 columns. One cell sits between them. Close stays on
 /// file-backed approval, including when `feedback_active()` is true and
-/// the footer is `approve | comment | revise | exit`.
+/// the footer is `Approve  Comment  Revise  Exit`.
 fn paint_plan_header_controls(
     buf: &mut Buffer,
     popup_area: Rect,
@@ -2422,7 +2422,7 @@ pub fn render_line_viewer(
 
     // Action buttons on the top border, right-aligned. Plan preview uses
     // four equal bracket controls with a one-cell gap, including while
-    // file-backed approval shows `approve | comment | revise | exit`.
+    // file-backed approval shows `Approve  Comment  Revise  Exit`.
     // Other viewers keep the close and enlarge pair and omit close while
     // feedback is active.
     if viewer.kind == LineViewerKind::PlanPreview {
@@ -2580,9 +2580,9 @@ pub fn render_line_viewer(
             use unicode_width::UnicodeWidthStr;
             let comment_flow = viewer.plan_ref().is_some_and(|p| p.comment_flow_active);
             let labels: [&str; 4] = if comment_flow {
-                ["approve", "clarify", "revise", "exit"]
+                ["Approve", "Clarify", "Revise", "Exit"]
             } else {
-                ["approve", "comment", "revise", "exit"]
+                ["Approve", "Comment", "Revise", "Exit"]
             };
             let hovers = [
                 viewer.plan_ref().is_some_and(|p| p.approve_hovered),
@@ -2595,14 +2595,15 @@ pub fn render_line_viewer(
                 viewer.plan_ref().is_some_and(|p| p.abandon_hovered),
             ];
             let selected = viewer.plan_ref().and_then(|p| p.selected_cta);
-            // The soft side pane footer is `approve | comment | revise | exit`.
+            // The soft side pane footer is `Approve  Comment  Revise  Exit`.
             // Fullscreen review keeps the wider pad. That wider row is
-            // ` approve  |  comment  |  revise  |  exit `.
-            let (pad, mut between): (&str, &str) = if viewer.is_soft_plan_side_pane() {
-                ("", " | ")
+            // ` Approve    Comment    Revise    Exit `.
+            let pad = if viewer.is_soft_plan_side_pane() {
+                ""
             } else {
-                (PLAN_APPROVAL_ACTION_PAD, PLAN_APPROVAL_ACTION_BETWEEN)
+                PLAN_APPROVAL_ACTION_PAD
             };
+            let mut between = PLAN_APPROVAL_ACTION_BETWEEN;
             let pad_w = pad.width() as u16;
             let mut between_w = between.width() as u16;
             let word_widths = [
@@ -3653,6 +3654,142 @@ mod tests {
         assert!(
             plan.comment_button_area.is_none(),
             "Comment is the entry; comment-flow replaces it with Clarify"
+        );
+    }
+
+    /// GitHub #270: idle Plan CTAs are capitalized buttons without pipes.
+    /// The padded fullscreen helper is ` Approve    Comment    Revise    Exit `.
+    #[test]
+    fn plan_panel_idle_ctas_are_capitalized_buttons_without_pipes() {
+        let helper = plan_approval_spaced_action_row(["Approve", "Comment", "Revise", "Exit"]);
+        assert_eq!(
+            helper, " Approve    Comment    Revise    Exit ",
+            "padded fullscreen helper is four spaces between capitalized words, pad at each end, no pipe"
+        );
+        assert!(
+            !helper.contains('|'),
+            "idle helper must not paint a pipe; got {helper:?}"
+        );
+
+        let mut viewer = LineViewerState::open_markdown_content(
+            "plan.md",
+            "# Plan\n\nDo the thing\n".to_owned(),
+            None,
+        )
+        .expect("open plan");
+        viewer.kind = LineViewerKind::PlanPreview;
+        viewer.fullscreen = true;
+        viewer.plan_mut().feedback_active = true;
+        viewer.plan_mut().show_action_buttons = false;
+        viewer.plan_mut().comment_flow_active = false;
+
+        let full = Rect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(full);
+        let theme = crate::theme::Theme::current();
+        render_line_viewer(&mut buf, full, &mut viewer, Path::new("/tmp"), &theme, 0);
+
+        let modal = viewer
+            .last_modal_area
+            .expect("approval footer needs a painted modal");
+        let footer = row_text(&buf, modal.y + modal.height.saturating_sub(1));
+        assert!(
+            footer.contains(" Approve    Comment    Revise    Exit "),
+            "fullscreen idle footer must paint the capitalized padded row; got {footer:?}"
+        );
+        assert!(
+            !footer.contains('|'),
+            "idle footer must not paint a pipe; got {footer:?}"
+        );
+
+        let mut pane = LineViewerState::open_markdown_content(
+            "plan.md",
+            "# Plan\n\nDo the thing\n".to_owned(),
+            None,
+        )
+        .expect("open plan");
+        pane.kind = LineViewerKind::PlanPreview;
+        pane.fullscreen = false;
+        pane.plan_mut().feedback_active = true;
+        pane.plan_mut().show_action_buttons = true;
+        pane.plan_mut().comment_flow_active = false;
+
+        let pane_full = Rect::new(0, 0, 100, 30);
+        let mut pane_buf = Buffer::empty(pane_full);
+        render_line_viewer(
+            &mut pane_buf,
+            pane_full,
+            &mut pane,
+            Path::new("/tmp"),
+            &theme,
+            0,
+        );
+        let pane_modal = pane.last_modal_area.expect("soft pane footer");
+        let pane_footer = row_text(
+            &pane_buf,
+            pane_modal.y + pane_modal.height.saturating_sub(1),
+        );
+        assert!(
+            pane_footer.contains("Approve  Comment  Revise  Exit"),
+            "soft side pane idle footer is two spaces between capitalized words; got {pane_footer:?}"
+        );
+        assert!(
+            !pane_footer.contains('|'),
+            "soft pane idle footer must not paint a pipe; got {pane_footer:?}"
+        );
+    }
+
+    /// GitHub #270: idle Plan CTAs do not include Clarify. After Comment,
+    /// Clarify replaces Comment.
+    #[test]
+    fn plan_panel_idle_ctas_do_not_include_clarify() {
+        let mut viewer = LineViewerState::open_markdown_content(
+            "plan.md",
+            "# Plan\n\nDo the thing\n".to_owned(),
+            None,
+        )
+        .expect("open plan");
+        viewer.kind = LineViewerKind::PlanPreview;
+        viewer.fullscreen = true;
+        viewer.plan_mut().feedback_active = true;
+        viewer.plan_mut().show_action_buttons = false;
+        viewer.plan_mut().comment_flow_active = false;
+
+        let full = Rect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(full);
+        let theme = crate::theme::Theme::current();
+        render_line_viewer(&mut buf, full, &mut viewer, Path::new("/tmp"), &theme, 0);
+
+        let modal = viewer
+            .last_modal_area
+            .expect("approval footer needs a painted modal");
+        let idle = row_text(&buf, modal.y + modal.height.saturating_sub(1));
+        assert!(
+            idle.contains(" Approve    Comment    Revise    Exit "),
+            "idle row is the capitalized padded helper; got {idle:?}"
+        );
+        assert!(
+            !idle.contains("Clarify"),
+            "idle row must not contain Clarify; got {idle:?}"
+        );
+
+        viewer.plan_mut().comment_flow_active = true;
+        let mut buf = Buffer::empty(full);
+        render_line_viewer(&mut buf, full, &mut viewer, Path::new("/tmp"), &theme, 0);
+        let modal = viewer
+            .last_modal_area
+            .expect("comment-flow footer needs a painted modal");
+        let after_comment = row_text(&buf, modal.y + modal.height.saturating_sub(1));
+        assert!(
+            after_comment.contains("Clarify"),
+            "after Comment the row contains Clarify; got {after_comment:?}"
+        );
+        assert!(
+            !after_comment.contains("Comment"),
+            "after Comment the row does not contain Comment; got {after_comment:?}"
+        );
+        assert!(
+            after_comment.contains(" Approve    Clarify    Revise    Exit "),
+            "comment-flow padded row replaces Comment with Clarify; got {after_comment:?}"
         );
     }
 
@@ -4751,7 +4888,7 @@ mod tests {
         for needle in ["approve", "comment", "revise", "exit"] {
             assert!(
                 footer.contains(needle),
-                "footer stays approve | comment | revise | exit; missing {needle} in {footer:?}"
+                "footer stays Approve  Comment  Revise  Exit; missing {needle} in {footer:?}"
             );
         }
 
@@ -4943,7 +5080,7 @@ mod tests {
     }
 
     /// File-backed plan approval sets `feedback_active()` true on the side
-    /// panel whose footer is `approve | comment | revise | exit`. That footer
+    /// panel whose footer is `Approve  Comment  Revise  Exit`. That footer
     /// is not the feedback composer. The header must still include `[✗]`.
     /// Search, copy, and enlarge stay. This test does not remove `[build]`
     /// or `[plan]`.
@@ -4985,8 +5122,12 @@ mod tests {
             );
         }
         assert!(
-            footer.contains('|'),
-            "approval footer is approve | comment | revise | exit; got {footer:?}"
+            footer.contains("Approve  Comment  Revise  Exit"),
+            "approval footer is Approve  Comment  Revise  Exit; got {footer:?}"
+        );
+        assert!(
+            !footer.contains('|'),
+            "approval footer must not paint a pipe; got {footer:?}"
         );
         assert!(
             !lower.contains("clarify"),
@@ -5060,7 +5201,7 @@ mod tests {
     }
 
     /// Approval screen: plan text is visible and the idle footer is
-    /// `approve | comment | revise | exit`. Idle Preview does not paint
+    /// `Approve  Comment  Revise  Exit`. Idle Preview does not paint
     /// `Type a revision...`. After Revise, planning uses the L1 composer
     /// and the pane still has no second boxed field. This is not the
     /// drafting screen, and it is not the pane after Approve has started
@@ -5104,12 +5245,16 @@ mod tests {
                 .all(|word| lower.contains(word))
         });
         let footer_y = footer_y.unwrap_or_else(|| {
-            panic!("approval footer approve | comment | revise | exit is missing:\n{screen}")
+            panic!("approval footer Approve  Comment  Revise  Exit is missing:\n{screen}")
         });
         let footer = row_text(&buf, footer_y);
         assert!(
-            footer.contains('|'),
-            "approval footer is approve | comment | revise | exit; got {footer:?}"
+            footer.contains("Approve  Comment  Revise  Exit"),
+            "approval footer is Approve  Comment  Revise  Exit; got {footer:?}"
+        );
+        assert!(
+            !footer.contains('|'),
+            "approval footer must not paint a pipe; got {footer:?}"
         );
         assert!(
             !screen.contains("Type a revision"),
@@ -5138,7 +5283,7 @@ mod tests {
         });
         let _revise_footer_y = revise_footer_y.unwrap_or_else(|| {
             panic!(
-                "Revise-clicked footer approve | comment | revise | exit is missing:\n{revise_screen}"
+                "Revise-clicked footer Approve  Comment  Revise  Exit is missing:\n{revise_screen}"
             )
         });
         assert!(
@@ -5189,7 +5334,7 @@ mod tests {
         }
         assert!(
             !screen.contains("Type a revision"),
-            "idle Preview must not paint Type a revision... while approve | comment | revise | exit are idle:\n{screen}"
+            "idle Preview must not paint Type a revision... while Approve  Comment  Revise  Exit are idle:\n{screen}"
         );
         assert!(
             viewer

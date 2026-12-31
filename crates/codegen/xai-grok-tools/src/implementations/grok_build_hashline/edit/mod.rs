@@ -331,6 +331,11 @@ impl xai_tool_runtime::Tool for HashlineEditTool {
 
         let display_dcwd = display_cwd_or_cwd(&cwd, display_cwd.as_deref());
         let joined_path = resolve_model_path(&cwd, display_cwd.as_deref(), &input.file_path);
+        if let Some(message) =
+            crate::util::workspace_dot_grok::refuse_write_if_workspace_dot_grok(&joined_path, &cwd)
+        {
+            return Err(xai_tool_runtime::ToolError::invalid_arguments(message));
+        }
         let _write_lock =
             crate::implementations::editor_infra::per_path_write_lock::acquire_for_tool(
                 &joined_path,
@@ -1499,6 +1504,37 @@ mod tests {
             d.context_before.contains("second"),
             "context_before: {}",
             d.context_before
+        );
+    }
+
+    #[tokio::test]
+    async fn hashline_edit_refuses_workspace_dot_grok_reports_and_plans() {
+        let tmp = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let _guard = xai_dirs::set_thread_grok_home_for_tests(home.path());
+        let resources = test_resources(tmp.path());
+        let input = HashlineEditInput {
+            file_path: ".grok/reports/note.md".to_string(),
+            edits: vec![HashlineOp::Write {
+                content: "note\n".to_owned(),
+            }],
+        };
+        let err = xai_tool_runtime::Tool::run(
+            &HashlineEditTool,
+            test_ctx(resources.into_shared()),
+            input,
+        )
+        .await
+        .expect_err("hashline_edit must refuse <workspace>/.grok/reports/");
+        assert_eq!(err.kind, xai_tool_runtime::ToolErrorKind::InvalidArguments);
+        assert!(
+            err.detail.contains("~/.agents/reports/") && err.detail.contains("~/.agents/plans/"),
+            "refuse must name ~/.agents/reports/ and ~/.agents/plans/: {}",
+            err.detail
+        );
+        assert!(
+            !tmp.path().join(".grok/reports/note.md").exists(),
+            "refused hashline_edit must not create the file"
         );
     }
 }

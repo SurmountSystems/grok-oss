@@ -1,6 +1,8 @@
 //! Classify one stream item for `StreamSpanTiming::hold_until_first_content`.
 
-use xai_grok_sampling_types::{ChatCompletionChunk, messages, rs};
+#[cfg(feature = "anthropic")]
+use xai_grok_sampling_types::messages;
+use xai_grok_sampling_types::{ChatCompletionChunk, rs};
 
 use crate::span_timing::ItemClass;
 
@@ -116,6 +118,7 @@ fn output_item_is_tool_call(item: &rs::OutputItem) -> bool {
     }
 }
 
+#[cfg(feature = "anthropic")]
 fn message_event_has_content(event: &messages::MessageStreamEvent) -> bool {
     use messages::{ContentBlock, MessageStreamEvent, StreamDelta};
     match event {
@@ -155,10 +158,12 @@ fn responses_event_is_end(event: &rs::ResponseStreamEvent) -> bool {
     )
 }
 
+#[cfg(feature = "anthropic")]
 fn message_event_is_error(event: &messages::MessageStreamEvent) -> bool {
     matches!(event, messages::MessageStreamEvent::Error { .. })
 }
 
+#[cfg(feature = "anthropic")]
 fn message_event_is_end(event: &messages::MessageStreamEvent) -> bool {
     matches!(event, messages::MessageStreamEvent::MessageStop)
 }
@@ -183,6 +188,7 @@ pub(crate) fn responses_event_class(event: &rs::ResponseStreamEvent) -> ItemClas
     }
 }
 
+#[cfg(feature = "anthropic")]
 pub(crate) fn message_event_class(event: &messages::MessageStreamEvent) -> ItemClass {
     if message_event_is_error(event) {
         ItemClass::Error

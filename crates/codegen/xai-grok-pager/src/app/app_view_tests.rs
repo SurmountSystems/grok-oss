@@ -7247,6 +7247,7 @@ fn overlay_q_esc_do_not_exit_while_input_overlay_pending() {
                 session_id: "s".into(),
                 tool_call_id: "c".into(),
                 plan_content: Some("p".into()),
+                soft_plan_identity: None,
             };
             let stashed = crate::views::prompt_widget::StashedPrompt {
                 text: String::new(),
@@ -7673,6 +7674,7 @@ fn install_plan_overlay(app: &mut AppView, id: super::super::agent::AgentId) {
         session_id: "s".into(),
         tool_call_id: "c".into(),
         plan_content: Some("p".into()),
+        soft_plan_identity: None,
     };
     let stashed = crate::views::prompt_widget::StashedPrompt {
         text: String::new(),
@@ -7897,6 +7899,7 @@ fn install_plan_preview_overlay(app: &mut AppView, id: super::super::agent::Agen
         session_id: "s".into(),
         tool_call_id: "c".into(),
         plan_content: Some("# Plan\n- step one\n- step two".into()),
+        soft_plan_identity: None,
     };
     let view = crate::views::plan_approval_view::PlanApprovalViewState::new(
         request,
@@ -8720,7 +8723,7 @@ fn popup_dashboard_button_dismisses_the_popup_not_the_dashboard() {
 }
 
 /// Plan mode closed, and the plan-approval screen with the side panel
-/// open and the footer `approve | comment | revise | exit`. Both use a
+/// open and the footer `Approve  Comment  Revise  Exit`. Both use a
 /// live Team JWT and a hard-expired personal SuperGrok session, so
 /// `next_request_draws_included_period_limits()` is false. The header
 /// shows the credits remaining for team postpaid Billing Credits, taken
@@ -8835,7 +8838,7 @@ fn closed_plan_header_opens_limits_and_credits_without_a_false_percent() {
     fn footer_is_plan_approval(screen: &str) -> bool {
         screen.lines().any(|line| {
             let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
-            collapsed.contains("approve | comment | revise | exit")
+            collapsed.contains("Approve Comment Revise Exit") && !line.contains('|')
         })
     }
 
@@ -9033,7 +9036,7 @@ fn closed_plan_header_opens_limits_and_credits_without_a_false_percent() {
     );
     assert!(
         footer_is_plan_approval(&approval_screen),
-        "the plan-approval screen keeps the side panel open and the footer approve | comment | revise | exit:\n{approval_screen}"
+        "the plan-approval screen keeps the side panel open and the footer Approve Comment Revise Exit:\n{approval_screen}"
     );
 
     let open_from = |agent: &mut crate::app::agent_view::AgentView,

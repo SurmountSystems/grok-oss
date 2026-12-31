@@ -6053,7 +6053,7 @@ fn compact_remainder_keeping_floors(
 async fn run_plan_mode_start_over_200k_eight_revise_cycles(
     start_tokens: u64,
 ) -> PlanMode200kEightCycleRun {
-    assert_eq!(DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT, 95);
+    assert_eq!(DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT, 80);
     let keep_n = PruningConfig::default().keep_last_n_turns;
     let plan_path = PLAN_MODE_200K_PLAN_PATH;
     let mut store = pad_items_to_tokens(plan_mode_200k_start_skeleton(plan_path), start_tokens);
@@ -6147,7 +6147,7 @@ async fn plan_mode_start_over_200k_post_compact_occupancy_is_at_least_25_percent
                 PLAN_MODE_200K_WINDOW,
                 DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
             ),
-            "occupancy {occupancy} must sit at least 25% of the window below the 95% trigger"
+            "occupancy {occupancy} must sit at least 25% of the window below the 80% trigger"
         );
         assert!(
             occupancy_sits_at_least_25_percent_of_window_below_trigger(

@@ -139,18 +139,23 @@ remote_fetch = true                    # allow optional online model-catalog fet
                                        # managed-config sync has its own switch: managed_config)
 
 [session]
-auto_compact_threshold_percent = 95    # auto-compact at this % of the *effective* context window
-                                       # (0-100; settings UI offers 85 / 90 / 95 / 98;
-                                       # default 95; stock Grok 4.5 catalog must not undercut
-                                       # this default; open sessions pick up Settings changes live).
+auto_compact_threshold_percent = 80    # auto-compact at this % of the *effective* context window
+                                       # (0-100; settings UI offers 80 / 85 / 90 / 95 / 98
+                                       # and 200k / 400k / 475k tokens; default 80; 95 remains
+                                       # a picker choice; 400k is 80% of the Grok 4.5 500k
+                                       # catalog as an absolute budget; stock Grok 4.5 catalog
+                                       # must not undercut this default; open sessions pick
+                                       # up Settings changes live).
                                        # With [ui] economic_mode = true the window is soft-capped
-                                       # at 200k, so 95% is about 190k tokens.
+                                       # at 200k, so 80% is about 160k tokens.
+                                       # Without that cap, 80% of Grok 4.5's 500k catalog is 400k.
                                        # The compaction banner shows usage % and the configured
-                                       # threshold (e.g. "Context 81% full (auto-compact at 95%)").
+                                       # threshold (e.g. "Context 81% full (auto-compact at 80%)").
 # Or pin an absolute token budget instead (wins over percent when set):
 # auto_compact_threshold_tokens = 200000  # Grok 4.5 long-context price cliff (same 200k as
 #                                         # economic mode). Costs double for the entire request
 #                                         # above 200k when the window is uncapped.
+# auto_compact_threshold_tokens = 400000  # 80% of Grok 4.5's 500k catalog window.
 # auto_compact_threshold_tokens = 475000  # 95% of Grok 4.5's 500k catalog window; prefer when
 #                                         # economic mode is off
 

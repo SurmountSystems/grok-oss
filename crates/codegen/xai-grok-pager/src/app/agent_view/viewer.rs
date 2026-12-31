@@ -449,6 +449,52 @@ impl AgentView {
         self.activate_selected_plan_cta(choice)
     }
 
+    /// Isolated Preview Exit or Approve while Isolated Preview drafting is
+    /// L1's current turn (`SoftPlanDraftInFlight`) sends `CancelTurn` and
+    /// drops that Isolated Preview in-flight plus matching Isolated Preview
+    /// by-prompt-id / queue entries for that Isolated Preview identity.
+    /// Isolated Preview drafting that is only queued is dropped from the
+    /// Isolated Preview queue. No `CancelTurn`. Approving a presented Isolated
+    /// Preview whose drafting turn already ended cancels nothing. Isolated
+    /// Preview present persist is owned by `acp_handler/interactions.rs`.
+    fn cancel_or_drop_isolated_preview_drafting_on_exit_or_approve(&mut self) {
+        if !self.isolated_preview_shows_secondary_plan && self.docked_soft_plan_identity().is_none()
+        {
+            return;
+        }
+        let docked = self.docked_soft_plan_identity();
+        if let Some(in_flight) = self.soft_plan_draft_in_flight.as_ref() {
+            let identity = in_flight.identity.clone();
+            let matches_this_pane = docked
+                .as_ref()
+                .is_none_or(|docked_id| docked_id == &identity);
+            if matches_this_pane {
+                if let Some(session_id) = self.session.session_id.clone() {
+                    self.pending_effects
+                        .push(crate::app::actions::Effect::CancelTurn {
+                            session_id,
+                            cancel_subagents: false,
+                            trigger: None,
+                            rewind_prompt_id: None,
+                        });
+                }
+                self.soft_plan_draft_in_flight = None;
+                self.soft_plan_draft_by_prompt_id
+                    .retain(|_, draft| draft.identity != identity);
+                self.soft_plan_draft_queue
+                    .retain(|draft| draft.identity != identity);
+                return;
+            }
+        }
+        // Isolated Preview drafting that is only queued (`SoftPlanDraft` on
+        // `soft_plan_draft_queue`). Do not send `CancelTurn`. Do not invent
+        // an Isolated Preview identity.
+        if let Some(identity) = docked {
+            self.soft_plan_draft_queue
+                .retain(|draft| draft.identity != identity);
+        }
+    }
+
     /// Same living click as Isolated Preview Approve: parked review, or the
     /// painted Approve footer after `/view-plan` with no waiter.
     pub(crate) fn bus_approve_plan(&mut self) -> InputOutcome {
@@ -456,6 +502,7 @@ impl AgentView {
             return self.click_plan_cta(SelectedPlanCta::Approve);
         }
         if self.is_plan_viewer() {
+            self.cancel_or_drop_isolated_preview_drafting_on_exit_or_approve();
             return self.approve_unmounted_plan_footer();
         }
         InputOutcome::Unchanged
@@ -479,6 +526,10 @@ impl AgentView {
         self.mark_selected_plan_cta(choice);
         match choice {
             SelectedPlanCta::Approve => {
+                // Isolated Preview present persist is owned by
+                // `acp_handler/interactions.rs`. Isolated Preview Approve
+                // here starts implement and does not persist Isolated Preview.
+                self.cancel_or_drop_isolated_preview_drafting_on_exit_or_approve();
                 // Approve is not the Revise box. `finish_approve_plan` skips
                 // `send_approved` while intent is still Revise with notes.
                 if let Some(pav) = self.plan_approval_view.as_mut() {
@@ -525,7 +576,10 @@ impl AgentView {
                     self.focus_plan_prompt(PlanPromptIntent::Revise)
                 }
             }
-            SelectedPlanCta::Exit => self.abandon_plan(),
+            SelectedPlanCta::Exit => {
+                self.cancel_or_drop_isolated_preview_drafting_on_exit_or_approve();
+                self.abandon_plan()
+            }
         }
     }
 
@@ -805,6 +859,7 @@ impl AgentView {
                 if self.isolated_preview_idle_enter_approves_with_notes() {
                     self.snapshot_or_clear_plan_feedback_draft();
                     self.prompt.slash_close();
+                    self.cancel_or_drop_isolated_preview_drafting_on_exit_or_approve();
                     return self.approve_plan_from_enter();
                 }
                 if self.isolated_preview_typed_open_enter_is_human_turn() {
@@ -1274,6 +1329,7 @@ impl AgentView {
                     } else if is_plan_preview {
                         // Plan Exit leaves this footer up with no review.
                         // The painted word Approve still starts implement.
+                        self.cancel_or_drop_isolated_preview_drafting_on_exit_or_approve();
                         return self.approve_unmounted_plan_footer();
                     }
                     return InputOutcome::Changed;

@@ -18,7 +18,7 @@ use crate::upload::trace::PromptMetadataParams;
 use crate::leader::protocol::InternalMethod;
 use crate::agent::config::ModelInfo;
 use crate::agent::handlers::model_switch::SwitchContextWindow;
-use xai_grok_sampling_types::CONTEXT_WINDOW_META_KEY;
+use xai_grok_sampling_types::{ANTHROPIC_BLOCKED_REASON, CONTEXT_WINDOW_META_KEY};
 /// Which `x_search` sub-tools enforce the date cutoff, sent in `initialize`. `x_user_search` and
 /// `x_thread_fetch` are `false`: they don't honor it yet.
 #[derive(serde::Serialize)]
@@ -1130,6 +1130,21 @@ impl AcpAgent for MvpAgent {
             .session_registry
             .unavailable_model(&arguments.session_id);
         if let Some(unavailable_model) = latched_model {
+            crate::agent::config::reject_blocked_model_fields_for_send(
+                    Some(unavailable_model.0.as_ref()),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .map_err(crate::agent::config::anthropic_blocked_to_acp)?;
+            if let Ok(entry) = self.resolve_model_id(&unavailable_model) {
+                crate::agent::config::reject_blocked_model_entry_for_send(
+                        Some(unavailable_model.0.as_ref()),
+                        &entry,
+                    )
+                    .map_err(crate::agent::config::anthropic_blocked_to_acp)?;
+            }
             let models = self.models_manager.models();
             let available = self.models_manager.available();
             let restore_model_id = selectable_catalog_key_for_persisted(
@@ -1141,6 +1156,21 @@ impl AcpAgent for MvpAgent {
                     catalog_key_for_requested_grok_4_7(&models, unavailable_model.0.as_ref())
                 })
                 .unwrap_or_else(|| unavailable_model.clone());
+            crate::agent::config::reject_blocked_model_fields_for_send(
+                    Some(restore_model_id.0.as_ref()),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .map_err(crate::agent::config::anthropic_blocked_to_acp)?;
+            if let Ok(entry) = self.resolve_model_id(&restore_model_id) {
+                crate::agent::config::reject_blocked_model_entry_for_send(
+                        Some(restore_model_id.0.as_ref()),
+                        &entry,
+                    )
+                    .map_err(crate::agent::config::anthropic_blocked_to_acp)?;
+            }
             let keep_grok_4_7 =
                 refused_grok_4_7_substitution(unavailable_model.0.as_ref()).is_some();
             let can_restore = available.contains_key(&restore_model_id)
@@ -1175,6 +1205,13 @@ impl AcpAgent for MvpAgent {
                     )
                     .await
                 {
+                    if e.message == ANTHROPIC_BLOCKED_REASON {
+                        self.session_registry.set_unavailable_model(
+                            &arguments.session_id,
+                            restore_model_id,
+                        );
+                        return Err(e.into());
+                    }
                     tracing::warn!(
                         session_id = %arguments.session_id.0,
                         model_id = %restore_model_id.0,
@@ -1242,6 +1279,13 @@ impl AcpAgent for MvpAgent {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let soft_plan_identity = arguments
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("softPlanIdentity"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
         let turn_number = self.allocate_turn_number(&arguments.session_id);
         tracing::Span::current().record("turn_number", turn_number);
         tracing::info!("Setting up prompt tracing");
@@ -1555,6 +1599,7 @@ impl AcpAgent for MvpAgent {
                     artifact_upload_ctx,
                     client_identifier: prompt_client_identifier,
                     screen_mode: prompt_screen_mode,
+                    soft_plan_identity,
                     verbatim,
                     traceparent,
                     json_schema,
@@ -1580,6 +1625,7 @@ impl AcpAgent for MvpAgent {
                     artifact_upload_ctx,
                     client_identifier: prompt_client_identifier,
                     screen_mode: prompt_screen_mode,
+                    soft_plan_identity,
                     verbatim,
                     traceparent,
                     json_schema,
@@ -1626,6 +1672,34 @@ impl AcpAgent for MvpAgent {
                 acp::Error::internal_error().data("session failed to respond")
             })?;
         await_turn_span.close();
+        if matches!(
+            &stop_result,
+            Ok(ok) if matches!(
+                ok.completion_kind,
+                crate::session::commands::PromptCompletionKind::SideChannelCompleted
+            )
+        ) {
+            // This command ran beside another turn. Do not announce a turn end,
+            // mark the session idle, or take the running turn's captured data.
+            let meta = build_prompt_response_meta(PromptResponseMetaArgs {
+                session_id: &arguments.session_id.to_string(),
+                prompt_id: &prompt_id,
+                total_tokens: 0,
+                model_id: &model,
+                last_turn_usage: None,
+                prompt_usage: None,
+                cancellation_category: None,
+                cancellation_context: None,
+                cancel_trigger: None,
+                structured_output: None,
+                tool_overrides: None,
+                completion_kind: None,
+            });
+            return Ok(
+                acp::PromptResponse::new(acp::StopReason::EndTurn)
+                    .meta(meta.as_object().cloned()),
+            );
+        }
         let removed_from_queue = matches!(
             &stop_result,
             Ok(ok) if matches!(ok.completion_kind, crate::session::commands::PromptCompletionKind::RemovedFromQueue)
@@ -2976,3 +3050,6 @@ mod tool_overrides_capability_tests {
         );
     }
 }
+#[cfg(test)]
+#[path = "acp_agent_anthropic_block_tests.rs"]
+mod acp_agent_anthropic_block_tests;

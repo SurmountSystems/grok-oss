@@ -58,6 +58,15 @@ fn has_input_length_pair(m: &str) -> bool {
     m.contains("input length") && m.contains("exceeds the maximum allowed length")
 }
 
+/// xAI HTTP 500 body when token generation fails internally. Re-sending the
+/// same compact payload will fail again; the host must shrink the input
+/// (verbatim fitted, then lossy) instead of retrying it unchanged.
+pub fn is_token_generation_internal_error(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    m.contains("internal error during token generation")
+        || m.contains("error during token generation")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,5 +126,21 @@ mod tests {
         ] {
             assert!(!is_context_length_error(msg), "should not match: {msg}");
         }
+    }
+
+    #[test]
+    fn token_generation_internal_error_matches_xai_500_body() {
+        assert!(is_token_generation_internal_error(
+            "API error (status 500 Internal Server Error): error: Internal error during token generation"
+        ));
+        assert!(is_token_generation_internal_error(
+            "error during token generation"
+        ));
+        assert!(!is_token_generation_internal_error(
+            "API error (status 500 Internal Server Error): upstream exploded"
+        ));
+        assert!(!is_context_length_error(
+            "API error (status 500 Internal Server Error): error: Internal error during token generation"
+        ));
     }
 }

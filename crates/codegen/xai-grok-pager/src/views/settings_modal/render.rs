@@ -239,7 +239,11 @@ pub fn render_settings_modal(
     }
 
     if let Some(footer_area) = docs_footer_area {
-        render_docs_footer(buf, footer_area, &theme);
+        if let Some(err) = state.persist_error() {
+            render_persist_error(buf, footer_area, &theme, err);
+        } else {
+            render_docs_footer(buf, footer_area, &theme);
+        }
     }
     false
 }
@@ -433,6 +437,28 @@ pub(super) fn render_docs_footer(buf: &mut Buffer, area: Rect, theme: &Theme) {
     const SHORT: &str = "Tip · Ask Grok to change a setting";
     let text = modal_window::fit_tip_line(&[LONG, SHORT], area.width as usize);
     modal_window::render_centered_tip_footer(buf, area, theme, text.as_ref());
+}
+
+/// grok-oss.toml persist failure. Same stored `Could not save {key}:` text as the save-failure toast.
+fn render_persist_error(buf: &mut Buffer, area: Rect, theme: &Theme, err: &str) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let style = Style::default().fg(theme.accent_error).bg(theme.bg_base);
+    buf.set_style(area, Style::default().bg(theme.bg_base));
+    let area_w = area.width as usize;
+    let rendered: std::borrow::Cow<'_, str> = if err.width() <= area_w {
+        std::borrow::Cow::Borrowed(err)
+    } else {
+        std::borrow::Cow::Owned(truncate_str(err, area_w))
+    };
+    let width = (rendered.width() as u16).min(area.width);
+    buf.set_span(
+        area.x,
+        area.y,
+        &Span::styled(rendered.as_ref(), style),
+        width,
+    );
 }
 
 pub(super) fn render_rows(

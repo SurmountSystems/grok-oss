@@ -488,9 +488,9 @@ pub fn resolve_normalized_remote_urls(cwd: &Path) -> Vec<String> {
     };
     let mut urls = Vec::new();
     if let Ok(names) = repo.remotes() {
-        // git2 0.21 StringArray::iter is Result<Option<&str>, Error>; skip missing names.
+        // git2 0.22 StringArray::iter is Result<&str, git2::Error>; skip names that fail to convert.
         for name in names.iter() {
-            let Ok(Some(name)) = name else {
+            let Ok(name) = name else {
                 continue;
             };
             if let Ok(remote) = repo.find_remote(name)
@@ -533,9 +533,9 @@ pub fn resolve_persisted_session_git_metadata_sync(cwd: &Path) -> PersistedGitMe
     };
     let mut remotes = BTreeSet::new();
     if let Ok(remote_names) = repo.remotes() {
-        // git2 0.21 StringArray::iter is Result<Option<&str>, Error>; skip missing names.
+        // git2 0.22 StringArray::iter is Result<&str, git2::Error>; skip names that fail to convert.
         for name in remote_names.iter() {
-            let Ok(Some(name)) = name else {
+            let Ok(name) = name else {
                 continue;
             };
             if let Ok(remote) = repo.find_remote(name)
@@ -970,7 +970,8 @@ fn collect_diff_stats(
     }
     if let Some(specs) = pathspecs {
         for spec in specs {
-            opts.pathspec(spec);
+            // git2 0.22 DiffOptions::pathspec is Result; git2 0.21 returned &mut Self and could not fail.
+            let _ = opts.pathspec(spec);
         }
     }
     let diff = match create_diff(repo, &base_ref, &head_ref, false, &mut opts) {
@@ -1055,9 +1056,9 @@ pub async fn git_info(cwd: &Path) -> Result<GitInfoData> {
             .and_then(|h| h.shorthand().ok().map(String::from));
         let mut remotes_set = BTreeSet::new();
         if let Ok(remote_names) = repo.remotes() {
-            // git2 0.21 StringArray::iter is Result<Option<&str>, Error>; skip missing names.
+            // git2 0.22 StringArray::iter is Result<&str, git2::Error>; skip names that fail to convert.
             for name in remote_names.iter() {
-                let Ok(Some(name)) = name else {
+                let Ok(name) = name else {
                     continue;
                 };
                 if let Ok(remote) = repo.find_remote(name)
@@ -1123,9 +1124,11 @@ pub async fn list_branches(git_root: &Path) -> Result<GitBranchListData> {
         let mut branches = Vec::new();
         for result in repo.branches(None)? {
             let (branch, branch_type) = result?;
-            let Some(name) = branch.name()?.map(String::from) else {
+            // git2 0.22 Branch::name is Result<&str, git2::Error>; skip names that fail to convert.
+            let Ok(name) = branch.name() else {
                 continue;
             };
+            let name = name.to_string();
             if branch.get().symbolic_target().ok().is_some()
                 && branch_type == git2::BranchType::Remote
             {

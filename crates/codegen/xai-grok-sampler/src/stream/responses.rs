@@ -12,9 +12,11 @@ use std::time::{Duration, Instant};
 
 use futures_util::stream::{BoxStream, Stream};
 
+#[cfg(feature = "anthropic")]
+use xai_grok_sampling_types::messages as messages_types;
 use xai_grok_sampling_types::{
     ConversationItem, ConversationResponse, ResponseModelMetadata, SamplingError, StopReason,
-    TokenUsage, messages as messages_types, rs,
+    TokenUsage, rs,
 };
 
 use crate::doom_loop_recovery::FailedResponseCapture;
@@ -30,6 +32,28 @@ const INCOMPLETE_REASON_MAX_OUTPUT_TOKENS: &str = "max_output_tokens";
 const INCOMPLETE_REASON_MAX_PROMPT_TOKENS: &str = "max_prompt_tokens";
 /// A server-side time limit cut generation short (xAI extension).
 const INCOMPLETE_REASON_MAX_TIME_LIMIT: &str = "max_time_limit";
+
+fn incomplete_raw_max_output_tokens() -> String {
+    #[cfg(feature = "anthropic")]
+    {
+        messages_types::StopReason::MaxTokens.wire_str()
+    }
+    #[cfg(not(feature = "anthropic"))]
+    {
+        "max_tokens".to_string()
+    }
+}
+
+fn incomplete_raw_max_prompt_tokens() -> String {
+    #[cfg(feature = "anthropic")]
+    {
+        messages_types::StopReason::ModelContextWindowExceeded.wire_str()
+    }
+    #[cfg(not(feature = "anthropic"))]
+    {
+        "model_context_window_exceeded".to_string()
+    }
+}
 
 /// Returns whether a Responses API event reflects real model progress rather than a liveness-only heartbeat or status transition.
 pub(crate) fn responses_event_has_meaningful_content(event: &rs::ResponseStreamEvent) -> bool {
@@ -275,6 +299,7 @@ pub(crate) fn stream_responses_tracked<'a>(
         let mut chunk_index: u64 = 0;
         let mut message_chunk_count: u64 = 0;
         let mut first_token_emitted = false;
+        let mut saw_non_reasoning_output = false;
         let mut reasoning_acc = String::new();
         let mut last_content_chunk_at = Instant::now();
         let first_token_budget = super::first_token_wait(idle_timeout);
@@ -293,11 +318,18 @@ pub(crate) fn stream_responses_tracked<'a>(
             // Reasoning OutputItemAdded and Created/InProgress keepalives
             // must not switch this wait to idle (that sat Retrying chrome
             // on "waiting for first token" for 11+ minutes).
+            // Reasoning-only tokens switch to idle, but that idle is capped
+            // so a main L1 thinking stall ends before sixteen minutes.
+            let post_token_idle = if saw_non_reasoning_output {
+                idle_timeout
+            } else {
+                super::silent_reasoning_idle(idle_timeout)
+            };
             let event_result = match super::next_or_timeout(
                 &mut stream,
                 first_token_emitted,
                 first_token_deadline,
-                idle_timeout,
+                post_token_idle,
             )
             .await
             {
@@ -313,11 +345,15 @@ pub(crate) fn stream_responses_tracked<'a>(
                 }
                 super::ChunkWait::IdleTimeout => {
                     let err = SamplingError::IdleTimeout {
-                        elapsed_secs: idle_timeout.as_secs(),
+                        elapsed_secs: post_token_idle.as_secs(),
                     };
+                    let mut error = SamplingErrorInfo::from(&err);
+                    if !saw_non_reasoning_output {
+                        error.should_retry = Some(false);
+                    }
                     yield SamplingEvent::Failed {
                         request_id: request_id.clone(),
-                        error: SamplingErrorInfo::from(&err),
+                        error,
                     };
                     return;
                 }
@@ -387,6 +423,7 @@ pub(crate) fn stream_responses_tracked<'a>(
                 ResponseStreamEvent::ResponseOutputTextDelta(text_delta_event) => {
                     let delta = text_delta_event.delta;
                     if !delta.is_empty() {
+                        saw_non_reasoning_output = true;
                         if !first_token_emitted {
                             first_token_emitted = true;
                             yield SamplingEvent::FirstToken {
@@ -481,6 +518,7 @@ pub(crate) fn stream_responses_tracked<'a>(
                         next_tool_index += 1;
                         output_to_tool_index.insert(added_event.output_index, tool_index);
 
+                        saw_non_reasoning_output = true;
                         if !first_token_emitted {
                             first_token_emitted = true;
                             yield SamplingEvent::FirstToken {
@@ -505,6 +543,7 @@ pub(crate) fn stream_responses_tracked<'a>(
                         && let Some(&tool_index) =
                             output_to_tool_index.get(&args_event.output_index)
                     {
+                        saw_non_reasoning_output = true;
                         if !first_token_emitted {
                             first_token_emitted = true;
                             yield SamplingEvent::FirstToken {
@@ -589,6 +628,7 @@ pub(crate) fn stream_responses_tracked<'a>(
 
                 // Web search
                 ResponseStreamEvent::ResponseWebSearchCallInProgress(ev) => {
+                    saw_non_reasoning_output = true;
                     if !first_token_emitted {
                         first_token_emitted = true;
                         yield SamplingEvent::FirstToken {
@@ -609,6 +649,7 @@ pub(crate) fn stream_responses_tracked<'a>(
                 // The shell renders that as a client `tool_use` and `user` `tool_result` split grok has no HostedTool::CodeInterpreter, so these events never arrive under the current hosted-tool set
                 // The started event fires on InProgress; the full payload (code and outputs) rides ResponseOutputItemDone(CodeInterpreterCall) below
                 ResponseStreamEvent::ResponseCodeInterpreterCallInProgress(ev) => {
+                    saw_non_reasoning_output = true;
                     if !first_token_emitted {
                         first_token_emitted = true;
                         yield SamplingEvent::FirstToken {
@@ -669,6 +710,7 @@ pub(crate) fn stream_responses_tracked<'a>(
                 // CustomToolCallInputDelta is x_search in-progress streaming.
                 // Emit a started event on first delta per item_id.
                 ResponseStreamEvent::ResponseCustomToolCallInputDone(ev) => {
+                    saw_non_reasoning_output = true;
                     if !first_token_emitted {
                         first_token_emitted = true;
                         yield SamplingEvent::FirstToken {
@@ -689,13 +731,17 @@ pub(crate) fn stream_responses_tracked<'a>(
             if event_has_content {
                 saw_progress = true;
                 last_content_chunk_at = Instant::now();
-            } else if saw_progress && last_content_chunk_at.elapsed() > idle_timeout {
+            } else if saw_progress && last_content_chunk_at.elapsed() > post_token_idle {
                 let err = SamplingError::IdleTimeout {
-                    elapsed_secs: idle_timeout.as_secs(),
+                    elapsed_secs: post_token_idle.as_secs(),
                 };
+                let mut error = SamplingErrorInfo::from(&err);
+                if !saw_non_reasoning_output {
+                    error.should_retry = Some(false);
+                }
                 yield SamplingEvent::Failed {
                     request_id: request_id.clone(),
-                    error: SamplingErrorInfo::from(&err),
+                    error,
                 };
                 return;
             }
@@ -767,7 +813,7 @@ pub(crate) fn stream_responses_tracked<'a>(
         // The single classification of an Incomplete response: the collapsed [`StopReason`] plus the typed raw reason carried to consumers
         // The Responses wire strings never leave this module; the raw reason reuses the Messages wire strings so the shell speaks one vocabulary
         // Only the strings match: the xAI Messages backend itself reports a context cut as `max_tokens`, and only this mapping splits it
-        let incomplete_classification: Option<(StopReason, Option<messages_types::StopReason>)> =
+        let incomplete_classification: Option<(StopReason, Option<String>)> =
             if matches!(status, Status::Incomplete) {
                 Some(match incomplete_reason.as_deref() {
                     // A moderation cut ("content_filter") maps to ContentFilter, not Length
@@ -775,11 +821,11 @@ pub(crate) fn stream_responses_tracked<'a>(
                     Some(INCOMPLETE_REASON_CONTENT_FILTER) => (StopReason::ContentFilter, None),
                     Some(INCOMPLETE_REASON_MAX_OUTPUT_TOKENS) => (
                         StopReason::Length,
-                        Some(messages_types::StopReason::MaxTokens),
+                        Some(incomplete_raw_max_output_tokens()),
                     ),
                     Some(INCOMPLETE_REASON_MAX_PROMPT_TOKENS) => (
                         StopReason::Length,
-                        Some(messages_types::StopReason::ModelContextWindowExceeded),
+                        Some(incomplete_raw_max_prompt_tokens()),
                     ),
                     // A time-limit cut is a Length cut with no Messages vocabulary word
                     // Log it because the truncation notice the user sees says "output limit"
@@ -821,7 +867,7 @@ pub(crate) fn stream_responses_tracked<'a>(
             match status {
                 Status::Completed => (Some(StopReason::Stop), None),
                 Status::Incomplete => match incomplete_classification {
-                    Some((stop, raw)) => (Some(stop), raw.map(|r| r.wire_str())),
+                    Some((stop, raw)) => (Some(stop), raw),
                     None => (None, None),
                 },
                 _ => (None, None),

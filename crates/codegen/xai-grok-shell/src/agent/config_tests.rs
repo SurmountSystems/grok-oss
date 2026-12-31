@@ -547,6 +547,7 @@ async fn aux_model_with_auth_provider_never_reroutes() {
             token_ttl_secs: Some(3600),
             timeout_secs: None,
             cwd: None,
+            ..Default::default()
         },
     );
     let mut entry = test_model_entry("m", "https://litellm.example/v1", None, None, None);
@@ -640,6 +641,7 @@ async fn web_search_with_auth_provider_requires_warm_cache() {
             token_ttl_secs: Some(3600),
             timeout_secs: None,
             cwd: None,
+            ..Default::default()
         },
     );
     let mut entry = test_model_entry("m", "https://litellm.example/v1", None, None, None);
@@ -940,6 +942,7 @@ fn parses_auth_provider_tables_and_model_reference() {
             token_ttl_secs: Some(3600),
             timeout_secs: Some(10),
             cwd: None,
+            ..Default::default()
         })
     );
     let resolved = resolve_model_list(&cfg, None);
@@ -1031,6 +1034,7 @@ async fn resolve_credentials_serves_cached_provider_token() {
             token_ttl_secs: Some(3600),
             timeout_secs: None,
             cwd: None,
+            ..Default::default()
         },
     );
     model.auth_provider = Some(provider.clone());
@@ -1058,6 +1062,7 @@ async fn set_env_key_shadows_warm_provider_at_resolve_time() {
             token_ttl_secs: Some(3600),
             timeout_secs: None,
             cwd: None,
+            ..Default::default()
         },
     );
     model.auth_provider = Some(provider.clone());
@@ -1108,6 +1113,7 @@ fn prefetched_entry_provider_config_comes_from_trusted_tables_only() {
             token_ttl_secs: None,
             timeout_secs: None,
             cwd: None,
+            ..Default::default()
         },
     );
     let resolved = resolve_model_list(&cfg, Some(prefetched));
@@ -1532,6 +1538,7 @@ fn resolve_credentials_env_key_byok_keeps_api_key_auth_with_session() {
         std::env::remove_var(env_var);
     }
 }
+#[cfg(feature = "anthropic")]
 #[test]
 fn proxy_messages_models_use_bearer_auth_scheme() {
     let mut model = test_model_entry(
@@ -1648,6 +1655,7 @@ fn try_resolve_model_credentials_swaps_first_party_own_key_under_kill_switch() {
     assert_eq!(byok_creds.auth_type, AuthType::ApiKey);
     assert_eq!(byok_creds.api_key.as_deref(), Some("sk-byok"));
 }
+#[cfg(feature = "anthropic")]
 #[test]
 fn x_api_key_auth_scheme_flows_from_config_to_sampler() {
     let mut model = test_model_entry(

@@ -19,7 +19,7 @@ impl AgentView {
     /// (same as `:expand`), including a collapsed tool whose body is not
     /// yet `is_foldable` (read_file without content still paints Collapsed).
     /// Group headers keep Enter as OpenBlockViewer (toggles the group).
-    fn selected_hidden_foldable(&self) -> bool {
+    pub(in crate::app) fn selected_hidden_foldable(&self) -> bool {
         self.scrollback
             .selected()
             .and_then(|idx| self.scrollback.entry(idx))
@@ -36,8 +36,38 @@ impl AgentView {
                 if self.scrollback.is_selected_group_header() {
                     return false;
                 }
-                e.is_foldable()
+                // A user prompt can be collapsed or truncated even when its
+                // width-independent estimate says it is not foldable. In a
+                // narrow terminal that prompt still hides text.
+                e.is_foldable() || e.block.is_user_prompt()
             })
+    }
+    /// Expand the selected hidden block, including blocks whose
+    /// `is_foldable()` is false.
+    pub(in crate::app) fn expand_selected_hidden(&mut self) {
+        let Some(idx) = self.scrollback.selected() else {
+            return;
+        };
+        let Some(entry) = self.scrollback.entry(idx) else {
+            return;
+        };
+        if entry.is_foldable() {
+            self.scrollback.expand_selected();
+            return;
+        }
+        let pin = self
+            .scrollback
+            .appearance()
+            .scrollback
+            .scroll
+            .respect_manual_folds;
+        if let Some(entry) = self.scrollback.entry_mut(idx) {
+            entry.set_display_mode(DisplayMode::Expanded);
+            if pin {
+                entry.display_mode_pinned = true;
+            }
+        }
+        self.scrollback.invalidate_heights();
     }
     /// Scrollback-focused key handling.
     /// When the block viewer is open, routes keys to the viewer.
@@ -89,6 +119,15 @@ impl AgentView {
         let action = registry.lookup_with_mode(key, When::ScrollbackFocused, self.vim_mode);
         if action == Some(ActionId::OpenBlockViewer) && self.try_open_child_from_selected_row() {
             return InputOutcome::Changed;
+        }
+        // Enter on a collapsed or truncated block expands it in place.
+        // Ctrl-F and the view button still open the viewer directly.
+        if self.block_viewer.is_none()
+            && key!(Enter).matches(key)
+            && action == Some(ActionId::OpenBlockViewer)
+            && self.selected_hidden_foldable()
+        {
+            return InputOutcome::Action(Action::Expand);
         }
         if self.vim_mode
             && key!('x').matches(key)

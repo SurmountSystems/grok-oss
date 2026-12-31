@@ -22,7 +22,9 @@ use xai_grok_sampling_types::{
 use crate::actor::request_metadata::{
     CompletionState, SamplingResultWithMetrics, merge_signal_labels,
 };
-use crate::client::{ApiBackend, SamplingClient};
+#[cfg(feature = "google")]
+use crate::client::opencode_acp_unavailable_on_http_client;
+use crate::client::{ApiBackend, SamplingClient, reject_blocked_sampler_http};
 use crate::config::{RetryPolicy, SamplerConfig};
 use crate::doom_loop_recovery::{FailedResponseCapture, append_recovery_context};
 use crate::events::{SamplingErrorInfo, SamplingErrorKind, SamplingEvent, StripReason};
@@ -30,6 +32,7 @@ use crate::handle::CollectedSamplingResult;
 use crate::metrics::InferenceLatencyStats;
 use crate::retry::{self as retry_mod, RetryDecision, clone_error, resolve_max_retries};
 use crate::stream::chat_completions::stream_chat_completions_with_guard;
+#[cfg(feature = "anthropic")]
 use crate::stream::messages::stream_messages_with_guard;
 use crate::stream::responses::stream_responses_tracked;
 use crate::types::RequestId;
@@ -131,6 +134,8 @@ const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
 /// [`crate::retry::DEFAULT_TRANSPORT_MAX_RETRIES`] even when this cap is larger.
 /// Pre-output inner budget may stay at [`crate::retry::DEFAULT_MAX_RETRIES`].
 pub const MAX_RETRIES_AFTER_STREAMED_OUTPUT: u32 = 5;
+/// How many times one request may wait for briefly cooling pool slots.
+const MAX_POOL_COOLDOWN_WAITS: u32 = 2;
 
 /// Public result returned by `SamplerHandle::submit_and_collect`.
 pub type CompletionResult = Result<(ConversationResponse, InferenceLatencyStats), SamplingError>;
@@ -195,6 +200,21 @@ pub(crate) async fn run_request_task(
         let err = SamplingError::auth_unknown(
             "no further request until the included SuperGrok period resets",
         );
+        let terminal_event_queued = emit_failed(&event_tx, &request_id, &err);
+        send_completion(&mut completion, Err(err), terminal_event_queued);
+        return request_id;
+    }
+
+    let request_model = request
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Err(err) = reject_blocked_sampler_http(
+        request_model.or(Some(config.model.as_str())),
+        &config.api_backend,
+        &config.base_url,
+    ) {
         let terminal_event_queued = emit_failed(&event_tx, &request_id, &err);
         send_completion(&mut completion, Err(err), terminal_event_queued);
         return request_id;
@@ -577,7 +597,27 @@ async fn apply_retry_decision(
     if pooled_slot_failed && err.is_rate_limited() {
         record_http_429_shared_limit(config, err);
     }
-    match crate::pool_failover::handle_pooled_failure(config, err).await {
+    let mut pooled_step = crate::pool_failover::handle_pooled_failure(config, err).await;
+    // No slot is healthy right now, but one may reset within a short cooldown.
+    // Wait for it instead of ending the turn. Bound the waits per request.
+    if matches!(
+        pooled_step,
+        crate::pool_failover::PooledStep::AllSlotsOut { .. }
+    ) && completion.pool_cooldown_waits < MAX_POOL_COOLDOWN_WAITS
+    {
+        match crate::pool_failover::wait_for_short_pool_cooldown(config, cancel_token).await {
+            crate::pool_failover::PoolCooldownWait::Retry { reason } => {
+                completion.pool_cooldown_waits += 1;
+                pooled_step = crate::pool_failover::PooledStep::Retry { reason };
+            }
+            crate::pool_failover::PoolCooldownWait::Cancelled => {
+                handle_cancellation(event_tx, request_id, completion);
+                return false;
+            }
+            crate::pool_failover::PoolCooldownWait::Unavailable => {}
+        }
+    }
+    match pooled_step {
         crate::pool_failover::PooledStep::NotPooled => {}
         crate::pool_failover::PooledStep::Retry { reason } => {
             match SamplingClient::new(config.clone()) {
@@ -945,6 +985,9 @@ async fn run_one_attempt(
     repetition: &mut crate::stream::StreamRepetitionGuard,
 ) -> AttemptOutcome {
     let length_policy = request.length_policy;
+    if let Err(error) = client.reject_blocked_send(request.model.as_deref()) {
+        return AttemptOutcome::InitFailed { error };
+    }
     match client.api_backend() {
         ApiBackend::ChatCompletions => {
             let (raw, metadata) =
@@ -1018,6 +1061,7 @@ async fn run_one_attempt(
             )
             .await
         }
+        #[cfg(feature = "anthropic")]
         ApiBackend::Messages => {
             let (raw, metadata) =
                 match await_stream_init(cancel_token, client.conversation_stream_messages(request))
@@ -1047,6 +1091,13 @@ async fn run_one_attempt(
             )
             .await
         }
+        // Native ACP is `opencode_acp::OpenCodeAcpClient` (stdio JSON-RPC).
+        // SamplingClient is HTTP-only: no spawn config, no permission callback.
+        // A blocked Claude model already failed above. Do not hop to xAI.
+        #[cfg(feature = "google")]
+        ApiBackend::OpenCodeAcp => AttemptOutcome::InitFailed {
+            error: opencode_acp_unavailable_on_http_client(),
+        },
     }
 }
 
@@ -4056,6 +4107,7 @@ mod tests {
                 .to_string(),
             )
         }
+        #[cfg(feature = "anthropic")]
         fn messages_thinking_start() -> Vec<Event> {
             vec![
                 Event::default().event("message_start").data(
@@ -4084,6 +4136,7 @@ mod tests {
                 ),
             ]
         }
+        #[cfg(feature = "anthropic")]
         fn messages_thinking_delta(text: &str) -> Event {
             Event::default().event("content_block_delta").data(
                 serde_json::json!({
@@ -4094,6 +4147,7 @@ mod tests {
                 .to_string(),
             )
         }
+        #[cfg(feature = "anthropic")]
         fn messages_complete_ok() -> Vec<Event> {
             vec![
                 Event::default().event("content_block_stop").data(
@@ -4297,33 +4351,163 @@ mod tests {
         })
         .await;
 
-        let looping_msg = looping.clone();
-        run_backend(ApiBackend::Messages, "/v1/messages", &looping, {
-            let looping = looping_msg;
-            move |n| {
-                if n == 0 {
-                    let mut start = messages_thinking_start();
-                    start.push(messages_thinking_delta(&looping));
-                    start.push(messages_thinking_delta(&looping));
-                    Sse::new(async_stream::stream! {
-                        for ev in start {
-                            yield Ok::<_, std::io::Error>(ev);
-                        }
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                        yield Err(std::io::Error::other("retry attempt"));
-                    })
-                    .into_response()
-                } else {
-                    let mut evs = messages_thinking_start();
-                    evs.push(messages_thinking_delta(&looping));
-                    evs.extend(messages_complete_ok());
-                    Sse::new(futures_util::stream::iter(
-                        evs.into_iter().map(Ok::<_, std::convert::Infallible>),
-                    ))
-                    .into_response()
+        #[cfg(feature = "anthropic")]
+        {
+            let looping_msg = looping.clone();
+            run_backend(ApiBackend::Messages, "/v1/messages", &looping, {
+                let looping = looping_msg;
+                move |n| {
+                    if n == 0 {
+                        let mut start = messages_thinking_start();
+                        start.push(messages_thinking_delta(&looping));
+                        start.push(messages_thinking_delta(&looping));
+                        Sse::new(async_stream::stream! {
+                            for ev in start {
+                                yield Ok::<_, std::io::Error>(ev);
+                            }
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            yield Err(std::io::Error::other("retry attempt"));
+                        })
+                        .into_response()
+                    } else {
+                        let mut evs = messages_thinking_start();
+                        evs.push(messages_thinking_delta(&looping));
+                        evs.extend(messages_complete_ok());
+                        Sse::new(futures_util::stream::iter(
+                            evs.into_iter().map(Ok::<_, std::convert::Infallible>),
+                        ))
+                        .into_response()
+                    }
                 }
-            }
-        })
-        .await;
+            })
+            .await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod pooled_short_cooldown_tests {
+    use super::*;
+    use xai_grok_sampling_types::SamplingError;
+
+    fn api(status: u16, retry_after_secs: Option<u64>) -> SamplingError {
+        SamplingError::Api {
+            status: reqwest::StatusCode::from_u16(status).unwrap(),
+            message: if status == 402 {
+                "monthly additional usage limit".into()
+            } else {
+                "rate limited".into()
+            },
+            model_metadata: None,
+            retry_after_secs,
+            should_retry: None,
+            error_code: None,
+        }
+    }
+
+    fn config(tag: &str) -> SamplerConfig {
+        let mut c = SamplerConfig::test_defaults(format!("http://example-host.invalid/{tag}/v1"));
+        c.auth_pool = (1..=2)
+            .map(|n| crate::auth::AuthEntry {
+                email: String::new(),
+                api_key: format!("{tag}-key-{n}"),
+                user_id: format!("{tag}-user-{n}"),
+            })
+            .collect();
+        c.api_key = Some(format!("{tag}-key-1"));
+        c
+    }
+
+    async fn decide(
+        c: &mut SamplerConfig,
+        err: &SamplingError,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut completion = CompletionState::new(None);
+        let mut retry_count = 0;
+        let mut request = ConversationRequest::default();
+        let mut client = SamplingClient::new(c.clone()).unwrap();
+        apply_retry_decision(
+            err,
+            &mut retry_count,
+            2,
+            &RetryPolicy::default(),
+            &event_tx,
+            &RequestId::from("pooled-short-cooldown"),
+            &mut request,
+            &mut client,
+            c,
+            cancel,
+            &mut completion,
+            &tracing::Span::none(),
+        )
+        .await
+    }
+
+    async fn cool_second_slot(c: &mut SamplerConfig, tag: &str, status: u16, secs: Option<u64>) {
+        c.api_key = Some(format!("{tag}-key-2"));
+        let step = crate::pool_failover::handle_pooled_failure(c, &api(status, secs)).await;
+        assert!(matches!(
+            step,
+            crate::pool_failover::PooledStep::Retry { .. }
+        ));
+        c.api_key = Some(format!("{tag}-key-1"));
+    }
+
+    #[tokio::test]
+    async fn pooled_short_cooldown_402_waits_and_retries_the_cooling_slot() {
+        let tag = "short-cooldown-402";
+        let mut c = config(tag);
+        cool_second_slot(&mut c, tag, 429, Some(1)).await;
+        let started = std::time::Instant::now();
+        let retry = decide(&mut c, &api(402, None), &CancellationToken::new()).await;
+        assert!(
+            retry,
+            "a briefly cooling pool slot must be retried after its reset"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(900));
+        assert_eq!(c.api_key.as_deref(), Some("short-cooldown-402-key-2"));
+    }
+
+    #[tokio::test]
+    async fn pooled_short_cooldown_non_pool_402_waits_for_the_pool() {
+        let tag = "short-cooldown-nonpool";
+        let mut c = config(tag);
+        cool_second_slot(&mut c, tag, 429, Some(1)).await;
+        // Mark slot 1 exhausted by failing it, then put the non-pool key back.
+        let _ = crate::pool_failover::handle_pooled_failure(&mut c, &api(402, None)).await;
+        c.api_key = Some("short-cooldown-nonpool-login".into());
+        let retry = decide(&mut c, &api(402, None), &CancellationToken::new()).await;
+        assert!(
+            retry,
+            "a non-pool 402 must wait for a briefly cooling pool slot"
+        );
+        assert_eq!(c.api_key.as_deref(), Some("short-cooldown-nonpool-key-2"));
+    }
+
+    #[tokio::test]
+    async fn pooled_short_cooldown_all_exhausted_still_fails() {
+        let tag = "short-cooldown-exhausted";
+        let mut c = config(tag);
+        cool_second_slot(&mut c, tag, 402, None).await;
+        let retry = decide(&mut c, &api(402, None), &CancellationToken::new()).await;
+        assert!(!retry);
+    }
+
+    #[tokio::test]
+    async fn pooled_short_cooldown_wait_is_cancellable() {
+        let tag = "short-cooldown-cancel";
+        let mut c = config(tag);
+        cool_second_slot(&mut c, tag, 429, Some(30)).await;
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let retry = tokio::time::timeout(
+            Duration::from_secs(2),
+            decide(&mut c, &api(402, None), &cancel),
+        )
+        .await
+        .expect("cancelled wait must return promptly");
+        assert!(!retry);
     }
 }

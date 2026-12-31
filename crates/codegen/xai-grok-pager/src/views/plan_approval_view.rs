@@ -78,6 +78,14 @@ Soft planning. This Isolated Preview is a secondary plan. It does not reset the 
 - Comment then Approve works after exit_plan_mode writes this secondary plan
 ";
 
+/// Isolated Preview body while L1 is researching and drafting the plan.
+/// Must be non-empty after trim so `LineViewerState::open_markdown_content` accepts it.
+pub const SECONDARY_PLAN_DRAFTING_PLACEHOLDER: &str = "\
+# Drafting plan
+
+L1 is researching and drafting this plan. Work starts only after Approve.
+";
+
 /// Isolated Preview body while a plan-update turn is rewriting `plan.md`.
 pub fn isolated_preview_rewrite_wait_markdown(operator_prompt: &str) -> String {
     let quoted = operator_prompt
@@ -582,6 +590,7 @@ mod tests {
             session_id: "test-session".into(),
             tool_call_id: "call_123".into(),
             plan_content: Some("# Plan\n\n## Step 1\nDo something".into()),
+            soft_plan_identity: None,
         };
         let state = PlanApprovalViewState::new(
             request,
@@ -751,6 +760,7 @@ mod tests {
             session_id: "test-session".into(),
             tool_call_id: "call_456".into(),
             plan_content: None,
+            soft_plan_identity: None,
         };
         let state = PlanApprovalViewState::new(
             request,
@@ -835,6 +845,7 @@ mod tests {
             session_id: "test-session".into(),
             tool_call_id: "call_789".into(),
             plan_content: Some("   \n\n  ".into()),
+            soft_plan_identity: None,
         };
         let state = PlanApprovalViewState::new(
             request,

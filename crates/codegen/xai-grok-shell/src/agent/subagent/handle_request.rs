@@ -988,13 +988,24 @@ async fn run_shell_child_body(
     if request.fork_context {
         effective_runtime.model = Some(ctx.model_id.0.to_string());
     }
-    let (mut effective_sampling_config, mut effective_model_id) = resolve_effective_model_config(
-        effective_runtime.model.as_deref(),
-        &request.subagent_type,
-        &definition.model,
-        &ctx,
-    )
-    .await;
+    let (mut effective_sampling_config, mut effective_model_id) =
+        match resolve_effective_model_config_for_send(
+            effective_runtime.model.as_deref(),
+            &request.subagent_type,
+            &definition.model,
+            &ctx,
+        )
+        .await
+        {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                return child_run_output(
+                    failure_result(&request, &err.to_string()),
+                    completion_data,
+                    None,
+                );
+            }
+        };
     let subagent_max_turns = resolve_subagent_max_turns(definition.max_turns, ctx.parent_max_turns);
     {
         let model_str = &effective_sampling_config.model;
@@ -1012,6 +1023,15 @@ async fn run_shell_child_body(
                 return child_run_output(failure_result(&request, &reason), completion_data, None);
             }
             let (parent_config, parent_mid) = read_parent_sampling_config(&ctx).await;
+            if let Err(err) =
+                crate::agent::config::resolve_subagent_model_id_for_send(None, &parent_config.model)
+            {
+                return child_run_output(
+                    failure_result(&request, &err.to_string()),
+                    completion_data,
+                    None,
+                );
+            }
             tracing::warn!(
                 subagent_id = %request.id,
                 resolved_model = %model_str,
@@ -1027,22 +1047,42 @@ async fn run_shell_child_body(
         && let Some(ref source_model) = source.model_id
         && effective_model_id.0.as_ref() != source_model.as_str()
     {
-        if let Some(resolved) = resolve_model_override_to_config(source_model, &ctx).await {
-            tracing::info!(
-                subagent_id = %request.id,
-                resolved_model = %effective_model_id.0,
-                source_model = source_model,
-                "Pinning resumed child to source model"
+        if let Err(err) = crate::agent::config::resolve_subagent_model_id_for_send(
+            Some(source_model.as_str()),
+            inherited_parent_model_id(&ctx),
+        ) {
+            return child_run_output(
+                failure_result(&request, &err.to_string()),
+                completion_data,
+                None,
             );
-            effective_sampling_config = resolved.0;
-            effective_model_id = resolved.1;
-        } else {
-            let msg = format!(
-                "Cannot resume from subagent '{}': source model '{source_model}' \
-                 is no longer available in the model catalogue.",
-                source.subagent_id,
-            );
-            return child_run_output(failure_result(&request, &msg), completion_data, None);
+        }
+        match resolve_model_override_to_config_for_send(source_model, &ctx).await {
+            Ok(Some(resolved)) => {
+                tracing::info!(
+                    subagent_id = %request.id,
+                    resolved_model = %effective_model_id.0,
+                    source_model = source_model,
+                    "Pinning resumed child to source model"
+                );
+                effective_sampling_config = resolved.0;
+                effective_model_id = resolved.1;
+            }
+            Ok(None) => {
+                let msg = format!(
+                    "Cannot resume from subagent '{}': source model '{source_model}' \
+                     is no longer available in the model catalogue.",
+                    source.subagent_id,
+                );
+                return child_run_output(failure_result(&request, &msg), completion_data, None);
+            }
+            Err(err) => {
+                return child_run_output(
+                    failure_result(&request, &err.to_string()),
+                    completion_data,
+                    None,
+                );
+            }
         }
     }
     if let Some(raw) = effective_runtime.reasoning_effort.as_deref()
@@ -1926,6 +1966,8 @@ async fn run_shell_child_body(
         }),
         Some(ctx.subagent_sampling_semaphore.clone()),
         None,
+        request.write_paths.clone(),
+        request.read_only,
     ))
     .await;
     Box::pin(async move {

@@ -46,7 +46,9 @@ pub(super) fn reduce_prompt_turn_result(
 
     match turn_result {
         Ok(Ok(turn)) => match turn.completion_kind {
-            PromptCompletionKind::Completed | PromptCompletionKind::StationarityEnded => {
+            PromptCompletionKind::Completed
+            | PromptCompletionKind::StationarityEnded
+            | PromptCompletionKind::SideChannelCompleted => {
                 // MaxTokens means the report is real but the output token limit cut it off
                 // The validated-Ok arm stays raw JSON because a note would corrupt the payload
                 let truncated =

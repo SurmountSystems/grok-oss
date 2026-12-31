@@ -51,6 +51,7 @@ fn assert_rides_parent_prefix(
     );
 }
 
+#[cfg(feature = "anthropic")]
 fn without_cache_control(mut value: serde_json::Value) -> serde_json::Value {
     match &mut value {
         serde_json::Value::Object(fields) => {
@@ -69,6 +70,7 @@ fn without_cache_control(mut value: serde_json::Value) -> serde_json::Value {
     value
 }
 
+#[cfg(feature = "anthropic")]
 fn assert_messages_rides_parent_prefix(
     body: &serde_json::Value,
     parent: Vec<ConversationItem>,
@@ -120,6 +122,7 @@ fn assert_messages_rides_parent_prefix(
     );
 }
 
+#[cfg(feature = "anthropic")]
 fn assert_messages_reasoning_stripped(body: &serde_json::Value, label: &str) {
     assert!(
         body.get("thinking").is_none() || j(body, "thinking").is_null(),
@@ -1251,6 +1254,7 @@ async fn auxiliary_calls_keep_the_main_turn_prefix() {
         .await;
 }
 
+#[cfg(feature = "anthropic")]
 #[tokio::test(flavor = "current_thread")]
 async fn messages_side_calls_preserve_completed_reasoning() {
     use xai_grok_sampling_types::{ReasoningEffort, rs};
@@ -1336,6 +1340,7 @@ async fn messages_side_calls_preserve_completed_reasoning() {
         .await;
 }
 
+#[cfg(feature = "anthropic")]
 #[tokio::test(flavor = "current_thread")]
 async fn messages_side_calls_strip_reasoning_without_supported_thinking_effort() {
     use xai_grok_sampling_types::{ReasoningEffort, synthesized_reasoning_item};
@@ -1500,6 +1505,7 @@ async fn side_question_trims_reasoning_orphaned_by_mid_turn_truncation() {
 }
 
 /// Side calls persist text without executing tools, so the shared builder must pin `Fail` rather than inherit the default that salvages tool calls.
+#[cfg(feature = "anthropic")]
 #[tokio::test]
 async fn parent_cached_request_pins_fail_length_policy() {
     let local = tokio::task::LocalSet::new();

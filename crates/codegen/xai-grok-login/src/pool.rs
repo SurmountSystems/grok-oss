@@ -14,27 +14,10 @@ use xai_grok_auth::bearer_suffix;
 use crate::credentials_store::CredentialsStore;
 use crate::model::{GrokAuth, email_is_refused, stored_account_email};
 
-/// Filename under `$GROK_HOME`.
-pub const POOL_FILE_NAME: &str = "supergrok_pool.json";
-
-/// Default wait when a caller observes a rate limit without a reset time.
-pub const DEFAULT_LIMIT_WAIT: Duration = Duration::from_secs(60);
-
-/// CredentialsStore URL for a pool session secret.
-pub fn pool_secret_url(user_id: &str) -> String {
-    format!("supergrok-pool:{user_id}")
-}
-
-/// CredentialsStore URL for a pool refresh token.
-pub fn pool_refresh_url(user_id: &str) -> String {
-    format!("supergrok-pool:{user_id}#refresh_token")
-}
-
-/// CredentialsStore URL for a pool slot's pairing label: "<env>|<email>", local only (#329).
-/// It ties the slot's secret items to one environment (test or prod) and one email.
-pub fn pool_pairing_url(user_id: &str) -> String {
-    format!("supergrok-pool:{user_id}#pairing")
-}
+pub use grok_pool_limits::pool_schema::{
+    DEFAULT_LIMIT_WAIT, POOL_FILE_NAME, PoolSignIn, PoolSlot, pool_pairing_url, pool_refresh_url,
+    pool_secret_url,
+};
 
 /// The pairing label for email in this build's environment (#329). Emails are compared
 /// trimmed and case-insensitive, the same rule as same-email replace (#327).
@@ -46,116 +29,15 @@ fn pool_pairing_label(email: &str) -> String {
     )
 }
 
-/// One pool row (no secrets).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PoolSlot {
-    pub email: String,
-    pub user_id: String,
-    /// Failover order. Unbounded: the pool has no cap (#326).
-    pub order: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reset_time: Option<Timestamp>,
-    /// How this slot signed in, recorded by `grok-oss login --pool` so a
-    /// refresh uses this slot's own identity provider and principal, never
-    /// another login's. Slots stored before this field have None.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sign_in: Option<PoolSignIn>,
-    /// A failed token refresh is not retried before this time (backoff, so a
-    /// slot that needs a new sign-in is not hit on every poll).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub refresh_blocked_until: Option<Timestamp>,
-    /// Short reason name for the block ("rejected", "network", ...). No secrets.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub refresh_blocked_reason: Option<String>,
-    /// Optional per-account plan name from the pool file. Refresh must not
-    /// overwrite it; email replacement copies it onto the new slot.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan_label: Option<String>,
-}
-
-/// Non-secret sign-in details for one pool slot (no tokens).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PoolSignIn {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub oidc_issuer: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub oidc_client_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub principal_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub principal_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub team_id: Option<String>,
-}
-
-fn non_empty(value: Option<&str>) -> Option<String> {
-    value
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
-
-impl PoolSignIn {
-    /// Sign-in details from a completed login. None when it carries none.
-    pub fn from_auth(auth: &GrokAuth) -> Option<Self> {
-        let sign_in = Self {
-            oidc_issuer: non_empty(auth.oidc_issuer.as_deref()),
-            oidc_client_id: non_empty(auth.oidc_client_id.as_deref()),
-            principal_type: non_empty(auth.principal_type.as_deref()),
-            principal_id: non_empty(auth.principal_id.as_deref()),
-            team_id: non_empty(auth.team_id.as_deref()),
-        };
-        (sign_in != Self::default()).then_some(sign_in)
-    }
-
-    /// True when a refresh can run: issuer and client id are both known.
-    pub fn can_refresh(&self) -> bool {
-        self.oidc_issuer.is_some() && self.oidc_client_id.is_some()
-    }
-
-    /// Issuer and client id read from the slot's own access token claims
-    /// (`iss`, and `azp` or `client_id`). Local decode only, no network and no
-    /// signature check: the result is used only to pick where to send this
-    /// slot's own refresh token. Principal fields come from the same claims
-    /// when present (old team slots recover their team principal). Returns None
-    /// when the token is not a JWT or lacks either claim.
-    pub fn from_token_claims(token: &str) -> Option<Self> {
-        let claims = Self::decode_claims(token)?;
-        let claim = |name: &str| non_empty(claims.get(name).and_then(|v| v.as_str()));
-        let principal = Self::principal_from_token_claims(token).unwrap_or_default();
-        let sign_in = Self {
-            oidc_issuer: claim("iss"),
-            oidc_client_id: claim("azp").or_else(|| claim("client_id")),
-            ..principal
-        };
-        sign_in.can_refresh().then_some(sign_in)
-    }
-
-    /// Only the principal fields (`principal_type`, `principal_id`, `team_id`)
-    /// from the access token claims, the same claims the login peeks at. Local
-    /// decode, no network, no signature check. None when the token carries
-    /// no principal.
-    pub fn principal_from_token_claims(token: &str) -> Option<Self> {
-        let claims = Self::decode_claims(token)?;
-        let claim = |name: &str| non_empty(claims.get(name).and_then(|v| v.as_str()));
-        let principal = Self {
-            oidc_issuer: None,
-            oidc_client_id: None,
-            principal_type: claim("principal_type").or_else(|| claim("principalType")),
-            principal_id: claim("principal_id").or_else(|| claim("principalId")),
-            team_id: claim("team_id"),
-        };
-        (principal != Self::default()).then_some(principal)
-    }
-
-    fn decode_claims(token: &str) -> Option<serde_json::Value> {
-        use base64::Engine;
-        let payload_b64 = token.trim().split('.').nth(1)?;
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(payload_b64.trim_end_matches('='))
-            .ok()?;
-        serde_json::from_slice(&payload).ok()
-    }
+/// Sign-in details from a completed login. None when it carries none.
+pub fn pool_sign_in_from_auth(auth: &GrokAuth) -> Option<PoolSignIn> {
+    PoolSignIn::from_fields(
+        auth.oidc_issuer.as_deref(),
+        auth.oidc_client_id.as_deref(),
+        auth.principal_type.as_deref(),
+        auth.principal_id.as_deref(),
+        auth.team_id.as_deref(),
+    )
 }
 
 /// Pool account with secrets loaded for grok-oss use.
@@ -454,7 +336,7 @@ impl SuperGrokPool {
             && existing.user_id == user_id
         {
             existing.email = email;
-            existing.sign_in = PoolSignIn::from_auth(auth);
+            existing.sign_in = pool_sign_in_from_auth(auth);
             existing.refresh_blocked_until = None;
             existing.refresh_blocked_reason = None;
             let slot = existing.clone();
@@ -478,7 +360,7 @@ impl SuperGrokPool {
             user_id: user_id.to_owned(),
             order,
             reset_time: None,
-            sign_in: PoolSignIn::from_auth(auth),
+            sign_in: pool_sign_in_from_auth(auth),
             refresh_blocked_until: None,
             refresh_blocked_reason: None,
             plan_label,

@@ -651,7 +651,10 @@ pub(crate) fn parse_remote_model_value(
         .and_then(|s| match s.as_str() {
             "responses" => Some(crate::sampling::ApiBackend::Responses),
             "chat_completions" => Some(crate::sampling::ApiBackend::ChatCompletions),
+            #[cfg(feature = "anthropic")]
             "messages" => Some(crate::sampling::ApiBackend::Messages),
+            #[cfg(feature = "google")]
+            "opencode_acp" | "opencode" => Some(crate::sampling::ApiBackend::OpenCodeAcp),
             _ => None,
         })
         .unwrap_or_default();

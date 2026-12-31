@@ -52,6 +52,7 @@ fn responses_stream() -> Vec<Event> {
     .collect()
 }
 
+#[cfg(feature = "anthropic")]
 fn messages_stream() -> Vec<Event> {
     [
         json!({
@@ -80,16 +81,28 @@ fn messages_stream() -> Vec<Event> {
     .collect()
 }
 
+/// HTTP mock route for compaction. OpenCode ACP is stdio JSON-RPC, not an HTTP backend.
+type CompactionHttpRoute = (&'static str, fn() -> Vec<Event>);
+
+fn compaction_http_route(backend: &ApiBackend) -> Option<CompactionHttpRoute> {
+    match backend {
+        ApiBackend::ChatCompletions => Some(("/v1/chat/completions", chat_completions_stream)),
+        ApiBackend::Responses => Some(("/v1/responses", responses_stream)),
+        #[cfg(feature = "anthropic")]
+        ApiBackend::Messages => Some(("/v1/messages", messages_stream)),
+        #[cfg(feature = "google")]
+        ApiBackend::OpenCodeAcp => None,
+    }
+}
+
 /// Runs one compaction against a mock server for `backend` and returns the parsed request body.
 async fn compaction_request_body(
     backend: ApiBackend,
     reasoning_effort: Option<ReasoningEffort>,
 ) -> serde_json::Value {
-    let (path, events): (&str, fn() -> Vec<Event>) = match backend {
-        ApiBackend::ChatCompletions => ("/v1/chat/completions", chat_completions_stream),
-        ApiBackend::Responses => ("/v1/responses", responses_stream),
-        ApiBackend::Messages => ("/v1/messages", messages_stream),
-    };
+    let (path, events) = compaction_http_route(&backend).unwrap_or_else(|| {
+        panic!("OpenCode ACP is stdio JSON-RPC, not an HTTP compaction backend")
+    });
     let captured = Arc::new(Mutex::new(None::<serde_json::Value>));
     let cap = captured.clone();
     let app = Router::new().route(
@@ -199,6 +212,7 @@ async fn responses_compaction_omits_unset_reasoning_effort() {
     assert!(absent(&body, "/reasoning/effort"), "{body:#}");
 }
 
+#[cfg(feature = "anthropic")]
 #[tokio::test]
 async fn messages_compaction_sends_session_reasoning_effort() {
     let body = compaction_request_body(ApiBackend::Messages, Some(ReasoningEffort::Xhigh)).await;
@@ -214,9 +228,135 @@ async fn messages_compaction_sends_session_reasoning_effort() {
     );
 }
 
+#[cfg(feature = "anthropic")]
 #[tokio::test]
 async fn messages_compaction_omits_unset_reasoning_effort() {
     let body = compaction_request_body(ApiBackend::Messages, None).await;
     assert!(absent(&body, "/output_config/effort"), "{body:#}");
     assert!(absent(&body, "/thinking"), "{body:#}");
+}
+
+#[cfg(feature = "google")]
+#[test]
+fn opencode_acp_is_not_an_http_compaction_backend() {
+    assert!(compaction_http_route(&ApiBackend::OpenCodeAcp).is_none());
+}
+
+#[cfg(feature = "google")]
+#[tokio::test]
+async fn opencode_acp_compaction_is_unavailable_without_http_switch() {
+    let captured = Arc::new(Mutex::new(None::<String>));
+    let cap_chat = captured.clone();
+    let cap_responses = captured.clone();
+    let cap_messages = captured.clone();
+    let app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(move |body: Bytes| {
+                let cap = cap_chat.clone();
+                async move {
+                    *cap.lock().unwrap() = Some(String::from_utf8_lossy(&body).into_owned());
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                }
+            }),
+        )
+        .route(
+            "/v1/responses",
+            post(move |body: Bytes| {
+                let cap = cap_responses.clone();
+                async move {
+                    *cap.lock().unwrap() = Some(String::from_utf8_lossy(&body).into_owned());
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                }
+            }),
+        )
+        .route(
+            "/v1/messages",
+            post(move |body: Bytes| {
+                let cap = cap_messages.clone();
+                async move {
+                    *cap.lock().unwrap() = Some(String::from_utf8_lossy(&body).into_owned());
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+
+    let config = SamplerConfig {
+        api_key: Some("test-api-key".into()),
+        base_url: format!("http://{addr}/v1"),
+        model: "test-model".into(),
+        max_completion_tokens: Some(1000),
+        temperature: Some(0.7),
+        api_backend: ApiBackend::OpenCodeAcp,
+        context_window: 256_000,
+        reasoning_effort: Some(ReasoningEffort::Xhigh),
+        ..Default::default()
+    };
+    let client = Client::new(config.clone()).unwrap();
+    let chat_history = vec![
+        ConversationItem::system("You are a helpful assistant."),
+        ConversationItem::user("<user_query>\nfix the bug\n</user_query>"),
+        ConversationItem::assistant("I fixed it."),
+        ConversationItem::user("Summarize the conversation so far."),
+    ];
+    let result = generate_session_compact(
+        chat_history,
+        0,
+        vec![],
+        vec![],
+        client,
+        acp::SessionId::new("reasoning-effort-test"),
+        &config,
+        std::time::Duration::from_secs(30),
+        0,
+        crate::util::config::CompactionToolChoice::Auto,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let _ = shutdown_tx.send(());
+    assert!(
+        captured.lock().unwrap().is_none(),
+        "OpenCode ACP compact must not send Chat Completions, Responses, or Messages HTTP"
+    );
+    match result {
+        Err(CompactFailure::Deterministic(err)) => {
+            let data = err
+                .data
+                .as_ref()
+                .and_then(|d| d.as_str())
+                .unwrap_or_default();
+            assert!(
+                data.contains("OpenCode ACP"),
+                "unavailable must name OpenCode ACP, got {data}"
+            );
+            assert!(
+                data.contains("does not switch")
+                    && data.contains("Chat Completions")
+                    && data.contains("Responses")
+                    && data.contains("Messages"),
+                "unavailable must refuse a silent provider switch, got {data}"
+            );
+        }
+        Err(CompactFailure::Transient(err)) => {
+            panic!("expected deterministic OpenCode ACP unavailable, got transient {err:?}")
+        }
+        Err(CompactFailure::Overflow(err)) => {
+            panic!("expected deterministic OpenCode ACP unavailable, got overflow {err:?}")
+        }
+        Err(CompactFailure::Cancelled) => {
+            panic!("expected deterministic OpenCode ACP unavailable, got cancelled")
+        }
+        Ok(_) => panic!("expected deterministic OpenCode ACP unavailable, got success"),
+    }
 }

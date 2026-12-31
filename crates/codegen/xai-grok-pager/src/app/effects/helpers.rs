@@ -2044,13 +2044,26 @@ pub(super) fn has_prepaid_credits(
 /// Fetch OpenRouter account credits for the footer when a key is configured.
 ///
 /// Returns `None` on missing key / transport / parse errors so callers keep
-/// any previously cached balance.
+/// any previously cached balance. Fail closed when OpenRouter is compiled out
+/// or grok-oss.toml has `openrouter = false`. Never hops to xAI SuperGrok meters.
 pub(super) async fn fetch_openrouter_credit_balance(
 ) -> Option<crate::views::credit_bar::OpenRouterCreditBalance> {
-    let cents = xai_grok_shell::auth::openrouter::fetch_openrouter_credit_balance_cents().await?;
-    Some(crate::views::credit_bar::OpenRouterCreditBalance {
-        balance_cents: cents,
-    })
+    xai_grok_config_types::require_non_spacexsi_feature(
+        xai_grok_config_types::NonSpaceXsiFeature::OpenRouter,
+    )
+    .ok()?;
+    #[cfg(not(feature = "openrouter"))]
+    {
+        return None;
+    }
+    #[cfg(feature = "openrouter")]
+    {
+        let cents =
+            xai_grok_shell::auth::openrouter::fetch_openrouter_credit_balance_cents().await?;
+        Some(crate::views::credit_bar::OpenRouterCreditBalance {
+            balance_cents: cents,
+        })
+    }
 }
 
 /// Fetch console team prepaid balance (Management API) when key + team_id are

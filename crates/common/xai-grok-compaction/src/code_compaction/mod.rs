@@ -46,7 +46,7 @@ pub use config::{
     nested_live_sampling_window, session_attention_target_tokens, session_catalog_window,
     session_sampling_window,
 };
-pub use failure::is_context_length_error;
+pub use failure::{is_context_length_error, is_token_generation_internal_error};
 pub use observer::{FullReplaceAttemptOutcome, FullReplaceObserver};
 pub use prompt::{
     SELF_SUMMARIZATION_PROMPT, SummaryPromptKind, build_summary_prompt, build_summary_prompt_kind,

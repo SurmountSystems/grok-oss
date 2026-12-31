@@ -1118,7 +1118,13 @@ pub enum ApiBackend {
     /// Use the Responses API (/v1/responses)
     Responses,
     /// Use the Anthropic Messages API (/v1/messages)
+    #[cfg(feature = "anthropic")]
     Messages,
+    /// Native OpenCode ACP stdio (`opencode acp`). Not Chat Completions, Gemini, or SpaceXAI.
+    /// `rename_all = "snake_case"` would emit `open_code_acp`; the wire name is `opencode_acp`.
+    #[cfg(feature = "google")]
+    #[serde(rename = "opencode_acp", alias = "opencode")]
+    OpenCodeAcp,
 }
 
 impl ApiBackend {
@@ -1135,11 +1141,40 @@ impl ApiBackend {
         matches!(self, Self::Responses)
     }
 
+    /// True when this is the Anthropic Messages backend. False when that variant is compiled out.
+    pub fn is_messages(&self) -> bool {
+        #[cfg(feature = "anthropic")]
+        {
+            matches!(self, Self::Messages)
+        }
+        #[cfg(not(feature = "anthropic"))]
+        {
+            let _ = self;
+            false
+        }
+    }
+
+    /// True when this is native OpenCode ACP. False when that variant is compiled out.
+    pub fn is_opencode_acp(&self) -> bool {
+        #[cfg(feature = "google")]
+        {
+            matches!(self, Self::OpenCodeAcp)
+        }
+        #[cfg(not(feature = "google"))]
+        {
+            let _ = self;
+            false
+        }
+    }
+
     /// Request-body cap the hosts speaking this protocol enforce; the budget when a model sets no `max_request_bytes`.
     /// The xAI inference proxy rejects bodies over 50 MiB (nginx `proxy-body-size`); Messages API hosts reject bodies over 30 MB.
     pub const fn default_max_request_bytes(&self) -> NonZeroU64 {
         match self {
             Self::ChatCompletions | Self::Responses => NonZeroU64::new(50 * 1024 * 1024).unwrap(),
+            #[cfg(feature = "google")]
+            Self::OpenCodeAcp => NonZeroU64::new(50 * 1024 * 1024).unwrap(),
+            #[cfg(feature = "anthropic")]
             Self::Messages => NonZeroU64::new(30_000_000).unwrap(),
         }
     }
@@ -1191,7 +1226,7 @@ pub struct SamplingConfig {
     /// Model-resolved total-attempt ceiling for rate-limited requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit_retry_threshold: Option<u32>,
-    /// Which API backend to use for this model
+    /// Which API backend to use for this model. Default Chat Completions. `opencode_acp` is distinct; omitted keys keep today's meaning.
     #[serde(default)]
     pub api_backend: ApiBackend,
     /// Extra headers to send with requests (e.g., for bring-your-own-key (BYOK) scenarios).
@@ -1324,6 +1359,7 @@ impl From<crate::rs::CreateResponse> for CreateResponseWrapper {
 // ============ Messages API wrapper ============
 
 /// Wrapper around `MessagesRequest` that adds custom header fields for xAI request tracking, analogous to `CreateResponseWrapper`.
+#[cfg(feature = "anthropic")]
 #[derive(Debug, Clone, Default)]
 pub struct MessagesRequestWrapper {
     /// The inner Messages API request.
@@ -1348,6 +1384,7 @@ pub struct MessagesRequestWrapper {
     pub traceparent: Option<String>,
 }
 
+#[cfg(feature = "anthropic")]
 impl MessagesRequestWrapper {
     pub fn new(inner: crate::messages::MessagesRequest) -> Self {
         Self {
@@ -1381,6 +1418,7 @@ impl MessagesRequestWrapper {
     }
 }
 
+#[cfg(feature = "anthropic")]
 impl From<crate::messages::MessagesRequest> for MessagesRequestWrapper {
     fn from(inner: crate::messages::MessagesRequest) -> Self {
         Self::new(inner)

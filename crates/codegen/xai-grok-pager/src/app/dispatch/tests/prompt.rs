@@ -8450,3 +8450,166 @@ fn revise_prompt_send_prompt_still_asks_the_model() {
         "Revise Prompt SendPrompt must not be swallowed as a held comment; effects={effects:?}"
     );
 }
+
+mod goal_clear_immediate_tests {
+    use super::*;
+
+    fn setup(running: bool) -> (AppView, AgentId) {
+        let mut app = test_app_with_agent();
+        let id = AgentId(0);
+        let agent = app.agents.get_mut(&id).unwrap();
+        let models = agent.session.models.clone();
+        agent.prompt.sync_acp_commands(
+            &[agent_client_protocol::v1::schema::AvailableCommand::new(
+                "goal",
+                "Set, manage, or check an autonomous goal",
+            )],
+            None,
+            &models,
+        );
+        agent.session.state = if running {
+            AgentState::TurnRunning
+        } else {
+            AgentState::Idle
+        };
+        agent.goal_state = Some(crate::app::agent::GoalDisplayState::test_stub());
+        agent.show_goal_detail = true;
+        (app, id)
+    }
+
+    #[test]
+    fn slash_goal_clear_while_turn_running_sends_goal_clear_builtin_immediately_without_interject_or_cancel()
+     {
+        let (mut app, id) = setup(true);
+        {
+            let agent = app.agents.get_mut(&id).unwrap();
+            agent.session.current_prompt_id = Some("running-turn".into());
+            agent.session.enqueue_prompt("queued follow-up".into());
+            agent.subagent_sessions.insert(
+                "cs-nested-live".into(),
+                AgentView::live_nested_occupancy_row_for_tests(
+                    "cs-nested-live",
+                    "sa-nested-live",
+                    "running nested implementor",
+                    Some("implementer"),
+                ),
+            );
+            agent.prompt.set_text("/goal clear");
+        }
+
+        let effects = dispatch(Action::SendPrompt("/goal clear".into()), &mut app);
+        let agent = &app.agents[&id];
+        let queued: Vec<String> = agent
+            .session
+            .pending_prompts
+            .iter()
+            .map(|p| p.text.clone())
+            .collect();
+
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::SendPrompt { session_id, text, .. }]
+                    if session_id.0.as_ref() == "test-session" && text == "/goal clear"
+            ),
+            "mid-turn /goal clear must emit Effect::SendPrompt carrying the GoalClear builtin immediately while the turn is running; effects={effects:?}; queued={queued:?}"
+        );
+        assert!(
+            !effects.iter().any(|e| matches!(
+                e,
+                Effect::SendInterject { .. }
+                    | Effect::QueueInterject { .. }
+                    | Effect::SendPromptNow { .. }
+                    | Effect::CancelTurn { .. }
+                    | Effect::KillSubagent { .. }
+                    | Effect::KillBgTask { .. }
+            )),
+            "clearing the goal must not interject or cancel work: {effects:?}"
+        );
+        assert_eq!(queued, vec!["queued follow-up".to_string()]);
+        assert!(agent.goal_state.is_none());
+        assert!(!agent.show_goal_detail);
+        assert_eq!(agent.last_cleared_goal_id.as_deref(), Some("g-test"));
+        assert!(agent.session.state.is_turn_running());
+        assert_eq!(
+            agent.session.current_prompt_id.as_deref(),
+            Some("running-turn")
+        );
+        assert!(agent.subagent_sessions["cs-nested-live"].is_running());
+        assert_eq!(agent.prompt.text(), "");
+    }
+
+    #[test]
+    fn slash_goal_clear_idle_still_clears() {
+        let (mut app, id) = setup(false);
+        app.agents
+            .get_mut(&id)
+            .unwrap()
+            .prompt
+            .set_text("/goal clear");
+        let effects = dispatch(Action::SendPrompt("/goal clear".into()), &mut app);
+        let agent = &app.agents[&id];
+        let sent = effects
+            .iter()
+            .any(|e| matches!(e, Effect::SendPrompt { text, .. } if text == "/goal clear"));
+        let queued = agent
+            .session
+            .pending_prompts
+            .iter()
+            .any(|p| p.text == "/goal clear");
+        assert!(
+            sent || queued,
+            "idle /goal clear must still reach the shell as the GoalClear builtin; effects={effects:?}"
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::SendInterject { .. } | Effect::CancelTurn { .. })),
+            "idle /goal clear must not interject or cancel: {effects:?}"
+        );
+    }
+    #[test]
+    fn slash_goal_clear_response_does_not_end_the_running_turn() {
+        let (mut app, id) = setup(true);
+        app.agents.get_mut(&id).unwrap().session.current_prompt_id = Some("running-turn".into());
+        let effects = dispatch(Action::SendPrompt("/goal clear".into()), &mut app);
+        let [Effect::SendPrompt { prompt_id, .. }] = effects.as_slice() else {
+            panic!("expected immediate /goal clear, got {effects:?}");
+        };
+        let prompt_id = prompt_id.clone();
+        let response = agent_client_protocol::v1::schema::PromptResponse::new(
+            agent_client_protocol::v1::schema::StopReason::EndTurn,
+        );
+        let after = crate::app::dispatch::prompt::handle_prompt_response(
+            &mut app,
+            id,
+            Ok(response),
+            None,
+            Some(prompt_id),
+        );
+        assert!(after.is_empty(), "unexpected effects: {after:?}");
+        let agent = &app.agents[&id];
+        assert!(agent.session.state.is_turn_running());
+        assert_eq!(
+            agent.session.current_prompt_id.as_deref(),
+            Some("running-turn")
+        );
+    }
+
+    #[test]
+    fn slash_goal_clear_without_registered_command_also_sends_immediately_mid_turn() {
+        let mut app = test_app_with_agent();
+        let id = AgentId(0);
+        app.agents.get_mut(&id).unwrap().session.state = AgentState::TurnRunning;
+        let effects = dispatch(Action::SendPrompt("/goal clear".into()), &mut app);
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::SendPrompt { text, .. }] if text == "/goal clear"
+            ),
+            "expected immediate /goal clear, got {effects:?}"
+        );
+        assert!(app.agents[&id].session.pending_prompts.is_empty());
+        assert!(app.agents[&id].session.state.is_turn_running());
+    }
+}

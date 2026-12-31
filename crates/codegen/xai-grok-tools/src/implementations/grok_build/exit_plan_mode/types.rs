@@ -12,6 +12,9 @@ pub struct ExitPlanModeExtRequest {
     pub session_id: String,
     pub tool_call_id: String,
     pub plan_content: Option<String>,
+    /// Isolated Preview identity. None is a primary plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_plan_identity: Option<String>,
 }
 
 /// ACP `ext_method` response payload (client/pager returns to shell coordinator).
@@ -37,6 +40,7 @@ mod tests {
             session_id: "sess-1".into(),
             tool_call_id: "tc-1".into(),
             plan_content: Some("# Plan".into()),
+            soft_plan_identity: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert!(json.get("sessionId").is_some());
@@ -54,6 +58,7 @@ mod tests {
             session_id: "sess-1".into(),
             tool_call_id: "tc-1".into(),
             plan_content: Some("# Plan\n\n## Step 1\nDo something".into()),
+            soft_plan_identity: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: ExitPlanModeExtRequest = serde_json::from_str(&json).unwrap();
@@ -71,6 +76,7 @@ mod tests {
             session_id: "sess-2".into(),
             tool_call_id: "tc-2".into(),
             plan_content: None,
+            soft_plan_identity: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: ExitPlanModeExtRequest = serde_json::from_str(&json).unwrap();

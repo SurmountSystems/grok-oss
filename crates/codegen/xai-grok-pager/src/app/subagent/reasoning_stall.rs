@@ -18,6 +18,7 @@ use agent_client_protocol::v1::schema as acp;
 use crate::app::actions::Effect;
 use crate::app::agent::AgentId;
 use crate::scrollback::{RenderBlock, ScrollbackState};
+use crate::unified_log as ulog;
 
 use super::SubagentAttemptInfo;
 
@@ -102,17 +103,29 @@ pub(crate) struct ReasoningStallTick<'a> {
     /// Non-reasoning output length when the child view is already readable.
     pub non_reasoning_output_len: Option<usize>,
     /// True while the child is running a tool, writing a tool call, or
-    /// waiting on a running nested L3. Resets the stall clock and sends no
-    /// nudge or kill.
+    /// waiting on a running nested L3. Before the first nudge, cargo-class
+    /// busy resets the stall clock and sends no nudge or kill. Hung nested
+    /// Edit (`Running: Edit ...`) is busy but not cargo-class, so it must
+    /// not reset the clock. After the first nudge this does not clear
+    /// `nudged` and does not restart the kill clock.
     pub busy_with_work: bool,
+    /// False for a live L3: do not `SendInterject` at 10 minutes. Kill at
+    /// 15 minutes is unchanged. `AppView::apply_reasoning_stall` sets this.
+    pub allow_interject_nudge: bool,
 }
 
-/// Watchdog step. Real progress is `tool_call_count`, `turn_count`, or
-/// non-reasoning output length before the 10-minute nudge. Reasoning-only
-/// `last_progress_at` is not. After the nudge, trailing idle text and a
-/// turn restart from that `SendInterject` are not progress and must not
-/// reset the 15-minute kill clock. One 10-minute `SendInterject` only; a
-/// later 10-minute interval is not another nudge.
+/// Watchdog step. Real progress is `tool_call_count`, `turn_count`,
+/// cargo-class `busy_with_work`, or non-reasoning output length before
+/// the 10-minute nudge. Hung nested Edit is `busy_with_work` from
+/// `ToolRunning` but is not cargo-class, so it does not reset
+/// `last_real_progress_at`. Reasoning-only `last_progress_at` is not
+/// progress. After the first nudge, a later tool call, `busy_with_work`,
+/// trailing idle text, or a turn restart from that `SendInterject` must
+/// not clear `nudged` and must not reset the 15-minute kill clock. Kill
+/// is 15 minutes from last **pre-nudge** real progress. One 10-minute
+/// `SendInterject` only; a later 10-minute interval is not another
+/// nudge. Live L3 still skips `SendInterject` when
+/// `allow_interject_nudge` is false.
 pub(crate) fn tick_reasoning_stall(
     map: &mut ReasoningStallMap,
     tick: ReasoningStallTick<'_>,
@@ -140,15 +153,26 @@ pub(crate) fn tick_reasoning_stall(
     let trailing_idle_after_nudge =
         entry.nudged && output_advanced(entry.last_non_reasoning_output_len, output);
     let turn_after_nudge = entry.nudged && count_advanced(entry.last_turn_count, turns);
-    let progressed = tick.busy_with_work
-        || count_advanced(entry.last_tool_call_count, tools)
-        || (!entry.nudged && count_advanced(entry.last_turn_count, turns))
-        || (!entry.nudged && output_advanced(entry.last_non_reasoning_output_len, output));
+    let tool_after_nudge = entry.nudged && count_advanced(entry.last_tool_call_count, tools);
+    // After the first nudge, later tool calls and busy_with_work are not
+    // progress. Kill stays 15 minutes from last pre-nudge real progress.
+    // Hung nested Edit is ToolRunning so busy_with_work is true; it is
+    // not cargo-class and must not reset the stall clock.
+    let busy_progress =
+        tick.busy_with_work && !activity_label_is_hung_edit(tick.info.activity_label.as_deref());
+    let progressed = !entry.nudged
+        && (busy_progress
+            || count_advanced(entry.last_tool_call_count, tools)
+            || count_advanced(entry.last_turn_count, turns)
+            || output_advanced(entry.last_non_reasoning_output_len, output));
     if trailing_idle_after_nudge {
         entry.last_non_reasoning_output_len = output;
     }
     if turn_after_nudge {
         entry.last_turn_count = turns;
+    }
+    if tool_after_nudge {
+        entry.last_tool_call_count = tools;
     }
     if progressed {
         entry.last_tool_call_count = tools;
@@ -182,6 +206,17 @@ pub(crate) fn tick_reasoning_stall(
         entry.nudged = true;
         entry.stall_reason =
             Some("no tool call, turn, or non-reasoning output for 10 minutes".to_owned());
+        if !tick.allow_interject_nudge {
+            ulog::warn(
+                "subagent.reasoning_stall_l3_nudge_skipped",
+                Some(tick.child_session_id.0.as_ref()),
+                Some(serde_json::json!({
+                    "subagent_id": tick.subagent_id,
+                    "parent_session_id": tick.parent_session_id.0.as_ref(),
+                })),
+            );
+            return Vec::new();
+        }
         return vec![Effect::SendInterject {
             agent_id: tick.agent_id,
             session_id: tick.child_session_id,
@@ -207,6 +242,15 @@ fn output_advanced(prev: Option<usize>, next: Option<usize>) -> bool {
         (None, Some(next)) => next > 0,
         _ => false,
     }
+}
+
+/// `format_activity_label` paints `Running: {title}` for `ToolRunning`.
+/// Hung nested Edit is that paint with an Edit title, not cargo.
+fn activity_label_is_hung_edit(label: Option<&str>) -> bool {
+    let Some(title) = label.and_then(|s| s.strip_prefix("Running: ")) else {
+        return false;
+    };
+    title == "Edit" || title.starts_with("Edit ") || title == "edit" || title.starts_with("edit ")
 }
 
 /// Kill is a cancelled or blocked finish for the parent, not another nudge.
@@ -299,6 +343,7 @@ mod tests {
                 info,
                 non_reasoning_output_len: output_len,
                 busy_with_work,
+                allow_interject_nudge: true,
             },
         )
     }

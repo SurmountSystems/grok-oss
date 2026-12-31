@@ -89,7 +89,7 @@ use super::settings::setters::{
     set_display_refresh_auto_cadence, set_economic_mode, set_features_session_recap,
     set_follow_up_behavior, set_fork_secondary_model, set_group_tool_verbs, set_hide_header,
     set_hunk_tracker_mode, set_invert_scroll, set_keep_text_selection, set_max_thoughts_width,
-    set_multiline_mode, set_notifications_session_recap,
+    set_multiline_mode, set_non_spacexsi_feature, set_notifications_session_recap,
     set_notifications_session_recap_threshold_secs, set_page_flip_on_send, set_plan_approval_park,
     set_process_rule_reminders, set_process_rule_reminders_enabled, set_prompt_suggestions,
     set_remember_tool_approvals, set_render_mermaid, set_respect_manual_folds,
@@ -123,8 +123,9 @@ use super::turn::{
     dispatch_demote_to_background, dispatch_kill_bg_task, dispatch_kill_subagent,
 };
 use super::voice::{dispatch_enable_voice_mode, dispatch_voice_stop, dispatch_voice_toggle};
+use crate::acp::tracker::TurnActivity;
 use crate::app::actions::{Action, Effect, ModelChoice};
-use crate::app::agent_view::ActivePane;
+use crate::app::agent_view::{ActivePane, AgentView, SoftPlanDraft, SoftPlanDraftInFlight};
 use crate::app::app_view::{ActiveView, AppView, AuthState};
 use crate::app::consent::ConsentState;
 use crate::scrollback::types::DisplayMode;
@@ -474,7 +475,7 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::ShowPlanNudge => dispatch_show_plan_nudge(app),
         Action::ShowWordSelectTip => dispatch_show_word_select_tip(app),
         Action::AcceptWordSelectTip => dispatch_accept_word_select_tip(app),
-        Action::DrainQueue => dispatch_drain_queue(app),
+        Action::DrainQueue => dispatch_drain_queue_and_isolated_preview_draft(app),
         Action::PromptBlockAnswered { row_id, choice } => {
             use crate::app::actions::PromptBlockChoice;
             with_active_agent(app, |agent| match choice {
@@ -653,9 +654,22 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             vec![]
         }
         Action::Expand => {
-            with_scrollback(app, |s| {
-                if !s.toggle_group_expansion() {
-                    s.expand_selected();
+            with_active_agent(app, |agent| {
+                let tool_row = agent
+                    .scrollback
+                    .selected()
+                    .and_then(|idx| agent.scrollback.entry(idx))
+                    .is_some_and(|e| e.block.is_tool_call());
+                // A collapsed tool row expands itself even when layout tagged
+                // its slot as a group header. Other group headers toggle.
+                if tool_row && agent.selected_hidden_foldable() {
+                    agent.expand_selected_hidden();
+                } else if !agent.scrollback.toggle_group_expansion() {
+                    if agent.selected_hidden_foldable() {
+                        agent.expand_selected_hidden();
+                    } else {
+                        agent.scrollback.expand_selected();
+                    }
                 }
             });
             vec![]
@@ -1196,10 +1210,7 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::ToggleSoftStop => super::soft_stop::dispatch_toggle_soft_stop(app),
         Action::ShowPlan => dispatch_show_plan(app),
         Action::DockIsolatedPreview { description } => {
-            with_active_agent(app, |agent| {
-                agent.dock_isolated_preview_with_feature(description);
-            });
-            vec![]
+            dispatch_dock_isolated_preview(app, description)
         }
         Action::EnterPlanMode { description } => dispatch_enter_plan_mode(app, description),
         Action::SetPlanMode(kind) => set_plan_mode(app, kind),
@@ -1307,6 +1318,9 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
         Action::SetMaxThoughtsWidth(v) => set_max_thoughts_width(app, v),
         Action::SetShowTips(v) => set_show_tips(app, v),
         Action::SetAutoUpdate(v) => set_auto_update(app, v),
+        Action::SetNonSpaceXsiFeature { key, enabled } => {
+            set_non_spacexsi_feature(app, key, enabled)
+        }
         Action::SetHideHeader(v) => set_hide_header(app, v),
         Action::SetComposerMultiline(v) => set_composer_multiline(app, v),
         Action::SetAllowSessionMultiline(v) => set_allow_session_multiline(app, v),
@@ -1823,6 +1837,127 @@ fn restore_stash_where_the_draft_was_consumed(app: &mut AppView) {
     if agent.take_draft_consumed() {
         agent.auto_restore_stash_after_send();
     }
+}
+
+/// Isolated Preview compact holds Isolated Preview drafting until compact ends.
+fn isolated_preview_compact_holds_drafting(agent: &AgentView) -> bool {
+    agent.session.state.is_compact_running()
+        || matches!(
+            agent.session.tracker.activity(),
+            Some(TurnActivity::AutoCompacting)
+        )
+}
+
+/// Isolated Preview drafting send after compact or L1 idle. Nested L2s stay Working.
+/// Isolated Preview drafting is not exclusive `/plan`. Do not call `dispatch_enter_plan_mode`.
+/// HTTP 500 pager calls this from `session_notification.rs` after compact ends or L1 becomes idle.
+pub(crate) fn flush_pending_isolated_preview_draft(agent: &mut AgentView) -> Vec<Effect> {
+    if isolated_preview_compact_holds_drafting(agent) {
+        return vec![];
+    }
+    if !agent.session.state.is_idle() {
+        return vec![];
+    }
+    if agent.soft_plan_draft_in_flight.is_some() {
+        return vec![];
+    }
+    loop {
+        let Some(draft) = agent.soft_plan_draft_queue.pop_front() else {
+            return vec![];
+        };
+        if draft.description.trim().is_empty() {
+            continue;
+        }
+        if !crate::slash::commands::plan::is_soft_plan_identity(&draft.identity) {
+            continue;
+        }
+        return send_isolated_preview_drafting(agent, draft);
+    }
+}
+
+/// Isolated Preview drafting failure drops that Isolated Preview in-flight /
+/// by-prompt-id entry and must not start work. Isolated Preview dock stays.
+/// Queued Isolated Preview drafts stay. HTTP 500 pager calls this from
+/// `session_notification.rs`.
+pub(crate) fn notify_isolated_preview_draft_failed(agent: &mut AgentView) {
+    if let Some(in_flight) = agent.soft_plan_draft_in_flight.take() {
+        agent
+            .soft_plan_draft_by_prompt_id
+            .remove(&in_flight.prompt_id);
+    }
+    agent.show_toast("Isolated Preview drafting failed.");
+}
+
+/// Isolated Preview drafting `SendPrompt` is a model draft of the Isolated
+/// Preview plan for the description. The Operator prompt is not the document.
+/// The canned Isolated Preview template must not be the returned document.
+fn send_isolated_preview_drafting(agent: &mut AgentView, draft: SoftPlanDraft) -> Vec<Effect> {
+    let Some(session_id) = agent.session.session_id.clone() else {
+        agent.soft_plan_draft_queue.push_front(draft);
+        return vec![];
+    };
+    let prompt_id = uuid::Uuid::new_v4().to_string();
+    agent.begin_local_turn(&prompt_id);
+    agent.soft_plan_draft_in_flight = Some(SoftPlanDraftInFlight {
+        prompt_id: prompt_id.clone(),
+        identity: draft.identity.clone(),
+    });
+    agent
+        .soft_plan_draft_by_prompt_id
+        .insert(prompt_id.clone(), draft.clone());
+    let agent_id = agent.session.id;
+    vec![Effect::SendPrompt {
+        agent_id,
+        session_id,
+        text: draft.description,
+        prompt_id,
+        skill_token_ranges: Vec::new(),
+    }]
+}
+
+/// Isolated Preview with a description during compact docks now and queues Isolated Preview drafting.
+/// Isolated Preview with no description sends no Isolated Preview drafting request.
+/// Isolated Preview drafting is not exclusive `/plan`. Do not call `dispatch_enter_plan_mode`.
+/// Do not send `CancelTurn`. Nested L2s stay Working.
+fn dispatch_dock_isolated_preview(app: &mut AppView, description: Option<String>) -> Vec<Effect> {
+    let paused = app.global_work_pause.is_active() || app.soft_stop.blocks_drain();
+    let ActiveView::Agent(id) = app.active_view else {
+        return vec![];
+    };
+    let Some(agent) = app.agents.get_mut(&id) else {
+        return vec![];
+    };
+    let description = description.filter(|s| !s.trim().is_empty());
+    agent.dock_isolated_preview_with_feature(description.clone());
+    let Some(desc) = description else {
+        return vec![];
+    };
+    let identity = agent
+        .docked_soft_plan_identity()
+        .unwrap_or_else(|| crate::slash::commands::plan::mint_soft_plan_identity(&desc));
+    agent.soft_plan_draft_queue.push_back(SoftPlanDraft {
+        identity,
+        description: desc,
+    });
+    if paused {
+        return vec![];
+    }
+    flush_pending_isolated_preview_draft(agent)
+}
+
+fn dispatch_drain_queue_and_isolated_preview_draft(app: &mut AppView) -> Vec<Effect> {
+    let mut effects = dispatch_drain_queue(app);
+    if app.global_work_pause.is_active() || app.soft_stop.blocks_drain() {
+        return effects;
+    }
+    let ActiveView::Agent(id) = app.active_view else {
+        return effects;
+    };
+    let Some(agent) = app.agents.get_mut(&id) else {
+        return effects;
+    };
+    effects.extend(flush_pending_isolated_preview_draft(agent));
+    effects
 }
 pub(super) fn dispatch_action_result(
     app: &mut AppView,

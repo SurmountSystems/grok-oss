@@ -61,6 +61,9 @@ pub enum PromptCompletionKind {
     /// The prompt never started a turn, so the `prompt_complete` broadcast and the roster `Idle` delta must be skipped.
     /// The `Idle` delta would flip the dashboard off `Working` while the real turn is still in flight.
     RemovedFromQueue,
+    /// A control command (such as /goal clear) ran beside the active turn.
+    /// It did not start or end a turn, so turn-end bookkeeping must be skipped.
+    SideChannelCompleted,
 }
 /// `_meta.completionKind` on a `PromptResponse`. Distinguishes a queued prompt
 /// that never ran from a real cancelled turn (both use `StopReason::Cancelled`).
@@ -135,7 +138,10 @@ impl PromptCompletionKind {
             }
             Self::MaxTurnsReached { .. } => Some(MAX_TURNS_REACHED_CATEGORY.to_string()),
             Self::StationarityEnded => Some(ACTION_STATIONARITY_CATEGORY.to_string()),
-            Self::Completed | Self::Rewound | Self::RemovedFromQueue => None,
+            Self::Completed
+            | Self::Rewound
+            | Self::RemovedFromQueue
+            | Self::SideChannelCompleted => None,
         }
     }
     /// The completion's `_meta.cancelTrigger`.
@@ -146,7 +152,8 @@ impl PromptCompletionKind {
             | Self::StationarityEnded
             | Self::MaxTurnsReached { .. }
             | Self::Rewound
-            | Self::RemovedFromQueue => None,
+            | Self::RemovedFromQueue
+            | Self::SideChannelCompleted => None,
         }
     }
     /// The completion's `_meta.cancellationContext` (hook name, reason, trigger), stamped beside `cancellationCategory`.
@@ -457,6 +464,8 @@ pub enum SessionCommand {
         /// Optional screen mode from the prompt request meta (`_meta.screenMode`, pager-only: `fullscreen` | `inline` | `minimal` | `headless`).
         /// Telemetry-only; `None` for other clients and synthetic prompts.
         screen_mode: Option<String>,
+        /// Isolated Preview identity for this prompt (`_meta.softPlanIdentity`). Some means Isolated Preview drafting.
+        soft_plan_identity: Option<String>,
         /// Skip `<user_query>` wrapping and large-prompt truncation.
         verbatim: bool,
         /// W3C traceparent from the caller's OTEL span context, used to link `session.handle_prompt` back to `agent.prompt` across the channel hop.
@@ -500,7 +509,7 @@ pub enum SessionCommand {
         responds_to: oneshot::Sender<()>,
     },
     SetSessionModel {
-        sampling_config: xai_grok_sampler::SamplerConfig,
+        sampling_config: Box<xai_grok_sampler::SamplerConfig>,
         use_concise: bool,
         /// When `false`, skip the system prompt rewrite (concise/default swap).
         /// Set to `false` for forked sessions so mid-session model switches

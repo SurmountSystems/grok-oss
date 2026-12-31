@@ -151,7 +151,9 @@ fn drain_acts_for_agent(app: &mut AppView, target: AgentId, session_id: &str) ->
             drained = true;
         }
     }
-    app.active_view = saved;
+    if !matches!(saved, ActiveView::Agent(id) if !app.agents.contains_key(&id)) {
+        app.active_view = saved;
+    }
     drained
 }
 
@@ -163,7 +165,7 @@ fn apply_act(
 ) -> (bool, &'static str) {
     let (applied, effect) = match act.method.as_str() {
         "type" => drain_type(app, &act.text),
-        "quit" => drain_quit(app),
+        "quit" => drain_quit(app, act.text.trim() == "all-tabs"),
         "key" => drain_key(app, &act.text, &act.origin_id, session_id),
         "touch" => drain_touch(app, agent_id, &act.text),
         "scroll" => {
@@ -180,16 +182,33 @@ fn apply_act(
         "queue-cancel" | "queue-edit" | "queue-send-now" | "queue-move" | "queue-clear" => {
             drain_f1_queue_act(app, agent_id, act.method.as_str(), &act.text)
         }
-        "cancel" => {
-            dispatch_and_keep_effects(app, Action::CancelTurn);
-            (true, "turn_cancelled")
-        }
+        "cancel" => drain_cancel(app, agent_id, &act.text),
         _ => (false, "not_applied_timeout"),
     };
     if applied {
         note_bus_activity(app);
     }
     (applied, effect)
+}
+
+/// Empty `text` is the L1 turn. Any other bytes look up `child_session_id` on
+/// the addressed parent (no trim). Missing name is not an L1 cancel.
+fn drain_cancel(app: &mut AppView, agent_id: AgentId, text: &str) -> (bool, &'static str) {
+    if text.is_empty() {
+        dispatch_and_keep_effects(app, Action::CancelTurn);
+        return (true, "turn_cancelled");
+    }
+    let Some(subagent_id) = app.agents.get(&agent_id).and_then(|agent| {
+        agent
+            .subagent_sessions
+            .values()
+            .find(|info| info.child_session_id.as_ref() == text)
+            .map(|info| info.subagent_id.to_string())
+    }) else {
+        return (false, "not_found");
+    };
+    dispatch_and_keep_effects(app, Action::KillSubagent(subagent_id));
+    (true, "turn_cancelled")
 }
 
 fn drain_queue_act(app: &mut AppView, agent_id: AgentId, text: &str) -> (bool, &'static str) {
@@ -384,8 +403,15 @@ fn drain_type(app: &mut AppView, text: &str) -> (bool, &'static str) {
     (true, "typed")
 }
 
-/// Quit the TUI the way a confirmed quit key does (issue #312).
-fn drain_quit(app: &mut AppView) -> (bool, &'static str) {
+/// Quit the addressed tab, or the whole TUI when `all_tabs` is set (issue #312).
+fn drain_quit(app: &mut AppView, all_tabs: bool) -> (bool, &'static str) {
+    if !all_tabs && app.agents.len() > 1 {
+        if let ActiveView::Agent(closed_id) = app.active_view {
+            let effects = crate::app::dispatch::dispatch_sessions_confirm_close(app, closed_id);
+            app.pending_effects.extend(effects);
+            return (true, "tab_closed");
+        }
+    }
     dispatch_and_keep_effects(app, Action::Quit);
     (true, "session_exiting")
 }
@@ -400,7 +426,7 @@ fn drain_key(
         return (false, "unknown_key");
     }
     if is_quit_key_name(name) {
-        return drain_quit(app);
+        return drain_quit(app, true);
     }
     crate::app::dispatch::dispatch(Action::FocusPrompt, app);
     if name.eq_ignore_ascii_case("esc") || name.eq_ignore_ascii_case("escape") {
@@ -648,6 +674,48 @@ fn finish_bus_enter_live_submit(
 ) {
     if captured.trim().is_empty() {
         return;
+    }
+    // A person confirms a mid-message /goal mention with a second Enter.
+    // The Session Bus submits once, so send that mention as ordinary text now.
+    // Painting a turn here without sending would wait forever for an ack.
+    let held_goal_mention = app.active_agent().is_some_and(|agent| {
+        let submitted = agent.prompt.submitted_text_without_image_chips(captured);
+        agent
+            .prompt
+            .slash_controller
+            .mention_submit_anyway_matches(&submitted)
+    });
+    if held_goal_mention && !parked_live_submit_effect(app, captured) {
+        let before = app.pending_effects.len();
+        dispatch_and_keep_effects(app, Action::SendPrompt(captured.to_string()));
+        let produced = app.pending_effects.len() > before;
+        let accepted = produced
+            || bus_enter_live_submit_holds(app, captured)
+            || app.active_agent().is_some_and(|agent| {
+                agent
+                    .session
+                    .pending_prompts
+                    .iter()
+                    .any(|prompt| prompt.text.trim() == captured.trim())
+            });
+        if !accepted {
+            // Nothing reached the shell. Keep the text and stay idle.
+            if let Some(agent) = mut_agent(app) {
+                if agent.prompt.text().trim().is_empty() {
+                    agent.prompt.set_text(captured);
+                }
+                agent.prompt.slash_controller.clear_mention_submit_anyway();
+            }
+            return;
+        }
+        if eyes_key_enter && !type_then_enter {
+            if !bus_enter_live_submit_holds(app, captured) {
+                paint_live_submit_from_parked_effects(app, captured);
+            }
+            clear_composer_after_live_submit(app);
+            drop_queued_copies_of(app, captured);
+            return;
+        }
     }
     if !bus_enter_live_submit_holds(app, captured) && parked_live_submit_effect(app, captured) {
         paint_live_submit_from_parked_effects(app, captured);
@@ -902,3 +970,11 @@ fn live_bus_home() -> std::path::PathBuf {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(xai_grok_config::grok_home)
 }
+
+#[cfg(test)]
+#[path = "bus_mid_text_goal_tests.rs"]
+mod bus_mid_text_goal_tests;
+
+#[cfg(test)]
+#[path = "bus_adapter_cancel_tests.rs"]
+mod bus_adapter_cancel_tests;

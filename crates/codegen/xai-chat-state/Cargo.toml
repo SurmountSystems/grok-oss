@@ -10,6 +10,11 @@ doctest = false
 
 [features]
 default-bazel = []
+# First-class non-SpaceXSI providers. Independently toggleable. Not in cargo
+# `default`, so stock pager-bin does not pull Messages / OpenCodeAcp here.
+anthropic = ["xai-grok-sampling-types/anthropic"]
+google = ["xai-grok-sampling-types/google"]
+openrouter = ["xai-grok-sampling-types/openrouter"]
 
 [dependencies]
 base64 = { workspace = true }

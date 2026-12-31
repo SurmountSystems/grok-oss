@@ -129,12 +129,22 @@ async fn pooled_turn_refreshes_then_fails_over_on_auth_rejection() {
     );
 }
 
-/// With every pool slot out the turn fails, after trying each slot once.
+/// A rate limit that resets later than a request is willing to wait.
+fn long_rate_limit() -> MockResponse {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    MockResponse::status(429).with_reset_at(now + 3600)
+}
+
+/// With every pool slot out for a long time the turn fails, after trying each slot once.
+/// Short cooldowns are retried; see the sampler's pooled_short_cooldown_tests.
 #[tokio::test]
 async fn pooled_turn_reports_all_slots_exhausted() {
     let home = isolated_home();
     let mock = MockApi::start().await;
-    mock.on_key("tout-pool-key-1", MockResponse::status(429));
+    mock.on_key("tout-pool-key-1", long_rate_limit());
     mock.on_key("tout-pool-key-2", MockResponse::status(401));
     let mut cfg = pooled_config(&mock, &home, "tout", 2);
     let events = capture_events(&mut cfg);
@@ -158,8 +168,8 @@ async fn pooled_turn_reports_all_slots_exhausted() {
 async fn pooled_live_failover_never_uses_stale_console_api_key() {
     let home = isolated_home();
     let mock = MockApi::start().await;
-    mock.on_key("tstale-pool-key-1", MockResponse::status(429));
-    mock.on_key("tstale-pool-key-2", MockResponse::status(429));
+    mock.on_key("tstale-pool-key-1", long_rate_limit());
+    mock.on_key("tstale-pool-key-2", long_rate_limit());
     mock.on_key(
         "tstale-console-key",
         MockResponse::streamed_success("console"),

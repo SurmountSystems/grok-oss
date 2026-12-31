@@ -16,9 +16,12 @@ impl MvpAgent {
         else {
             return;
         };
-        let final_base_url = self
-            .resolve_sampling_config_for_model(&final_model_id, origin_client)
-            .base_url;
+        let Ok(final_sampling) =
+            self.resolve_sampling_config_for_send(&final_model_id, origin_client)
+        else {
+            return;
+        };
+        let final_base_url = final_sampling.base_url;
         if let Some(base_url) = prewarm_base_url_if_changed(provisional_base_url, &final_base_url) {
             spawn_sampler_transport_prewarm(&base_url);
         }

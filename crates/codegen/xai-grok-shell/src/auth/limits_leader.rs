@@ -9,7 +9,7 @@
 //! not xAI billing truth. A 100% reading does not mark SuperGrok used up or
 //! hop to console.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -20,8 +20,9 @@ use fs2::FileExt;
 use jiff::Timestamp;
 
 use crate::auth::limits_snapshot_hub::{
-    LimitsSnapshotDocument, LimitsSnapshotIdentity, LimitsSnapshotMode, LimitsSnapshotRole,
-    POLL_OUTCOME_OK, POLL_OUTCOME_OTHER, SNAPSHOT_TTL_SECS, coordinate_limits_snapshot,
+    LOCK_FILE_NAME, LimitsSnapshotDocument, LimitsSnapshotIdentity, LimitsSnapshotMode,
+    LimitsSnapshotRole, POLL_OUTCOME_OK, POLL_OUTCOME_OTHER, SNAPSHOT_TTL, SNAPSHOT_TTL_SECS,
+    coordinate_limits_snapshot, coordinate_limits_snapshot_immediate,
     ensure_limits_billing_ask_socket, install_limits_pool_ask_handler, now_unix_ms,
     read_limits_snapshot_file, snapshot_is_stale,
 };
@@ -37,6 +38,17 @@ const MOCK_MARKER: &str = ".limits_leader_mock";
 const HITS_LOG: &str = "xai_hits.log";
 const BACKOFF_FILE: &str = ".limits_leader_backoff";
 const DENY_429_FILE: &str = ".limits_leader_429";
+const LAST_POLL_ATTEMPT_FILE: &str = ".limits_leader_last_poll_attempt";
+
+/// Outcome of telling the running limits leader that a SuperGrok pool account
+/// was added. Login still succeeds when this is not [`Self::LeaderAccepted`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotifyNewPoolAccount {
+    LeaderAccepted,
+    NoLeaderRunning,
+    TimedOut,
+    UnreadableReply,
+}
 
 struct LeaderHold {
     _file: File,
@@ -67,6 +79,35 @@ fn poll_gate() -> &'static tokio::sync::Mutex<()> {
 
 fn leader_lock_path(grok_home: &Path) -> PathBuf {
     grok_home.join(LEADER_LOCK_FILE_NAME)
+}
+
+fn snapshot_lock_path(grok_home: &Path) -> PathBuf {
+    grok_home.join(LOCK_FILE_NAME)
+}
+
+/// Non-blocking probe of `$GROK_HOME/limits_snapshot.lock`. True when that
+/// file lock is already held elsewhere. Does not wait. Waiting here would
+/// hang this process on `limits_leader.lock` (#302).
+fn snapshot_file_lock_held_elsewhere(grok_home: &Path) -> bool {
+    let path = snapshot_lock_path(grok_home);
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    match file.try_lock_exclusive() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => true,
+        Err(_) => false,
+    }
 }
 
 fn ask_socket_path(grok_home: &Path) -> PathBuf {
@@ -122,12 +163,13 @@ fn try_become_leader(grok_home: &Path) -> bool {
 }
 
 /// Elect one limits leader for `$GROK_HOME` via the exclusive file lock on
-/// `limits_leader.lock`. A successful election installs the pool ask handler
-/// and binds `limits_billing_ask.sock`. A second call on the same home follows
-/// the same holder.
+/// `limits_leader.lock`. A successful election installs the pool ask handler,
+/// starts the hourly pool refresh worker, and binds `limits_billing_ask.sock`.
+/// A second call on the same home follows the same holder.
 pub fn ensure_limits_leader(home: &Path) {
     if try_become_leader(home) {
         install_handler_for(home.to_path_buf());
+        ensure_pool_refresh_worker(home);
         let _ = ensure_limits_billing_ask_socket(home);
     }
 }
@@ -313,7 +355,45 @@ fn mark_live_poll(mut report: PoolUsageReport) -> PoolUsageReport {
     report
 }
 
+async fn poll_fetch(grok_home: &Path) -> LimitsSnapshotDocument {
+    if mock_enabled(grok_home) {
+        mock_fetch_document(grok_home)
+    } else {
+        crate::extensions::billing::fetch_supergrok_credits_snapshot_document(
+            grok_home,
+            &proxy_base(),
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+}
+
+fn report_from_coordinated(
+    grok_home: &Path,
+    now: Timestamp,
+    coordinated: io::Result<(LimitsSnapshotRole, LimitsSnapshotDocument)>,
+) -> PoolUsageReport {
+    let live = matches!(
+        coordinated,
+        Ok((LimitsSnapshotRole::LeaderFetched, _))
+            | Ok((LimitsSnapshotRole::UncoordinatedFetch, _))
+    );
+    if live {
+        record_last_attempts_for_absent(grok_home);
+    }
+    let mut report = build_pool_usage_report(grok_home, now);
+    if live {
+        report = mark_live_poll(report);
+    }
+    stamp_leader(report, grok_home)
+}
+
 async fn leader_poll(grok_home: &Path, refresh: bool) -> PoolUsageReport {
+    if snapshot_file_lock_held_elsewhere(grok_home) {
+        return snapshot_report(grok_home);
+    }
     let mode = if refresh {
         LimitsSnapshotMode::ForceRefresh
     } else {
@@ -322,37 +402,254 @@ async fn leader_poll(grok_home: &Path, refresh: bool) -> PoolUsageReport {
     let now_ms = now_unix_ms();
     let now = Timestamp::from_millisecond(now_ms as i64).unwrap_or_else(|_| Timestamp::now());
     let home = grok_home.to_path_buf();
-    let mock = mock_enabled(grok_home);
-    let proxy = proxy_base();
     let coordinated = coordinate_limits_snapshot(grok_home, mode, now_ms, move || {
         let home = home.clone();
-        let proxy = proxy.clone();
-        async move {
-            if mock {
-                mock_fetch_document(&home)
-            } else {
-                crate::extensions::billing::fetch_supergrok_credits_snapshot_document(
-                    &home, &proxy, None, None, None,
-                )
-                .await
-            }
-        }
+        async move { poll_fetch(&home).await }
     })
     .await;
-    let live = matches!(
-        coordinated,
-        Ok((LimitsSnapshotRole::LeaderFetched, _))
-            | Ok((LimitsSnapshotRole::UncoordinatedFetch, _))
-    );
-    let mut report = build_pool_usage_report(grok_home, now);
-    if live {
-        report = mark_live_poll(report);
+    report_from_coordinated(grok_home, now, coordinated)
+}
+
+async fn leader_poll_immediate(grok_home: &Path) -> PoolUsageReport {
+    if snapshot_file_lock_held_elsewhere(grok_home) {
+        return snapshot_report(grok_home);
     }
-    stamp_leader(report, grok_home)
+    let now_ms = now_unix_ms();
+    let now = Timestamp::from_millisecond(now_ms as i64).unwrap_or_else(|_| Timestamp::now());
+    let home = grok_home.to_path_buf();
+    let coordinated = coordinate_limits_snapshot_immediate(grok_home, now_ms, move || {
+        let home = home.clone();
+        async move { poll_fetch(&home).await }
+    })
+    .await;
+    if let Err(err) = &coordinated {
+        log_unpolled_account_poll_failure(grok_home, err);
+    }
+    // Record even when the snapshot save failed so the next HonorTtl,
+    // hourly, or ForceRefresh request does not immediately poll again.
+    record_last_attempts_for_absent(grok_home);
+    report_from_coordinated(grok_home, now, coordinated)
+}
+
+fn log_unpolled_account_poll_failure(grok_home: &Path, err: &io::Error) {
+    let absent = absent_pool_user_ids(grok_home);
+    if absent.is_empty() {
+        tracing::warn!(%err, "limits leader: unpolled-account poll failed");
+        xai_grok_telemetry::unified_log::warn(
+            "limits leader: unpolled-account poll failed",
+            None,
+            Some(serde_json::json!({ "error": err.to_string() })),
+        );
+        return;
+    }
+    for user_id in &absent {
+        tracing::warn!(
+            %err,
+            user_id = %user_id,
+            "limits leader: unpolled-account poll failed"
+        );
+        xai_grok_telemetry::unified_log::warn(
+            "limits leader: unpolled-account poll failed",
+            None,
+            Some(serde_json::json!({ "error": err.to_string(), "user_id": user_id })),
+        );
+    }
+}
+
+fn log_last_poll_attempt_write_failure(err: &io::Error, user_ids: &[String]) {
+    if user_ids.is_empty() {
+        tracing::warn!(%err, "limits leader: last poll attempt write failed");
+        xai_grok_telemetry::unified_log::warn(
+            "limits leader: last poll attempt write failed",
+            None,
+            Some(serde_json::json!({ "error": err.to_string() })),
+        );
+        return;
+    }
+    for user_id in user_ids {
+        tracing::warn!(
+            %err,
+            user_id = %user_id,
+            "limits leader: last poll attempt write failed"
+        );
+        xai_grok_telemetry::unified_log::warn(
+            "limits leader: last poll attempt write failed",
+            None,
+            Some(serde_json::json!({ "error": err.to_string(), "user_id": user_id })),
+        );
+    }
+}
+
+fn last_poll_attempt_path(grok_home: &Path) -> PathBuf {
+    grok_home.join(LAST_POLL_ATTEMPT_FILE)
+}
+
+fn load_last_attempts(grok_home: &Path) -> HashMap<String, u64> {
+    let mut map = HashMap::new();
+    let Ok(text) = fs::read_to_string(last_poll_attempt_path(grok_home)) else {
+        return map;
+    };
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(user_id) = parts.next().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let Some(ms) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        map.insert(user_id.to_owned(), ms);
+    }
+    map
+}
+
+fn write_last_attempts(grok_home: &Path, map: &HashMap<String, u64>) {
+    let path = last_poll_attempt_path(grok_home);
+    let result = if map.is_empty() {
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
+    } else {
+        let mut lines: Vec<(&str, u64)> = map.iter().map(|(id, ms)| (id.as_str(), *ms)).collect();
+        lines.sort_by(|a, b| a.0.cmp(b.0));
+        let body = lines
+            .into_iter()
+            .map(|(id, ms)| format!("{id} {ms}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&path, format!("{body}\n"))
+    };
+    if let Err(err) = result {
+        let user_ids: Vec<String> = map.keys().cloned().collect();
+        log_last_poll_attempt_write_failure(&err, &user_ids);
+    }
+}
+
+fn snapshot_identity_ids(grok_home: &Path) -> HashSet<String> {
+    read_limits_snapshot_file(grok_home)
+        .map(|doc| {
+            doc.identities
+                .into_iter()
+                .map(|row| row.identity_id)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn absent_pool_user_ids(grok_home: &Path) -> Vec<String> {
+    let ids = snapshot_identity_ids(grok_home);
+    xai_grok_login::SuperGrokPool::open(grok_home)
+        .load_slots()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|slot| slot.user_id)
+        .filter(|id| !id.is_empty() && !ids.contains(id))
+        .collect()
+}
+
+fn last_attempt_is_fresh(attempt_ms: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(attempt_ms) < SNAPSHOT_TTL.as_millis() as u64
+}
+
+fn absent_pool_accounts_need_immediate_poll(grok_home: &Path) -> bool {
+    let absent = absent_pool_user_ids(grok_home);
+    if absent.is_empty() {
+        return false;
+    }
+    let attempts = load_last_attempts(grok_home);
+    let now = now_unix_ms();
+    absent.iter().any(|id| match attempts.get(id) {
+        Some(ms) => !last_attempt_is_fresh(*ms, now),
+        None => true,
+    })
+}
+
+fn record_last_attempts_for_absent(grok_home: &Path) {
+    let absent: HashSet<String> = absent_pool_user_ids(grok_home).into_iter().collect();
+    let now = now_unix_ms();
+    let mut attempts = load_last_attempts(grok_home);
+    attempts.retain(|id, _| absent.contains(id));
+    for id in &absent {
+        attempts.insert(id.clone(), now);
+    }
+    write_last_attempts(grok_home, &attempts);
+}
+
+fn clear_last_attempt_for_absent_pool_slots(grok_home: &Path) {
+    let absent: HashSet<String> = absent_pool_user_ids(grok_home).into_iter().collect();
+    if absent.is_empty() {
+        return;
+    }
+    let mut attempts = load_last_attempts(grok_home);
+    let before = attempts.len();
+    attempts.retain(|id, _| !absent.contains(id));
+    if attempts.len() != before {
+        write_last_attempts(grok_home, &attempts);
+    }
+}
+
+fn is_io_timeout(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
+}
+
+fn notify_read_timeout() -> Duration {
+    if cfg!(test) {
+        GET_TIMEOUT
+    } else {
+        REFRESH_TIMEOUT
+    }
+}
+
+/// Clear last-attempt lines for pool slots absent from the snapshot, then send
+/// `{"refresh":true}` to the running limits leader. Login does not become the
+/// leader. Write timeout is 2s; production read timeout is 32s.
+pub fn notify_limits_leader_of_new_pool_account(grok_home: &Path) -> NotifyNewPoolAccount {
+    clear_last_attempt_for_absent_pool_slots(grok_home);
+    use std::os::unix::net::UnixStream;
+    let mut stream = match UnixStream::connect(ask_socket_path(grok_home)) {
+        Ok(stream) => stream,
+        Err(_) => return NotifyNewPoolAccount::NoLeaderRunning,
+    };
+    if stream.set_write_timeout(Some(GET_TIMEOUT)).is_err()
+        || stream
+            .set_read_timeout(Some(notify_read_timeout()))
+            .is_err()
+    {
+        return NotifyNewPoolAccount::UnreadableReply;
+    }
+    if let Err(err) = stream.write_all(b"{\"refresh\":true}\n") {
+        return if is_io_timeout(&err) {
+            NotifyNewPoolAccount::TimedOut
+        } else {
+            NotifyNewPoolAccount::UnreadableReply
+        };
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut buf = Vec::new();
+    match stream.read_to_end(&mut buf) {
+        Ok(_) => {}
+        Err(err) if is_io_timeout(&err) => return NotifyNewPoolAccount::TimedOut,
+        Err(_) => return NotifyNewPoolAccount::UnreadableReply,
+    }
+    if report_from_bytes(&buf).is_some() {
+        NotifyNewPoolAccount::LeaderAccepted
+    } else {
+        NotifyNewPoolAccount::UnreadableReply
+    }
 }
 
 async fn single_flight_poll(grok_home: &Path, refresh: bool) -> PoolUsageReport {
     let _gate = poll_gate().lock().await;
+    if snapshot_file_lock_held_elsewhere(grok_home) {
+        return snapshot_report(grok_home);
+    }
+    if absent_pool_accounts_need_immediate_poll(grok_home) {
+        return leader_poll_immediate(grok_home).await;
+    }
     if !refresh {
         if let Some(doc) = read_limits_snapshot_file(grok_home) {
             if !snapshot_is_stale(&doc, now_unix_ms()) {
@@ -802,7 +1099,7 @@ mod tests {
         LimitsSnapshotDocument, read_limits_snapshot_file, write_limits_snapshot_file,
     };
     use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::net::UnixStream;
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::process::Command;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -822,6 +1119,82 @@ mod tests {
         )
         .expect("pool file");
         fs::write(home.join(MOCK_MARKER), b"1").expect("mock marker");
+    }
+
+    fn add_fifth_pool_account(home: &Path) {
+        let path = home.join("supergrok_pool.json");
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("pool file"))
+                .expect("pool json");
+        doc["slots"]
+            .as_array_mut()
+            .expect("slots")
+            .push(serde_json::json!({
+                "email": "user5@example.com",
+                "user_id": "user-5",
+                "order": 5,
+            }));
+        fs::write(&path, doc.to_string()).expect("write fifth slot");
+    }
+
+    fn seed_four_identity_fresh_snapshot(home: &Path) {
+        let now = now_unix_ms();
+        let mut doc = LimitsSnapshotDocument::empty(now);
+        for order in 1u8..=4 {
+            doc.identities.push(LimitsSnapshotIdentity {
+                identity_id: format!("user-{order}"),
+                usage_pct: Some(f64::from(order) * 10.0),
+                period_end: Some("2026-12-18T19:25:00Z".into()),
+                period_type: Some("USAGE_PERIOD_TYPE_WEEKLY".into()),
+                dollar_credits_cents: None,
+                grok_build_usage_pct: None,
+                is_unified_billing_user: Some(false),
+                poll_outcome: POLL_OUTCOME_OK.into(),
+            });
+        }
+        write_limits_snapshot_file(home, &doc).expect("seed four-identity snapshot");
+    }
+
+    fn block_snapshot_save(home: &Path) {
+        let tmp = home.join("limits_snapshot.json").with_extension("json.tmp");
+        fs::create_dir_all(&tmp).expect("block snapshot tmp");
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedLogs(std::sync::Arc<Mutex<Vec<u8>>>);
+
+    impl CapturedLogs {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap_or_else(|p| p.into_inner())).into_owned()
+        }
+    }
+
+    impl Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+        type Writer = CapturedLogs;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn pool_row<'a>(report: &'a PoolUsageReport, user_id: &str) -> &'a PoolAccountUsage {
+        report
+            .accounts
+            .iter()
+            .find(|row| row.user_id.as_deref() == Some(user_id))
+            .unwrap_or_else(|| panic!("expected pool row {user_id}"))
     }
 
     fn hit_count(home: &Path) -> usize {
@@ -1944,6 +2317,204 @@ mod tests {
         assert!(
             after.fetched_at_unix_ms > aged_at,
             "ForceRefresh must persist a newer fetchedAtUnixMs"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn newly_added_pool_account_is_polled_and_shown_while_snapshot_is_fresh() {
+        if child_kind().is_some() {
+            return;
+        }
+
+        // Case 1: ForceRefresh while the snapshot is younger than 60 seconds.
+        {
+            let tmp = tempfile::TempDir::new().expect("temp home");
+            let home = tmp.path();
+            let _env = SharedSnapshotEnvGuard::acquire(home);
+            write_four_pool_accounts(home);
+            let first = limits_leader_report(home, false).await;
+            assert_eq!(first.accounts.len(), 4);
+            assert_eq!(hits_for(home, "user-5"), 0);
+            add_fifth_pool_account(home);
+            let snap = read_limits_snapshot_file(home).expect("snapshot");
+            assert!(
+                now_unix_ms().saturating_sub(snap.fetched_at_unix_ms) < 60_000,
+                "case 1 needs the snapshot still inside the ForceRefresh 60-second skip"
+            );
+            assert!(
+                snap.identities
+                    .iter()
+                    .all(|row| row.identity_id != "user-5"),
+                "case 1 snapshot must still lack user-5"
+            );
+            let report = limits_leader_report(home, true).await;
+            let fifth = pool_row(&report, "user-5");
+            assert!(
+                hits_for(home, "user-5") >= 1,
+                "ForceRefresh must poll a pool account added while the snapshot is still fresh: hits={}",
+                hits_for(home, "user-5")
+            );
+            assert_ne!(
+                fifth.reading, "not_polled",
+                "user-5 must not stay not_polled after ForceRefresh: {fifth:?}"
+            );
+            assert_eq!(
+                fifth.used_pct,
+                Some(40.0),
+                "mock order 5 used_pct is 40.0: {fifth:?}"
+            );
+        }
+
+        // Case 2: hourly HonorTtl pass while the snapshot still has only four identities.
+        {
+            let tmp = tempfile::TempDir::new().expect("temp home");
+            let home = tmp.path();
+            let _env = SharedSnapshotEnvGuard::acquire(home);
+            write_four_pool_accounts(home);
+            let first = limits_leader_report(home, false).await;
+            assert_eq!(first.accounts.len(), 4);
+            add_fifth_pool_account(home);
+            let snap = read_limits_snapshot_file(home).expect("snapshot");
+            assert!(
+                snap.identities
+                    .iter()
+                    .all(|row| row.identity_id != "user-5"),
+                "case 2 snapshot must still lack user-5"
+            );
+            assert!(
+                !snapshot_is_stale(&snap, now_unix_ms()),
+                "case 2 snapshot must still be younger than one hour"
+            );
+            run_leader_pool_refresh_pass(home).await;
+            let report = pool_usage_snapshot_report(home);
+            let fifth = pool_row(&report, "user-5");
+            assert!(
+                hits_for(home, "user-5") >= 1,
+                "hourly HonorTtl pass must poll a pool account already in the pool file and absent from a still-fresh snapshot: hits={}",
+                hits_for(home, "user-5")
+            );
+            assert_ne!(
+                fifth.reading, "not_polled",
+                "user-5 must not stay not_polled after the hourly pass: {fifth:?}"
+            );
+            assert_eq!(
+                fifth.used_pct,
+                Some(40.0),
+                "mock order 5 used_pct is 40.0: {fifth:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn notify_new_pool_account_returns_no_leader_running_when_connect_fails() {
+        if child_kind().is_some() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path();
+        let _env = SharedSnapshotEnvGuard::acquire(home);
+        write_four_pool_accounts(home);
+        add_fifth_pool_account(home);
+        fs::write(home.join(LAST_POLL_ATTEMPT_FILE), "user-5 1\n").expect("last-attempt");
+        let result = notify_limits_leader_of_new_pool_account(home);
+        assert_eq!(result, NotifyNewPoolAccount::NoLeaderRunning);
+        let leftover = fs::read_to_string(home.join(LAST_POLL_ATTEMPT_FILE)).unwrap_or_default();
+        assert!(
+            !leftover
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some("user-5")),
+            "notify must clear last-attempt for absent pool slots before connect: {leftover}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn notify_new_pool_account_returns_timed_out_when_leader_does_not_reply() {
+        if child_kind().is_some() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path();
+        let _env = SharedSnapshotEnvGuard::acquire(home);
+        write_four_pool_accounts(home);
+        let listener = UnixListener::bind(ask_socket_path(home)).expect("bind ask socket");
+        let _hold = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_secs(30));
+                drop(stream);
+            }
+        });
+        let result = notify_limits_leader_of_new_pool_account(home);
+        assert_eq!(result, NotifyNewPoolAccount::TimedOut);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn unpolled_account_poll_path_and_last_attempt_write_log_failures() {
+        if child_kind().is_some() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path();
+        let _env = SharedSnapshotEnvGuard::acquire(home);
+        write_four_pool_accounts(home);
+        add_fifth_pool_account(home);
+        seed_four_identity_fresh_snapshot(home);
+        block_snapshot_save(home);
+        fs::create_dir_all(home.join(LAST_POLL_ATTEMPT_FILE)).expect("block last-attempt write");
+
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let _ = limits_leader_report(home, false).await;
+
+        let text = logs.text();
+        assert!(
+            text.contains("unpolled-account poll failed"),
+            "must log unpolled-account poll failure, log was:\n{text}"
+        );
+        assert!(
+            text.contains("last poll attempt write failed"),
+            "must log last-attempt write failure, log was:\n{text}"
+        );
+        assert!(
+            text.contains("user-5"),
+            "must log user_id user-5, log was:\n{text}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn last_poll_attempt_recorded_when_snapshot_save_fails() {
+        if child_kind().is_some() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().expect("temp home");
+        let home = tmp.path();
+        let _env = SharedSnapshotEnvGuard::acquire(home);
+        write_four_pool_accounts(home);
+        add_fifth_pool_account(home);
+        seed_four_identity_fresh_snapshot(home);
+        block_snapshot_save(home);
+
+        let _ = limits_leader_report(home, false).await;
+
+        let text = fs::read_to_string(home.join(LAST_POLL_ATTEMPT_FILE)).unwrap_or_default();
+        let recorded = text.lines().any(|line| {
+            let mut parts = line.split_whitespace();
+            parts.next() == Some("user-5")
+                && parts.next().is_some_and(|ms| ms.parse::<u64>().is_ok())
+        });
+        assert!(
+            recorded,
+            "failed snapshot save must still record last-attempt for user-5: {text:?}"
         );
     }
 }

@@ -161,6 +161,29 @@ identifier that has no matching `fn`.
 
 ### Product
 
+- [x] **Pooled SuperGrok 402 failover, limits pinning, and active-session orphan skip.** The pooled SuperGrok 402 failover, limits pinning, and active-session orphan skip live as `pooled_http_402_on_non_pool_key_fails_over_to_healthy_pool_slot`, `apply_limits_pins_to_sampler_config`, and `failover_skips_a_slot_another_session_marked_unhealthy` in `xai-grok-sampler`.
+- [x] **Refusing agent writes to project-root `.grok/`.** The project-root `.grok/` refuse covers bash, search_replace, apply_patch, hashline edit, and opencode edit/write via `refuse_write_if_workspace_dot_grok` and `try_parse_workspace_dot_grok_refuse` in `xai-grok-tools`.
+- [x] **`/limits` modal redesign.** The `/limits` Personal/Business tabs, pace indicator, aligned seats, and content-fitted height live as `open_limits_card_shows_personal_and_business_tabs_with_limits_and_credits_sections`, `business_overview_shows_pace_line_elapsed_percent_and_20_cell_tick`, `pool_seat_bars_align_with_active_marker_and_trailing_current`, and `limits_modal_height_fits_content_on_a_tall_terminal` in `xai-grok-pager`.
+- [x] **Remote Nix dependency cache alignment.** Remote Nix dependency cache alignment sets `CARGO_PROFILE_RELEASE_STRIP` in `flake/grok-oss.nix` for both `cargoArtifactsRemote` and `grok-oss-remote`, proven by `grok_oss_remote_skips_check_and_uses_full_remote_codegen` and `cargo_artifacts_remote_and_grok_oss_remote_share_fingerprint_profile_env` in `grok-nix-helper`.
+- [x] **Session Bus safety guards.** Session Bus safety guards include tab-scoped bus quit (`bus_quit_with_two_tabs_closes_only_the_addressed_tab` in `xai-grok-pager`), blocking `/new` `/fork` `/resume` over bus (`handle_socket_act_refuses_new_fork_resume_over_bus_type` in `xai-grok-pager`), sibling workspace concurrency guard (`bus_type_submit_refuses_when_sibling_workspace_has_live_turn` in `xai-grok-pager`), bus cancel targeting named children (`bus_cancel_kills_named_child_through_l1_socket` in `xai-grok-shell`), and bus look frame diagnostics (`look_frame_round_trips_with_and_without_started_at` and `encode_look_frame` in `xai-grok-shell`).
+- [x] **Newly added pool account immediate polling.** The newly added pool account polling, failure logging, and failed-save cooldown live as `newly_added_pool_account_is_polled_and_shown_while_snapshot_is_fresh`, `unpolled_account_poll_path_and_last_attempt_write_log_failures`, and `last_poll_attempt_recorded_when_snapshot_save_fails` in `xai-grok-shell`.
+- [x] **Reasoning-stall watchdog and 80% auto-compact threshold.** The reasoning-stall watchdog and 80% auto-compact threshold live as `auto_compact_threshold_default_is_80_percent`, `reasoning_stall_does_not_nudge_or_kill_while_a_tool_is_running`, and `reasoning_stall_after_nudge_a_later_tool_call_does_not_reset_the_kill_clock` in `xai-grok-pager`.
+- [x] **Top-level L1 header tag `[L1]` per Spec 0016.** The top-level L1 header tag `[L1]` per Spec 0016, with L0 reserved for the separate Surmount app (GitHub #292), lives as `top_level_session_header_shows_l1` in `xai-grok-pager`.
+- [x] **Capitalized Plan panel CTA buttons without pipe separators.** The capitalized `Approve` `Comment` `Revise` `Exit` buttons without pipes (GitHub #270) live as `plan_panel_idle_ctas_are_capitalized_buttons_without_pipes` and `plan_panel_idle_ctas_do_not_include_clarify` in `xai-grok-pager`.
+- [x] **Isolated Preview `/plan --soft` saves unique descriptive ULID markdown under workspace `docs/features/`.** Isolated Preview `/plan --soft` saves model-drafted Isolated Preview plans as unique descriptive ULID markdown files under workspace `docs/features/` (GitHub #163), guarded by `soft_plan_writes_unique_descriptive_ulid_markdown_under_docs_features`. Two Isolated Preview drafts leave two files. The older Isolated Preview file stays. Exclusive `/plan` still writes session `plan.md`. Isolated Preview `/plan --soft` plans the requested work, guarded by `soft_plan_for_a_dark_theme_toggle_plans_that_work_and_does_not_repeat_the_canned_template`. Surmount chose this so Isolated Preview is a plan of the named feature, and work still starts only after Approve.
+- [x] **Nested specialist HTTP 500 after an earlier tool call retries and the nested edit lands.** A nested specialist that hits one HTTP 500 after an earlier tool call resends that failed request, writes the later edit once, and finishes the nested turn (GitHub #142), guarded by `nested_specialist_http_500_after_an_earlier_tool_call_retries_and_the_nested_edit_lands`.
+- [x] **Named `This diverges from upstream xAI` comments are labeled Grok OSS.** Remaining named `This diverges from upstream xAI` comments are labeled Grok OSS (GitHub #86), guarded by `named_diverges_from_upstream_comments_are_labeled_grok_oss`. Surmount chose this so a later upstream merge keeps those comments labeled as Grok OSS contracts, and the because-reason already written stays.
+- [x] **In-process search via the `grep` and `ignore` crates, not a sidecar `rg` process and not `cargo install ripgrep`.** In-process search via the `grep` and `ignore` crates, not a sidecar `rg` process and not `cargo install ripgrep` (GitHub #111), guarded by `prepare_grep_without_offer_does_not_spawn_sidecar_rg`, `glob_lists_files_without_sidecar_rg`, and `grep_files_search_without_sidecar_rg`. Surmount chose this so grok-oss search keeps working when no `rg` binary is on PATH, and so `just install` does not cargo-install ripgrep.
+- [x] **Main L1 turn silent reasoning stall ends before sixteen minutes.** Main L1 turn silent reasoning stall ends before sixteen minutes (GitHub #360), guarded by `main_turn_reasoning_stall_after_pool_server_errors_and_401_reauth_ends_before_sixteen_minutes`.
+- [x] **Reasoning stall skips SendInterject for a live L3 and still kills at 15 minutes.** `AppView::apply_reasoning_stall` does not SendInterject live L3s at 10 minutes (`depth >= 2` or `parent_session_id` matching another child). L2 still gets the 10-minute interject nudge. A wedged L3 still KillSubagent at 15 minutes (GitHub #363), guarded by `reasoning_stall_skips_send_interject_for_live_l3_and_still_kills_at_15m`.
+- [x] **Toast logs one sanitized `ui.toast` line to unified.jsonl.** `AgentView::show_toast` and AppView dashboard toast emit one sanitized `ui.toast` unified.jsonl line per toast; Agent view does not double-log (GitHub #362), guarded by `show_toast_logs_sanitized_message_and_session_id_to_unified_jsonl`.
+- [x] **worktree_seed tests write post-checkout hooks only under the fixture clone.** worktree_seed tests write post-checkout hooks only under the fixture clone (GitHub #361), guarded by `install_post_checkout_hook_never_writes_to_global_hooks_path`.
+- [x] **surmount-2 grok-oss-remote Nix GC pin.** surmount-2 `grok-oss-remote` is pinned at `/home/nixbuilder/grok-oss-gcroots/grok-oss-remote` until manual `gc-remote`, guarded by `install_pins_remote_gc_root_on_builder` and `gc_remote_is_manual_post_merge_recipe`.
+- [x] **Remote grok-oss-remote-bin compiles without GROK_GIT_SHA.** `grok-oss-remote-bin` compiles without `GROK_GIT_SHA`; the thin `grok-oss-remote` wrapper sets `GROK_INSTALLED_GIT_SHA` (GitHub #364), guarded by `grok_oss_remote_decouples_git_sha_from_rust_compilation`.
+- [x] **Installed SHA replaces a compile-time unknown SHA only.** The installed SHA replaces a compile-time unknown SHA only (GitHub #364), guarded by `installed_git_sha_overrides_unknown_compile_time_sha_only`.
+- [x] **just check-remote caches a green receipt by source content hash.** `just check-remote` caches a successful receipt by source content hash, excluding `.git`, `target`, and `.grok-git-sha`, with `GROK_CHECK_REMOTE_FORCE=1` bypass (GitHub #364), guarded by `check_remote_caches_green_receipt_by_source_content_hash_with_force_bypass`.
+- [x] **`/plan --soft` shows the drafting placeholder while L1 drafts.** While L1 is drafting, `/plan --soft` shows the drafting placeholder and does not synthesize, persist, or render a canned template; the real plan is persisted when L1 presents it (GitHub #365), guarded by `soft_plan_while_l1_is_drafting_does_not_synthesize_or_persist_canned_template`.
+- [x] **`grok-oss bus plan` returns the newest existing open plan.** `grok-oss bus plan` returns the newest existing open plan, and an inactive or resolved `plan_mode.json` pin does not override a newer descriptive Isolated Preview file (GitHub #366), guarded by `inactive_resolved_plan_mode_pin_does_not_override_newer_descriptive_soft_plan` and `bus_plan_returns_newest_open_soft_plan_over_stale_resolved_plan_mode_pin`.
 - [x] **UDAX JSON→TOON (T0-T6)**: model-facing structured JSON densifies via
   shared `util/toon` (`GROK_TOOL_RESULT_FORMAT=toon|json|auto`; unset default
   is **toon**; `auto` stays an explicit token). Not a land class. Catalog
@@ -1307,6 +1330,26 @@ Upstream may allow a peer coordinator spawn. Surmount rejects that so an L2 cann
   `$GROK_HOME/grok_oss.db` (`prompt_tasks`, `prompt_exec_metrics`). This does
   not replace Ctrl+T session todos. Left-sidebar tasks / right-sidebar plan is
   residual. Open: [`RESIDUAL.md`](RESIDUAL.md).
+- [x] **Non-SpaceXSI provider Cargo features default on, independently toggleable.**
+  `xai-grok-pager-bin` turns `anthropic`, `google`, and `openrouter` ON in
+  `default` and `release-dist`, not inside `stock`. Runtime
+  `$GROK_HOME/grok-oss.toml` defaults ON when compiled in and is fail-closed
+  when off. RuntimeOff versus CompiledOut, save-error persist, and
+  test-only Messages/OpenCodeAcp cfg live under heading
+  *Non-SpaceXSI provider Cargo features*. Named tests:
+  `cargo_feature_anthropic_is_in_default_and_toggleable`,
+  `cargo_feature_google_is_in_default_and_toggleable`,
+  `cargo_feature_openrouter_is_in_default_and_toggleable`,
+  `grok_oss_builds_with_anthropic_feature_disabled`,
+  `grok_oss_builds_with_google_feature_disabled`,
+  `grok_oss_builds_with_openrouter_feature_disabled`,
+  `grok_oss_toml_runtime_toggles_default_on_when_compiled_in`,
+  `grok_oss_toml_runtime_off_is_fail_closed_no_silent_fallback`,
+  `compiled_out_feature_cannot_be_enabled_at_runtime`,
+  `grok_oss_toml_save_failure_is_reported`,
+  `settings_e2e_persists_non_spacexsi_toggles_to_grok_oss_toml_not_config_toml`,
+  `persist_non_spacexsi_save_failure_is_reported`,
+  `config_toml_has_no_fork_only_provider_toggles`.
 
 ### Chrome
 
@@ -2089,6 +2132,97 @@ Header workspace-path click opens the session folder (`open_path`); header `task
   [Git hash function transition](https://git-scm.com/docs/hash-function-transition)
   (accessed: 2026-08-25). Dual-pin: [`AGENTS.md`](AGENTS.md) hard
   constraint 16.
+
+### Non-SpaceXSI provider Cargo features
+
+The composition-root binary `xai-grok-pager-bin` turns first-class non-SpaceXSI
+providers ON in `default` and `release-dist`. The names are `anthropic`,
+`google`, and `openrouter`. They stay separate default-on product features.
+They are independently toggleable. They are not inside `stock`. Library crates
+`xai-grok-shell`, `xai-grok-sampler`, `xai-grok-sampling-types`,
+`xai-grok-config-types`, `xai-grok-login`, `xai-grok-pager`,
+`xai-grok-pager-minimal`, and `xai-grok-update` declare the same names and
+forward them. Those library `default` sets stay SpaceXSI-only so `stock` does
+not compile the providers in. Bazel `default-bazel` on those libraries turns
+the names on for hermetic CI. Do not add an `openai` Cargo feature.
+OpenAI-compatible Chat Completions stay BYOK, not a first-class backend.
+
+Nix `flake/grok-oss.nix` `cargoExtraArgs` is `-p xai-grok-pager-bin` with no
+`--no-default-features`, so `nix build .#grok-oss` keeps the three names on.
+
+Build without the other two providers (library or binary feature independence):
+`--no-default-features --features google`.
+`--no-default-features --features anthropic`.
+`--no-default-features --features openrouter`.
+
+SpaceXSI-only binary (stock pager, no non-SpaceXSI providers):
+`--no-default-features --features stock,jemalloc,sandbox-enforce`.
+
+Runtime toggles live in `$GROK_HOME/grok-oss.toml`, not `config.toml`, and in
+unified Settings. Tests load that file after `set_thread_grok_home_for_tests`.
+Persist uses `fs_atomic`. When a name is compiled in, the matching
+grok-oss.toml boolean defaults ON. Runtime off is fail-closed: no silent fallback
+to Chat Completions, SpaceXSI, or another provider. A compiled-out
+feature cannot be enabled at runtime. Settings persist these booleans to
+grok-oss.toml, not config.toml. Keep config.toml compatible with upstream
+grok-build. `config_toml_has_no_fork_only_provider_toggles` is that contract.
+
+RuntimeOff versus CompiledOut. Named tests prove RuntimeOff and compiled-in
+default-on only when run with `--features anthropic,google,openrouter`. Under
+crate default (those three names off) those tests do not prove RuntimeOff.
+Command (quoted green, 7 tests run, 7 passed, 46 skipped):
+`just test-remote -p xai-grok-config-types --features anthropic,google,openrouter grok_oss_toml`.
+That run includes `grok_oss_toml_save_failure_is_reported`. With those three
+features compiled in, default-on calls `require_non_spacexsi_feature` and
+runtime off is `NonSpaceXsiFeatureDisabled::RuntimeOff`, not `CompiledOut`.
+
+`save_grok_oss_toml` returns `std::io::Result<()>`.
+`set_non_spacexsi_feature_runtime` returns
+`Result<GrokOssToml, SetNonSpaceXsiFeatureError>` with `Save(std::io::Error)`.
+Settings `persist_non_spacexsi_bool_toggle` returns
+`Result<bool, SetNonSpaceXsiFeatureError>` and stores save errors on Settings
+`persist_error`. Named pager test `persist_non_spacexsi_save_failure_is_reported`
+quoted green (1 test run, 1 passed, 12647 skipped) with
+`--features anthropic,google,openrouter`. Dispatch `set_non_spacexsi_feature`
+matches `SetNonSpaceXsiFeatureError::Save` and reports via `toast_persist_failure`
+(`Could not save {key}:`). It does not ignore Err. Settings
+`views/settings_modal/render.rs` paints `state.persist_error()` as visible
+Settings text on the reserved footer row (`theme.accent_error`). Named pager
+tests `dispatch_set_non_spacexsi_feature_save_failure_is_reported` and
+`render_settings_modal_paints_persist_error` quoted green (each 1 test run,
+1 passed, 12649 skipped) with `--features anthropic,google,openrouter`.
+
+Test-only cfg for `ApiBackend::Messages` and `ApiBackend::OpenCodeAcp`.
+Sampler `--tests` matrix quoted green (crate default is all three off).
+sampling-types `--tests` matrix quoted green. xai-grok-shell `--tests` matrix
+quoted green (crate default is all three off; product grok-oss still keeps
+anthropic, google, openrouter as separate default-on features at the product
+crate). xai-chat-state `image_budget.rs` Messages assert already cfg'd. Track 1
+stream files (`stream/mod.rs`, `events.rs`, `responses.rs`, `sampler_turn.rs`)
+were not edited for this leftover.
+
+The Anthropic/Claude send blacklist is unconditional. It is not a Cargo
+feature. agy stays on Gemini Neon. The Gemini Neon allowlist remains when
+google is compiled in and the matching grok-oss.toml boolean is on. Runtime
+off does not compile the blacklist or Neon out.
+
+Named cargo tests (grok-nix-helper inspect, plus runtime and Settings
+contracts):
+`cargo_feature_anthropic_is_in_default_and_toggleable`,
+`cargo_feature_google_is_in_default_and_toggleable`,
+`cargo_feature_openrouter_is_in_default_and_toggleable`,
+`grok_oss_builds_with_anthropic_feature_disabled`,
+`grok_oss_builds_with_google_feature_disabled`,
+`grok_oss_builds_with_openrouter_feature_disabled`,
+`grok_oss_toml_runtime_toggles_default_on_when_compiled_in`,
+`grok_oss_toml_runtime_off_is_fail_closed_no_silent_fallback`,
+`compiled_out_feature_cannot_be_enabled_at_runtime`,
+`grok_oss_toml_save_failure_is_reported`,
+`settings_e2e_persists_non_spacexsi_toggles_to_grok_oss_toml_not_config_toml`,
+`persist_non_spacexsi_save_failure_is_reported`,
+`dispatch_set_non_spacexsi_feature_save_failure_is_reported`,
+`render_settings_modal_paints_persist_error`,
+`config_toml_has_no_fork_only_provider_toggles`.
 
 ### Operator and Agent
 
@@ -2974,8 +3108,8 @@ to match the code. SuperGrok is paid.
   Named test:
   `every_prompt_handles_shift_enter_arrows_and_ctrl_backspace_like_the_main_composer`.
 - The plan prompt, plan approval, Ask, and comment use the main composer key handler, including Ctrl-A and Ctrl-E.
-- The approval header shows `[✗]` while the footer is
-  `approve | comment | revise | exit`. Named test:
+- The approval header shows `[✗]` while the persist idle CTA footer is
+  capitalized `Approve` `Comment` `Revise` `Exit` with no pipes. Named test:
   `plan_approval_header_shows_the_close_control`.
 - That approval prompt's stroke is white on every side. Named test:
   `plan_approval_prompt_stroke_is_white_on_every_side`.

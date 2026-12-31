@@ -226,6 +226,8 @@ fn request(id: &str, session_id: &str) -> SubagentRequest {
         cancel_token: CancellationToken::new(),
         spawn_root: Default::default(),
         tool_call_id: Some(format!("call-{id}")),
+        write_paths: None,
+        read_only: None,
     }
 }
 

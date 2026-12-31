@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use xai_grok_shell::session_bus::act::{self, ActAccepted, ActRequest};
+use xai_grok_shell::session_bus::act::{self, ActRequest};
 use xai_grok_shell::session_bus::approve::{approve, deny};
 use xai_grok_shell::session_bus::config::load_bus_config;
 use xai_grok_shell::session_bus::events::{
@@ -30,8 +30,8 @@ use xai_grok_shell::session_bus::look_contract::{
 };
 use xai_grok_shell::session_bus::mcp_serve::{McpServeRequest, start_stdio};
 use xai_grok_shell::session_bus::methods::{
-    BusListContext, BusSessionRow, CancelRequest, LookRequest, bus_sessions, cancel, look, plan,
-    plan_inventory, score, subagents,
+    BusListContext, BusSessionRow, LookRequest, bus_sessions, look, plan, plan_inventory, score,
+    subagents,
 };
 use xai_grok_shell::session_bus::owns::{OwnsRequest, owns};
 use xai_grok_shell::session_bus::resolve::{
@@ -223,7 +223,15 @@ fn run_command(command: &BusCommand) -> Result<()> {
             client,
             stdin,
             submit,
-        } => run_type(session, client, text, *stdin, *submit),
+            allow_concurrent_workspace,
+        } => run_type(
+            session,
+            client,
+            text,
+            *stdin,
+            *submit,
+            *allow_concurrent_workspace,
+        ),
         BusCommand::Interject {
             session,
             text,
@@ -250,7 +258,16 @@ fn run_command(command: &BusCommand) -> Result<()> {
             label,
             client,
         } => run_typed_act(session, client, "touch", label),
-        BusCommand::Quit { session, client } => run_quit_act(session, client, "quit", ""),
+        BusCommand::Quit {
+            session,
+            client,
+            all_tabs,
+        } => run_quit_act(
+            session,
+            client,
+            "quit",
+            if *all_tabs { "all-tabs" } else { "" },
+        ),
         BusCommand::Scroll {
             session,
             lines,
@@ -272,11 +289,13 @@ fn run_command(command: &BusCommand) -> Result<()> {
             ansi,
             png,
             subagent,
+            ocr,
         } => super::bus_screen::run_screen(
             session.as_deref(),
             *ansi,
             png.as_deref(),
             subagent.as_deref(),
+            *ocr,
         ),
         BusCommand::Resolve { name } => run_resolve(name),
         BusCommand::Subagents { session, depth } => run_subagents(session, *depth),
@@ -376,31 +395,16 @@ fn run_limits(session: &str, refresh: bool) -> Result<()> {
 }
 
 fn run_cancel(session: &str, client: &str, child: Option<&str>) -> Result<()> {
-    let (xdg, grok_home) = runtime_paths()?;
-    let session_id = resolve_unique_session(&xdg, &grok_home, session)?;
-    let origin_id = unique_origin("cancel");
-    match cancel(CancelRequest {
-        xdg_runtime_dir: &xdg,
-        grok_home: &grok_home,
-        session_id: &session_id,
-        client,
-        origin_id: &origin_id,
-        child,
-    }) {
-        Ok(_) => {
-            let mut extra = Map::new();
-            extra.insert("applied".to_owned(), Value::Bool(true));
-            extra.insert(
-                "effect".to_owned(),
-                Value::String("turn_cancelled".to_owned()),
-            );
-            if let Some(child) = child {
-                extra.insert("child".to_owned(), Value::String(child.to_owned()));
-            }
-            print_ok_fields("cancel", Value::Object(extra), 0)
-        }
-        Err(err) => print_err(err.code()),
+    let mut extra = Map::new();
+    extra.insert("applied".to_owned(), Value::Bool(true));
+    extra.insert(
+        "effect".to_owned(),
+        Value::String("turn_cancelled".to_owned()),
+    );
+    if let Some(child) = child {
+        extra.insert("child".to_owned(), Value::String(child.to_owned()));
     }
+    run_typed_act_fields(session, client, "cancel", child.unwrap_or(""), extra)
 }
 
 pub fn set_live_app(app: Option<&mut crate::app::app_view::AppView>) {
@@ -799,6 +803,7 @@ fn look_reply_fields(session_id: &str, snap: &SessionLookState) -> Value {
         "bg_commands": snap.bg_commands.iter().map(bg_command_value).collect::<Vec<_>>(),
         "todos": snap.todos,
         "dirty_files": snap.dirty_files,
+        "truncated": snap.truncated,
     })
 }
 
@@ -812,7 +817,14 @@ fn unique_origin(method: &str) -> String {
     )
 }
 
-fn run_type(name: &str, client: &str, text: &[String], stdin: bool, submit: bool) -> Result<()> {
+fn run_type(
+    name: &str,
+    client: &str,
+    text: &[String],
+    stdin: bool,
+    submit: bool,
+    allow_concurrent_workspace: bool,
+) -> Result<()> {
     let typed = if stdin {
         let mut buf = String::new();
         io::stdin().read_to_string(&mut buf)?;
@@ -820,11 +832,60 @@ fn run_type(name: &str, client: &str, text: &[String], stdin: bool, submit: bool
     } else {
         text.join(" ")
     };
+    if submit && !allow_concurrent_workspace {
+        if sibling_workspace_has_live_turn(name)? {
+            return print_err("concurrent_workspace");
+        }
+    }
     run_typed_act(name, client, "type", &typed)?;
     if submit {
         run_typed_act(name, client, "key", "Enter")?;
     }
     Ok(())
+}
+
+/// `--submit` refuses when another live session in this workspace already has a
+/// live turn, unless `--allow-concurrent-workspace`.
+fn sibling_workspace_has_live_turn(name: &str) -> Result<bool> {
+    let (xdg, grok_home) = runtime_paths()?;
+    let session_id = resolve_unique_session(&xdg, &grok_home, name)?;
+    let workspace = session_workspace_key(&grok_home, &session_id);
+    let rows = bus_sessions(&BusListContext {
+        xdg_runtime_dir: &xdg,
+        grok_home: &grok_home,
+    })
+    .context("bus sessions")?;
+    for row in rows {
+        if row.id == session_id {
+            continue;
+        }
+        if session_workspace_key(&grok_home, &row.id) != workspace {
+            continue;
+        }
+        if look_state_token(&xdg, &grok_home, &row.id).is_some_and(|state| state != "idle") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn session_workspace_key(grok_home: &Path, session_id: &str) -> String {
+    workspace_key(&disk_titles(grok_home, session_id).cwd)
+}
+
+fn workspace_key(raw: &str) -> String {
+    let path = if raw.is_empty() {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd,
+            Err(_) => return String::new(),
+        }
+    } else {
+        PathBuf::from(raw)
+    };
+    dunce::canonicalize(&path)
+        .unwrap_or(path)
+        .display()
+        .to_string()
 }
 
 fn run_wait(session: &str, state: Option<&str>, timeout: Option<u64>) -> Result<()> {
@@ -939,19 +1000,124 @@ fn run_plan(session: &str) -> Result<()> {
     emit_plan_body(&body)
 }
 
-/// `bus quit` and the quit keys (issue #312). The live TUI accepted the quit,
-/// so the reply says the session is exiting.
+/// `bus quit` and the quit keys (issue #312). Print the TUI `effect:`
+/// (`tab_closed` or `session_exiting`). Never hardcode `session_exiting`.
 fn run_quit_act(name: &str, client: &str, method: &str, text: &str) -> Result<()> {
+    let (xdg, grok_home) = runtime_paths()?;
+    let session_id = resolve_unique_session(&xdg, &grok_home, name)?;
+    let origin_id = unique_origin(method);
+    let label = resolved_act_label(client, &grok_home);
+    let frame = encode_act_frame_labeled(method, client, &origin_id, text, label.as_deref());
+    if frame.len().saturating_sub(4) > MAX_MESSAGE_BYTES {
+        return print_err("text_too_large");
+    }
+    match send_act_frame_reading_effect(&xdg, &session_id, method, &frame) {
+        Ok(effect) => print_ok_fields(method, quit_ok_fields(effect.as_deref()), 0),
+        Err(err) if err.code() == crate::app::bus_adapter::AUTH_EXPIRED => print_err_fields(
+            err.code(),
+            json!({ "hint": crate::app::bus_adapter::AUTH_EXPIRED_HINT }),
+        ),
+        Err(err) => print_err(typed_act_error_code(method, err.code())),
+    }
+}
+
+fn quit_ok_fields(effect: Option<&str>) -> Value {
     let mut extra = Map::new();
-    extra.insert(
-        "effect".to_owned(),
-        Value::String("session_exiting".to_owned()),
-    );
-    extra.insert(
-        "note".to_owned(),
-        Value::String("the session is exiting".to_owned()),
-    );
-    run_typed_act_fields(name, client, method, text, extra)
+    if let Some(effect) = effect {
+        extra.insert("effect".to_owned(), Value::String(effect.to_owned()));
+        if effect == "session_exiting" {
+            extra.insert(
+                "note".to_owned(),
+                Value::String("the session is exiting".to_owned()),
+            );
+        }
+    }
+    Value::Object(extra)
+}
+
+#[cfg(unix)]
+fn act_ok_effect_from_frame(bytes: &[u8]) -> Option<String> {
+    let length = u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?);
+    let payload = bytes.get(4..4 + length as usize)?;
+    let text = std::str::from_utf8(payload).ok()?;
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("effect:") else {
+            continue;
+        };
+        let value = rest.trim();
+        if !value.is_empty() {
+            return Some(value.to_owned());
+        }
+    }
+    None
+}
+
+fn send_act_frame_reading_effect(
+    xdg: &Path,
+    session_id: &str,
+    method: &str,
+    frame: &[u8],
+) -> Result<Option<String>, xai_grok_shell::session_bus::listen::SendActError> {
+    use xai_grok_shell::session_bus::frames::{act_error_code_from_frame, is_act_ok_frame};
+    use xai_grok_shell::session_bus::listen::{SendActError, socket_path};
+    #[cfg(not(unix))]
+    {
+        let _ = (xdg, session_id, method, frame);
+        return Err(SendActError::Io(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "session bus type requires a Unix socket",
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::net::UnixStream;
+        let path = socket_path(xdg, session_id);
+        let mut stream = UnixStream::connect(&path)?;
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        stream.write_all(frame)?;
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        loop {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let Some(chunk) = tmp.get(..n) else {
+                        break;
+                    };
+                    buf.extend_from_slice(chunk);
+                    if is_act_ok_frame(&buf, method) {
+                        return Ok(act_ok_effect_from_frame(&buf));
+                    }
+                    if let Some(code) = act_error_code_from_frame(&buf) {
+                        return Err(SendActError::Refused { code });
+                    }
+                    if buf.len() > MAX_MESSAGE_BYTES.saturating_add(4) {
+                        break;
+                    }
+                }
+                Err(err)
+                    if err.kind() == io::ErrorKind::WouldBlock
+                        || err.kind() == io::ErrorKind::TimedOut
+                        || err.kind() == io::ErrorKind::Interrupted =>
+                {
+                    break;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        if is_act_ok_frame(&buf, method) {
+            return Ok(act_ok_effect_from_frame(&buf));
+        }
+        if let Some(code) = act_error_code_from_frame(&buf) {
+            return Err(SendActError::Refused { code });
+        }
+        Err(SendActError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "session bus type reply is not TOON type.ok",
+        )))
+    }
 }
 
 fn run_typed_act(name: &str, client: &str, method: &str, text: &str) -> Result<()> {
@@ -1016,7 +1182,15 @@ fn send_typed_act(
             err.code(),
             json!({ "hint": crate::app::bus_adapter::AUTH_EXPIRED_HINT }),
         ),
-        Err(err) => print_err(err.code()),
+        Err(err) => print_err(typed_act_error_code(method, err.code())),
+    }
+}
+
+fn typed_act_error_code<'a>(method: &str, code: &'a str) -> &'a str {
+    if method == "cancel" && code == "unknown_method" {
+        "unsupported_by_session_version"
+    } else {
+        code
     }
 }
 
@@ -1385,6 +1559,15 @@ fn civil_from_unix_epoch_days(days_since_epoch: i64) -> (i32, u32, u32) {
     (y as i32, m, d)
 }
 
+/// Maps `send_look` errors the CLI prints without calling `look()`.
+pub(crate) fn look_cli_error_code(err: &io::Error) -> Option<&'static str> {
+    if err.kind() == io::ErrorKind::FileTooLarge && err.to_string().contains("look_too_large") {
+        Some("look_too_large")
+    } else {
+        None
+    }
+}
+
 fn run_look(session: Option<&str>, depth: u32) -> Result<()> {
     let (xdg, grok_home) = runtime_paths()?;
     let session_id = match session {
@@ -1404,16 +1587,21 @@ fn run_look(session: Option<&str>, depth: u32) -> Result<()> {
     };
     let snap = match send_look(&xdg, &session_id) {
         Ok(snap) => snap,
-        Err(_) => match look(LookRequest {
-            xdg_runtime_dir: &xdg,
-            grok_home: &grok_home,
-            session_id: &session_id,
-        }) {
-            Ok(snap) => snap,
-            Err(_) => {
-                return print_err("no_session");
+        Err(err) => {
+            if let Some(code) = look_cli_error_code(&err) {
+                return print_err(code);
             }
-        },
+            match look(LookRequest {
+                xdg_runtime_dir: &xdg,
+                grok_home: &grok_home,
+                session_id: &session_id,
+            }) {
+                Ok(snap) => snap,
+                Err(_) => {
+                    return print_err("no_session");
+                }
+            }
+        }
     };
     print_ok_fields("look", look_reply_fields(&session_id, &snap), depth)
 }
@@ -3384,6 +3572,7 @@ mod tests {
                     client: CLIENT.to_owned(),
                     stdin: false,
                     submit: false,
+                    allow_concurrent_workspace: false,
                     text: vec![text],
                 },
             })
@@ -3403,6 +3592,240 @@ mod tests {
             }
         }
         assert!(!sent, "oversize type must not send on the session socket");
+    }
+
+    fn collect_socket_acts(
+        listener: SessionListener,
+        n: usize,
+        reply_error: Option<&'static str>,
+        timeout: Duration,
+    ) -> std::thread::JoinHandle<Vec<(String, String)>> {
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let mut got = Vec::new();
+            while start.elapsed() < timeout && got.len() < n {
+                match listener.try_accept_bus() {
+                    Some(AcceptedBus::Act(pending)) => {
+                        let method = pending.method().to_owned();
+                        let text = pending.text().to_owned();
+                        if let Some(code) = reply_error {
+                            pending.reply_error(code).expect("act error reply");
+                        } else {
+                            pending.reply_ok().expect("act.ok");
+                        }
+                        got.push((method, text));
+                    }
+                    Some(AcceptedBus::Expect(pending)) => {
+                        let _ = pending.reply_error("expect_miss");
+                    }
+                    Some(AcceptedBus::Screen(pending)) => {
+                        let _ = pending.reply_error("subagent_screen_unsupported");
+                    }
+                    Some(_) => {}
+                    None => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+            got
+        })
+    }
+
+    fn register_workspace(grok_home: &Path, session_id: &str, cwd: &str) {
+        xai_grok_active_sessions::register_in(
+            grok_home,
+            xai_grok_active_sessions::ActiveSession::new(
+                agent_client_protocol::v1::schema::SessionId::new(session_id),
+                std::process::id(),
+                cwd,
+                jiff::Timestamp::now(),
+            ),
+        )
+        .expect("register workspace cwd");
+    }
+
+    struct WorkspacePair {
+        _xdg: TempDir,
+        grok_home: TempDir,
+        target: SessionListener,
+        _sibling: SessionListener,
+        target_id: String,
+        _xdg_env: EnvVarGuard,
+        _home_env: EnvVarGuard,
+    }
+
+    fn start_workspace_pair(tag: &str, sibling_state: &str) -> WorkspacePair {
+        let xdg = short_temp("xdg runtime dir");
+        let grok_home = short_temp("grok home");
+        prepare_runtime(xdg.path(), grok_home.path());
+        let target_id = unique_session_id(&format!("{tag}-t"));
+        let sibling_id = unique_session_id(&format!("{tag}-s"));
+        let cwd = grok_home.path().display().to_string();
+        register_workspace(grok_home.path(), &target_id, &cwd);
+        register_workspace(grok_home.path(), &sibling_id, &cwd);
+        let target = bind_session_socket(l1_bind(xdg.path(), &target_id)).expect("bind target");
+        let mut sibling =
+            bind_session_socket(l1_bind(xdg.path(), &sibling_id)).expect("bind sibling");
+        sibling.set_look_state(SessionLookState {
+            state: sibling_state.into(),
+            ..SessionLookState::default()
+        });
+        let xdg_env = EnvVarGuard::set("XDG_RUNTIME_DIR", xdg.path());
+        let home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
+        WorkspacePair {
+            grok_home,
+            _xdg: xdg,
+            target,
+            _sibling: sibling,
+            target_id,
+            _xdg_env: xdg_env,
+            _home_env: home_env,
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(bus_b1c_cli)]
+    fn bus_cancel_cli_uses_the_session_socket() {
+        let xdg = short_temp("xdg runtime dir");
+        let grok_home = short_temp("grok home");
+        prepare_runtime(xdg.path(), grok_home.path());
+        let l1_id = unique_session_id("cxl-l1");
+        let child_id = unique_session_id("cxl-ch");
+        let l1_listener = bind_session_socket(l1_bind(xdg.path(), &l1_id)).expect("bind L1");
+        let child_listener =
+            bind_session_socket(l1_bind(xdg.path(), &child_id)).expect("bind child session");
+        let _xdg_env = EnvVarGuard::set("XDG_RUNTIME_DIR", xdg.path());
+        let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
+        let l1_handle = collect_socket_acts(l1_listener, 1, None, Duration::from_secs(5));
+        let (result, stdout) = capture_stdout(|| {
+            run_command(&BusCommand::Cancel {
+                session: l1_id,
+                client: CLIENT.to_owned(),
+                child: None,
+            })
+        });
+        result.unwrap_or_else(|err| panic!("bus cancel L1, stdout {stdout:?}: {err:#}"));
+        let acts = l1_handle.join().expect("cancel acceptor");
+        assert_eq!(
+            acts,
+            vec![("cancel".to_owned(), String::new())],
+            "L1 cancel sends method cancel with empty text, stdout {stdout:?}"
+        );
+        assert!(
+            stdout.contains("ok: cancel"),
+            "cancel success prints ok: cancel, got {stdout:?}"
+        );
+
+        let child_handle = collect_socket_acts(child_listener, 1, None, Duration::from_secs(5));
+        let (child_result, child_out) = capture_stdout(|| {
+            run_command(&BusCommand::Cancel {
+                session: child_id,
+                client: CLIENT.to_owned(),
+                child: Some(NESTED_L2_ID.to_owned()),
+            })
+        });
+        child_result
+            .unwrap_or_else(|err| panic!("bus cancel --child, stdout {child_out:?}: {err:#}"));
+        let child_acts = child_handle.join().expect("cancel --child acceptor");
+        assert_eq!(
+            child_acts,
+            vec![("cancel".to_owned(), NESTED_L2_ID.to_owned())],
+            "cancel --child sends the child id as text, stdout {child_out:?}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(bus_b1c_cli)]
+    fn bus_cancel_unknown_method_is_unsupported_by_session_version() {
+        let xdg = short_temp("xdg runtime dir");
+        let grok_home = short_temp("grok home");
+        prepare_runtime(xdg.path(), grok_home.path());
+        let session_id = unique_session_id("cxl-unk");
+        let listener = bind_session_socket(l1_bind(xdg.path(), &session_id)).expect("bind session");
+        let _xdg_env = EnvVarGuard::set("XDG_RUNTIME_DIR", xdg.path());
+        let _home_env = EnvVarGuard::set("GROK_HOME", grok_home.path());
+        let handle =
+            collect_socket_acts(listener, 1, Some("unknown_method"), Duration::from_secs(5));
+        let (result, stdout) = capture_stdout(|| {
+            run_command(&BusCommand::Cancel {
+                session: session_id,
+                client: CLIENT.to_owned(),
+                child: None,
+            })
+        });
+        let _ = handle.join();
+        assert!(
+            result.is_err(),
+            "unknown_method cancel must fail, stdout {stdout:?}"
+        );
+        assert!(
+            stdout.contains("error: unsupported_by_session_version"),
+            "older binary unknown_method maps to unsupported_by_session_version, got {stdout:?}"
+        );
+        assert!(
+            !stdout.contains("unknown_method"),
+            "cancel must not print unknown_method to the operator, got {stdout:?}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(bus_b1c_cli)]
+    fn bus_type_submit_refuses_when_sibling_workspace_has_live_turn() {
+        let pair = start_workspace_pair("ws-ref", "thinking");
+        let handle = collect_socket_acts(pair.target, 2, None, Duration::from_millis(400));
+        let (result, stdout) = run_bus_argv(&[
+            "grok-oss",
+            "bus",
+            "type",
+            pair.target_id.as_str(),
+            "hello",
+            "--submit",
+            "--client",
+            CLIENT,
+        ]);
+        let acts = handle.join().expect("type acceptor");
+        assert!(
+            result.is_err(),
+            "type --submit with a live sibling must fail, stdout {stdout:?}"
+        );
+        assert!(
+            stdout.contains("error: concurrent_workspace"),
+            "type --submit refuses with concurrent_workspace, got {stdout:?}"
+        );
+        assert!(
+            acts.is_empty(),
+            "type --submit must not send when a sibling workspace has a live turn, got {acts:?}"
+        );
+        drop(pair.grok_home);
+    }
+
+    #[test]
+    #[serial_test::serial(bus_b1c_cli)]
+    fn bus_type_submit_allow_concurrent_workspace_sends() {
+        let pair = start_workspace_pair("ws-alw", "thinking");
+        let handle = collect_socket_acts(pair.target, 2, None, Duration::from_secs(5));
+        let (result, stdout) = run_bus_argv(&[
+            "grok-oss",
+            "bus",
+            "type",
+            pair.target_id.as_str(),
+            "hello",
+            "--submit",
+            "--allow-concurrent-workspace",
+            "--client",
+            CLIENT,
+        ]);
+        result.unwrap_or_else(|err| {
+            panic!("type --submit --allow-concurrent-workspace, stdout {stdout:?}: {err:#}")
+        });
+        let acts = handle.join().expect("type acceptor");
+        assert_eq!(
+            acts,
+            vec![
+                ("type".to_owned(), "hello".to_owned()),
+                ("key".to_owned(), "Enter".to_owned()),
+            ],
+            "allow-concurrent-workspace still types and submits, stdout {stdout:?}"
+        );
+        drop(pair.grok_home);
     }
 
     #[test]
@@ -3831,3 +4254,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "bus_look_cli_tests.rs"]
+mod bus_look_cli_tests;

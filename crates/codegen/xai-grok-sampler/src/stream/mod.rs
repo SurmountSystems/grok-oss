@@ -6,11 +6,13 @@
 
 pub mod chat_completions;
 pub mod collect;
+#[cfg(feature = "anthropic")]
 pub mod messages;
 pub mod responses;
 
 pub use chat_completions::stream_chat_completions;
 pub use collect::collect_response;
+#[cfg(feature = "anthropic")]
 pub use messages::stream_messages;
 pub use responses::stream_responses;
 
@@ -29,6 +31,16 @@ use xai_grok_sampling_types::SamplingError;
 /// item added, keepalives) must not stretch the wait toward 11 minutes.
 pub fn first_token_wait(idle_timeout: Duration) -> Duration {
     idle_timeout.min(crate::client::stream_headers_timeout())
+}
+
+/// After reasoning-only tokens, cap idle so a main L1 thinking stall
+/// ends before sixteen minutes. Text and tool output keep the configured
+/// inference idle (3600s in the session idle tests). Nested 10-minute
+/// nudge and 15-minute kill for `subagent_sessions` stay in the pager.
+pub const SILENT_REASONING_IDLE: Duration = Duration::from_secs(180);
+
+pub fn silent_reasoning_idle(idle_timeout: Duration) -> Duration {
+    idle_timeout.min(SILENT_REASONING_IDLE)
 }
 
 pub(crate) fn first_token_timeout_error(budget: Duration) -> SamplingError {
@@ -107,6 +119,30 @@ mod first_token_wait_tests {
         assert!(
             budget <= idle,
             "must not wait longer than post-token idle before the first token, got {budget:?}"
+        );
+    }
+
+    /// GitHub #360 treated a 15-minute reasoning-only idle as terminal.
+    /// GitHub #372: silent mid-thinking idle is 180 seconds / 3 minutes.
+    #[test]
+    fn silent_reasoning_idle_caps_at_three_minutes() {
+        let hour = Duration::from_secs(3600);
+        let cap = silent_reasoning_idle(hour);
+        assert_eq!(
+            cap, SILENT_REASONING_IDLE,
+            "a 3600s inference idle must not keep a reasoning-only stall open for an hour, got {cap:?}"
+        );
+        assert_eq!(
+            SILENT_REASONING_IDLE,
+            Duration::from_secs(180),
+            "silent mid-thinking idle is 180s / 3 minutes (GitHub #372; GitHub #360 was 15 minutes), got {SILENT_REASONING_IDLE:?}"
+        );
+        let short = Duration::from_secs(30);
+        assert_eq!(
+            silent_reasoning_idle(short),
+            short,
+            "must not wait longer than the configured inference idle, got {:?}",
+            silent_reasoning_idle(short)
         );
     }
 }

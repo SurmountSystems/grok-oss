@@ -1122,16 +1122,26 @@ async fn a_file_tool_never_writes_a_mode_layer_under_enforce() {
     let observed = Fixture::new("observe");
     let handle = observed.handle(observed.sandbox(BackendSource::Fixed(None)).await);
     let layer = crate::sandbox_mode::workspace_config_path(&observed.root);
+    let original = std::fs::read_to_string(&layer).unwrap();
     let raised = run_tool(
         &handle,
         "write",
         json!({ "file_path": layer, "content": enforce }),
     )
     .await;
-    raised
-        .outcome
-        .unwrap_or_else(|error| panic!("write under observe: {error}"));
-    assert_eq!(enforce, std::fs::read_to_string(&layer).unwrap());
+    // File tools refuse <workspace>/.grok/workspaced.toml in observe too. Enforce
+    // rows above stay MODE_LAYER_WRITE_TEXT; this row is the helper error.
+    let error = match raised.outcome {
+        Err(error) => error,
+        Ok(value) => {
+            panic!("write of workspace .grok/workspaced.toml under observe is refused, got {value}")
+        }
+    };
+    assert!(
+        error.contains("~/.agents/reports/"),
+        "helper error names the reports home: {error}"
+    );
+    assert_eq!(original, std::fs::read_to_string(&layer).unwrap());
 }
 
 /// A mode layer that does not exist yet is guarded as one: under `enforce` no file tool creates

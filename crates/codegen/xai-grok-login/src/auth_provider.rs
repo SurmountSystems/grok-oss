@@ -177,6 +177,8 @@ fn token_identity(
         token_ttl_secs,
         timeout_secs: _,
         cwd,
+        owns_sign_in: _,
+        limits_plan: _,
     } = config;
     (command, args.as_deref(), *token_ttl_secs, cwd.as_deref())
 }
@@ -572,6 +574,7 @@ pub fn test_counting_provider(name: &str, dir: &std::path::Path) -> AuthProvider
             token_ttl_secs: Some(3600),
             timeout_secs: None,
             cwd: None,
+            ..Default::default()
         },
     )
 }

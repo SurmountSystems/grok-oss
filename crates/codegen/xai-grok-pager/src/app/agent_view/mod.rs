@@ -211,6 +211,7 @@ mod role;
 pub(crate) use role::{AgentRole, ChildLink, ComposerRoute, ViewSurface};
 mod selection;
 mod session;
+pub(crate) use session::{SoftPlanDraft, SoftPlanDraftInFlight};
 mod session_mode;
 mod shell_completion;
 pub(crate) mod subagent_screen;
@@ -1475,6 +1476,15 @@ pub struct AgentView {
     /// re-present must not wrap that leftover as this decision's review
     /// comments. Inverse of Issue 260: Approve is Approve.
     pub(crate) last_sent_plan_revise_notes: Option<String>,
+    /// Isolated Preview drafting queued while L1 is `TurnRunning`. Dropped
+    /// from the Isolated Preview queue on Isolated Preview Exit or Approve.
+    /// No `CancelTurn`.
+    pub(crate) soft_plan_draft_queue: VecDeque<SoftPlanDraft>,
+    /// Isolated Preview drafts keyed by the prompt id that started them.
+    pub(crate) soft_plan_draft_by_prompt_id: HashMap<String, SoftPlanDraft>,
+    /// Isolated Preview drafting that is L1's current turn (L1 idle). Isolated
+    /// Preview Exit or Approve sends `CancelTurn` for this prompt.
+    pub(crate) soft_plan_draft_in_flight: Option<SoftPlanDraftInFlight>,
     /// Session mode to apply once this agent's ACP session exists. Set when the agent is spawned from the dashboard with `/plan` active (the session does not exist yet, so the mode can't be sent immediately).
     /// Consumed in the `SessionCreated` / `WorktreeSessionCreated` handlers, mirroring `AgentSession.deferred_model_switch`.
     pub(crate) deferred_session_mode: Option<xai_grok_tools::types::SessionMode>,
@@ -2363,6 +2373,7 @@ pub(crate) mod test_fixtures {
             session_id: "test-session".into(),
             tool_call_id: "call-1".into(),
             plan_content: Some("# Plan\n\n## Step 1\nDo something".into()),
+            soft_plan_identity: None,
         };
         crate::views::plan_approval_view::PlanApprovalViewState::new(
             request,

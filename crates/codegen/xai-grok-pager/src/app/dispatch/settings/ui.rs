@@ -924,6 +924,18 @@ pub(in crate::app::dispatch) fn action_for_reset(
         ("default_reasoning_effort", SettingValue::Enum(s)) => {
             Some(Action::SetDefaultReasoningEffort((*s).to_owned()))
         }
+        ("anthropic", SettingValue::Bool(b)) => Some(Action::SetNonSpaceXsiFeature {
+            key: "anthropic",
+            enabled: *b,
+        }),
+        ("google", SettingValue::Bool(b)) => Some(Action::SetNonSpaceXsiFeature {
+            key: "google",
+            enabled: *b,
+        }),
+        ("openrouter", SettingValue::Bool(b)) => Some(Action::SetNonSpaceXsiFeature {
+            key: "openrouter",
+            enabled: *b,
+        }),
         // default_model: an empty string becomes ClearDefaultModel; non-empty is a registry/dispatch skew guard
         ("default_model", SettingValue::String(s)) => {
             if s.is_empty() {

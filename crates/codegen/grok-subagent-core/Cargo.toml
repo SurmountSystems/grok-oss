@@ -1,0 +1,25 @@
+[package]
+name = "grok-subagent-core"
+version = "0.1.0"
+edition.workspace = true
+license = "Apache-2.0"
+description = "ACP-free 0016 subagent hierarchy rules, capability intersection, role/persona config, resume identity validation, L1/L2/L3 harness primitives, and fail-fast per-path write lock"
+authors = ["Surmount"]
+
+[lib]
+doctest = false
+
+[dependencies]
+dunce = { workspace = true }
+pulldown-cmark = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+xai-tool-types = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+toml = { workspace = true }
+
+[lints]
+workspace = true

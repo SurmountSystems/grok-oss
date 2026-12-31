@@ -3,13 +3,14 @@
 # Keep registry chacha20 0.10.2. Do not vendor a path copy.
 
 [patch.crates-io]
-# Official git rev 1932e0e (syntect PR 602 merge). Still crate version 5.3.0;
-# dump structs still 5.3.0. yaml-load is crate yaml-rust2 0.10.4, not yaml-rust
-# 0.4.5. Git syntect still uses bincode for dumps. This is official git, not a
-# path copy. Do not vendor a local syntect tree. Operator TTY owns cargo
-# update -p syntect.
+# syntect git 8e5b9a72 (serde-wincode) is not patched in. two-face 0.5.3 dumps
+# panic under that dump-load (PreallocationSizeLimit). crates.io two-face max
+# is 0.5.3+bat-0.27.0. Compile of markdown wins. crates.io syntect 5.3.0 still
+# takes bincode 1.3.3 (RUSTSEC-2025-0141). Same class as chrono: newest parent
+# still takes the unmaintained crate. Do not vendor a local syntect tree.
 # See https://github.com/trishume/syntect/pull/602 (accessed: 2026-11-30).
-syntect = { git = "https://github.com/trishume/syntect", rev = "1932e0ebb201b78a4e0f3afb31ca453246a3ce37" }
+# See https://github.com/trishume/syntect/commit/7acaeb58af26f7686af10529f69a77020a34d352
+# (accessed: 2026-12-27).
 # No public git rev of advertised axum 0.8.9 has a matchit req that includes
 # 0.8.6. No public git rev of advertised crypto-common 0.1.7 has a
 # generic-array req that includes 0.14.9. Do not path-vendor those crates.
@@ -24,9 +25,12 @@ members = [
     "crates/build/xai-proto-build",
     "crates/codegen/cargo-mem-guard",
     "crates/codegen/grok-nix-helper",
+    "crates/codegen/grok-pool-limits",
+    "crates/codegen/grok-rate-limit",
+    "crates/codegen/grok-session-bus-wire",
+    "crates/codegen/grok-subagent-core",
     "crates/codegen/ptyctl",
     "crates/codegen/ptyctl-cli",
-    "crates/codegen/grok-rate-limit",
     "crates/codegen/surmount-coordinator-gui",
     "crates/codegen/xai-acp-lib",
     "crates/codegen/xai-agent-lifecycle",
@@ -54,6 +58,7 @@ members = [
     "crates/codegen/xai-grok-env",
     "crates/codegen/xai-grok-external-agent-migration",
     "crates/codegen/xai-grok-extra-ca",
+    "crates/codegen/xai-grok-eyes-ocr",
     "crates/codegen/xai-grok-feedback",
     "crates/codegen/xai-grok-file-lock",
     "crates/codegen/xai-grok-foreign-sessions",
@@ -137,6 +142,7 @@ members = [
 [workspace.package]
 edition = "2024"
 license = "Apache-2.0"
+rust-version = "1.101.0"
 
 [workspace.dependencies]
 agent-client-protocol = { version = "5.6.1", features = ["unstable"] }
@@ -150,7 +156,7 @@ anyhow = { version = "1", features = ["backtrace"] }
 arboard = "3.6"
 arc-swap = "1.7"
 assert_matches = "1.5.0"
-async-compression = { version = "0.4.54", default-features = false, features = ["gzip", "zstd", "tokio"] }
+async-compression = { version = "0.4.55", default-features = false, features = ["gzip", "zstd", "tokio"] }
 async-lsp = { version = "0.2.3", features = ["tokio", "tracing"] }
 async-openai = { version = "0.43.0", features = ["responses"] }
 async-stream = "0.3"
@@ -293,7 +299,7 @@ semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_path_to_error = "0.1"
-serde-saphyr = "3.1.0"
+serde-saphyr = "3.2.0"
 serial_test = "4"
 sha1 = "0.11.0"
 sha2 = "0.11.3"
@@ -306,6 +312,8 @@ strip-ansi-escapes = "0.2.1"
 strum = { version = "0.28.0", features = ["derive"] }
 subtle = "2"
 supports-color = "3.0"
+# crates.io 5.3.0 dump-load still uses bincode 1.3.3 (RUSTSEC-2025-0141). Git
+# rev 8e5b9a72 cannot load two-face 0.5.3 dumps. See [patch.crates-io].
 syntect = { version = "5.3", default-features = false, features = ["default-onig"] }
 tar = "0.4"
 tempfile = "3"
@@ -356,7 +364,7 @@ uuid = { version = "1", features = ["serde", "v4", "v5"] }
 vte = "0.15.0"
 wait-timeout = "0.2"
 walkdir = "3"
-webbrowser = { version = "1.2.8" }
+webbrowser = { version = "1.2.9" }
 webpki-roots = "1.0.12"
 which = "8"
 whoami = "2.1.3"
@@ -386,6 +394,7 @@ xai-grok-diag-server = { path = "crates/codegen/xai-grok-diag-server" }
 xai-grok-env = { path = "crates/codegen/xai-grok-env" }
 xai-grok-external-agent-migration = { path = "crates/codegen/xai-grok-external-agent-migration" }
 xai-grok-extra-ca = { path = "crates/codegen/xai-grok-extra-ca" }
+xai-grok-eyes-ocr = { path = "crates/codegen/xai-grok-eyes-ocr" }
 xai-grok-feedback = { path = "crates/codegen/xai-grok-feedback" }
 xai-grok-file-lock = { path = "crates/codegen/xai-grok-file-lock" }
 xai-grok-foreign-sessions = { path = "crates/codegen/xai-grok-foreign-sessions" }
@@ -399,7 +408,10 @@ xai-grok-mcp = { path = "crates/codegen/xai-grok-mcp" }
 xai-grok-memory = { path = "crates/codegen/xai-grok-memory" }
 xai-grok-mermaid = { path = "crates/codegen/xai-grok-mermaid" }
 xai-grok-models = { path = "crates/codegen/xai-grok-models" }
+grok-pool-limits = { path = "crates/codegen/grok-pool-limits" }
 grok-rate-limit = { path = "crates/codegen/grok-rate-limit" }
+grok-session-bus-wire = { path = "crates/codegen/grok-session-bus-wire" }
+grok-subagent-core = { path = "crates/codegen/grok-subagent-core" }
 xai-grok-otel = { path = "crates/codegen/xai-grok-otel" }
 xai-grok-permission-rules = { path = "crates/codegen/xai-grok-permission-rules" }
 xai-grok-sampler = { path = "crates/codegen/xai-grok-sampler" }
@@ -435,7 +447,7 @@ xai-tool-runtime = { path = "crates/common/xai-tool-runtime" }
 xai-tool-types = { path = "crates/common/xai-tool-types" }
 xai-tracing = { path = "crates/common/xai-tracing" }
 xai-tty-utils = { path = "crates/codegen/xai-tty-utils" }
-zbus = { version = "6.6.0" }
+zbus = { version = "6.9.0" }
 zip = "9"
 zstd = "0.14.5"
 

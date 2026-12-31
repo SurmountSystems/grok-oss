@@ -24,81 +24,14 @@ use super::supergrok_identity_rank::{
 };
 use super::{included_billing_fields_snapshot, load_supergrok_session_candidates};
 
-/// Env override for allow-spend under unproven free SuperGrok period debit.
-/// When set: truthy → allow; falsy (`0` / `false` / `off` / `no` / empty after
-/// trim) → block. When unset: config / default **true** (allow).
-pub const ALLOW_SPEND_WHEN_FREE_PERIOD_DEBIT_UNPROVEN_ENV: &str =
-    "GROK_ALLOW_SPEND_WHEN_FREE_PERIOD_DEBIT_UNPROVEN";
+pub use grok_pool_limits::unproven_guard::{
+    ALLOW_SPEND_WHEN_FREE_PERIOD_DEBIT_UNPROVEN_ENV, FreePeriodHeadroomEvidence,
+    free_period_headroom_from_usage_readings, free_period_unproven_spend_block_message,
+    should_block_spend_when_free_period_debit_unproven,
+};
 
 /// Re-export config default (true = allow under unproven free SuperGrok period debit).
 pub use super::config::default_allow_spend_when_free_period_debit_unproven;
-
-/// User-facing block copy when opt-in hard block is on (toast / acp error).
-/// Complete thoughts; meters named; not framed as an Internal error.
-pub fn free_period_unproven_spend_block_message() -> &'static str {
-    "Blocked: included SuperGrok period limits are not debiting (flat poll) while still below 100% used. SuperGrok session traffic can still move team Grok Build / OAuth settlement dollars and SuperGrok dollar credits. Hard block is on because [auth] allow_spend_when_free_period_debit_unproven = false (or env GROK_ALLOW_SPEND_WHEN_FREE_PERIOD_DEBIT_UNPROVEN=0). Set that key to true (or unset the env) to allow turns under unproven included SuperGrok period debit. Run grok limits / multipoll; file the C4 xAI ticket if included SuperGrok period limits never step."
-}
-
-/// Pure decision: whether to block a sampler turn.
-///
-/// Block when **all** of:
-/// - operator has **not** allowed spend under unproven debit (`allow` false)
-/// - preferred method is **not** console-primary (`api_key` pin)
-/// - flat-poll marks free SuperGrok period debit **unproven**
-/// - free SuperGrok period usage is **known** and still has **headroom** (used < 100%)
-///
-/// Does not invent usage %. Unknown usage → do not block (avoid trapping
-/// cold processes without billing data).
-pub fn should_block_spend_when_free_period_debit_unproven(
-    allow_spend_when_unproven: bool,
-    preferred_is_console: bool,
-    free_period_usage_known: bool,
-    free_period_has_headroom: bool,
-    flat_poll_unproven: bool,
-) -> bool {
-    if allow_spend_when_unproven {
-        return false;
-    }
-    if preferred_is_console {
-        return false;
-    }
-    if !flat_poll_unproven {
-        return false;
-    }
-    free_period_usage_known && free_period_has_headroom
-}
-
-/// Headroom snapshot for the pure guard (from billing cache and/or poll history).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct FreePeriodHeadroomEvidence {
-    /// At least one principal has a known free SuperGrok period used %.
-    pub usage_known: bool,
-    /// Any known principal still has free SuperGrok period room (used < 100%).
-    pub has_headroom: bool,
-}
-
-/// Pure: combine optional billing usage readings into headroom evidence.
-///
-/// Empty slice → unknown (do not invent). Any `Some(pct < 100)` → headroom.
-/// All known readings ≥ 100 → no headroom.
-pub fn free_period_headroom_from_usage_readings(
-    usage_pcts: &[Option<f64>],
-) -> FreePeriodHeadroomEvidence {
-    let mut usage_known = false;
-    let mut has_headroom = false;
-    for pct in usage_pcts {
-        if pct.is_some() {
-            usage_known = true;
-        }
-        if usage_pct_has_included_headroom(*pct) {
-            has_headroom = true;
-        }
-    }
-    FreePeriodHeadroomEvidence {
-        usage_known,
-        has_headroom,
-    }
-}
 
 /// Live process evaluation for the product gate (I/O: config + history + cache).
 #[derive(Debug, Clone, PartialEq, Eq)]

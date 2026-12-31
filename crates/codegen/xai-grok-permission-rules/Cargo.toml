@@ -12,7 +12,7 @@ doctest = false
 agent-client-protocol = { workspace = true }
 dunce = { workspace = true }
 fs2 = { workspace = true }
-git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
+git2 = { version = "0.22", default-features = false, features = ["vendored-libgit2"] }
 glob = "0.3"
 # rusqlite 0.43. libsqlite3-sys `bundled` keeps SQLite self-contained.
 # Required libsqlite3-sys is 0.40.0.

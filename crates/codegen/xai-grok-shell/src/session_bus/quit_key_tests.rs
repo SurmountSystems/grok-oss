@@ -43,4 +43,21 @@ fn act_reply_names_session_exiting_and_plan_review_open() {
         ActEffect::from_label("plan_review_open"),
         ActEffect::PlanReviewOpen
     );
+    assert_eq!(
+        ActEffect::from_label("not_a_real_effect"),
+        ActEffect::NotAppliedTimeout,
+        "unknown labels still map to not_applied_timeout"
+    );
+}
+
+/// Multi-tab `bus quit` replies `tab_closed`. Unknown labels stay timeout.
+#[test]
+fn act_reply_names_tab_closed() {
+    assert_eq!(ActEffect::from_label("tab_closed"), ActEffect::TabClosed);
+    assert_eq!(ActEffect::TabClosed.as_str(), "tab_closed");
+    assert_eq!(
+        ActEffect::from_label("not_a_real_effect"),
+        ActEffect::NotAppliedTimeout,
+        "unknown labels still map to not_applied_timeout"
+    );
 }

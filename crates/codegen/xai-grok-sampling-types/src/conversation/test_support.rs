@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(feature = "anthropic")]
 pub(super) fn count_cache_control(value: &serde_json::Value) -> usize {
     match value {
         serde_json::Value::Object(map) => {
@@ -11,6 +12,7 @@ pub(super) fn count_cache_control(value: &serde_json::Value) -> usize {
     }
 }
 
+#[cfg(feature = "anthropic")]
 pub(super) fn marker_on_last_block(message: &serde_json::Value) -> Option<&str> {
     message
         .get("content")?
@@ -20,6 +22,7 @@ pub(super) fn marker_on_last_block(message: &serde_json::Value) -> Option<&str> 
         .as_str()
 }
 
+#[cfg(feature = "anthropic")]
 pub(super) fn agent_turn(n: usize) -> Vec<ConversationItem> {
     let id = format!("call_{n}");
     vec![
@@ -32,6 +35,7 @@ pub(super) fn agent_turn(n: usize) -> Vec<ConversationItem> {
     ]
 }
 
+#[cfg(feature = "anthropic")]
 pub(super) fn agent_request(turns: usize) -> serde_json::Value {
     let mut items = vec![
         ConversationItem::system("You are a helpful assistant."),

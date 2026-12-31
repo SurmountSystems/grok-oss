@@ -2522,6 +2522,228 @@
         assert_no_forbidden_nested_401_chrome(&painted_chrome(&agent.scrollback));
     }
 
+    const NESTED_HTTP_500: &str = "API error (status 500 Internal Server Error): error: Internal error during token generation";
+
+    fn send_nested_edit_tool_call(
+        app: &mut crate::app::app_view::AppView,
+        child_sid: &str,
+        status: agent_client_protocol::v1::schema::ToolCallStatus,
+    ) {
+        use agent_client_protocol::v1::schema as acp;
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        handle(
+            xai_acp_lib::AcpClientMessage::SessionNotification(xai_acp_lib::AcpArgs {
+                request: xai_grok_test_support::acp_fixtures::session_notification(
+                    child_sid,
+                    acp::SessionUpdate::ToolCall(
+                        acp::ToolCall::new(
+                            xai_grok_test_support::acp_fixtures::tool_call_id("tc-edit"),
+                            "Edit dest.rs".to_owned(),
+                        )
+                        .kind(acp::ToolKind::Edit)
+                        .status(status),
+                    ),
+                ),
+                response_tx: tx,
+            }),
+            app,
+        );
+    }
+
+    /// Nested specialist HTTP 500 mid-edit must retry up to 3 times.
+    /// After StreamResumed the nested Edit finishes. Overlay must not stay stopped.
+    /// The pager cannot observe the dest file write.
+    #[test]
+    fn nested_specialist_http_500_mid_edit_retries_and_the_nested_edit_continues() {
+        use agent_client_protocol::v1::schema as acp;
+        use crate::acp::tracker::TurnActivity;
+        use crate::scrollback::block::RenderBlock;
+
+        let mut app = make_app_with_agent("root-sess");
+        let child_sid = "cs-nested-500";
+        {
+            let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+            agent.session.state = AgentState::TurnRunning;
+            let mut info = make_subagent_info(child_sid);
+            info.attempt.depth = Some(1);
+            info.prompt = Some("implement the nested edit".into());
+            agent.subagent_sessions.insert(child_sid.into(), info);
+            let mut child = make_agent(Some(child_sid));
+            child.session.state = AgentState::TurnRunning;
+            child.session.current_prompt_id = Some("p-nested-500".into());
+            agent.insert_test_child(child_sid.into(), Box::new(child));
+        }
+
+        send_nested_edit_tool_call(&mut app, child_sid, acp::ToolCallStatus::InProgress);
+        {
+            let agent = app.agents.get(&AgentId(0)).unwrap();
+            let child = test_subagent(agent, child_sid);
+            assert!(
+                child.session.tracker.tool_title("tc-edit").is_some(),
+                "nested overlay must be mid-edit before the HTTP 500"
+            );
+        }
+
+        // Production nested overlay HTTP 500 mid-edit: Exhausted then Failed.
+        // Injecting RetryState::Retrying first is not TDD red.
+        let _ = handle(
+            make_ext_session_notification(
+                child_sid,
+                XaiSessionUpdate::RetryState(RetryState::Exhausted {
+                    attempts: 3,
+                    reason: NESTED_HTTP_500.into(),
+                    is_rate_limited: false,
+                }),
+            ),
+            &mut app,
+        );
+        let _ = handle(
+            make_ext_session_notification(
+                child_sid,
+                XaiSessionUpdate::RetryState(RetryState::Failed {
+                    error_type: "api".into(),
+                    message: NESTED_HTTP_500.into(),
+                }),
+            ),
+            &mut app,
+        );
+        {
+            let agent = app.agents.get(&AgentId(0)).unwrap();
+            let child = test_subagent(agent, child_sid);
+            match child.session.tracker.activity() {
+                Some(TurnActivity::Retrying { reason, max_retries, .. }) => {
+                    assert!(
+                        reason.contains("500"),
+                        "nested overlay HTTP 500 Exhausted then Failed must stay Retrying, got {reason}"
+                    );
+                    assert_eq!(max_retries, 3);
+                }
+                other => panic!(
+                    "nested overlay HTTP 500 Exhausted then Failed must emit RetryState::Retrying, not a failed stop, got {other:?}"
+                ),
+            }
+            let painted = painted_chrome(&child.scrollback);
+            assert!(
+                !painted.contains("RequestFailed") && !painted.contains("Request failed"),
+                "nested overlay HTTP 500 must not write a failed-request row, got {painted}"
+            );
+        }
+
+        for attempt in 1..=3 {
+            let _ = handle(
+                make_ext_session_notification(
+                    child_sid,
+                    XaiSessionUpdate::RetryState(RetryState::Retrying {
+                        attempt,
+                        max_retries: 3,
+                        reason: NESTED_HTTP_500.into(),
+                        error_type: Some("api".into()),
+                    }),
+                ),
+                &mut app,
+            );
+            let agent = app.agents.get(&AgentId(0)).unwrap();
+            let child = test_subagent(agent, child_sid);
+            match child.session.tracker.activity() {
+                Some(TurnActivity::Retrying {
+                    attempt: got_attempt,
+                    max_retries,
+                    reason,
+                    ..
+                }) => {
+                    assert_eq!(
+                        got_attempt, attempt,
+                        "nested overlay HTTP 500 must stay Retrying through attempt {attempt}"
+                    );
+                    assert_eq!(max_retries, 3);
+                    assert!(
+                        reason.contains("500"),
+                        "Retrying reason must name HTTP 500, got {reason}"
+                    );
+                }
+                other => panic!(
+                    "nested overlay HTTP 500 must emit RetryState::Retrying attempt {attempt}, got {other:?}"
+                ),
+            }
+        }
+
+        let _ = handle(
+            make_ext_session_notification(
+                child_sid,
+                XaiSessionUpdate::RetryState(RetryState::StreamResumed),
+            ),
+            &mut app,
+        );
+        {
+            let agent = app.agents.get(&AgentId(0)).unwrap();
+            let child = test_subagent(agent, child_sid);
+            match child.session.tracker.activity() {
+                Some(TurnActivity::Retrying { reason, .. }) => {
+                    assert!(
+                        reason.contains("waiting for first token"),
+                        "StreamResumed must keep Retrying chrome until the nested Edit continues, got {reason}"
+                    );
+                }
+                other => panic!(
+                    "RetryState::StreamResumed must keep Retrying chrome, got {other:?}"
+                ),
+            }
+        }
+
+        send_nested_edit_tool_call(&mut app, child_sid, acp::ToolCallStatus::Completed);
+        {
+            let agent = app.agents.get(&AgentId(0)).unwrap();
+            let child = test_subagent(agent, child_sid);
+            assert!(
+                child.session.tracker.tool_title("tc-edit").is_none(),
+                "ToolCallStatus::Completed on handle_update must finish the nested Edit"
+            );
+            assert!(
+                (0..child.scrollback.len()).any(|i| {
+                    child.scrollback.get(i).is_some_and(|e| {
+                        !e.is_running && matches!(e.block, RenderBlock::ToolCall(_))
+                    })
+                }),
+                "completed nested Edit must not stay running"
+            );
+            assert!(
+                !matches!(
+                    child.resolve_turn_activity(),
+                    Some(TurnActivity::ToolRunning { .. })
+                ),
+                "handle_update Completed must clear overlay Running, got {:?}",
+                child.resolve_turn_activity()
+            );
+        }
+
+        let _ = handle(
+            make_ext_session_notification(
+                child_sid,
+                XaiSessionUpdate::TurnCompleted {
+                    prompt_id: "p-nested-500".into(),
+                    stop_reason: "end_turn".into(),
+                    agent_result: Some("ok".into()),
+                    error_kind: None,
+                    usage: None,
+                    elapsed_ms: Some(10),
+                },
+            ),
+            &mut app,
+        );
+        let agent = app.agents.get(&AgentId(0)).unwrap();
+        let child = test_subagent(agent, child_sid);
+        assert!(
+            child.session.state.is_idle(),
+            "nested TurnCompleted must finish the nested specialist, got {:?}",
+            child.session.state
+        );
+        let painted = painted_chrome(&child.scrollback);
+        assert!(
+            !painted.contains("RequestFailed") && !painted.contains("Request failed"),
+            "nested overlay HTTP 500 must not stay stopped on a failed-request row, got {painted}"
+        );
+    }
+
     #[test]
     fn child_unknown_event_returns_false() {
         let mut agent = make_agent(Some("root-sess"));

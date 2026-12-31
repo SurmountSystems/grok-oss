@@ -629,9 +629,35 @@ check-remote:
 	ssh -o BatchMode=yes ${NIX_SSHOPTS} "${ssh_spec}" "nix flake metadata 'path:${remote_src}'"
 	echo "==> just check-remote: fmt, clippy, nextest, and doctests on the builder"
 	# Do not realize the quality derivation.
-	ssh -o BatchMode=yes ${NIX_SSHOPTS} "${ssh_spec}" "bash -s" <<-'GROK_CHECK_REMOTE_SCRIPT'
+	ssh -o BatchMode=yes ${NIX_SSHOPTS} "${ssh_spec}" "GROK_CHECK_REMOTE_FORCE=${GROK_CHECK_REMOTE_FORCE:-0} bash -s" <<-'GROK_CHECK_REMOTE_SCRIPT'
 	set -euo pipefail
+	GROK_CHECK_REMOTE_FORCE="${GROK_CHECK_REMOTE_FORCE:-0}"
 	mkdir -p /home/nixbuilder/grok-oss-target
+	mkdir -p /home/nixbuilder/grok-oss-target/check-remote-cache
+	cd /home/nixbuilder/grok-oss-src
+	# Content hash skips .git, target, and the install git-sha stamp.
+	cache_key="$(
+	  {
+	    printf 'v1\n'
+	    uname -s -m
+	    while IFS= read -r -d '' rel; do
+	      printf '%s\0' "${rel}"
+	      if [[ -L "${rel}" ]]; then
+	        readlink -- "${rel}"
+	        printf '\0'
+	      else
+	        cat -- "${rel}"
+	        printf '\0'
+	      fi
+	    done < <(LC_ALL=C find . \( -name .git -o -name target -o -name .grok-git-sha \) -prune -o \( -type f -o -type l \) -print0 | LC_ALL=C sort -z)
+	  } | sha256sum | awk '{print $1}'
+	)"
+	cache_file="/home/nixbuilder/grok-oss-target/check-remote-cache/${cache_key}.txt"
+	if [[ "${GROK_CHECK_REMOTE_FORCE}" != "1" && -s "${cache_file}" ]]; then
+	  cp -f "${cache_file}" /home/nixbuilder/grok-oss-target/quality-summary.txt
+	  echo "==> just check-remote: cache_hit=1 cache_key=${cache_key} (set GROK_CHECK_REMOTE_FORCE=1 to force full re-run)"
+	  exit 0
+	fi
 	cat > /home/nixbuilder/grok-oss-target/run-quality.sh <<-'GROK_CHECK_REMOTE_QUALITY'
 	set -euo pipefail
 	cd /home/nixbuilder/grok-oss-src
@@ -850,6 +876,13 @@ check-remote:
 	GROK_CHECK_REMOTE_QUALITY
 	cd /home/nixbuilder/grok-oss-src
 	nix develop 'path:/home/nixbuilder/grok-oss-src' -c bash /home/nixbuilder/grok-oss-target/run-quality.sh
+	cache_tmp="$(mktemp /home/nixbuilder/grok-oss-target/check-remote-cache/tmp.XXXXXX)"
+	{
+	  echo "cache_key=${cache_key}"
+	  echo "cached_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+	  cat /home/nixbuilder/grok-oss-target/quality-summary.txt
+	} > "${cache_tmp}"
+	mv -f "${cache_tmp}" "${cache_file}"
 	GROK_CHECK_REMOTE_SCRIPT
 	echo "==> just check-remote: quality receipt"
 	ssh -o BatchMode=yes ${NIX_SSHOPTS} "${ssh_spec}" "cat /home/nixbuilder/grok-oss-target/quality-summary.txt"
@@ -3559,10 +3592,10 @@ install:
     fi
     remote_src="/home/nixbuilder/grok-oss-src"
     echo "==> just install: rsync filtered source to the builder"
-    ssh -o BatchMode=yes ${NIX_SSHOPTS} "${ssh_spec}" "mkdir -p ${remote_src}"
+    ssh -o BatchMode=yes ${NIX_SSHOPTS} "${ssh_spec}" "mkdir -p ${remote_src} /home/nixbuilder/grok-oss-gcroots"
     rsync -a --delete --exclude target -e "ssh -o BatchMode=yes ${NIX_SSHOPTS}" "${snapshot}/" "${ssh_spec}:${remote_src}/"
     echo "==> just install: nix build grok-oss-remote on the builder"
-    build_out="$(ssh -o BatchMode=yes ${NIX_SSHOPTS} "${ssh_spec}" "nix build --cores $(just builder_cores) --no-link --print-out-paths 'path:/home/nixbuilder/grok-oss-src#grok-oss-remote'")"
+    build_out="$(ssh -o BatchMode=yes ${NIX_SSHOPTS} "${ssh_spec}" "nix build --cores $(just builder_cores) --out-link /home/nixbuilder/grok-oss-gcroots/grok-oss-remote --print-out-paths 'path:/home/nixbuilder/grok-oss-src#grok-oss-remote'")"
     store_lines="$(printf '%s\n' "${build_out}" | grep -c '^/nix/store/' || true)"
     nonempty="$(printf '%s\n' "${build_out}" | grep -c . || true)"
     if [[ "${store_lines}" != "1" || "${nonempty}" != "1" ]]; then
@@ -3635,6 +3668,30 @@ install-dist: build-dist
 # Same GC-root wrapProgram wrapper as install. Do not strip the wrapper.
 install-nix:
     just install
+
+# Manual after a merged PR. Removes builder Nix GC roots, then runs
+# nix-collect-garbage on the builder. check-remote and install do not call this.
+gc-remote:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export GROK_REMOTE_PREFLIGHT_LABEL="just gc-remote"
+    just require_remote_builder
+    export GROK_NIX_BUILDERS_FILE="${GROK_NIX_BUILDERS_FILE:-$HOME/.config/nix/machines}"
+    known_hosts="${GROK_NIX_KNOWN_HOSTS:-$HOME/.ssh/known_hosts}"
+    extra_ssh="-o UserKnownHostsFile=${known_hosts} -o StrictHostKeyChecking=yes"
+    if [[ -n "${NIX_SSHOPTS:-}" ]]; then
+      export NIX_SSHOPTS="${NIX_SSHOPTS} ${extra_ssh}"
+    else
+      export NIX_SSHOPTS="${extra_ssh}"
+    fi
+    store_uri="$(awk '$1 ~ /^ssh-ng:/ { print $1; exit }' "${GROK_NIX_BUILDERS_FILE}")"
+    ssh_spec="${store_uri#ssh-ng://}"
+    ssh_spec="${ssh_spec%%\?*}"
+    if [[ -z "${ssh_spec}" || -z "${store_uri}" || "${store_uri}" != ssh-ng://* ]]; then
+      echo "just gc-remote: builders file has no ssh-ng destination" >&2
+      exit 2
+    fi
+    ssh -o BatchMode=yes ${NIX_SSHOPTS} "${ssh_spec}" "rm -f /home/nixbuilder/grok-oss-gcroots/*; nix-collect-garbage"
 
 check-limits-first-path:
     #!/usr/bin/env bash
@@ -3891,7 +3948,9 @@ test-install-gate:
       grep -qF 'git+file' "${argv_dump}" && fail "nix argv must not contain git+file"
       grep -qF 'grok-oss-install-src' "${argv_dump}" && fail "nix argv must not contain grok-oss-install-src"
       grep -q -- '--print-out-paths' "${argv_dump}" || fail "nix argv missing --print-out-paths"
-      grep -q -- '--no-link' "${argv_dump}" || fail "nix argv missing --no-link"
+      grep -q -- '--out-link' "${argv_dump}" || fail "nix argv missing --out-link"
+      grep -qF '/home/nixbuilder/grok-oss-gcroots/grok-oss-remote' "${argv_dump}" || fail "nix argv missing /home/nixbuilder/grok-oss-gcroots/grok-oss-remote"
+      grep -q -- '--no-link' "${argv_dump}" && fail "nix argv must not pass --no-link"
       [[ -s "${copy_dump}" ]] || fail "stub nix copy did not dump argv"
       grep -q -- '--from' "${copy_dump}" || fail "nix copy missing --from"
       [[ -s "${store_dump}" ]] || fail "stub nix-store did not dump argv"
@@ -3930,3 +3989,291 @@ test-install-gate:
     assert_nix_argv
 
     echo "test-install-gate: ok (a failed fmt, clippy, nextest, or doctest stops before nix build and install; a green run keeps grok-oss.prev 755 and installs the wrapper)"
+
+# Capture a live grok-oss session PNG, in-memory --ocr text, and --ansi rows
+# to a directory outside the git working tree. Product --ocr is tesseract-rs
+# 0.6.0. Do not call a system tesseract binary.
+#
+# Usage: just sudax-eyes [SESSION] [OUT_DIR]
+# SESSION: live session id (omit when only one live session exists).
+# OUT_DIR: defaults to ${TMPDIR:-/tmp}/sudax-eyes-<stamp>. Must be absolute
+# and outside the git working tree. An absolute first argument with no second
+# argument is OUT_DIR.
+[positional-arguments]
+sudax-eyes *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    root="{{ justfile_directory() }}"
+    session="${1:-}"
+    out="${2:-}"
+    if [[ -z "${out}" && "${session}" == /* ]]; then
+      out="${session}"
+      session=""
+    fi
+    if [[ -z "${out}" ]]; then
+      stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+      if [[ -n "${session}" ]]; then
+        safe="${session//[^A-Za-z0-9._-]/_}"
+        out="${TMPDIR:-/tmp}/sudax-eyes-${safe}-${stamp}"
+      else
+        out="${TMPDIR:-/tmp}/sudax-eyes-${stamp}"
+      fi
+    fi
+    if [[ "${out}" != /* ]]; then
+      echo "just sudax-eyes: OUT_DIR must be an absolute path outside the git working tree" >&2
+      exit 2
+    fi
+    git_root=""
+    if git -C "${root}" rev-parse --show-toplevel >/dev/null 2>&1; then
+      git_root="$(git -C "${root}" rev-parse --show-toplevel)"
+    fi
+    root_abs="$(realpath -m "${root}")"
+    out_abs="$(realpath -m "${out}")"
+    under_tree() {
+      local tree="$1"
+      local path="$2"
+      case "${path}" in
+        "${tree}"|"${tree}"/*) return 0 ;;
+      esac
+      return 1
+    }
+    if under_tree "${root_abs}" "${out_abs}"; then
+      echo "just sudax-eyes: OUT_DIR must not be inside the git working tree (${root_abs})" >&2
+      exit 2
+    fi
+    if [[ -n "${git_root}" ]]; then
+      git_abs="$(realpath -m "${git_root}")"
+      if under_tree "${git_abs}" "${out_abs}"; then
+        echo "just sudax-eyes: OUT_DIR must not be inside the git working tree (${git_abs})" >&2
+        exit 2
+      fi
+    fi
+    mkdir -p "${out_abs}"
+    png="${out_abs}/screen.png"
+    toon="${out_abs}/screen.toon"
+    ocr_file="${out_abs}/ocr.txt"
+    ansi_file="${out_abs}/ansi.txt"
+    bin="${GROK_OSS_BIN:-}"
+    if [[ -z "${bin}" ]]; then
+      if [[ -x "${HOME}/.cargo/bin/grok-oss" ]]; then
+        bin="${HOME}/.cargo/bin/grok-oss"
+      elif command -v grok-oss >/dev/null 2>&1; then
+        bin="$(command -v grok-oss)"
+      elif [[ -x "${root}/target/release/grok-oss" ]]; then
+        bin="${root}/target/release/grok-oss"
+      else
+        echo "just sudax-eyes: no grok-oss binary (just install, PATH, build release, or set GROK_OSS_BIN)" >&2
+        exit 2
+      fi
+    fi
+    # Product --ocr is in-memory tesseract-rs 0.6.0. Do not call a tesseract binary.
+    cmd=("${bin}" bus screen)
+    if [[ -n "${session}" ]]; then
+      cmd+=("${session}")
+    fi
+    cmd+=(--ocr --ansi --png "${png}")
+    "${cmd[@]}" >"${toon}"
+    extract_toon_quoted_field() {
+      local field="$1"
+      local src="$2"
+      local dest="$3"
+      : >"${dest}"
+      awk -v field="${field}" -v dest="${dest}" -v q='"' '
+        function unescape(s,    n, i, c, out, hex) {
+          n = length(s)
+          i = 1
+          out = ""
+          while (i <= n) {
+            c = substr(s, i, 1)
+            if (c == "\\" && i < n) {
+              i++
+              c = substr(s, i, 1)
+              if (c == "n") out = out "\n"
+              else if (c == "r") out = out "\r"
+              else if (c == "t") out = out "\t"
+              else if (c == "\\") out = out "\\"
+              else if (c == q) out = out q
+              else if (c == "u") {
+                hex = tolower(substr(s, i + 1, 4))
+                if (hex == "001b") {
+                  out = out sprintf("%c", 27)
+                  i += 4
+                } else {
+                  out = out "u"
+                }
+              } else out = out c
+            } else {
+              out = out c
+            }
+            i++
+          }
+          return out
+        }
+        function quote_closed(s,    n, i, c, esc) {
+          if (substr(s, 1, 1) != q) return 0
+          n = length(s)
+          esc = 0
+          for (i = 2; i <= n; i++) {
+            c = substr(s, i, 1)
+            if (esc) { esc = 0; continue }
+            if (c == "\\") { esc = 1; continue }
+            if (c == q) return 1
+          }
+          return 0
+        }
+        function inner_quoted(s,    n, i, c, esc, start, end) {
+          n = length(s)
+          start = 2
+          esc = 0
+          end = 0
+          for (i = 2; i <= n; i++) {
+            c = substr(s, i, 1)
+            if (esc) { esc = 0; continue }
+            if (c == "\\") { esc = 1; continue }
+            if (c == q) { end = i - 1; break }
+          }
+          if (end < start) return ""
+          return substr(s, start, end - start + 1)
+        }
+        function write_field(raw) {
+          printf "%s", unescape(inner_quoted(raw)) > dest
+          close(dest)
+        }
+        BEGIN { collecting = 0; raw = "" }
+        {
+          if (!collecting) {
+            if (index($0, field ":") != 1) next
+            rest = $0
+            sub(/^[^:]+:[[:space:]]*/, "", rest)
+            if (substr(rest, 1, 1) == q) {
+              raw = rest
+              collecting = 1
+              if (quote_closed(raw)) {
+                write_field(raw)
+                exit
+              }
+              next
+            }
+            printf "%s\n", rest > dest
+            close(dest)
+            exit
+          }
+          raw = raw $0
+          if (quote_closed(raw)) {
+            write_field(raw)
+            exit
+          }
+        }
+        END {
+          if (collecting && length(raw) > 0 && !quote_closed(raw)) {
+            write_field(raw q)
+          }
+        }
+      ' "${src}"
+    }
+    extract_toon_quoted_field ocr "${toon}" "${ocr_file}"
+    extract_toon_quoted_field ansi "${toon}" "${ansi_file}"
+    if [[ ! -s "${ansi_file}" ]]; then
+      extract_toon_quoted_field rows "${toon}" "${ansi_file}"
+    fi
+    rows_file="${out_abs}/rows.txt"
+    extract_toon_quoted_field rows "${toon}" "${rows_file}"
+    png_exists=no
+    if [[ -f "${png}" ]]; then
+      png_exists=yes
+    fi
+    ocr_nonempty=no
+    if [[ -s "${ocr_file}" ]]; then
+      ocr_nonempty=yes
+    fi
+    landmark_hits=0
+    for w in "HB-13" "grok-oss" "Surmount" "check-remote"; do
+      if grep -Fqi -- "${w}" "${ocr_file}"; then
+        landmark_hits=$((landmark_hits + 1))
+      fi
+    done
+    overlap_pct=0
+    expected_n=0
+    overlap_n=0
+    if [[ -s "${rows_file}" ]]; then
+      expected_words="$(grep -oE '[A-Za-z0-9][A-Za-z0-9._-]{2,}' "${rows_file}" | tr '[:upper:]' '[:lower:]' | sort -u || true)"
+      while IFS= read -r w; do
+        [[ -z "${w}" ]] && continue
+        expected_n=$((expected_n + 1))
+        if grep -Fqi -- "${w}" "${ocr_file}"; then
+          overlap_n=$((overlap_n + 1))
+        fi
+      done <<< "${expected_words}"
+      if [[ "${expected_n}" -gt 0 ]]; then
+        overlap_pct=$((overlap_n * 100 / expected_n))
+      fi
+    fi
+    ocr_first="$(head -n 1 "${ocr_file}" 2>/dev/null || true)"
+    rows_first="$(head -n 1 "${rows_file}" 2>/dev/null || true)"
+    ansi_first="$(head -n 1 "${ansi_file}" 2>/dev/null || true)"
+    # Painted context counter is the used-side NNNK in header chrome NNNK / NNNK
+    # from rows.txt, then ansi, then screen.toon rows, not a baked token.
+    # Compare that used-side token to OCR.
+    counter_pat='[0-9]+[Kk][[:space:]]*/[[:space:]]*[0-9]+[Kk]'
+    screen_counter=""
+    if [[ -n "${rows_first}" ]]; then
+      screen_counter="$(grep -oE "${counter_pat}" <<<"${rows_first}" | head -n 1 || true)"
+    fi
+    if [[ -z "${screen_counter}" && -s "${rows_file}" ]]; then
+      screen_counter="$(grep -oE "${counter_pat}" "${rows_file}" | head -n 1 || true)"
+    fi
+    if [[ -z "${screen_counter}" && -n "${ansi_first}" ]]; then
+      screen_counter="$(grep -oE "${counter_pat}" <<<"${ansi_first}" | head -n 1 || true)"
+    fi
+    if [[ -z "${screen_counter}" && -s "${ansi_file}" ]]; then
+      screen_counter="$(grep -oE "${counter_pat}" "${ansi_file}" | head -n 1 || true)"
+    fi
+    ocr_counter=""
+    if [[ -n "${ocr_first}" ]]; then
+      ocr_counter="$(grep -oE "${counter_pat}" <<<"${ocr_first}" | head -n 1 || true)"
+    fi
+    if [[ -z "${ocr_counter}" && -s "${ocr_file}" ]]; then
+      ocr_counter="$(grep -oE "${counter_pat}" "${ocr_file}" | head -n 1 || true)"
+    fi
+    screen_used=""
+    ocr_used=""
+    if [[ -n "${screen_counter}" ]]; then
+      screen_used="$(grep -oE '[0-9]+[Kk]' <<<"${screen_counter}" | head -n 1 || true)"
+    fi
+    if [[ -n "${ocr_counter}" ]]; then
+      ocr_used="$(grep -oE '[0-9]+[Kk]' <<<"${ocr_counter}" | head -n 1 || true)"
+    fi
+    counter_ok=yes
+    if [[ -n "${screen_used}" ]]; then
+      if [[ -n "${ocr_used}" ]]; then
+        screen_used_lc="$(tr '[:upper:]' '[:lower:]' <<<"${screen_used}")"
+        ocr_used_lc="$(tr '[:upper:]' '[:lower:]' <<<"${ocr_used}")"
+        if [[ "${ocr_used_lc}" != "${screen_used_lc}" ]]; then
+          counter_ok=no
+        fi
+      elif ! grep -Fqi -- "${screen_used}" "${ocr_file}"; then
+        counter_ok=no
+      fi
+    fi
+    ocr_garbage=no
+    if [[ "${ocr_nonempty}" != yes ]]; then
+      ocr_garbage=yes
+    elif ! grep -Fqi -- "HB-13" <<<"${ocr_first}"; then
+      ocr_garbage=yes
+    elif [[ "${landmark_hits}" -lt 4 ]]; then
+      ocr_garbage=yes
+    elif [[ "${counter_ok}" != yes ]]; then
+      ocr_garbage=yes
+    elif [[ "${expected_n}" -gt 0 && "${overlap_pct}" -lt 30 ]]; then
+      ocr_garbage=yes
+    fi
+    ansi_rows="$(wc -l <"${ansi_file}" | tr -d ' ')"
+    echo "just sudax-eyes: validation"
+    echo "  png: ${png} exists=${png_exists}"
+    echo "  ocr: ${ocr_file} nonempty=${ocr_nonempty} landmarks=${landmark_hits} overlap=${overlap_pct}% counter=${screen_used:-none}->${ocr_used:-none} garbage=${ocr_garbage}"
+    echo "  ansi: ${ansi_file} rows=${ansi_rows}"
+    echo "  toon: ${toon}"
+    if [[ "${ocr_garbage}" == yes ]]; then
+      echo "just sudax-eyes: OCR is garbage (need HB-13 on the first OCR line, HB-13, grok-oss, Surmount, check-remote, a context counter matching the painted screen rows, and word overlap vs screen.toon rows)" >&2
+      exit 1
+    fi

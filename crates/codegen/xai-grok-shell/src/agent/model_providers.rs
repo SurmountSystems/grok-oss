@@ -13,6 +13,7 @@ pub struct ModelProviderConfig {
     pub api_base_url: Option<String>,
     pub env_key: Option<EnvKeys>,
     pub api_key: Option<String>,
+    /// Optional protocol. `opencode_acp` / `opencode` select native ACP. Absent keeps the model default (Chat Completions). Not a Gemini or SpaceXAI alias.
     pub api_backend: Option<ApiBackend>,
     pub extra_headers: IndexMap<String, String>,
     /// Query parameters folded into every request URL; inherited by models.
@@ -198,6 +199,10 @@ impl ConfigModelOverride {
         merged.base_url = merged.base_url.or_else(|| base_url.clone());
         merged.api_base_url = merged.api_base_url.or_else(|| api_base_url.clone());
         merged.api_backend = merged.api_backend.or_else(|| api_backend.clone());
+        if let Some(backend) = merged.api_backend.as_ref() {
+            // Keep Messages / OpenCodeAcp on the model. Do not hop to xAI.
+            let _ = super::config::require_non_spacexsi_for_backend(backend);
+        }
         merged.max_request_bytes = merged.max_request_bytes.or(*max_request_bytes);
         // Inherited wholesale only when the model sets none of its own.
         if merged.context_window.is_none() && merged.context_windows.is_none() {
@@ -309,6 +314,7 @@ mod tests {
         assert!(model.info.context_windows.is_empty());
     }
 
+    #[cfg(feature = "anthropic")]
     #[test]
     fn model_inherits_provider_max_request_bytes() {
         let raw_config: toml::Value = toml::from_str(
@@ -1074,3 +1080,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "model_providers_anthropic_block_tests.rs"]
+mod anthropic_block_send_tests;

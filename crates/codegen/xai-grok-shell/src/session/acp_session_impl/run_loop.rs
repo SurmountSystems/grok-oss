@@ -738,8 +738,18 @@ pub(super) async fn run_session(
                         SessionCommand::SetToolOverrides { overrides } => {
                             session.set_tool_overrides(overrides);
                         }
-                        SessionCommand::Prompt { prompt_id, prompt_blocks, prompt_mode, artifact_upload_ctx, client_identifier, screen_mode, verbatim, traceparent, json_schema, send_now, unstick_retry, admission, tool_overrides_update, respond_to, prompt_admitted, persist_ack, parsed_prompt_tx } => {
+                        SessionCommand::Prompt { prompt_id, prompt_blocks, prompt_mode, artifact_upload_ctx, client_identifier, screen_mode, soft_plan_identity, verbatim, traceparent, json_schema, send_now, unstick_retry, admission, tool_overrides_update, respond_to, prompt_admitted, persist_ack, parsed_prompt_tx } => {
                             let origin = super::PromptOrigin::from_prompt_id(&prompt_id);
+                            if admission.is_none()
+                                && tool_overrides_update.is_none()
+                                && session.is_mid_turn_goal_clear(&origin, &prompt_blocks).await
+                            {
+                                session.clear_goal_mid_turn(&prompt_id, respond_to).await;
+                                if let Some(persist_ack) = persist_ack {
+                                    let _ = persist_ack.send(());
+                                }
+                                continue;
+                            }
                             let (actor_admitted, task_wake_fallback) = match admission {
                                 Some(admission) => {
                                     let fallback = session
@@ -807,6 +817,7 @@ pub(super) async fn run_session(
                                     artifact_tracker,
                                     client_identifier,
                                     screen_mode,
+                                    soft_plan_identity,
                                     verbatim,
                                     json_schema,
                                     send_now,
@@ -863,7 +874,7 @@ pub(super) async fn run_session(
                             responds_to,
                         } => {
                             let switch = crate::session::SessionModelSwitch {
-                                sampling_config,
+                                sampling_config: *sampling_config,
                                 use_concise,
                                 is_family_switch: false,
                                 apply_prompt_override,

@@ -114,6 +114,127 @@ struct CreditLimitCopy {
     card_action: crate::scrollback::blocks::CreditLimitCardAction,
 }
 
+/// Pool state used to describe a 402 without showing single-account billing copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PooledCreditLimit {
+    slots: usize,
+    healthy: usize,
+    earliest_reset_secs: Option<u64>,
+}
+
+/// Longest reset that is still described as a short cooldown.
+const POOLED_SHORT_COOLDOWN_SECS: u64 = 60;
+
+pub(super) fn pooled_credit_limit(error: Option<&str>) -> Option<PooledCreditLimit> {
+    let home = xai_dirs::resolve_grok_home();
+    let accounts = home.and_then(|home| {
+        let refused =
+            xai_grok_shell::session_bus::config::load_bus_config(&home).refused_sign_in_emails;
+        xai_grok_login::pooled_mode(&home, &refused)
+    });
+    if let Some(accounts) = accounts {
+        let now = jiff::Timestamp::now();
+        let mut healthy = 0;
+        let mut earliest: Option<u64> = None;
+        for account in &accounts {
+            if xai_grok_login::pool::slot_is_dead(&account.slot) {
+                continue;
+            }
+            match account.slot.reset_time {
+                Some(reset) if reset > now => {
+                    let secs = u64::try_from(reset.duration_since(now).as_secs())
+                        .unwrap_or(0)
+                        .max(1);
+                    earliest = Some(earliest.map_or(secs, |e| e.min(secs)));
+                }
+                _ => {
+                    healthy += 1;
+                }
+            }
+        }
+        return Some(PooledCreditLimit {
+            slots: accounts.len(),
+            healthy,
+            earliest_reset_secs: earliest,
+        });
+    }
+    // A remote shell reports the pool in its error even when this pager has no local pool.
+    if error.is_some_and(|e| e.contains("Every pool slot is out (")) {
+        return Some(PooledCreditLimit {
+            slots: 0,
+            healthy: 0,
+            earliest_reset_secs: None,
+        });
+    }
+    None
+}
+
+fn pool_wait_text(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs} s")
+    } else {
+        format!("{} min", secs.div_ceil(60))
+    }
+}
+
+impl PooledCreditLimit {
+    fn message(&self) -> String {
+        if self.healthy > 0 {
+            return format!(
+                "One account reached its usage limit, but {} of {} pool accounts are available. Try again to use the pool.",
+                self.healthy, self.slots
+            );
+        }
+        match self.earliest_reset_secs {
+            Some(secs) if secs <= POOLED_SHORT_COOLDOWN_SECS => format!(
+                "Pool accounts are cooling down briefly. The next one resets in {}. Try again then.",
+                pool_wait_text(secs)
+            ),
+            Some(secs) => format!(
+                "Every pool account is out of usage. The next one resets in {}. You can also sign in to another pool account with grok-oss login --pool.",
+                pool_wait_text(secs)
+            ),
+            None => "Every pool account is out of usage. Wait for a limit to reset, or sign in to a pool account again with grok-oss login --pool.".to_string(),
+        }
+    }
+}
+
+/// Show a pool-specific notice with Try Again. Never offers single-account purchases.
+pub(super) fn open_pooled_credit_limit(agent: &mut AgentView, pool: &PooledCreditLimit) {
+    use crate::views::question_view::{LocalQuestionKind, QuestionViewState};
+    use xai_grok_tools::implementations::grok_build::ask_user_question::{
+        Question, QuestionOption,
+    };
+    let message = pool.message();
+    if agent.question_view.is_some() {
+        agent.scrollback.push_block(RenderBlock::system(message));
+        return;
+    }
+    let question = Question {
+        question: message,
+        options: vec![QuestionOption {
+            label: "Try Again".into(),
+            description: "Resubmit the last prompt using the account pool".into(),
+            preview: None,
+            id: Some(CREDIT_LIMIT_RETRY_OPTION_ID.into()),
+        }],
+        multi_select: Some(false),
+        id: None,
+    };
+    let stashed = agent.prompt.stash();
+    let state = QuestionViewState::new(
+        format!("credit-limit-upsell-{}", uuid::Uuid::new_v4()),
+        vec![question],
+        stashed,
+    )
+    .with_local_kind(LocalQuestionKind::CreditLimitUpsell {
+        choices: vec![xai_grok_telemetry::events::CreditLimitChoice::RetryLastPrompt],
+    })
+    .with_no_freeform();
+    agent.install_local_question(state);
+    agent.prompt.set_text("");
+}
+
 /// Open the credit-limit upsell on the given agent.
 /// Non-max-tier: question modal with Upgrade tier, buy-credits or PAYG, and Try Again.
 /// URL options carry the target in `id` so the submit handler is position-independent.
@@ -127,6 +248,11 @@ pub(super) fn open_credit_limit_upsell(
     use xai_grok_tools::implementations::grok_build::ask_user_question::{
         Question, QuestionOption,
     };
+
+    if let Some(pool) = pooled_credit_limit(None) {
+        open_pooled_credit_limit(agent, &pool);
+        return;
+    }
 
     let copy = match mode {
         CreditLimitUpsellMode::UnifiedCredits => CreditLimitCopy {

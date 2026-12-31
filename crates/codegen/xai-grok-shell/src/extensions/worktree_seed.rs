@@ -352,6 +352,8 @@ mod tests {
             .env("GIT_AUTHOR_EMAIL", "t@x")
             .env("GIT_COMMITTER_NAME", "t")
             .env("GIT_COMMITTER_EMAIL", "t@x")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .expect("git runs");
         assert!(
@@ -366,6 +368,8 @@ mod tests {
         let out = std::process::Command::new("git")
             .args(args)
             .current_dir(cwd)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .expect("git runs");
         assert!(out.status.success(), "git {args:?} failed");
@@ -561,13 +565,8 @@ mod tests {
     }
 
     fn install_post_checkout_hook(clone: &Path, script: &str) {
-        let hooks =
-            Path::new(&git_stdout(clone, &["rev-parse", "--git-path", "hooks"])).to_path_buf();
-        let hooks = if hooks.is_absolute() {
-            hooks
-        } else {
-            clone.join(hooks)
-        };
+        // Pin hooks inside the fixture clone so a host core.hooksPath is not written (GitHub #361).
+        let hooks = clone.join("worktree-seed-test-hooks");
         std::fs::create_dir_all(&hooks).unwrap();
         let hook = hooks.join("post-checkout");
         std::fs::write(&hook, script).unwrap();
@@ -576,6 +575,85 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        let hooks_abs = dunce::canonicalize(&hooks).unwrap();
+        let hooks_str = hooks_abs.to_str().expect("hooks path utf-8");
+        git(clone, &["config", "core.hooksPath", hooks_str]);
+        let resolved = git_stdout(clone, &["rev-parse", "--git-path", "hooks"]);
+        let resolved_path = Path::new(&resolved);
+        let resolved_abs = if resolved_path.is_absolute() {
+            resolved_path.to_path_buf()
+        } else {
+            clone.join(resolved_path)
+        };
+        let resolved_canon = dunce::canonicalize(&resolved_abs).unwrap();
+        let clone_canon = dunce::canonicalize(clone).unwrap();
+        assert!(
+            resolved_canon.starts_with(&clone_canon),
+            "resolved hooks path must stay inside the fixture clone: {} vs {}",
+            resolved_canon.display(),
+            clone_canon.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn install_post_checkout_hook_never_writes_to_global_hooks_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = tempfile::tempdir().unwrap();
+        let sentinel_hooks = dunce::canonicalize(sentinel.path()).unwrap();
+        let gitconfig = dir.path().join("hostile.gitconfig");
+        let hooks_str = sentinel_hooks.to_str().expect("sentinel utf-8");
+        std::fs::write(
+            &gitconfig,
+            format!("[core]\n\thooksPath = \"{hooks_str}\"\n"),
+        )
+        .unwrap();
+        let _global = xai_grok_test_support::EnvGuard::set("GIT_CONFIG_GLOBAL", &gitconfig);
+
+        let (_upstream, clone) = upstream_and_clone(dir.path());
+        let marker = dir.path().join("hook-ran");
+        let script = format!("#!/bin/sh\ntouch '{}'\n", marker.display());
+        install_post_checkout_hook(&clone, &script);
+
+        assert!(
+            !sentinel_hooks.join("post-checkout").exists(),
+            "global core.hooksPath sentinel must stay untouched"
+        );
+        let sentinel_entries: Vec<_> = std::fs::read_dir(&sentinel_hooks).unwrap().collect();
+        assert!(
+            sentinel_entries.is_empty(),
+            "sentinel directory must stay empty, got {sentinel_entries:?}"
+        );
+
+        let resolved = git_stdout(&clone, &["rev-parse", "--git-path", "hooks"]);
+        let resolved_path = Path::new(&resolved);
+        let resolved_abs = if resolved_path.is_absolute() {
+            resolved_path.to_path_buf()
+        } else {
+            clone.join(resolved_path)
+        };
+        let resolved_canon = dunce::canonicalize(&resolved_abs).unwrap();
+        let clone_canon = dunce::canonicalize(&clone).unwrap();
+        assert!(
+            resolved_canon.starts_with(&clone_canon),
+            "resolved hooks path must stay inside the fixture: {}",
+            resolved_canon.display()
+        );
+        assert!(
+            resolved_canon.join("post-checkout").exists(),
+            "fixture-local post-checkout hook must be written"
+        );
+
+        let wt = dir.path().join("wt");
+        git(
+            &clone,
+            &["worktree", "add", "-q", "--detach", wt.to_str().unwrap()],
+        );
+        checkout_branch(&wt, "devbot/wt-361", None)
+            .await
+            .expect("branch created");
+        assert!(marker.exists(), "fixture-local post-checkout hook must run");
     }
 
     #[cfg(unix)]

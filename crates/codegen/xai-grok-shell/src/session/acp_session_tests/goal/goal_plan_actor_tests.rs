@@ -646,3 +646,6 @@ async fn after_planned_plan_file_later_goal_reminder_names_the_current_planned_w
         })
         .await;
 }
+
+#[path = "mid_turn_goal_clear_tests.rs"]
+mod mid_turn_goal_clear_tests;

@@ -69,6 +69,7 @@ const ERROR_CODES: &[&str] = &[
     "withheld",
     "text_too_large",
     "transcript_too_large",
+    "look_too_large",
     "unknown_turn",
     "no_session",
     "no_transcript",

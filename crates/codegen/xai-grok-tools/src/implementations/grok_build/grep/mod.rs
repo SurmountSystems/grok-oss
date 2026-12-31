@@ -18,7 +18,7 @@ use crate::implementations::grok_build::grep::card::{
 use crate::implementations::grok_build::grep::offer::{
     GrepSource, ResolvedSource, content_search_request,
 };
-use crate::implementations::grok_build::grep::rg_runner::{RgArgs, RgRunner};
+use crate::implementations::grok_build::grep::rg_runner::RgArgs;
 use crate::types::output::GrepSearchOutput;
 #[allow(unused_imports)]
 use crate::types::resources::{
@@ -353,6 +353,7 @@ impl xai_tool_runtime::Tool for GrepTool {
             config,
             stdout_buf,
             exit_code,
+            stdout_truncated,
         } = match prepare_grep(&ctx, &input).await? {
             GrepStep::Ready(ready) => ready,
             GrepStep::Early(out) => return Ok(early_return(out)),
@@ -365,6 +366,26 @@ impl xai_tool_runtime::Tool for GrepTool {
         tracing::Span::current().record("effective_head_limit", config.effective_head_limit as u64);
         let (mut rg, deadline) = match source.resolve(&config, &tracing::Span::current()).await {
             ResolvedSource::Rg { rg, deadline } => (*rg, deadline),
+            ResolvedSource::Embedded => {
+                let (_, output) = finalize_embedded_grep(
+                    stdout_buf,
+                    stdout_truncated,
+                    exit_code,
+                    &config,
+                    CappedOutput::new(&config),
+                );
+                let wall_ms = started.elapsed().as_millis() as u64;
+                tracing::Span::current().record("wall_ms", wall_ms);
+                tracing::Span::current().record("early_kill", false);
+                tracing::info!(
+                    wall_ms,
+                    early_kill = false,
+                    effective_head_limit = config.effective_head_limit,
+                    exit_code = output.exit_code,
+                    "grep finished"
+                );
+                return Ok(output);
+            }
             ResolvedSource::Answered(answer) => {
                 let (_, output) = answer.into_card(CappedOutput::new(&config), &config);
                 let wall_ms = started.elapsed().as_millis() as u64;
@@ -466,6 +487,7 @@ fn grep_progress_stream(
             config,
             stdout_buf,
             exit_code,
+            stdout_truncated,
         } = match prepare_grep(&ctx, &input).await
         {
             Ok(GrepStep::Ready(ready)) => ready,
@@ -488,6 +510,32 @@ fn grep_progress_stream(
         span.record("effective_head_limit", config.effective_head_limit as u64);
         let (mut rg, deadline_at) = match source.resolve(&config, &span).await {
             ResolvedSource::Rg { rg, deadline } => (*rg, deadline),
+            ResolvedSource::Embedded => {
+                let (deltas, output) = finalize_embedded_grep(
+                    stdout_buf,
+                    stdout_truncated,
+                    exit_code,
+                    &config,
+                    CappedOutput::streaming(spec, &config),
+                );
+                for p in deltas {
+                    yield xai_tool_runtime::ToolStreamItem::Progress(p);
+                }
+                let wall_ms = stream_started.elapsed().as_millis() as u64;
+                span.record("wall_ms", wall_ms);
+                span.record("early_kill", false);
+                span.in_scope(|| {
+                    tracing::info!(
+                        wall_ms,
+                        early_kill = false,
+                        effective_head_limit = config.effective_head_limit,
+                        exit_code = output.exit_code,
+                        "grep finished"
+                    );
+                });
+                yield xai_tool_runtime::ToolStreamItem::Terminal(Ok(output));
+                return;
+            }
             ResolvedSource::Answered(answer) => {
                 let (deltas, output) =
                     answer.into_card(CappedOutput::streaming(spec, &config), &config);
@@ -611,12 +659,13 @@ fn grep_progress_stream(
     })
 }
 
-/// A spawned ripgrep or an offered search, plus the resolved formatting config.
+/// An offered search or in-process search bytes, plus formatting config.
 struct GrepReady {
     source: GrepSource,
     config: GrepFormatConfig,
     stdout_buf: Vec<u8>,
     exit_code: i32,
+    stdout_truncated: bool,
 }
 
 /// Outcome of [`prepare_grep`]: either a source to read, or a fully
@@ -627,7 +676,31 @@ enum GrepStep {
     Early(GrepSearchOutput),
 }
 
-/// Resolve resources, then take the file system's offer or spawn ripgrep; `Early`
+/// Project in-process `rg --heading` bytes through the same caps as a sidecar read.
+fn finalize_embedded_grep(
+    stdout_buf: Vec<u8>,
+    stdout_truncated: bool,
+    exit_code: i32,
+    config: &GrepFormatConfig,
+    mut output: CappedOutput<'_>,
+) -> (Vec<xai_tool_runtime::ToolProgress>, GrepSearchOutput) {
+    let accepted = output.accept(&stdout_buf);
+    let mut deltas = accepted.deltas;
+    if let Some(progress) = output.finish() {
+        deltas.push(progress);
+    }
+    let is_truncated = stdout_truncated || matches!(accepted.fill, Fill::Overflowed);
+    let card = finalize_grep(
+        output.into_bytes(),
+        is_truncated,
+        Vec::new(),
+        exit_code,
+        config,
+    );
+    (deltas, card)
+}
+
+/// Resolve resources, then take the file system's offer or search in-process; `Early`
 /// for pre-read short-circuits. Shared by `run` and `execute`.
 async fn prepare_grep(
     ctx: &xai_tool_runtime::ToolCallContext,
@@ -703,6 +776,14 @@ async fn prepare_grep(
         }));
     }
 
+    // A NUL in the pattern used to fail Command spawn with exit -1.
+    if input.pattern.contains('\0') {
+        return Ok(GrepStep::Early(spawn_failure_output(&std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "nul byte found in provided data",
+        ))));
+    }
+
     let root_kind = match &root_metadata {
         Some(Ok(metadata)) if metadata.is_dir() => RootKind::Directory,
         Some(Ok(metadata)) if metadata.is_file() => RootKind::File,
@@ -722,29 +803,32 @@ async fn prepare_grep(
         .cloned()
         .chain(deny_read_globs.iter().map(|deny| format!("!{deny}")))
         .collect();
-    let args = RgArgs {
-        program: rg_path()?,
-        input,
-        output_mode: &output_mode,
-        root: &workdir,
-        globs: &globs,
-    };
+    // Offer lookup does not need a sidecar binary path. `PathBuf::new` is a
+    // placeholder: `content_search_request` never reads `RgArgs::program`.
     let offer = file_system.and_then(|file_system| {
+        let args = RgArgs {
+            program: std::path::PathBuf::new(),
+            input,
+            output_mode: &output_mode,
+            root: &workdir,
+            globs: &globs,
+        };
         let request = content_search_request(&args, root_kind, effective_head_limit)?;
         let job = file_system.offer_content_search(&request)?;
         Some((job, request))
     });
-    let rg_command = args.into_command();
     let source = match offer {
-        Some((job, request)) => GrepSource::Offered {
-            job,
-            request,
-            rg_command,
-        },
-        None => match RgRunner::spawn(rg_command) {
-            Ok(rg) => GrepSource::Rg(rg),
-            Err(error) => return Ok(GrepStep::Early(spawn_failure_output(&error))),
-        },
+        Some((job, request)) => {
+            let args = RgArgs {
+                program: rg_path()?,
+                input,
+                output_mode: &output_mode,
+                root: &workdir,
+                globs: &globs,
+            };
+            GrepSource::offered(job, request, args.into_command())
+        }
+        None => GrepSource::Embedded,
     };
 
     // Resolve truncation settings from tool-specific Params (static config; no
@@ -833,6 +917,7 @@ async fn prepare_grep(
         },
         stdout_buf: out.bytes,
         exit_code,
+        stdout_truncated: out.truncated,
     }))
 }
 
