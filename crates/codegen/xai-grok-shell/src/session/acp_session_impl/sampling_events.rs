@@ -22,6 +22,14 @@ pub(crate) fn overlay_inference_retry_destination_slot(
 }
 
 impl SessionActor {
+    /// Append `phase_changed` only when `phase` differs from the last written jsonl phase.
+    fn emit_phase_changed(&self, phase: crate::session::events::Phase) {
+        if self.events.last_emitted_phase() == Some(phase) {
+            return;
+        }
+        self.emit_event(crate::session::events::Event::PhaseChanged { phase });
+    }
+
     async fn send_thought_chunk(&self, text: String, chunk_index: u64) {
         self.send_update(
             acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(acp::ContentBlock::Text(
@@ -220,11 +228,8 @@ impl SessionActor {
                     self.record_turn_first_token(Some(&request_id));
                     self.record_turn_first_meaningful_output(Some(&request_id));
 
-                    // The phase change is emitted alongside each text delta so the UI flips to "streaming text" the moment content starts arriving
-                    // The `PhaseChanged` event itself is idempotent on the consumer side
-                    self.emit_event(crate::session::events::Event::PhaseChanged {
-                        phase: crate::session::events::Phase::StreamingText,
-                    });
+                    // Flip to streaming_text on the first text delta; later deltas of the same phase are not written
+                    self.emit_phase_changed(crate::session::events::Phase::StreamingText);
                     self.send_update(
                         acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
                             acp::ContentBlock::Text(acp::TextContent::new(text)),
@@ -256,18 +261,14 @@ impl SessionActor {
                     // Reasoning is a token (ttft) but not meaningful output (ttfm).
                     self.record_turn_first_token(Some(&request_id));
 
-                    self.emit_event(crate::session::events::Event::PhaseChanged {
-                        phase: crate::session::events::Phase::StreamingReasoning,
-                    });
+                    self.emit_phase_changed(crate::session::events::Phase::StreamingReasoning);
                     self.send_thought_chunk(text, chunk_index).await;
                 }
                 SamplingChannel::Narration => {
                     // Not appended to the capture. The capture already recorded these deltas as reasoning
                     self.record_turn_first_meaningful_output(Some(&request_id));
 
-                    self.emit_event(crate::session::events::Event::PhaseChanged {
-                        phase: crate::session::events::Phase::StreamingText,
-                    });
+                    self.emit_phase_changed(crate::session::events::Phase::StreamingText);
                     // A complete block, unlike streaming text deltas: paragraph breaks on both sides keep it
                     // from gluing onto response text or a sibling narration sharing the message entry
                     // (markdown rendering collapses the extra blank lines)
@@ -619,6 +620,14 @@ impl SessionActor {
 #[cfg(test)]
 #[path = "sampling_events_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "sampling_events_phase_changed_tests.rs"]
+mod phase_changed_tests;
+
+#[cfg(test)]
+#[path = "phase_changed_silent_idle.rs"]
+mod phase_changed_silent_idle;
 
 #[cfg(test)]
 mod pooled_failover_382_overlay_tests {

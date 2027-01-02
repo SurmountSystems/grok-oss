@@ -956,13 +956,22 @@ pub(super) fn handle_session_notification_with_origin(
             {
                 crate::app::subagent::enrich_from_meta(info, &agent.session.cwd, sid.0.as_ref());
             }
+            let host_exited = agent
+                .subagent_sessions
+                .get(&child_session_id)
+                .is_some_and(|info| info.finished || info.is_finished());
+            let child_state = if host_exited {
+                AgentState::Idle
+            } else {
+                AgentState::TurnRunning
+            };
             let (effective_child_cwd, effective_is_worktree) = derive_child_cwd(
                 &agent.session.cwd,
                 agent.subagent_sessions.get(&child_session_id),
             );
             let labels = &agent.session.tracker.subagent_labels;
             if let Some(child_view) = agent.subagent_views.get_mut(&child_session_id) {
-                child_view.session.state = AgentState::TurnRunning;
+                child_view.session.state = child_state;
                 if is_new_attempt {
                     child_view.session.tracker = AcpUpdateTracker::sharing_labels(labels);
                 }
@@ -972,7 +981,7 @@ pub(super) fn handle_session_notification_with_origin(
                     acp_tx: agent.session.acp_tx.clone(),
                     session_id: Some(acp::SessionId::new(child_session_id.clone())),
                     models: agent.session.models.clone(),
-                    state: AgentState::TurnRunning,
+                    state: child_state,
                     tracker: AcpUpdateTracker::sharing_labels(labels),
                     cwd: effective_child_cwd,
                     is_worktree: effective_is_worktree,

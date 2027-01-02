@@ -361,3 +361,53 @@ fn enrichment_reads_prompt_and_paths_from_meta_json() {
         );
     }
 }
+
+/// Resume-ghost contract: `enrich_from_meta` must honor host-exit
+/// `meta.json` (`completed` / `cancelled`) instead of leaving a live
+/// unfinished row with a climbing 0s clock.
+#[test]
+fn enrich_from_meta_honors_resume_ghost_host_exit_status_and_duration() {
+    let cwd = std::path::Path::new("/tmp");
+    for (status, duration_ms) in [("completed", 4321u64), ("cancelled", 999u64)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let session_id = format!("sess-resume-ghost-{status}");
+        let dir = setup_enrichment_dir(tmp.path(), cwd, &session_id);
+        write_meta_json(
+            &dir,
+            "sa-resume-ghost",
+            &format!(r#"{{"prompt":"old L2","status":"{status}","duration_ms":{duration_ms}}}"#),
+        );
+        let mut info = make_info();
+        info.subagent_id = "sa-resume-ghost".into();
+        info.finished = false;
+        info.status = None;
+        info.attempt.status = None;
+        info.attempt.duration_ms = None;
+        enrich_from_meta_with_home(&mut info, tmp.path(), cwd, &session_id);
+        assert!(
+            info.finished || info.is_finished(),
+            "enrich_from_meta must finish a {status} host-exit row, got finished={} lifecycle={:?}",
+            info.finished,
+            info.attempt.lifecycle
+        );
+        assert!(
+            !info.is_running(),
+            "enrich_from_meta must not leave a {status} host-exit row live"
+        );
+        assert_eq!(
+            info.status.as_deref().or(info.attempt.status.as_deref()),
+            Some(status),
+            "enrich_from_meta must honor meta.status={status}"
+        );
+        assert_eq!(
+            info.attempt.duration_ms,
+            Some(duration_ms),
+            "enrich_from_meta must honor meta.duration_ms={duration_ms}"
+        );
+        assert_eq!(
+            info.display_elapsed(),
+            std::time::Duration::from_millis(duration_ms),
+            "finished host-exit duration must freeze at meta.duration_ms, not spawn-wall 0s"
+        );
+    }
+}

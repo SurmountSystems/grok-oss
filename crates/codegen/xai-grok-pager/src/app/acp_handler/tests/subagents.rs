@@ -54,6 +54,107 @@
         assert_eq!(info.attempt.status.as_deref(), Some("cancelled"));
     }
 
+    /// Replay `subagent_spawned` with host-exit `meta.json` must finish the
+    /// row (not hide it), skip `TurnRunning` on the child, and leave look
+    /// with no live descendant. `bus look` is private in `bus_listen.rs`;
+    /// finished rows are the include_descendant skip. Do not add fields to
+    /// `SubagentAttemptInfo`.
+    #[test]
+    fn replayed_subagent_spawned_resume_ghost_completed_meta_is_not_live_unfinished() {
+        replayed_subagent_spawned_resume_ghost_host_exit("completed", 4321);
+    }
+
+    #[test]
+    fn replayed_subagent_spawned_resume_ghost_cancelled_meta_does_not_stamp_turn_running() {
+        replayed_subagent_spawned_resume_ghost_host_exit("cancelled", 999);
+    }
+
+    fn replayed_subagent_spawned_resume_ghost_host_exit(status: &str, duration_ms: u64) {
+        with_replay_disk_home(|home| {
+            let parent_sid = "sess-1";
+            let child_sid = format!("child-resume-ghost-{status}");
+            let sa_id = format!("sa-resume-ghost-{status}");
+            let sessions_dir = home
+                .join("sessions")
+                .join(urlencoding::encode("/tmp").as_ref())
+                .join(parent_sid)
+                .join("subagents")
+                .join(&sa_id);
+            std::fs::create_dir_all(&sessions_dir).unwrap();
+            std::fs::write(
+                sessions_dir.join("meta.json"),
+                format!(
+                    r#"{{"prompt":"old L2","status":"{status}","duration_ms":{duration_ms}}}"#
+                ),
+            )
+            .unwrap();
+
+            let mut app = make_app_with_agent(parent_sid);
+            app.agents
+                .get_mut(&AgentId(0))
+                .unwrap()
+                .session
+                .loading_replay = true;
+
+            let spawned = subagent_ext_replay(
+                parent_sid,
+                serde_json::json!({
+                    "sessionUpdate": "subagent_spawned",
+                    "subagent_id": sa_id,
+                    "parent_session_id": parent_sid,
+                    "child_session_id": child_sid,
+                    "description": "old L2",
+                    "subagent_type": "general-purpose"
+                }),
+                "evt-resume-ghost-spawn",
+            );
+            handle_ext_notification(&spawned, &mut app);
+
+            let agent = app.agents.get(&AgentId(0)).unwrap();
+            let info = agent
+                .subagent_sessions
+                .get(child_sid.as_str())
+                .expect("replayed spawn must keep a row (finish it; do not hide it)");
+            assert!(
+                info.finished || info.is_finished(),
+                "replayed subagent_spawned with meta.status={status} must not insert a live unfinished row"
+            );
+            assert!(
+                !info.is_running(),
+                "replayed host-exit {status} must not stay is_running"
+            );
+            assert_eq!(
+                info.status.as_deref().or(info.attempt.status.as_deref()),
+                Some(status),
+                "replayed spawn must honor meta.status"
+            );
+            assert_eq!(
+                info.attempt.duration_ms,
+                Some(duration_ms),
+                "replayed spawn must honor meta.duration_ms"
+            );
+            assert_eq!(
+                info.display_elapsed(),
+                std::time::Duration::from_millis(duration_ms),
+                "TUI must freeze at host duration, not paint live 0s"
+            );
+            assert!(
+                crate::app::subagent::live_subagent_list(agent.subagent_sessions.values())
+                    .is_empty(),
+                "live Subagents list (bus subagents n) must be 0 for a host-exit ghost"
+            );
+            let child = agent
+                .subagent_views
+                .get(child_sid.as_str())
+                .expect("child view exists after spawn");
+            assert!(
+                !child.session.state.is_turn_running(),
+                "replayed host-exit spawn must not stamp TurnRunning, got {:?}",
+                child.session.state
+            );
+        });
+    }
+
     #[test]
     fn killing_a_stuck_orphan_records_the_shell_reported_status() {
         // The kill call carries the shell's terminal status: "cancelled" is the default when nothing was live, "completed" is a real terminal report

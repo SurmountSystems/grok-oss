@@ -1126,13 +1126,30 @@ impl SessionActor {
     /// like sampler `fail_over_to_healthy_slot` (IdleTimeout is not a
     /// `classify_pool_failure` hop). Does not hop to a console key. Marks the hung
     /// slot limited so reconstruct does not send it again. No-op when the pool
-    /// has fewer than two slots.
+    /// has fewer than two slots, or when idle/thinking has no streamed output,
+    /// no limited wait, and is not all-slots-out. After streamed output, hop even
+    /// if the hung slot is not yet limited. Live sampler key is `from`; reconstruct
+    /// must not keep resolving slot 1 and rotating 1→2.
     async fn hop_pooled_slot_after_idle_timeout(&self) {
         let mut config = self.reconstruct_sampling_config(false).await;
         if config.auth_pool.len() < 2 {
             return;
         }
-        let active = config.api_key.as_deref().unwrap_or("").trim().to_owned();
+        // Reconstruct ranked overlay can put slot 1 in `api_key` even after a hop.
+        let live = self
+            .sampler_handle
+            .live_api_key()
+            .filter(|key| !key.trim().is_empty());
+        let active = live
+            .or_else(|| {
+                config
+                    .api_key
+                    .as_ref()
+                    .filter(|key| !key.trim().is_empty())
+                    .cloned()
+            })
+            .unwrap_or_default();
+        let active = active.trim().to_owned();
         if active.is_empty() {
             return;
         }
@@ -1143,12 +1160,31 @@ impl SessionActor {
         else {
             return;
         };
+        let pool = xai_grok_login::pool::SuperGrokPool::open(xai_dirs::grok_home());
+        let now = jiff::Timestamp::now();
+        let slots = match pool.load_slots() {
+            Ok(slots) => slots,
+            Err(_) => return,
+        };
+        let limited: std::collections::HashSet<String> = slots
+            .iter()
+            .filter(|slot| slot.reset_time.is_some_and(|reset| reset > now))
+            .map(|slot| slot.user_id.clone())
+            .collect();
+        if limited.is_empty() {
+            let (streamed_output, _) = self.live_streamed_retry_fields();
+            if !streamed_output {
+                match pool.pick_failover(&[], now, |_| std::time::Duration::ZERO) {
+                    Err(xai_grok_login::pool::PoolError::AllLimited { .. }) => {}
+                    _ => return,
+                }
+            }
+        }
         let n = config.auth_pool.len();
         let next = (from + 1..n).chain(0..from).find(|&idx| {
-            config
-                .auth_pool
-                .get(idx)
-                .is_some_and(|entry| !entry.api_key.trim().is_empty())
+            config.auth_pool.get(idx).is_some_and(|entry| {
+                !entry.api_key.trim().is_empty() && !limited.contains(&entry.user_id)
+            })
         });
         let Some(idx) = next else {
             return;
@@ -1162,11 +1198,19 @@ impl SessionActor {
             .map(|entry| entry.user_id.clone())
             .filter(|id| !id.trim().is_empty())
         {
-            let _ = xai_grok_login::pool::SuperGrokPool::open(xai_dirs::grok_home())
-                .observe_limited_wait(
-                    &user_id,
-                    xai_grok_sampler::pool_failover::SERVER_ERROR_COOLDOWN,
+            if let Err(err) = pool.observe_limited_wait(
+                &user_id,
+                xai_grok_sampler::pool_failover::SERVER_ERROR_COOLDOWN,
+            ) {
+                xai_grok_telemetry::unified_log::warn(
+                    "shell.turn.silent_idle_pool_hop.observe_limited_wait",
+                    Some(self.session_info.id.0.as_ref()),
+                    Some(serde_json::json!({
+                        "error": err.to_string(),
+                        "from_slot": from + 1,
+                    })),
                 );
+            }
         }
         config
             .failover_api_keys
@@ -2415,7 +2459,8 @@ impl SessionActor {
                 },
             };
             format!(
-                "{detailed_message} Stopped after {MAX_RETRIES_AFTER_STREAMED_OUTPUT} retries ({suffix})."
+                "{detailed_message} Stopped after {} retries ({suffix}).",
+                transient.mid_stream_retries
             )
         } else {
             detailed_message
@@ -3480,6 +3525,10 @@ mod nested_edit_plus_l2_thought_only_turn_does_not_wedge_tests;
 #[cfg(test)]
 #[path = "../acp_session_tests/turn/silent_mid_thinking_idle_retry_tests.rs"]
 mod silent_mid_thinking_idle_retry_tests;
+
+#[cfg(test)]
+#[path = "../acp_session_tests/turn/hop_pooled_slot_idle_no_wait_tests.rs"]
+mod hop_pooled_slot_idle_no_wait_tests;
 
 #[cfg(test)]
 mod stream_drain_tests {

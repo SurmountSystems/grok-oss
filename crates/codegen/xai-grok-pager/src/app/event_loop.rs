@@ -2401,6 +2401,8 @@ pub(crate) async fn run(
                 // The reconcile queues image notices without dispatching an action
                 let notice_shown = app.flush_image_notices_if_root();
                 #[cfg(unix)]
+                crate::app::bus_listen::stamp_look_activity_clocks(&mut app);
+                #[cfg(unix)]
                 crate::app::bus_listen::publish_live_sessions(&app);
                 let bus_changed = crate::app::bus_adapter::poll(&mut app);
                 // Bus Enter parks SendPrompt on pending_effects. Terminal Enter
@@ -2423,9 +2425,14 @@ pub(crate) async fn run(
                 } else {
                     // AppView::tick already ORs bus chip pulses into ticked.
                     // request_chip_pulse is the fallback.
+                    let silent = silent_thinking_without_new_chunks(&app);
                     let ticked = app.tick() || bus_changed;
                     let pulse = super::bus_pulse_paint::take_any_pulse_paint(&mut app);
-                    if ticked || notice_shown {
+                    if silent && !bus_changed && !notice_shown && app.pending_effects.is_empty() {
+                        if pulse && bus_chip_pulse_screen_is_static(&app) {
+                            presenter.request_chip_pulse();
+                        }
+                    } else if ticked || notice_shown {
                         presenter.request(false);
                     } else if pulse && bus_chip_pulse_screen_is_static(&app) {
                         presenter.request_chip_pulse();
@@ -3330,10 +3337,69 @@ fn bus_chip_pulse_screen_is_static(app: &AppView) -> bool {
         .all(|agent| agent.session.state.is_idle())
 }
 
+fn agent_is_silent_thinking(agent: &crate::app::agent_view::AgentView) -> bool {
+    agent.session.state.is_turn_running()
+        && matches!(
+            agent.session.turn_activity(),
+            Some(crate::acp::tracker::TurnActivity::Thinking) | None
+        )
+}
+
+fn live_turn_keeps_fast_animation(agent: &crate::app::agent_view::AgentView) -> bool {
+    if agent.session.state.is_cancelling() {
+        return true;
+    }
+    if !agent.session.state.is_turn_running() {
+        return false;
+    }
+    !matches!(
+        agent.session.turn_activity(),
+        Some(crate::acp::tracker::TurnActivity::Thinking) | None
+    )
+}
+
+/// Thinking with no new chunks must not keep the ~30fps animation tick.
+/// Streaming, tools, cancel, and other Fast work still arm Fast.
+pub(crate) fn silent_thinking_without_new_chunks(app: &AppView) -> bool {
+    if app.scroll_state.has_active_stream()
+        || app.pending_action.is_some()
+        || app.gboom_active()
+        || app.minimal_state.needs_frames()
+    {
+        return false;
+    }
+    let mut any = false;
+    for agent in app.agents.values() {
+        if live_turn_keeps_fast_animation(agent) {
+            return false;
+        }
+        if agent_is_silent_thinking(agent) {
+            any = true;
+        }
+        for child in agent.subagent_views.values() {
+            if live_turn_keeps_fast_animation(child) {
+                return false;
+            }
+            if agent_is_silent_thinking(child) {
+                any = true;
+            }
+        }
+    }
+    any
+}
+
 /// Schedule the next animation tick when demanded and none is pending.
 pub(crate) fn schedule_tick(tick_at: &mut Option<Instant>, app: &AppView, interval: Duration) {
     if tick_at.is_none() {
-        let interval = match app.tick_demand() {
+        let demand = app.tick_demand();
+        let demand = if silent_thinking_without_new_chunks(app)
+            && demand == crate::app::app_view::TickDemand::Fast
+        {
+            crate::app::app_view::TickDemand::Slow
+        } else {
+            demand
+        };
+        let interval = match demand {
             crate::app::app_view::TickDemand::None => return,
             crate::app::app_view::TickDemand::Fast => match app.tick_interval_ceiling() {
                 Some(ceiling) => interval.min(ceiling),

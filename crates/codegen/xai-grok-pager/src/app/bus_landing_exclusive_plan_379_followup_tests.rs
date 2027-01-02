@@ -31,6 +31,8 @@ const CLIENT: &str = "elephant";
 const PLAN_SLASH: &str = "/plan update the auth gate please";
 const PLAN_DESC: &str = "update the auth gate please";
 const PLAN_BODY: &str = "# Auth gate\n\nUpdate the auth gate.\n";
+/// Ordinary prompt. Not exclusive `/plan`. Isolated Preview leftover stays leftover.
+const NON_PLAN_PROMPT: &str = "update the auth gate please";
 
 struct TempDir(tempfile::TempDir);
 
@@ -730,4 +732,123 @@ fn bus_type_stdin_submit_exclusive_plan_from_welcome_stamps_dock_open_and_touch_
         before_touch, after_touch,
         "ok plus unchanged Isolated Preview is FAIL; last-presented / bus screen / composer must change after touch revise; before={before_touch} after={after_touch}"
     );
+}
+
+/// HB-14: `bus type --stdin --submit` of a non-`/plan` prompt from Welcome
+/// must refresh last-presented / `bus screen` to the live transcript /
+/// thinking frame, not the pre-submit composer. Isolated Preview leftover
+/// stays leftover. Isolated Preview is not exclusive `/plan`. Do not reverse
+/// GitHub #379 / #381 dock_open + revise.
+#[test]
+#[serial(eyes_live_grok_home)]
+fn bus_type_stdin_submit_non_plan_from_welcome_refreshes_bus_screen_to_thinking_not_pre_submit_paint()
+ {
+    let runtime = TempDir::new("hb14-run");
+    let home = TempDir::new("hb14-home");
+    let state = TempDir::new("hb14-state");
+    let session_id = unique_session_id("hb14");
+    let _g1 = EnvGuard::set("GROK_HOME", &home);
+    let _g2 = EnvGuard::set("XDG_RUNTIME_DIR", &runtime);
+    let _g3 = EnvGuard::set("XDG_STATE_HOME", &state);
+    write_bus_config(&home, true);
+    let (mut app, home_id, _unbind) = welcome_home_connected(&runtime, &home, &session_id);
+    assert!(
+        matches!(app.active_view, ActiveView::Welcome),
+        "must start on Welcome landing, got {:?}",
+        app.active_view
+    );
+
+    let type_origin = format!("{session_id}-type");
+    act::type_text(act_request(
+        &runtime,
+        &home,
+        &state,
+        &session_id,
+        &type_origin,
+        NON_PLAN_PROMPT,
+    ))
+    .expect("bus type non-/plan prompt");
+    assert!(
+        crate::app::bus_adapter::poll(&mut app),
+        "first IPC: poll must drain type_text of {NON_PLAN_PROMPT} only"
+    );
+    let typed = app
+        .agents
+        .get(&home_id)
+        .expect("home after type")
+        .prompt
+        .text()
+        .to_string();
+    assert!(
+        typed.contains(NON_PLAN_PROMPT),
+        "hidden home composer must hold the non-/plan prompt before Enter; got {typed:?}"
+    );
+    let (_type_buf, type_text) = paint_and_publish(&mut app, &session_id);
+    assert!(
+        crate::app::bus_listen::last_presented_buffer_for(&session_id).is_some(),
+        "first last-presented snapshot must store after type IPC"
+    );
+    let frozen = stored_text(&session_id);
+    assert!(
+        frozen.contains(NON_PLAN_PROMPT) || type_text.contains(NON_PLAN_PROMPT),
+        "pre-submit last-presented / draw must hold the typed prompt; frozen={frozen:?}"
+    );
+
+    let key_origin = format!("{session_id}-key");
+    act::key(act_request(
+        &runtime,
+        &home,
+        &state,
+        &session_id,
+        &key_origin,
+        "Enter",
+    ))
+    .expect("bus Enter after non-/plan type --submit");
+    assert!(
+        crate::app::bus_adapter::poll(&mut app),
+        "second IPC: poll must drain Enter after non-/plan type"
+    );
+    {
+        let agent = app.agents.get_mut(&home_id).expect("home after Enter");
+        if !agent.session.state.is_turn_running() {
+            agent.session.state = AgentState::TurnRunning;
+        }
+        assert!(
+            !agent.exclusive_covering_is_open(),
+            "generic type --submit is not exclusive /plan; Isolated Preview leftover stays leftover"
+        );
+        assert!(
+            !agent.look_reports_plan_ready(),
+            "generic type --submit must not report plan_ready; Isolated Preview leftover stays leftover"
+        );
+    }
+    assert!(
+        !crate::app::bus_listen::last_presented_store_blocked(&app),
+        "bus type --stdin --submit of a non-/plan prompt must request last_presented refresh so bus screen is not frozen on the pre-submit paint"
+    );
+
+    let (draw_buf, draw) = paint_and_publish(&mut app, &session_id);
+    let stored_buf = stored_buffer(&session_id);
+    let stored = stored_text(&session_id);
+    let composer = app
+        .agents
+        .get(&home_id)
+        .expect("home after submit")
+        .prompt
+        .text()
+        .to_string();
+    let dump = format!("composer={composer:?} draw={draw:?} frozen={frozen:?} stored={stored:?}");
+    assert!(
+        composer.trim().is_empty(),
+        "composer must clear after type --submit / key Enter; {dump}"
+    );
+    assert_ne!(
+        stored, frozen,
+        "bus screen must refresh off the pre-submit paint to the live transcript / thinking frame; {dump}"
+    );
+    assert!(
+        !last_rows_text(&stored_buf, 4).contains(NON_PLAN_PROMPT),
+        "bus screen footer must show the cleared composer, not the pre-submit typed prompt; {dump}"
+    );
+    let _ = draw_buf;
 }

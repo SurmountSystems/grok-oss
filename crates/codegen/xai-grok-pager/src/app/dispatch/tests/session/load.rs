@@ -4095,3 +4095,98 @@ fn last_session_fork_child_stays_focused_not_empty_parent() {
         app.agents.len()
     );
 }
+
+/// After `loading_replay = false`, `SessionLoaded` must reconcile replayed
+/// unfinished spawn rows via `mark_finished_from_meta_if_host_exited`.
+/// Prefer finishing the row over hiding it in the TUI.
+#[test]
+fn session_loaded_reconciles_resume_ghost_via_mark_finished_from_meta_if_host_exited() {
+    struct ReplayHomeGuard;
+    impl Drop for ReplayHomeGuard {
+        fn drop(&mut self) {
+            crate::app::subagent::set_replay_grok_home_for_tests(None);
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    crate::app::subagent::set_replay_grok_home_for_tests(Some(home.path().to_path_buf()));
+    let _guard = ReplayHomeGuard;
+
+    let parent_sid = "test-session";
+    let child_sid = "child-resume-ghost-load";
+    let sa_id = "sa-resume-ghost-load";
+    let duration_ms = 4321u64;
+    let sessions_dir = home
+        .path()
+        .join("sessions")
+        .join(urlencoding::encode("/tmp").as_ref())
+        .join(parent_sid)
+        .join("subagents")
+        .join(sa_id);
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    std::fs::write(
+        sessions_dir.join("meta.json"),
+        format!(r#"{{"prompt":"old L2","status":"completed","duration_ms":{duration_ms}}}"#),
+    )
+    .unwrap();
+
+    let mut app = test_app_with_agent();
+    let id = AgentId(0);
+    {
+        let agent = app.agents.get_mut(&id).expect("test agent");
+        agent.session.loading_replay = true;
+        let mut info = crate::app::subagent::test_support::make_info();
+        info.subagent_id = sa_id.into();
+        info.child_session_id = child_sid.into();
+        info.description = "old L2".into();
+        info.finished = false;
+        info.from_occupancy_restore = false;
+        info.status = None;
+        info.attempt.status = None;
+        info.attempt.duration_ms = None;
+        agent.subagent_sessions.insert(child_sid.to_string(), info);
+    }
+
+    dispatch(
+        Action::TaskComplete(TaskResult::SessionLoaded {
+            agent_id: id,
+            session_id: acp::SessionId::new(parent_sid),
+            models: None,
+            modes: None,
+            code_restored: false,
+            restore_summary: None,
+            restore_degree: None,
+            running_prompt_id: None,
+            scheduler_background_loops: None,
+        }),
+        &mut app,
+    );
+
+    let agent = expect_agent(&app, id);
+    assert!(
+        !agent.session.loading_replay,
+        "SessionLoaded must clear loading_replay"
+    );
+    let info = agent
+        .subagent_sessions
+        .get(child_sid)
+        .expect("reconcile must finish the ghost row, not drop it");
+    assert!(
+        info.finished || info.is_finished(),
+        "SessionLoaded must call mark_finished_from_meta_if_host_exited, got finished={} lifecycle={:?}",
+        info.finished,
+        info.attempt.lifecycle
+    );
+    assert!(
+        !info.is_running(),
+        "reconciled host-exit ghost must not stay is_running"
+    );
+    assert_eq!(
+        info.status.as_deref().or(info.attempt.status.as_deref()),
+        Some("completed")
+    );
+    assert_eq!(info.attempt.duration_ms, Some(duration_ms));
+    assert!(
+        crate::app::subagent::live_subagent_list(agent.subagent_sessions.values()).is_empty(),
+        "after SessionLoaded, live Subagents n must be 0 for a completed meta ghost"
+    );
+}

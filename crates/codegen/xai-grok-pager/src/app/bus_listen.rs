@@ -51,6 +51,7 @@ struct IngestSessionCtx {
 thread_local! {
     static LISTENERS: RefCell<HashMap<String, SessionListener>> = RefCell::new(HashMap::new());
     static PREV_LOOK: RefCell<HashMap<String, SessionLookState>> = RefCell::new(HashMap::new());
+    static LAST_LOOK_ACTIVITY: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
     static INGEST_CTX: RefCell<HashMap<String, IngestSessionCtx>> = RefCell::new(HashMap::new());
     static IDENTITY_CACHES: RefCell<HashMap<String, ClientIdentityCache>> =
         RefCell::new(HashMap::new());
@@ -141,6 +142,9 @@ pub(crate) fn publish_live_sessions(app: &AppView) {
             PREV_LOOK.with(|prev| {
                 prev.borrow_mut().remove(id);
             });
+            LAST_LOOK_ACTIVITY.with(|prev| {
+                prev.borrow_mut().remove(id);
+            });
             INGEST_CTX.with(|ctx| {
                 ctx.borrow_mut().remove(id);
             });
@@ -169,10 +173,90 @@ fn last_presented_refresh_map() -> &'static Mutex<HashSet<String>> {
     LAST_PRESENTED_REFRESH.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// Exclusive `/plan` Enter while TurnRunning, and exclusive covering /
-/// `plan_ready` park, each request one extra last-presented store so
-/// `bus screen` is not frozen on the post-type composer frame.
-/// Isolated Preview leftover does not request this extra store.
+#[derive(Clone, PartialEq, Eq)]
+struct LastPresentedEpoch {
+    turn_running: bool,
+    prompt_id: Option<String>,
+}
+
+fn last_presented_epoch_map() -> &'static Mutex<HashMap<String, LastPresentedEpoch>> {
+    static LAST_PRESENTED_EPOCH: OnceLock<Mutex<HashMap<String, LastPresentedEpoch>>> =
+        OnceLock::new();
+    LAST_PRESENTED_EPOCH.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn last_presented_epoch(session_id: &str) -> Option<LastPresentedEpoch> {
+    last_presented_epoch_map()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(session_id).cloned())
+}
+
+fn record_last_presented_epoch(session_id: &str, agent: &AgentView) {
+    if session_id.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = last_presented_epoch_map().lock() {
+        map.insert(
+            session_id.to_owned(),
+            LastPresentedEpoch {
+                turn_running: agent.session.state.is_turn_running(),
+                prompt_id: agent.session.current_prompt_id.clone(),
+            },
+        );
+    }
+}
+
+fn forget_last_presented_epoch(session_id: &str) {
+    if let Ok(mut map) = last_presented_epoch_map().lock() {
+        map.remove(session_id);
+    }
+}
+
+/// Isolated Preview leftover must not auto-request the extra last-presented
+/// store. Exclusive covering still requests it on its own path.
+fn leftover_isolated_preview_skips_submit_last_presented_refresh(agent: &AgentView) -> bool {
+    if agent.exclusive_covering_is_open() {
+        return false;
+    }
+    agent.isolated_preview_shows_secondary_plan
+        || agent.docked_soft_plan_identity().is_some()
+        || agent.is_plan_viewer()
+}
+
+/// Generic bus type --submit starts a turn after a Welcome / idle paint.
+/// Arm one extra last-presented store so the bus screen is not that paint.
+/// Silent-thinking ticks after the first thinking viewport stay blocked.
+fn maybe_arm_last_presented_refresh_after_generic_submit(app: &AppView) {
+    for agent in app.agents.values() {
+        if leftover_isolated_preview_skips_submit_last_presented_refresh(agent) {
+            continue;
+        }
+        if !agent.session.state.is_turn_running() {
+            continue;
+        }
+        let Some(id) = agent.session.session_id.as_ref() else {
+            continue;
+        };
+        let id = id.to_string();
+        if id.is_empty() || last_presented_missing(&id) || last_presented_refresh_pending(&id) {
+            continue;
+        }
+        let already_for_this_turn = last_presented_epoch(&id).is_some_and(|epoch| {
+            epoch.turn_running && epoch.prompt_id == agent.session.current_prompt_id
+        });
+        if already_for_this_turn {
+            continue;
+        }
+        request_last_presented_refresh(&id);
+    }
+}
+
+/// Exclusive `/plan` Enter while TurnRunning, exclusive covering /
+/// `plan_ready` park, and generic bus type --submit each request one extra
+/// last-presented store so `bus screen` is not leftover Isolated Preview or
+/// the Welcome paint. Isolated Preview leftover does not request this extra
+/// store.
 pub(crate) fn request_last_presented_refresh(session_id: &str) {
     if session_id.is_empty() {
         return;
@@ -243,6 +327,7 @@ fn forget_session_screen_cache(session_id: &str) {
         presented.remove(session_id);
     }
     take_last_presented_refresh(session_id);
+    forget_last_presented_epoch(session_id);
     #[cfg(test)]
     {
         let mut work = eager_screen_work_counts()
@@ -372,11 +457,11 @@ fn any_live_turn_running(app: &AppView) -> bool {
 /// Stream and a running turn are not hard skips when no live session has a
 /// stored grid yet: ordinary `bus screen` is `no_presented` until one
 /// snapshot is published. One clone; later paints stay blocked.
-/// Exclusive `/plan` Enter while TurnRunning (GitHub #381) and exclusive
-/// covering / `plan_ready` park (GitHub #379) each request one extra store
-/// so `bus screen` is not frozen on the post-type composer frame. Later
-/// paints stay blocked. Isolated Preview leftover does not request that
-/// extra store.
+/// Exclusive `/plan` Enter while TurnRunning (GitHub #381), exclusive
+/// covering / `plan_ready` park (GitHub #379), and generic bus type --submit
+/// each request one extra store so `bus screen` is not leftover Isolated
+/// Preview or the Welcome paint. Later paints stay blocked. Isolated Preview
+/// leftover does not request that extra store.
 /// Paint stores the lightweight Buffer only. PNG/OCR wait for `--png` / `--ocr`.
 pub(crate) fn last_presented_store_blocked(app: &AppView) -> bool {
     if !has_bound_listeners() {
@@ -386,6 +471,7 @@ pub(crate) fn last_presented_store_blocked(app: &AppView) -> bool {
     if !g8_busy {
         return false;
     }
+    maybe_arm_last_presented_refresh_after_generic_submit(app);
     if any_live_session_last_presented_refresh(app) {
         return false;
     }
@@ -421,6 +507,7 @@ pub(crate) fn publish_last_presented_from_app(app: &AppView, buffer: &ratatui::b
         }
         let stored = stored.get_or_insert_with(|| Arc::new(buffer.clone()));
         store_last_presented_buffer(&id, Arc::clone(stored));
+        record_last_presented_epoch(&id, agent);
         set_session_screen_viewport(
             &id,
             super::bus_screen::viewport_from_buffer_inner(stored.as_ref(), false, false),
@@ -817,8 +904,10 @@ fn view_is_live_running(view: &AgentView) -> bool {
 }
 
 /// Occupancy-restore rows stay out unless that child view is running a turn or a background shell.
+/// Replayed host-exit from meta.json may finish the lifecycle while occupancy still
+/// stored `finished: false`. Align with `live_subagent_list` (`bus subagents` n).
 fn include_descendant(info: &SubagentInfo, view: Option<&AgentView>) -> bool {
-    if info.finished {
+    if !info.is_running() {
         return false;
     }
     if info.from_occupancy_restore {
@@ -1093,6 +1182,8 @@ fn look_state_from_agent(agent: &AgentView) -> SessionLookState {
         allowed_turns.drain(..start);
     }
     let live = look_live_from_agent(agent);
+    let state = l1_look_state_token(agent, &live);
+    let state_secs = look_state_secs(agent, &state);
     SessionLookState {
         turns: allowed_turns,
         goal: agent.goal_state.as_ref().map(|goal| goal.objective.clone()),
@@ -1104,10 +1195,58 @@ fn look_state_from_agent(agent: &AgentView) -> SessionLookState {
             .permission_queue
             .front()
             .map(|pending| pending.title.clone()),
-        state: l1_look_state_token(agent, &live),
+        state,
+        state_secs,
         descendants: live.descendants,
         bg_commands: live.bg_commands,
         ..SessionLookState::default()
+    }
+}
+
+/// Seconds on the current look activity. Prefer `activity_started_at`; fall
+/// back to `turn_started_at` when thinking left the activity clock unset.
+/// Do not use leftover Isolated Preview present time.
+fn look_state_secs(agent: &AgentView, state: &str) -> u64 {
+    match state {
+        "thinking" | "tool_running" | "children_running" => agent
+            .activity_started_at
+            .or(agent.turn_started_at)
+            .map(|at| at.elapsed().as_secs())
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Stamp `activity_started_at` for the current bus look state. Fill when
+/// unset; reset only when the look activity token changes.
+pub(crate) fn stamp_look_activity_clocks(app: &mut AppView) {
+    for agent in app.agents.values_mut() {
+        stamp_agent_look_activity_clock(agent);
+    }
+}
+
+fn stamp_agent_look_activity_clock(agent: &mut AgentView) {
+    let state = look_activity_state(agent);
+    let needs_clock = matches!(
+        state.as_str(),
+        "thinking" | "tool_running" | "children_running"
+    );
+    let id = agent_session_id(agent);
+    if id.is_empty() {
+        return;
+    }
+    let prev = LAST_LOOK_ACTIVITY.with(|map| map.borrow().get(&id).cloned());
+    if prev.as_deref() != Some(state.as_str()) {
+        LAST_LOOK_ACTIVITY.with(|map| {
+            map.borrow_mut().insert(id, state.clone());
+        });
+        if needs_clock && prev.is_some() {
+            agent.activity_started_at = Some(Instant::now());
+            return;
+        }
+    }
+    if needs_clock && agent.activity_started_at.is_none() {
+        agent.activity_started_at = agent.turn_started_at.or_else(|| Some(Instant::now()));
     }
 }
 
@@ -1497,6 +1636,9 @@ pub(crate) fn unbind_live_session(session_id: &str) {
         cell.borrow_mut().remove(session_id);
     });
     PREV_LOOK.with(|cell| {
+        cell.borrow_mut().remove(session_id);
+    });
+    LAST_LOOK_ACTIVITY.with(|cell| {
         cell.borrow_mut().remove(session_id);
     });
     INGEST_CTX.with(|cell| {
@@ -2521,6 +2663,51 @@ mod look_children_running_tests {
         assert!(look.bg_commands.is_empty());
     }
 
+    /// After Ghost, replayed host-exit from meta.json finishes the row
+    /// (`finished: true` on disk, Idle, not TurnRunning). Occupancy snapshots
+    /// still store `finished: false`; host-exit may land as lifecycle finished.
+    /// `bus subagents` n is 0. `bus look` must not stay `children_running`.
+    #[test]
+    fn look_state_is_not_children_running_when_bus_subagents_n_is_zero_after_replayed_rows_finished()
+     {
+        let started = instant_ago(15);
+        let mut info = nested_info("l2-replay-done", Some(L1), Some(1), started);
+        info.finished = false;
+        info.status = Some(Arc::from("completed"));
+        info.attempt.status = Some(Arc::from("completed"));
+        info.attempt.duration_ms = Some(4321);
+        info.set_finished_for_test(true);
+        let child = idle_agent("l2-replay-done");
+        assert!(
+            !child.session.state.is_turn_running(),
+            "replayed host-exit child must be Idle, not TurnRunning"
+        );
+        assert!(
+            info.finished || info.is_finished(),
+            "replayed meta.json host-exit must finish the row"
+        );
+        let mut l1 = idle_agent(L1);
+        attach(&mut l1, info, child);
+
+        assert!(
+            crate::app::subagent::live_subagent_list(l1.subagent_sessions.values()).is_empty(),
+            "bus subagents n must be 0 after replayed rows finished"
+        );
+        let look = look_state_from_agent(&l1);
+        assert_ne!(
+            look.state, "children_running",
+            "bus look must not report children_running when bus subagents n is 0 after replayed rows finished; got {}",
+            look.state
+        );
+        assert_eq!(look.state, "idle");
+        assert!(
+            look.descendants.is_empty(),
+            "finished replayed descendants must be skipped: {:?}",
+            look.descendants
+        );
+        assert!(look.bg_commands.is_empty());
+    }
+
     /// Occupancy-restore rows do not keep L1 at children_running unless that child is actually running.
     #[test]
     fn look_state_is_idle_when_only_an_occupancy_restore_row_remains() {
@@ -2817,6 +3004,93 @@ mod look_children_running_tests {
         bg_elapsed_near(look.bg_commands[3].elapsed_secs, l2a_bg);
         bg_elapsed_near(look.bg_commands[4].elapsed_secs, l3a_bg);
     }
+
+    /// HB-14: `bus look` `state_secs` must tick while L1 is thinking.
+    /// Injected Instant. No wall sleep. Must not stay 0 while mid-turn.
+    #[test]
+    fn look_state_secs_ticks_while_thinking() {
+        let started = instant_ago(7);
+        let mut agent = thinking_agent(L1);
+        agent.turn_started_at = Some(started);
+        // Product currently leaves activity_started_at unset on thinking.
+        agent.activity_started_at = None;
+        let look = look_state_from_agent(&agent);
+        assert_eq!(look.state, "thinking");
+        assert!(
+            look.state_secs > 0,
+            "state_secs must not stay 0 while thinking; got {}",
+            look.state_secs
+        );
+        elapsed_near(look.state_secs, started);
+    }
+
+    /// HB-14: `state_secs` ticks in `tool_running` from the current look state clock.
+    #[test]
+    fn look_state_secs_ticks_while_tool_running() {
+        let started = instant_ago(11);
+        let mut agent = tool_agent(L1, "read");
+        agent.turn_started_at = Some(started);
+        agent.activity_started_at = Some(started);
+        let look = look_state_from_agent(&agent);
+        assert_eq!(look.state, "tool_running");
+        assert!(
+            look.state_secs > 0,
+            "state_secs must not stay 0 while tool_running; got {}",
+            look.state_secs
+        );
+        elapsed_near(look.state_secs, started);
+    }
+
+    /// HB-14: `state_secs` ticks in `children_running` from the current look state.
+    #[test]
+    fn look_state_secs_ticks_while_children_running() {
+        let started = instant_ago(9);
+        let mut l1 = idle_agent(L1);
+        l1.activity_started_at = Some(started);
+        attach(
+            &mut l1,
+            nested_info("l2-idle", None, Some(1), started),
+            idle_agent("l2-idle"),
+        );
+        let look = look_state_from_agent(&l1);
+        assert_eq!(look.state, "children_running");
+        assert!(
+            look.state_secs > 0,
+            "state_secs must not stay 0 while children_running; got {}",
+            look.state_secs
+        );
+        elapsed_near(look.state_secs, started);
+    }
+
+    /// Isolated Preview leftover is leftover. Track the current thinking clock,
+    /// not a leftover Isolated Preview present clock.
+    #[test]
+    fn look_state_secs_tracks_current_thinking_not_leftover_isolated_preview_present_clock() {
+        let leftover_present = instant_ago(90);
+        let thinking = instant_ago(5);
+        let mut agent = thinking_agent(L1);
+        agent.plan_decision_resolved = true;
+        mount_plan_preview(&mut agent);
+        agent.activity_started_at = Some(thinking);
+        agent.turn_started_at = Some(thinking);
+        let _ = leftover_present;
+        let look = look_state_from_agent(&agent);
+        assert_eq!(
+            look.state, "thinking",
+            "Isolated Preview leftover is leftover; Isolated Preview is not exclusive /plan"
+        );
+        assert!(
+            look.state_secs > 0,
+            "state_secs must not stay 0 while thinking under leftover Isolated Preview; got {}",
+            look.state_secs
+        );
+        elapsed_near(look.state_secs, thinking);
+        assert!(
+            look.state_secs.abs_diff(90) > 2,
+            "state_secs must track current thinking, not leftover Isolated Preview present clock; got {}",
+            look.state_secs
+        );
+    }
 }
 
 /// Injection API (quote for the implement report): there was no `AcceptedBus`
@@ -2826,20 +3100,27 @@ mod look_children_running_tests {
 #[cfg(test)]
 mod look_stream_d_activity_tests {
     use super::{
-        BindRequest, LISTENERS, SessionLayer, bind_session_socket, poll_connects,
-        query_ok_has_connected_client, unbind_live_session,
+        BindRequest, LISTENERS, SessionLayer, bind_session_socket, last_presented_store_blocked,
+        poll_connects, publish_last_presented_from_app, query_ok_has_connected_client,
+        unbind_live_session,
     };
-    use crate::app::agent::AgentId;
+    use crate::app::agent::{AgentId, AgentState};
     use crate::app::agent_view::test_fixtures::make_agent;
     use crate::app::app_view::AppView;
     use crate::app::app_view::tests::test_app;
     use agent_client_protocol::v1::schema as acp;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use ratatui::style::Style;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
-    use xai_grok_shell::session_bus::listen::{send_look, set_session_connected_client};
+    use xai_grok_shell::session_bus::act_inbox::{self, PendingAct};
+    use xai_grok_shell::session_bus::listen::{
+        send_look, send_screen, set_session_connected_client,
+    };
 
     /// Bind temp is `$XDG_RUNTIME_DIR/grok-oss/{id}.sock.{pid}.tmp`.
     /// Linux `sockaddr_un.sun_path` is 108 bytes. Pin under `/tmp` with prefix `e`.
@@ -3380,6 +3661,90 @@ mod look_stream_d_activity_tests {
         );
     }
 
+    /// HB-14: `bus type --stdin --submit` of a non-`/plan` prompt (type then
+    /// Enter) must unfreeze last-presented so `bus screen` is the thinking
+    /// frame, not the pre-submit composer. Isolated Preview leftover stays
+    /// leftover. Isolated Preview is not exclusive `/plan`.
+    #[test]
+    fn bus_type_submit_non_plan_refreshes_frozen_last_presented_to_thinking_frame() {
+        const PROMPT: &str = "update the auth gate please";
+        let mut armed = arm_listen("hb14-type-submit");
+        let mut frozen = Buffer::empty(Rect::new(0, 0, 48, 4));
+        frozen.set_string(0, 0, "FROZEN_PRE_SUBMIT_PAINT", Style::default());
+        frozen.set_string(0, 1, PROMPT, Style::default());
+        publish_last_presented_from_app(&armed.app, &frozen);
+        let before =
+            xai_grok_shell::session_bus::listen::send_screen(armed.xdg.path(), &armed.session_id)
+                .expect("bus screen from frozen last-presented");
+        let before_rows = before.rows.join("\n");
+        assert!(
+            before_rows.contains("FROZEN_PRE_SUBMIT_PAINT"),
+            "pre-submit bus screen must be the frozen paint; got {before_rows:?}"
+        );
+
+        act_inbox::enqueue(
+            &armed.session_id,
+            PendingAct {
+                method: "type".into(),
+                text: PROMPT.into(),
+                client: "e2e".into(),
+                origin_id: format!("{}-type", armed.session_id),
+            },
+        );
+        assert!(
+            crate::app::bus_adapter::poll(&mut armed.app),
+            "poll must drain type of a non-/plan prompt"
+        );
+        act_inbox::enqueue(
+            &armed.session_id,
+            PendingAct {
+                method: "key".into(),
+                text: "Enter".into(),
+                client: "e2e".into(),
+                origin_id: format!("{}-key", armed.session_id),
+            },
+        );
+        assert!(
+            crate::app::bus_adapter::poll(&mut armed.app),
+            "poll must drain bus key Enter after type (type --stdin --submit)"
+        );
+        {
+            let agent = armed
+                .app
+                .agents
+                .get_mut(&armed.agent_id)
+                .expect("agent after type --submit");
+            if !agent.session.state.is_turn_running() {
+                agent.session.state = AgentState::TurnRunning;
+            }
+        }
+        assert!(
+            !last_presented_store_blocked(&armed.app),
+            "bus type --stdin --submit of a non-/plan prompt must request last_presented refresh so bus screen is not frozen on the pre-submit paint"
+        );
+
+        let mut live = Buffer::empty(Rect::new(0, 0, 48, 4));
+        live.set_string(0, 0, "LIVE_THINKING_FRAME", Style::default());
+        live.set_string(0, 1, PROMPT, Style::default());
+        live.set_string(0, 2, "CLEARED_COMPOSER", Style::default());
+        publish_last_presented_from_app(&armed.app, &live);
+        let after = send_screen(armed.xdg.path(), &armed.session_id)
+            .expect("bus screen after generic type --submit");
+        let after_rows = after.rows.join("\n");
+        assert!(
+            after_rows.contains("LIVE_THINKING_FRAME"),
+            "bus screen must refresh to the live thinking frame, got {after_rows:?}"
+        );
+        assert!(
+            after_rows.contains("CLEARED_COMPOSER"),
+            "bus screen must show the cleared composer after type --submit / key Enter, got {after_rows:?}"
+        );
+        assert!(
+            !after_rows.contains("FROZEN_PRE_SUBMIT_PAINT"),
+            "bus screen must not stay the pre-submit paint, got {after_rows:?}"
+        );
+    }
+
     #[test]
     fn bus_screen_png_from_published_buffer_matches_tui_screenshot_not_solid_gray() {
         let armed = arm_listen("screen-png");
@@ -3748,3 +4113,11 @@ mod bus_listen_eager_encode_tests;
 #[cfg(all(test, unix))]
 #[path = "bus_listen_live_lock_380_tests.rs"]
 mod bus_listen_live_lock_380_tests;
+
+#[cfg(test)]
+#[path = "look_state_secs_silent_reasoning_idle.rs"]
+mod look_state_secs_silent_reasoning_idle;
+
+#[cfg(test)]
+#[path = "bus_type_submit_last_presented_and_state_secs.rs"]
+mod bus_type_submit_last_presented_and_state_secs;

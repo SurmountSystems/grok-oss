@@ -2123,6 +2123,9 @@ mod parallel_dispatch_tests;
 #[path = "acp_session_tests/parent_paste_describes_not_inline.rs"]
 mod parent_paste_describes_not_inline;
 #[cfg(test)]
+#[path = "acp_session_impl/pending_background_task_completion_wake_tests.rs"]
+mod pending_background_task_completion_wake_tests;
+#[cfg(test)]
 #[path = "acp_session_tests/turn/pooled_session_failover_jsonl_tests.rs"]
 mod pooled_session_failover_jsonl_tests;
 #[cfg(test)]
@@ -2132,12 +2135,19 @@ mod prompt_context_persistence_tests;
 #[path = "acp_session_tests/turn/rate_limit_backoff_tests.rs"]
 mod rate_limit_backoff_tests;
 #[cfg(test)]
+#[path = "acp_session_impl/reasoning_stall_idle_recovery_bridge_drain_tests.rs"]
+mod reasoning_stall_idle_recovery_bridge_drain_tests;
+#[cfg(test)]
 #[path = "acp_session_tests/turn/reasoning_stall_main_turn_tests.rs"]
 mod reasoning_stall_main_turn_tests;
 /// Nested reconstruct inherit pool, post-output cap API suffix, and 1-based pool_slot logs.
 #[cfg(test)]
 #[path = "acp_session_tests/turn/reconstruct_pool_suffix_tests.rs"]
 mod reconstruct_pool_suffix_tests;
+/// HB-14 Section 4: idle-timeout after streamed reasoning names actual attempts and hops.
+#[cfg(test)]
+#[path = "acp_session_impl/sampler_turn_idle_timeout_contracts.rs"]
+mod sampler_turn_idle_timeout_contracts;
 #[cfg(test)]
 #[path = "acp_session_tests/turn/sampling_trace_tests.rs"]
 mod sampling_trace_tests;

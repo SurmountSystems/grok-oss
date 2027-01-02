@@ -1365,6 +1365,16 @@ pub(in crate::app::dispatch) fn handle_session_loaded(
         );
         drop_recorded_occupancy_when_no_cancel_marker(agent);
         agent.session.loading_replay = false;
+        // Replayed spawn can leave unfinished rows when meta.json already
+        // recorded a host exit and no matching subagent_finished was replayed.
+        let parent_cwd = agent.session.cwd.clone();
+        for info in agent.subagent_sessions.values_mut() {
+            crate::app::subagent::mark_finished_from_meta_if_host_exited(
+                info,
+                &parent_cwd,
+                session_id.0.as_ref(),
+            );
+        }
         agent.arm_late_replay_grace();
         agent.session.restore_degree = restore_degree;
         agent.session.finish_turn(&mut agent.scrollback);

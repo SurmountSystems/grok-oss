@@ -544,6 +544,11 @@ fn enrich_from_meta_with_home(
     info.prompt = meta.prompt.map(Arc::from);
     info.child_cwd = meta.child_cwd.map(Arc::from);
     info.worktree_path = meta.worktree_path.map(Arc::from);
+    // Resume replay can see completed/cancelled with no matching
+    // subagent_finished. Finish the row so the TUI does not paint live 0s.
+    if meta_status_is_host_exit(&meta.status) {
+        apply_host_exit(info, meta.status.trim(), meta.duration_ms);
+    }
 }
 
 fn meta_status_is_host_exit(status: &str) -> bool {

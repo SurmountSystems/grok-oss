@@ -438,6 +438,22 @@ impl SessionActor {
         if broadcast_queue {
             self.broadcast_queue_changed(&state);
         }
+        // Idle-timeout / transient-retry-exhausted recover to idle. The CoT
+        // watchdog wake barrier must not stay armed, or completed background
+        // results strand on `pending_notifications` while `busy=false`.
+        if finalizes_turn && Self::is_idle_timeout_or_transient_retry_exhausted(&result) {
+            if let Some(gate) = &self.tool_context.task_wake_suppressed {
+                gate.set(false);
+            }
+            state.notifications_suppressed = false;
+            xai_grok_telemetry::unified_log::info(
+                "shell.task_wake.gate_cleared",
+                Some(self.session_info.id.0.as_ref()),
+                Some(serde_json::json!({
+                    "reason": "idle_timeout_or_transient_retry_exhausted"
+                })),
+            );
+        }
         // Auto-compact runs inline in process_conversation_turn, so nothing queues it here after the turn
 
         // If the user toggled plan mode off while this turn ran (state == ExitPending), complete the deferred exit now that the turn is finished
@@ -639,6 +655,22 @@ impl SessionActor {
             -32603 => K::ServerError,
             _ => K::Unknown,
         }
+    }
+
+    /// Idle-timeout and transient-retry-exhausted recover to idle. The CoT
+    /// watchdog wake barrier must clear so already-queued completed background
+    /// results can drain instead of stranding on `pending_notifications`.
+    pub(super) fn is_idle_timeout_or_transient_retry_exhausted(result: &PromptTurnResult) -> bool {
+        let Err(err) = result else {
+            return false;
+        };
+        if crate::sampling::error::error_kind_from_error(err)
+            == Some(xai_grok_sampler::SamplingErrorKind::IdleTimeout)
+        {
+            return true;
+        }
+        let message = crate::sampling::error::acp_error_message(err);
+        message.contains("Stopped after") && message.contains("retries")
     }
 
     /// Whether a turn error is transient infra worth a goal retry.

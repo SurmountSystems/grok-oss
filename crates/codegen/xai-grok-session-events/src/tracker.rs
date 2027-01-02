@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::log::EventWriter;
-use crate::types::{CancellationCategory, Event, RedirectKind, TurnOutcomeLabel};
+use crate::types::{CancellationCategory, Event, Phase, RedirectKind, TurnOutcomeLabel};
 
 /// The tool call currently running, kept so a cancel can report it.
 /// `dispatch_duration_ms` was measured when the call was dispatched, so a cancel reports that instead of timing the call itself.
@@ -33,6 +33,8 @@ pub struct EventTracker {
     /// model it was interrupted: no dangling tool call gets repaired and no permission tool result is written. The next real
     /// user prompt consumes it and frames that query with the interrupt envelope.
     pending_interrupt_reminder: Cell<bool>,
+    /// Last `phase_changed` written to `events.jsonl`. Identical consecutive phases are not appended.
+    last_emitted_phase: Cell<Option<Phase>>,
 }
 
 impl std::fmt::Debug for EventTracker {
@@ -52,6 +54,7 @@ impl std::fmt::Debug for EventTracker {
                 "pending_interrupt_reminder",
                 &self.pending_interrupt_reminder.get(),
             )
+            .field("last_emitted_phase", &self.last_emitted_phase.get())
             .finish()
     }
 }
@@ -66,6 +69,7 @@ impl EventTracker {
             prior_interrupt_category: Cell::new(None),
             prior_redirect_kind: Cell::new(None),
             pending_interrupt_reminder: Cell::new(false),
+            last_emitted_phase: Cell::new(None),
         }
     }
 
@@ -74,7 +78,18 @@ impl EventTracker {
         self.writer.clone()
     }
 
+    pub fn last_emitted_phase(&self) -> Option<Phase> {
+        self.last_emitted_phase.get()
+    }
+
     pub fn emit(&self, event: Event) {
+        if let Event::PhaseChanged { phase } = &event {
+            let phase = *phase;
+            if self.last_emitted_phase.get() == Some(phase) {
+                return;
+            }
+            self.last_emitted_phase.set(Some(phase));
+        }
         self.writer.emit(event);
     }
 
