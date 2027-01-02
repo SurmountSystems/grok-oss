@@ -90,9 +90,12 @@ fn abort_running_auto_wake_for_queued_human(state: &mut State) {
 
 /// A notification buffered for idle-gated drain (see `maybe_drain_notifications`).
 pub(crate) struct PendingNotification {
-    #[expect(
-        dead_code,
-        reason = "Retained for debugging / future per-notification tracing."
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Retained for debugging / future per-notification tracing."
+        )
     )]
     pub(crate) prompt_id: String,
     pub(crate) prompt_blocks: Vec<acp::ContentBlock>,

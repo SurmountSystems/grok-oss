@@ -1126,10 +1126,9 @@ impl SessionActor {
     /// like sampler `fail_over_to_healthy_slot` (IdleTimeout is not a
     /// `classify_pool_failure` hop). Does not hop to a console key. Marks the hung
     /// slot limited so reconstruct does not send it again. No-op when the pool
-    /// has fewer than two slots, or when idle/thinking has no streamed output,
-    /// no limited wait, and is not all-slots-out. After streamed output, hop even
-    /// if the hung slot is not yet limited. Live sampler key is `from`; reconstruct
-    /// must not keep resolving slot 1 and rotating 1→2.
+    /// has fewer than two slots. Silent idle hops even when no slot is limited
+    /// yet and there is no streamed output. Live sampler key is `from`;
+    /// reconstruct must not keep resolving slot 1 and rotating 1→2.
     async fn hop_pooled_slot_after_idle_timeout(&self) {
         let mut config = self.reconstruct_sampling_config(false).await;
         if config.auth_pool.len() < 2 {
@@ -1171,15 +1170,6 @@ impl SessionActor {
             .filter(|slot| slot.reset_time.is_some_and(|reset| reset > now))
             .map(|slot| slot.user_id.clone())
             .collect();
-        if limited.is_empty() {
-            let (streamed_output, _) = self.live_streamed_retry_fields();
-            if !streamed_output {
-                match pool.pick_failover(&[], now, |_| std::time::Duration::ZERO) {
-                    Err(xai_grok_login::pool::PoolError::AllLimited { .. }) => {}
-                    _ => return,
-                }
-            }
-        }
         let n = config.auth_pool.len();
         let next = (from + 1..n).chain(0..from).find(|&idx| {
             config.auth_pool.get(idx).is_some_and(|entry| {

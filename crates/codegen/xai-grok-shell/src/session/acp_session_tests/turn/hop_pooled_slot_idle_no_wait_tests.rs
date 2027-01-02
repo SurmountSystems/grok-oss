@@ -1,9 +1,10 @@
-//! HB-14: `hop_pooled_slot` must not hop 1→2 (or 2→1) while L1 is idle/thinking
-//! with no limited wait and no all-slots-out condition. `observe_limited_wait`
-//! errors must not be swallowed (`let _ =` / dropped Result).
+//! Consecutive idle hops must not reset `from` to reconstruct slot 1 (1→2
+//! loop). `observe_limited_wait` errors must not be swallowed (`let _ =` /
+//! dropped Result).
 //!
-//! GitHub #372 still retries a silent mid-thinking idle (`RetryTransient`).
-//! That retry is not a SuperGrok pool hop when every slot is healthy.
+//! GitHub #372: silent mid-thinking idle is retry-eligible (`RetryTransient`)
+//! and hops another healthy SuperGrok pool slot even when no slot is limited
+//! yet.
 
 use super::super::rate_limit_backoff_tests::{drain_gateway, drain_persistence};
 use super::super::support::*;
@@ -19,13 +20,6 @@ const SLOT_2_KEY: &str = "slot-2-key";
 const USER_1: &str = "user1@example.com";
 const USER_2: &str = "user2@example.com";
 const SILENT_IDLE_POOL_HOP: &str = "shell.turn.silent_idle_pool_hop";
-
-fn silent_idle_info() -> xai_grok_sampler::SamplingErrorInfo {
-    let cap = xai_grok_sampler::stream::SILENT_REASONING_IDLE.as_secs();
-    xai_grok_sampler::SamplingErrorInfo::from(
-        &xai_grok_sampling_types::SamplingError::IdleTimeout { elapsed_secs: cap },
-    )
-}
 
 fn seed_two_pool_slots(home: &Path) {
     let pool = SuperGrokPool::open(home);
@@ -212,73 +206,9 @@ fn bind_two_slot_grok_home() -> (
     )
 }
 
-/// Idle/thinking with two healthy SuperGrok slots is not a limited wait and
-/// not all-slots-out. `hop_pooled_slot` must not rotate 1→2. RetryTransient
-/// for the silent idle may still run.
-#[tokio::test(flavor = "current_thread")]
-#[serial_test::serial]
-async fn hop_pooled_slot_must_not_rotate_while_idle_thinking_with_no_limited_wait() {
-    let (home, _log_dir, _thread_home, _thread_log, _thread_file_store, _env) =
-        bind_two_slot_grok_home();
-    assert_two_healthy_slots_no_limited_wait(home.path());
-
-    tokio::task::LocalSet::new()
-        .run_until(async {
-            let actor = l1_two_slot_actor().await;
-            let before = actor.reconstruct_full_config().await;
-            assert_eq!(
-                before.auth_pool.len(),
-                2,
-                "reconstruct must keep the two-slot auth pool"
-            );
-            let (slot_before, slots_before) = SessionActor::pooled_slot_log_fields(&before);
-            assert_eq!(slot_before, Some(1), "live key starts on pool slot 1");
-            assert_eq!(slots_before, 2);
-
-            let result = actor
-                .handle_sampling_failure(
-                    silent_idle_info(),
-                    0,
-                    transient_state(0, true),
-                    false,
-                    TurnParkState::Fresh,
-                )
-                .await;
-            match result {
-                Ok(SamplerFailureRecovery::RetryTransient { kind, .. }) => {
-                    assert_eq!(kind, xai_grok_sampler::SamplingErrorKind::IdleTimeout);
-                }
-                Ok(other) => panic!(
-                    "silent idle may still RetryTransient without a pool hop, got {other:?}"
-                ),
-                Err(e) => panic!("attempt 1 silent idle must not be terminal: {e:?}"),
-            }
-
-            let after = actor.reconstruct_full_config().await;
-            let (slot_after, slots_after) = SessionActor::pooled_slot_log_fields(&after);
-            assert_eq!(slots_after, 2);
-            assert_eq!(
-                slot_after,
-                Some(1),
-                "must not hop 1→2 while idle/thinking with no limited wait; still on {slot_after:?}"
-            );
-            assert_eq!(
-                after.api_key.as_deref().map(str::trim),
-                Some(SLOT_1_KEY),
-                "live SuperGrok pool key must stay on slot 1 when no slot is limited"
-            );
-
-            let hops = silent_idle_pool_hops(&snapshot_text());
-            assert!(
-                hops.is_empty(),
-                "must not emit {SILENT_IDLE_POOL_HOP} without a limited wait or all-slots-out; hops={hops:?}"
-            );
-        })
-        .await;
-}
-
-/// Repeated idle/thinking timeouts with no limited wait must not ping-pong
-/// slot 1→2 and 2→1 (or repeat 1→2 because reconstruct still starts at slot 1).
+/// Consecutive idle hops must not reset `from` to reconstruct slot 1 (the
+/// 1→2 loop). GitHub #372 still hops 1→2 off the hung slot; the second hop
+/// must start from the live key, not reconstruct slot 1 again.
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn hop_pooled_slot_must_not_loop_one_to_two_while_idle_thinking_with_no_limited_wait() {
@@ -297,19 +227,32 @@ async fn hop_pooled_slot_must_not_loop_one_to_two_while_idle_thinking_with_no_li
             actor.hop_pooled_slot_after_idle_timeout().await;
 
             let hops = silent_idle_pool_hops(&snapshot_text());
-            let ping_pong = hops
-                .iter()
-                .any(|(from, to)| matches!((*from, *to), (1, 2) | (2, 1)));
             assert!(
-                !ping_pong && hops.is_empty(),
-                "must not loop 1→2 or 2→1 while idle/thinking with no limited wait; hops={hops:?}"
+                !hops.is_empty(),
+                "GitHub #372: silent idle hops off hung slot 1; hops={hops:?}"
             );
+            assert_eq!(
+                hops[0],
+                (1, 2),
+                "first hop is 1→2 off hung slot 1; hops={hops:?}"
+            );
+            let one_to_two = hops.iter().filter(|hop| **hop == (1, 2)).count();
+            assert_eq!(
+                one_to_two, 1,
+                "consecutive hops must not reset from to reconstruct slot 1; hops={hops:?}"
+            );
+            if hops.len() >= 2 {
+                assert_eq!(
+                    hops[1].0, hops[0].1,
+                    "second hop must start from the slot the first hop landed on; hops={hops:?}"
+                );
+            }
 
-            let live = actor.sampler_handle.current_api_key().await;
+            let live = actor.sampler_handle.live_api_key();
             assert_eq!(
                 live.as_deref().map(str::trim),
-                Some(SLOT_1_KEY),
-                "repeated idle hops must not move the live SuperGrok key off slot 1"
+                Some(SLOT_2_KEY),
+                "after the first hop the live SuperGrok key is slot 2; hops={hops:?}"
             );
         })
         .await;
