@@ -942,7 +942,7 @@ fn take_welcome_composer_onto_agent(app: &mut AppView, id: AgentId) {
     }
 }
 /// Leave the home screen for the pre-created session, carrying any home draft.
-pub(in crate::app::dispatch) fn reveal_home_session(app: &mut AppView) {
+pub(crate) fn reveal_home_session(app: &mut AppView) {
     let Some(id) = app.home_session_agent.take() else {
         return;
     };

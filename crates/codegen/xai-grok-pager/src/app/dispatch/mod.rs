@@ -81,6 +81,7 @@ pub(in crate::app) use rewind::find_user_prompt_entry_for_shell_index;
 pub(crate) use router::{dispatch, flush_image_notices};
 pub(crate) use session::lifecycle::{
     abandon_unused_home_session, finish_session_start_on_response_ready, maybe_create_home_session,
+    reveal_home_session,
 };
 pub(crate) use session::modal::dispatch_sessions_confirm_close;
 pub(crate) use settings::ui::refresh_open_settings_modals;

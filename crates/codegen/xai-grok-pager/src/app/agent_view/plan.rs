@@ -585,11 +585,10 @@ impl AgentView {
     }
 
     pub(crate) fn persist_session_plan_dock_open(&self, open: bool) {
-        if let Some(identity) = self.docked_soft_plan_identity() {
-            self.persist_session_plan_dock_open_for(&identity, open);
-            return;
-        }
         if self.isolated_preview_shows_secondary_plan {
+            if let Some(identity) = self.docked_soft_plan_identity() {
+                self.persist_session_plan_dock_open_for(&identity, open);
+            }
             return;
         }
         self.persist_session_plan_dock_open_for(
@@ -599,24 +598,29 @@ impl AgentView {
     }
 
     /// Exclusive `/plan` session `plan.md`. Isolated Preview identity None
-    /// must not save into a `docs/features/` Isolated Preview file.
+    /// must not save into a `docs/features/` Isolated Preview file. Writes
+    /// disk `plan.md` so inventory `dock_open` is SQL flag AND path is a file.
     pub(crate) fn persist_session_plan_body(&self, body: &str) {
         if body.trim().is_empty() {
             return;
         }
+        self.write_session_plan_markdown(xai_grok_shell::grok_oss::SESSION_PLAN_IDENTITY, body);
         let Some(sid) = self.session.session_id.as_ref().map(|s| s.0.to_string()) else {
             return;
         };
-        let Some(store) = self.grok_oss_store_for_plan_choice() else {
-            return;
-        };
-        if let Err(e) = store.upsert_session_plan_body_for(
-            &sid,
-            xai_grok_shell::grok_oss::SESSION_PLAN_IDENTITY,
-            body,
-        ) {
-            tracing::debug!(error = %e, "session_plans body write failed (fail-open)");
+        if let Some(store) = self.grok_oss_store_for_plan_choice() {
+            if let Err(e) = store.upsert_session_plan_body_for(
+                &sid,
+                xai_grok_shell::grok_oss::SESSION_PLAN_IDENTITY,
+                body,
+            ) {
+                tracing::debug!(error = %e, "session_plans body write failed (fail-open)");
+            }
         }
+        self.persist_session_plan_dock_open_for(
+            xai_grok_shell::grok_oss::SESSION_PLAN_IDENTITY,
+            true,
+        );
     }
 
     /// Persist a named plan identity. Isolated Preview identities write unique
@@ -727,13 +731,16 @@ impl AgentView {
 
     /// Isolated Preview for `/plan --soft`. Paints the secondary plan. Does
     /// not copy leftover primary `plan.md` and does not persist mill leftover
-    /// as the primary body.
+    /// as the primary body. Drafting placeholder is a side pane, not exclusive
+    /// `/plan` park: do not arm Approve/Comment/Revise/Exit on that copy.
     pub(crate) fn paint_secondary_isolated_preview(&mut self, body: String, title: &str) {
         if let Some(pav) = self.plan_approval_view.as_mut() {
             pav.plan_content = Some(body.clone());
             pav.has_plan = true;
         }
         self.latest_inline_plan_content = Some(body.clone());
+        let drafting =
+            crate::views::plan_approval_view::is_isolated_preview_drafting_placeholder(&body);
         let Some(mut viewer) = LineViewerState::open_markdown_content(title, body, None) else {
             return;
         };
@@ -742,8 +749,11 @@ impl AgentView {
         viewer.fullscreen = crate::appearance::cache::load_plan_approval_force_modal();
         {
             let plan = viewer.plan_mut();
-            plan.show_action_buttons = true;
-            plan.feedback_active = self.plan_approval_view.is_some();
+            plan.show_action_buttons = !drafting;
+            plan.feedback_active = self.plan_approval_view.is_some() && !drafting;
+            if drafting {
+                plan.selected_cta = None;
+            }
         }
         if let Some(ref pav) = self.plan_approval_view
             && !pav.comments.is_empty()
@@ -1018,11 +1028,22 @@ impl AgentView {
     /// snapshot is not painted. Inline source stays as the request body.
     /// Opening re-reads the file. A parked snapshot and a SQL row do not
     /// freeze the visible title or body.
+    /// An empty live present (`has_plan` false) stays EMPTY_PLAN_PLACEHOLDER.
+    /// Exclusive persist writes session `plan.md` for inventory
+    /// `dock_open && path.is_file()`; a later empty `exit_plan_mode` must
+    /// not refill the overlay from that stale file.
     pub(crate) fn refresh_file_backed_plan_from_live_file(&mut self) {
         let file_backed = self.plan_approval_view.as_ref().is_some_and(|pav| {
             pav.source == PlanReviewSource::FileBacked || pav.is_local_idle_decision
         });
         if !file_backed {
+            return;
+        }
+        if self
+            .plan_approval_view
+            .as_ref()
+            .is_some_and(|pav| !pav.has_plan)
+        {
             return;
         }
         let Some(path) = self.plan_file_path() else {
@@ -1069,14 +1090,98 @@ impl AgentView {
         !self.plan_decision_resolved && self.plan_approval_view.is_some()
     }
 
+    /// Exclusive `/plan` covering is fullscreen `PlanPreview`. That overlay
+    /// covers scrollback, so the last UserPrompt still has to paint on
+    /// covering chrome (title) for `bus screen` / last-presented. Isolated
+    /// Preview leftover present still docks and does not call this.
+    pub(crate) fn open_exclusive_plan_covering(&mut self) {
+        let last_prompt = self.last_user_prompt_for_covering_title();
+        let Some(ref mut viewer) = self.line_viewer else {
+            return;
+        };
+        viewer.fullscreen = true;
+        viewer.kind = crate::views::file_search::line_viewer::LineViewerKind::PlanPreview;
+        let Some(desc) = last_prompt else {
+            return;
+        };
+        let title = viewer.title_override.clone().unwrap_or_default();
+        if title.contains(desc.as_str()) {
+            return;
+        }
+        viewer.title_override = Some(if title.is_empty() {
+            desc
+        } else {
+            format!("{title} · {desc}")
+        });
+    }
+
+    fn last_user_prompt_for_covering_title(&self) -> Option<String> {
+        (0..self.scrollback.len()).rev().find_map(|i| {
+            match self.scrollback.entry(i).map(|e| &e.block) {
+                Some(RenderBlock::UserPrompt(block)) => {
+                    let text = block.text.trim();
+                    if text.is_empty() {
+                        None
+                    } else {
+                        Some(text.to_string())
+                    }
+                }
+                _ => None,
+            }
+        })
+    }
+
     /// Look reports `plan_ready` only while a parked decision or Isolated
     /// Preview is still unresolved. After Approve/Exit, Isolated Preview can
     /// stay mounted (`/view-plan`, `show_active_resolved_plan_file_if_hidden`);
     /// look must not treat that as Plan ready. TUI chrome uses
     /// [`Self::should_arm_plan_decision_chrome`] (park only) and
     /// [`Self::plan_loop_status_label`] (None when `plan_decision_resolved`).
+    /// Isolated Preview (`is_plan_viewer()` without exclusive
+    /// `plan_approval_view` park or covering) must not beat L1
+    /// `turn_running`. Isolated Preview is not exclusive `/plan`.
     pub(crate) fn look_reports_plan_ready(&self) -> bool {
-        !self.plan_decision_resolved && (self.plan_approval_view.is_some() || self.is_plan_viewer())
+        if self.plan_decision_resolved {
+            return false;
+        }
+        if self.plan_approval_view.is_some() || self.exclusive_covering_is_open() {
+            return true;
+        }
+        if self.is_plan_viewer() {
+            return !self.session.state.is_turn_running();
+        }
+        false
+    }
+
+    /// Four exclusive `/plan` CTAs. Isolated Preview drafting, and Isolated
+    /// Preview while L1 is TurnRunning, are not exclusive `/plan`. A session
+    /// with no viewer still lists the catalog ids.
+    pub(crate) fn advertise_exclusive_plan_ctas(&self) -> bool {
+        if self.exclusive_covering_is_open() || self.plan_approval_view.is_some() {
+            return !self.isolated_preview_shows_drafting_placeholder();
+        }
+        if self.is_plan_viewer()
+            && (self.session.state.is_turn_running()
+                || self.isolated_preview_shows_drafting_placeholder())
+        {
+            return false;
+        }
+        true
+    }
+
+    fn isolated_preview_shows_drafting_placeholder(&self) -> bool {
+        let preview = self
+            .line_viewer
+            .as_ref()
+            .and_then(|viewer| viewer.markdown_content_for_feedback())
+            .unwrap_or_default();
+        let pav = self
+            .plan_approval_view
+            .as_ref()
+            .and_then(|plan| plan.plan_content.as_deref())
+            .unwrap_or("");
+        crate::views::plan_approval_view::is_isolated_preview_drafting_placeholder(&preview)
+            || crate::views::plan_approval_view::is_isolated_preview_drafting_placeholder(pav)
     }
 
     /// Plan chrome is on only while plan mode is on and a preview or park is open.
@@ -2200,9 +2305,11 @@ impl AgentView {
     }
 
     /// Focus the plan-approval prompt with a specific freeform intent.
+    /// Isolated Preview after exclusive present must not report Changed
+    /// when there is no parked waiter.
     pub(crate) fn focus_plan_prompt(&mut self, intent: PlanPromptIntent) -> InputOutcome {
         if self.plan_approval_view.is_none() {
-            return InputOutcome::Changed;
+            return InputOutcome::Unchanged;
         }
         if let Some(ref mut pav) = self.plan_approval_view {
             pav.focus = PlanApprovalFocus::Prompt;

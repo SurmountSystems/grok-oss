@@ -2442,4 +2442,88 @@ mod tests {
             );
         }
     }
+
+    /// GitHub #376: an ok identity with usage_pct still has used_pct on the
+    /// PoolAccountUsage row. Slot 4 poll_failed stays; do not invent numbers.
+    #[test]
+    fn ok_identity_usage_pct_keeps_used_pct_pooled_auth_p0_376_slot_4_poll_failed_stays() {
+        let home = tempfile::TempDir::new().expect("temp");
+        write_pool(
+            home.path(),
+            &[
+                ("user1@example.com", "user-1", 1),
+                ("user2@example.com", "user-2", 2),
+                ("user3@example.com", "user-3", 3),
+                ("user4@example.com", "user-4", 4),
+                ("user5@example.com", "user-5", 5),
+                ("user6@example.com", "user-6", 6),
+                ("user7@example.com", "user-7", 7),
+            ],
+        );
+        let now = dt(2026, 8, 4, 12);
+        let period = Some("2026-08-08T00:00:00Z");
+        let weekly = Some("USAGE_PERIOD_TYPE_WEEKLY");
+        let mut identities = vec![
+            identity("user-1", Some(11.0), period, weekly, None),
+            identity("user-2", Some(22.0), period, weekly, None),
+            identity("user-3", Some(33.0), period, weekly, None),
+            identity("user-5", Some(55.0), period, weekly, None),
+            identity("user-6", Some(66.0), period, weekly, None),
+            identity("user-7", Some(77.0), period, weekly, None),
+        ];
+        identities.insert(
+            3,
+            LimitsSnapshotIdentity {
+                identity_id: "user-4".into(),
+                usage_pct: None,
+                period_end: None,
+                period_type: None,
+                dollar_credits_cents: None,
+                grok_build_usage_pct: None,
+                is_unified_billing_user: None,
+                poll_outcome: POLL_OUTCOME_AUTH.into(),
+            },
+        );
+        write_snap(home.path(), now, identities);
+        let report = build_pool_usage_report(home.path(), now);
+        assert_eq!(report.accounts.len(), 7);
+        assert!(report.printout_not_billing_truth);
+        for (order, used) in [
+            (1_u32, 11.0),
+            (2, 22.0),
+            (3, 33.0),
+            (5, 55.0),
+            (6, 66.0),
+            (7, 77.0),
+        ] {
+            let acct = report
+                .accounts
+                .iter()
+                .find(|row| row.order == order)
+                .unwrap_or_else(|| panic!("slot {order}"));
+            assert_eq!(
+                acct.used_pct,
+                Some(used),
+                "ok identity with usage_pct must keep used_pct on PoolAccountUsage slot {order}"
+            );
+            assert_ne!(
+                acct.reading, "poll_failed",
+                "ok slot {order} must not be poll_failed"
+            );
+        }
+        let slot4 = report
+            .accounts
+            .iter()
+            .find(|row| row.order == 4)
+            .expect("slot 4");
+        assert_eq!(
+            slot4.reading, "poll_failed",
+            "slot 4 poll_failed stays; do not invent a percent"
+        );
+        let dumped = serde_json::to_string(&report).expect("json");
+        assert!(
+            !dumped.contains("/login"),
+            "must not tell Operator to /login: {dumped}"
+        );
+    }
 }

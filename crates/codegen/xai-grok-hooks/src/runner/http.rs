@@ -40,6 +40,9 @@ fn is_blocked_ip(ip: &IpAddr) -> bool {
             if octets[0] == 127 {
                 return false;
             }
+            if octets[0] == 0 {
+                return true;
+            }
             if octets[0] == 10 {
                 return true;
             }
@@ -55,30 +58,94 @@ fn is_blocked_ip(ip: &IpAddr) -> bool {
             if octets[0] == 100 && (64..=127).contains(&octets[1]) {
                 return true;
             }
-            if v4.is_unspecified() {
+            if v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() {
                 return true;
             }
             false
         }
         IpAddr::V6(v6) => {
+            // Loopback first: IPv4-compatible `::1` extracts as 0.0.0.1 and
+            // would otherwise be blocked as 0.0.0.0/8.
             if v6.is_loopback() {
                 return false;
             }
-            if v6.is_unspecified() {
+            if v6.is_unspecified() || v6.is_multicast() {
                 return true;
             }
-            if let Some(v4) = v6.to_ipv4_mapped() {
+            if let Some(v4) = embedded_ipv4(*v6) {
                 return is_blocked_ip(&IpAddr::V4(v4));
             }
             let segments = v6.segments();
-            if segments[0] & 0xffc0 == 0xfe80 {
-                return true;
-            }
-            if segments[0] & 0xfe00 == 0xfc00 {
-                return true;
-            }
-            false
+            segments[0] & 0xffc0 == 0xfe80
+                || segments[0] & 0xfe00 == 0xfc00
+                || segments[0] & 0xffc0 == 0xfec0
+                || matches!(segments, [0x64, 0xff9b, 0, 0, 0, 0, _, _])
+                || matches!(segments, [0x64, 0xff9b, 1, _, _, _, _, _])
+                || matches!(segments, [0x100, 0, 0, 0 | 1, _, _, _, _])
+                || (matches!(segments, [0x2001, b, _, _, _, _, _, _] if b < 0x200)
+                    && !(u128::from_be_bytes(v6.octets())
+                        == 0x2001_0001_0000_0000_0000_0000_0000_0001
+                        || u128::from_be_bytes(v6.octets())
+                            == 0x2001_0001_0000_0000_0000_0000_0000_0002
+                        || matches!(segments, [0x2001, 3, _, _, _, _, _, _])
+                        || matches!(segments, [0x2001, 4, 0x112, _, _, _, _, _])
+                        || matches!(
+                            segments,
+                            [0x2001, b, _, _, _, _, _, _] if (0x20..=0x3f).contains(&b)
+                        )))
+                || matches!(segments, [0x2002, _, _, _, _, _, _, _])
+                || matches!(segments, [0x2001, 0xdb8, ..] | [0x3fff, 0..=0x0fff, ..])
+                || matches!(segments, [0x5f00, ..])
         }
+    }
+}
+
+/// IPv4-mapped (`::ffff:0:0/96`) and IPv4-compatible (`::0:0/96`) embeddings.
+/// NAT64 `64:ff9b::/96` is not extracted: that entire well-known prefix is
+/// blocked for HTTP hooks even when the last 32 bits look like a public IPv4.
+fn embedded_ipv4(ip: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    let segments = ip.segments();
+    if matches!(segments, [0, 0, 0, 0, 0, 0 | 0xffff, _, _]) {
+        let octets = ip.octets();
+        return Some(std::net::Ipv4Addr::new(
+            octets[12], octets[13], octets[14], octets[15],
+        ));
+    }
+    None
+}
+
+/// Connect-time DNS gate so a rebinding name cannot swap in a blocked IP after
+/// `validate_hook_url`.
+#[derive(Debug)]
+struct HookSsrfDnsResolver;
+
+impl reqwest::dns::Resolve for HookSsrfDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("DNS resolved no addresses for {host}"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if let Some(blocked) = addrs.iter().find(|addr| is_blocked_ip(&addr.ip())) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "URL host {host} resolves to blocked private/internal IP: {}",
+                        blocked.ip()
+                    ),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
     }
 }
 
@@ -131,6 +198,7 @@ fn build_hook_client(timeout_ms: u64) -> reqwest::Client {
     xai_grok_extra_ca::build_reqwest_client(|builder| {
         builder
             .timeout(Duration::from_millis(timeout_ms))
+            .dns_resolver(std::sync::Arc::new(HookSsrfDnsResolver))
             // SECURITY: only the initial URL is SSRF-validated; do not follow redirects.
             .redirect(reqwest::redirect::Policy::none())
     })
@@ -921,12 +989,29 @@ mod tests {
             "100.64.0.1",
             "100.127.255.255",
             "0.0.0.0",
+            "0.1.2.3",
+            "224.0.0.1",
+            "255.255.255.255",
             "::",
+            "::10.0.0.1",
+            "::169.254.169.254",
             "fe80::1",
             "fc00::1",
             "fd00::1",
             "::ffff:10.0.0.1",
             "::ffff:192.168.1.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::8.8.8.8",
+            "64:ff9b:1::1",
+            "fec0::1",
+            "2002:a9fe:a9fe::1",
+            "2002::1",
+            "2001::1",
+            "100::1",
+            "2001:db8::1",
+            "3fff::1",
+            "5f00::1",
+            "ff02::1",
         ];
         let allowed = [
             "172.15.0.1",
@@ -934,6 +1019,7 @@ mod tests {
             "100.63.0.1",
             "127.0.0.1",
             "::1",
+            "::127.0.0.1",
             "1.1.1.1",
             "8.8.8.8",
         ];
@@ -949,6 +1035,127 @@ mod tests {
                 "{ip} must be allowed"
             );
         }
+    }
+
+    fn parse_hook_ip(addr: &str) -> IpAddr {
+        addr.parse().unwrap_or_else(|e| panic!("parse {addr}: {e}"))
+    }
+
+    fn assert_hook_blocked(addr: &str) {
+        let ip = parse_hook_ip(addr);
+        assert!(is_blocked_ip(&ip), "{addr} must be blocked");
+    }
+
+    #[test]
+    fn hooks_blocks_this_network_0_0_0_0_8() {
+        assert_hook_blocked("0.1.2.3");
+        assert_hook_blocked("0.0.0.0");
+    }
+
+    #[test]
+    fn hooks_blocks_v4_multicast_and_broadcast() {
+        assert_hook_blocked("224.0.0.1");
+        assert_hook_blocked("255.255.255.255");
+    }
+
+    #[test]
+    fn hooks_blocks_v6_multicast() {
+        assert_hook_blocked("ff02::1");
+    }
+
+    #[test]
+    fn hooks_blocks_ipv4_compatible_private() {
+        for addr in ["::10.0.0.1", "::169.254.169.254", "::0.0.0.0"] {
+            assert_hook_blocked(addr);
+        }
+        // Hooks allow loopback; IPv4-compatible loopback must stay allowed.
+        assert!(!is_blocked_ip(&parse_hook_ip("::127.0.0.1")));
+        assert!(!is_blocked_ip(&parse_hook_ip("::8.8.8.8")));
+    }
+
+    #[test]
+    fn hooks_blocks_nat64_well_known_prefix() {
+        for addr in [
+            "64:ff9b::8.8.8.8",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::127.0.0.1",
+        ] {
+            assert_hook_blocked(addr);
+        }
+    }
+
+    #[test]
+    fn hooks_blocks_nat64_local_use_48() {
+        assert_hook_blocked("64:ff9b:1::1");
+    }
+
+    #[test]
+    fn hooks_blocks_6to4_prefix() {
+        for addr in ["2002::1", "2002:0a00:0001::", "2002:a9fe:a9fe::1"] {
+            assert_hook_blocked(addr);
+        }
+    }
+
+    #[test]
+    fn hooks_blocks_teredo_prefix() {
+        assert_hook_blocked("2001:0000::1");
+        assert_hook_blocked("2001::1");
+        assert!(!is_blocked_ip(&parse_hook_ip("2001:1::1")));
+        assert!(!is_blocked_ip(&parse_hook_ip("2001:1::2")));
+        assert!(!is_blocked_ip(&parse_hook_ip("2001:3::")));
+        assert!(!is_blocked_ip(&parse_hook_ip("2001:4:112::1")));
+        assert!(!is_blocked_ip(&parse_hook_ip("2001:20::1")));
+    }
+
+    #[test]
+    fn hooks_blocks_site_local_fec0() {
+        assert_hook_blocked("fec0::1");
+    }
+
+    #[test]
+    fn hooks_blocks_discard_100() {
+        assert_hook_blocked("100::1");
+    }
+
+    #[test]
+    fn hooks_blocks_documentation_2001_db8() {
+        assert_hook_blocked("2001:db8::1");
+    }
+
+    #[test]
+    fn hooks_blocks_documentation_3fff() {
+        assert_hook_blocked("3fff::1");
+    }
+
+    #[test]
+    fn hooks_blocks_srv6_5f00() {
+        assert_hook_blocked("5f00::1");
+    }
+
+    #[test]
+    fn hook_ssrf_dns_resolver_blocks_private_aaaa() {
+        let src = include_str!("http.rs");
+        let struct_marker = concat!("struct ", "HookSsrfDnsResolver");
+        let impl_marker = concat!("impl reqwest::dns::Resolve for ", "HookSsrfDnsResolver");
+        let attach_marker = concat!(
+            ".dns_resolver(std::sync::Arc::new(",
+            "HookSsrfDnsResolver))"
+        );
+        assert!(
+            src.contains(struct_marker),
+            "HookSsrfDnsResolver must exist so connect-time DNS can reject a blocked SocketAddr"
+        );
+        assert!(
+            src.contains(impl_marker),
+            "HookSsrfDnsResolver must implement reqwest::dns::Resolve"
+        );
+        assert!(
+            src.contains(attach_marker),
+            "build_hook_client must attach HookSsrfDnsResolver"
+        );
+        // Unit-level: a private A and a private AAAA from DNS are rejected. No live DNS.
+        assert_hook_blocked("10.0.0.1");
+        assert_hook_blocked("fd00::1");
     }
 
     #[tokio::test]

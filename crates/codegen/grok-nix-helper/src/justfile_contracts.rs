@@ -1060,9 +1060,8 @@ fn just_install_builds_on_builder_over_ssh_and_copies_only_the_output() {
     );
     assert!(
         install.contains(r#"nix copy --from "${store_uri}""#)
-            && install.contains("--no-check-sigs")
-            && install.to_ascii_lowercase().contains("signature"),
-        "just install must nix copy --from store_uri, then retry once with --no-check-sigs only on a signature-check failure:\n{install}"
+            && !install.contains("--no-check-sigs"),
+        "just install must nix copy --from store_uri and must not pass --no-check-sigs on any copy, including a signature-check retry:\n{install}"
     );
     let first_copy = install
         .lines()
@@ -2656,11 +2655,11 @@ fn just_install_does_not_enable_ssh_compression() {
     );
     assert!(
         install.contains("nix copy --from")
-            && install.contains("--no-check-sigs")
+            && !install.contains("--no-check-sigs")
             && install.contains("nix-store --add-root")
             && install.contains("grok-oss.prev")
             && install.contains("wrapProgram"),
-        "just install must keep nix copy --from, --no-check-sigs, nix-store --add-root, grok-oss.prev, and wrapProgram:\n{install}"
+        "just install must keep nix copy --from, nix-store --add-root, grok-oss.prev, and wrapProgram, and must not pass --no-check-sigs:\n{install}"
     );
     assert!(
         remote.contains(extra_ssh_known_hosts) && !remote.contains("Compression=yes"),

@@ -294,6 +294,16 @@ fn validate_url(raw: &str) -> Result<Url, WebFetchError> {
         });
     }
 
+    // Reject non-http(s) before Url::parse. `file://127.0.0.1:port/secret` is
+    // not a WHATWG-valid file URL (file URLs have no port), so parse/join fail
+    // with IDNA instead of exposing the scheme.
+    if let Some((scheme, _)) = raw.split_once("://") {
+        let scheme = scheme.to_ascii_lowercase();
+        if scheme != "http" && scheme != "https" {
+            return Err(WebFetchError::UnsupportedScheme { scheme });
+        }
+    }
+
     let parsed = Url::parse(raw)?; // uses #[from] url::ParseError
 
     match parsed.scheme() {
@@ -395,9 +405,15 @@ async fn fetch_url(
             // Follow same host; break on cross-host.
             if let Some(location) = resp.headers().get("location") {
                 let location_str = location.to_str().unwrap_or("");
-                let mut next_url = current_url
+                // Absolute Location: scheme/credentials apply even when join
+                // cannot produce a URL (`file://host:port` fails IDNA).
+                if location_str.contains("://") {
+                    validate_url(location_str)?;
+                }
+                let joined = current_url
                     .join(location_str)
                     .map_err(|e| WebFetchError::InvalidRedirect(format!("{e}")))?;
+                let mut next_url = validate_url(joined.as_str())?;
                 if is_same_host(&current_url, &next_url) {
                     // Re-apply https upgrade on every hop: Location may be
                     // absolute `http://…` and would otherwise silently
@@ -423,16 +439,27 @@ async fn fetch_url(
         let final_url = resp.url().to_string();
         let status_code = status.as_u16();
 
-        let body = resp.bytes().await?;
-
-        if body.len() > max_content_length {
+        if let Some(declared_len) = resp.content_length()
+            && declared_len > max_content_length as u64
+        {
             return Err(WebFetchError::ResponseTooLarge {
                 max: max_content_length,
             });
         }
 
+        let mut resp = resp;
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if body.len().saturating_add(chunk.len()) > max_content_length {
+                return Err(WebFetchError::ResponseTooLarge {
+                    max: max_content_length,
+                });
+            }
+            body.extend_from_slice(&chunk);
+        }
+
         return Ok(FetchResult::Content {
-            body: body.to_vec(),
+            body,
             content_type,
             final_url,
             status_code,
@@ -864,6 +891,7 @@ fn strip_base64_data_uris(content: String) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::http::HttpClient;
     use super::*;
 
     fn test_converter() -> htmd::HtmlToMarkdown {
@@ -1552,5 +1580,222 @@ mod tests {
         assert_eq!(media_extension("image/x-custom"), "bin");
         assert_eq!(media_extension("video/x-custom"), "bin");
         assert_eq!(media_extension("application/octet-stream"), "bin");
+    }
+
+    fn local_reqwest_client() -> std::sync::Arc<reqwest::Client> {
+        let params = WebFetchParams {
+            allow_local: Some(true),
+            timeout_secs: Some(8),
+            ..WebFetchParams::default()
+        };
+        HttpClient::new(&params).unwrap().get_or_rebuild().unwrap()
+    }
+
+    #[tokio::test]
+    async fn fetch_url_accepts_body_under_max_content_length() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let body = b"ok";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.write_all(body).await;
+        });
+
+        let client = local_reqwest_client();
+        let url = Url::parse(&format!("http://{addr}/small")).unwrap();
+        let result = fetch_url(&client, &url, 512, true).await;
+        match result {
+            Ok(FetchResult::Content { body, .. }) => assert_eq!(body, b"ok"),
+            Ok(FetchResult::CrossHostRedirect { .. }) => {
+                panic!("under-cap body must succeed, got CrossHostRedirect")
+            }
+            Err(e) => panic!("under-cap body must succeed, got {e:?}"),
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_url_rejects_oversized_chunked_body_incrementally() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let chunk = "A".repeat(256);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{chunk}\r\n",
+                chunk.len()
+            );
+            let _ = sock.write_all(header.as_bytes()).await;
+            let _ = sock.flush().await;
+            // Do not finish the chunked stream. Incremental cap must fail without
+            // waiting for the rest of the body.
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        });
+
+        let client = local_reqwest_client();
+        let url = Url::parse(&format!("http://{addr}/big")).unwrap();
+        let timed = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            fetch_url(&client, &url, 128, true),
+        )
+        .await;
+        let result = timed
+            .expect("over-cap chunked body must fail without waiting for the rest of the stream");
+        match result {
+            Err(WebFetchError::ResponseTooLarge { max: 128 }) => {}
+            Err(e) => panic!("expected ResponseTooLarge(128), got Err({e:?})"),
+            Ok(FetchResult::Content { .. }) => {
+                panic!("expected ResponseTooLarge(128), got Ok(Content)")
+            }
+            Ok(FetchResult::CrossHostRedirect { .. }) => {
+                panic!("expected ResponseTooLarge(128), got Ok(CrossHostRedirect)")
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_url_rejects_oversized_content_length_before_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n";
+            let _ = sock.write_all(header.as_bytes()).await;
+            let _ = sock.flush().await;
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        });
+
+        let client = local_reqwest_client();
+        let url = Url::parse(&format!("http://{addr}/declared")).unwrap();
+        let timed = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            fetch_url(&client, &url, 512, true),
+        )
+        .await;
+        let result =
+            timed.expect("declared Content-Length over the cap must fail without reading the body");
+        match result {
+            Err(WebFetchError::ResponseTooLarge { max: 512 }) => {}
+            Err(e) => panic!("expected ResponseTooLarge(512), got Err({e:?})"),
+            Ok(FetchResult::Content { .. }) => {
+                panic!("expected ResponseTooLarge(512), got Ok(Content)")
+            }
+            Ok(FetchResult::CrossHostRedirect { .. }) => {
+                panic!("expected ResponseTooLarge(512), got Ok(CrossHostRedirect)")
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_url_rejects_same_host_redirect_with_credentials_or_non_http_scheme() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for location_fn in [
+            |port: u16| format!("http://user:pass@127.0.0.1:{port}/secret"),
+            |port: u16| format!("ftp://127.0.0.1:{port}/secret"),
+            |port: u16| format!("file://127.0.0.1:{port}/secret"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let location = location_fn(addr.port());
+            let server = tokio::spawn({
+                let location = location.clone();
+                async move {
+                    loop {
+                        let Ok((mut sock, _)) = listener.accept().await else {
+                            return;
+                        };
+                        let mut buf = [0u8; 1024];
+                        let _ = sock.read(&mut buf).await;
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                }
+            });
+
+            let client = local_reqwest_client();
+            let url = Url::parse(&format!("http://{addr}/start")).unwrap();
+            let result = fetch_url(&client, &url, 512, true).await;
+            match result {
+                Err(WebFetchError::CredentialsInUrl)
+                | Err(WebFetchError::UnsupportedScheme { .. }) => {}
+                Err(e) => panic!(
+                    "malicious same-host Location {location} must fail validate_url, got Err({e:?})"
+                ),
+                Ok(FetchResult::Content { .. }) => panic!(
+                    "malicious same-host Location {location} must fail validate_url, got Ok(Content)"
+                ),
+                Ok(FetchResult::CrossHostRedirect { .. }) => panic!(
+                    "malicious same-host Location {location} must fail validate_url, got Ok(CrossHostRedirect)"
+                ),
+            }
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_url_rejects_different_host_redirect_with_credentials_or_non_http_scheme() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for location in [
+            "https://user:pass@example.com/secret",
+            "ftp://evil.example/secret",
+            "file:///etc/passwd",
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let location = location.to_string();
+            let server = tokio::spawn({
+                let location = location.clone();
+                async move {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let client = local_reqwest_client();
+            let url = Url::parse(&format!("http://{addr}/start")).unwrap();
+            let result = fetch_url(&client, &url, 512, true).await;
+            match result {
+                Err(WebFetchError::CredentialsInUrl)
+                | Err(WebFetchError::UnsupportedScheme { .. }) => {}
+                Err(e) => panic!(
+                    "different-host Location {location} must fail validate_url, got Err({e:?})"
+                ),
+                Ok(FetchResult::Content { .. }) => panic!(
+                    "different-host Location {location} must fail validate_url, got Ok(Content)"
+                ),
+                Ok(FetchResult::CrossHostRedirect { .. }) => panic!(
+                    "different-host Location {location} must fail validate_url, got Ok(CrossHostRedirect)"
+                ),
+            }
+            server.abort();
+        }
     }
 }

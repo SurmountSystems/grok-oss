@@ -2404,6 +2404,13 @@ fn wrap_plain_line(text: &str, width: usize) -> Vec<String> {
     out
 }
 
+/// Used percent on a painted `% used` line. Pool rows print remaining then
+/// used (`100% remaining  0% used`); the first `%` is remaining, not used.
+fn used_pct_from_painted_line(text: &str) -> Option<f64> {
+    let before = text.split("% used").next()?;
+    before.rsplit(' ').next()?.parse::<f64>().ok()
+}
+
 fn line_style(text: &str, theme: &Theme) -> Style {
     if text.ends_with(':') && !text.starts_with(' ') {
         Style::default()
@@ -2412,13 +2419,7 @@ fn line_style(text: &str, theme: &Theme) -> Style {
     } else if text.contains("Resets in:") {
         Style::default().fg(theme.accent_system)
     } else if text.contains("% used") {
-        // Pick tone from used % if we can parse it.
-        let used = text
-            .split('%')
-            .next()
-            .and_then(|s| s.rsplit(' ').next())
-            .and_then(|n| n.parse::<f64>().ok())
-            .unwrap_or(0.0);
+        let used = used_pct_from_painted_line(text).unwrap_or(0.0);
         Style::default().fg(tone_color(AllowanceMeterTone::from_used_pct(used), theme))
     } else if text.contains("Note:")
         || text.contains("independently polled the same included percent")
@@ -4303,6 +4304,96 @@ mod tests {
         let joined = wrapped.join(" ");
         assert!(joined.contains("personal"), "{joined}");
         assert!(joined.contains("weekly window"), "{joined}");
+    }
+
+    /// Wrap width that puts leftover remaining and used on one continuation.
+    fn wrap_continuation_with_leftover_remaining(row: &str) -> String {
+        for width in 8..row.chars().count() {
+            let wrapped = wrap_plain_line(row, width);
+            if wrapped.len() < 2 {
+                continue;
+            }
+            if let Some(line) = wrapped
+                .iter()
+                .find(|line| line.contains("% remaining") && line.contains("% used"))
+            {
+                return line.clone();
+            }
+        }
+        panic!("no wrap width put leftover remaining and used on one continuation of {row:?}");
+    }
+
+    #[test]
+    fn pool_row_line_style_100_remaining_0_used_is_success_not_danger() {
+        let theme = Theme::default();
+        let owed = "a pooled seat at 100% remaining and 0% used paints Success (healthy), not theme.accent_error / Danger";
+        let row = " 1  cr...@x  [        ]  100% remaining  0% used";
+        let style = line_style(row, &theme);
+        assert_eq!(
+            style,
+            Style::default().fg(theme.accent_success),
+            "{owed}. row={row:?} style={style:?} success={:?} error={:?}",
+            theme.accent_success,
+            theme.accent_error
+        );
+        assert_ne!(
+            style.fg,
+            Some(theme.accent_error),
+            "{owed}. must not use accent_error: {row:?}"
+        );
+    }
+
+    #[test]
+    fn pool_row_line_style_0_remaining_100_used_stays_danger() {
+        let theme = Theme::default();
+        let owed = "a pooled seat at 0% remaining and 100% used stays Danger (theme.accent_error)";
+        for text in [
+            "0% remaining  100% used",
+            " 1  cr...@x  [        ]  0% remaining  100% used",
+        ] {
+            let style = line_style(text, &theme);
+            assert_eq!(
+                style,
+                Style::default().fg(theme.accent_error),
+                "{owed}. text={text:?} style={style:?} error={:?}",
+                theme.accent_error
+            );
+        }
+    }
+
+    #[test]
+    fn pool_row_line_style_wrap_continuation_colors_from_used_not_leftover_remaining() {
+        let theme = Theme::default();
+        let owed = "if used percent lands on a wrap continuation, that continuation still colors from used, not from a leftover remaining number";
+        let healthy = " 1  cr...@x  [        ]  100% remaining  0% used";
+        let exhausted = " 1  cr...@x  [        ]  0% remaining  100% used";
+        let healthy_cont = wrap_continuation_with_leftover_remaining(healthy);
+        let exhausted_cont = wrap_continuation_with_leftover_remaining(exhausted);
+        assert!(
+            healthy_cont.contains("100% remaining") && healthy_cont.contains("0% used"),
+            "{owed}. healthy continuation must keep leftover remaining 100 and used 0: {healthy_cont:?}"
+        );
+        assert!(
+            exhausted_cont.contains("0% remaining") && exhausted_cont.contains("100% used"),
+            "{owed}. exhausted continuation must keep leftover remaining 0 and used 100: {exhausted_cont:?}"
+        );
+        let healthy_style = line_style(&healthy_cont, &theme);
+        let exhausted_style = line_style(&exhausted_cont, &theme);
+        assert_eq!(
+            healthy_style,
+            Style::default().fg(theme.accent_success),
+            "{owed}. healthy continuation {healthy_cont:?} must be Success, not leftover remaining 100 as Danger: {healthy_style:?}"
+        );
+        assert_ne!(
+            healthy_style.fg,
+            Some(theme.accent_error),
+            "{owed}. healthy continuation must not use accent_error: {healthy_cont:?}"
+        );
+        assert_eq!(
+            exhausted_style,
+            Style::default().fg(theme.accent_error),
+            "{owed}. exhausted continuation {exhausted_cont:?} must stay Danger from 100% used, not leftover remaining 0: {exhausted_style:?}"
+        );
     }
 
     #[test]

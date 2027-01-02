@@ -572,6 +572,64 @@ async fn await_stream_init<T>(
     }
 }
 
+/// Transport `max_retries` 0 is the 429-surface-immediately fixture: no same-key
+/// retry (`classify_error` still Fatal). Pool slot hops still walk remaining
+/// healthy slots until AllSlotsOut. A positive finite budget still caps overlay
+/// hops (GitHub #382).
+fn pooled_retry_budget_exhausted(retry_count: u32, max_retries: u32) -> bool {
+    if max_retries == 0 {
+        return false;
+    }
+    !retry_mod::is_unlimited_retries(max_retries) && retry_count >= max_retries
+}
+
+fn sampling_error_for_all_slots_out(err: &SamplingError, message: String) -> SamplingError {
+    if matches!(
+        crate::pool_failover::classify_pool_failure(err),
+        Some(crate::pool_failover::PoolFailure::AuthRejected)
+    ) {
+        return SamplingError::auth_unknown(message);
+    }
+    let status = crate::pool_failover::pool_error_http_status(err)
+        .and_then(|code| reqwest::StatusCode::from_u16(code).ok())
+        .unwrap_or(reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+    match err {
+        SamplingError::Api {
+            model_metadata,
+            retry_after_secs,
+            should_retry,
+            error_code,
+            ..
+        } => SamplingError::Api {
+            status,
+            message,
+            model_metadata: model_metadata.clone(),
+            retry_after_secs: *retry_after_secs,
+            should_retry: *should_retry,
+            error_code: error_code.clone(),
+        },
+        _ => SamplingError::Api {
+            status,
+            message,
+            model_metadata: None,
+            retry_after_secs: None,
+            should_retry: None,
+            error_code: None,
+        },
+    }
+}
+
+fn finish_pooled_terminal(
+    event_tx: &mpsc::UnboundedSender<SamplingEvent>,
+    request_id: &RequestId,
+    completion: &mut CompletionState,
+    out_err: SamplingError,
+) -> bool {
+    let terminal_event_queued = emit_failed(event_tx, request_id, &out_err);
+    send_completion(completion, Err(out_err), terminal_event_queued);
+    false
+}
+
 /// Apply a [`RetryDecision`]. Returns `true` if the loop should continue, `false` if the request is finished (either fatal or emit-to-session).
 /// Performs the side-effects of the decision: sleeping, rebuilding the client, stripping images, emitting the `Retrying` event.
 #[allow(clippy::too_many_arguments)]
@@ -604,6 +662,7 @@ async fn apply_retry_decision(
         pooled_step,
         crate::pool_failover::PooledStep::AllSlotsOut { .. }
     ) && completion.pool_cooldown_waits < MAX_POOL_COOLDOWN_WAITS
+        && !pooled_retry_budget_exhausted(*retry_count, max_retries)
     {
         match crate::pool_failover::wait_for_short_pool_cooldown(config, cancel_token).await {
             crate::pool_failover::PoolCooldownWait::Retry { reason } => {
@@ -620,6 +679,15 @@ async fn apply_retry_decision(
     match pooled_step {
         crate::pool_failover::PooledStep::NotPooled => {}
         crate::pool_failover::PooledStep::Retry { reason } => {
+            // Zero transport budget still hops pool slots. Stop is AllSlotsOut.
+            if pooled_retry_budget_exhausted(*retry_count, max_retries) {
+                return finish_pooled_terminal(
+                    event_tx,
+                    request_id,
+                    completion,
+                    retry_mod::clone_error(err),
+                );
+            }
             match SamplingClient::new(config.clone()) {
                 Ok(fresh) => *client = fresh,
                 Err(e) => {
@@ -642,10 +710,12 @@ async fn apply_retry_decision(
             return true;
         }
         crate::pool_failover::PooledStep::AllSlotsOut { message } => {
-            let out_err = SamplingError::auth_unknown(message);
-            let terminal_event_queued = emit_failed(event_tx, request_id, &out_err);
-            send_completion(completion, Err(out_err), terminal_event_queued);
-            return false;
+            return finish_pooled_terminal(
+                event_tx,
+                request_id,
+                completion,
+                sampling_error_for_all_slots_out(err, message),
+            );
         }
     }
 
@@ -4509,5 +4579,365 @@ mod pooled_short_cooldown_tests {
         .await
         .expect("cancelled wait must return promptly");
         assert!(!retry);
+    }
+}
+
+#[cfg(test)]
+mod pooled_failover_382_retry_cap_tests {
+    use super::*;
+    use crate::auth::AuthEntry;
+    use crate::events::SamplingErrorKind;
+    use crate::handle::CollectedSamplingResult;
+
+    fn api_500() -> SamplingError {
+        SamplingError::Api {
+            status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            message: "internal server error".into(),
+            model_metadata: None,
+            retry_after_secs: None,
+            should_retry: None,
+            error_code: None,
+        }
+    }
+
+    fn pooled_config(tag: &str, slots: usize) -> SamplerConfig {
+        let mut config =
+            SamplerConfig::test_defaults(format!("http://example-host.invalid/{tag}/v1"));
+        config.auth_pool = (1..=slots)
+            .map(|n| AuthEntry {
+                email: String::new(),
+                api_key: format!("{tag}-pool-key-{n}"),
+                user_id: format!("{tag}-pool-user-{n}"),
+            })
+            .collect();
+        config.api_key = Some(format!("{tag}-pool-key-1"));
+        config.max_retries = Some(5);
+        config
+    }
+
+    /// GitHub #382: PooledStep::Retry is false once retry_count would exceed
+    /// max_retries. Overlay must not show Retrying (n/5) with n > 5.
+    #[tokio::test]
+    async fn pooled_failover_382_retry_respects_max_retries() {
+        let mut config = pooled_config("p382-retry-cap", 7);
+        let max_retries = 5_u32;
+        let mut retry_count = 0_u32;
+        let err = api_500();
+        let mut last_continue = true;
+        let mut retrying_attempts = Vec::new();
+        for _ in 0..7 {
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+            let mut completion = CompletionState::new(None);
+            completion.pool_cooldown_waits = MAX_POOL_COOLDOWN_WAITS;
+            let mut request = ConversationRequest::default();
+            let mut client = SamplingClient::new(config.clone()).expect("client");
+            last_continue = apply_retry_decision(
+                &err,
+                &mut retry_count,
+                max_retries,
+                &RetryPolicy::default(),
+                &event_tx,
+                &RequestId::from("p382-retry-cap"),
+                &mut request,
+                &mut client,
+                &mut config,
+                &CancellationToken::new(),
+                &mut completion,
+                &tracing::Span::none(),
+            )
+            .await;
+            while let Ok(event) = event_rx.try_recv() {
+                if let SamplingEvent::Retrying {
+                    attempt,
+                    max_retries: max,
+                    ..
+                } = event
+                {
+                    retrying_attempts.push((attempt, max));
+                }
+            }
+            if !last_continue {
+                break;
+            }
+        }
+        assert!(
+            !last_continue,
+            "max_retries 5: seventh failover must be terminal, not Retry"
+        );
+        assert!(
+            retry_count <= max_retries,
+            "retry_count {retry_count} must not exceed max_retries {max_retries}"
+        );
+        for (attempt, max) in &retrying_attempts {
+            assert!(
+                *attempt <= *max,
+                "overlay must not show Retrying ({attempt}/{max})"
+            );
+        }
+    }
+
+    /// GitHub #382: seven healthy slots (cooldown already expired) must not
+    /// bypass max_retries. Do not use SERVER_ERROR_COOLDOWN as the only stop.
+    #[tokio::test]
+    async fn pooled_failover_382_cooldown_expiry_does_not_bypass_max_retries() {
+        assert_eq!(
+            crate::pool_failover::SERVER_ERROR_COOLDOWN,
+            Duration::from_secs(30)
+        );
+        let mut config = pooled_config("p382-cooldown-bypass", 7);
+        let mut retry_count = 5_u32;
+        let max_retries = 5_u32;
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let mut completion = CompletionState::new(None);
+        let mut request = ConversationRequest::default();
+        let mut client = SamplingClient::new(config.clone()).expect("client");
+        let should_continue = apply_retry_decision(
+            &api_500(),
+            &mut retry_count,
+            max_retries,
+            &RetryPolicy::default(),
+            &event_tx,
+            &RequestId::from("p382-cooldown-bypass"),
+            &mut request,
+            &mut client,
+            &mut config,
+            &CancellationToken::new(),
+            &mut completion,
+            &tracing::Span::none(),
+        )
+        .await;
+        assert!(
+            !should_continue,
+            "seven slots healthy after 30s cooldown expiry must not bypass max_retries 5"
+        );
+        while let Ok(event) = event_rx.try_recv() {
+            if let SamplingEvent::Retrying {
+                attempt,
+                max_retries: max,
+                ..
+            } = event
+            {
+                assert!(
+                    attempt <= max,
+                    "overlay must not show Retrying ({attempt}/{max})"
+                );
+            }
+        }
+        assert!(
+            retry_count <= max_retries,
+            "retry_count {retry_count} must not exceed max_retries {max_retries}"
+        );
+    }
+
+    /// GitHub #382: AllSlotsOut after HTTP 500 is not SamplingError::Auth.
+    /// Kind is api (or pool-out); status is 500, not null.
+    #[tokio::test]
+    async fn pooled_failover_382_all_slots_out_server_error_is_not_auth() {
+        let mut config = pooled_config("p382-all-out", 2);
+        let err = api_500();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut completion = CompletionState::new(None);
+        let mut retry_count = 0_u32;
+        let mut request = ConversationRequest::default();
+        let mut client = SamplingClient::new(config.clone()).expect("client");
+        let first = apply_retry_decision(
+            &err,
+            &mut retry_count,
+            5,
+            &RetryPolicy::default(),
+            &event_tx,
+            &RequestId::from("p382-all-out-first"),
+            &mut request,
+            &mut client,
+            &mut config,
+            &CancellationToken::new(),
+            &mut completion,
+            &tracing::Span::none(),
+        )
+        .await;
+        assert!(first, "first of two slots must still failover");
+
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let (completion_tx, completion_rx) = oneshot::channel();
+        let mut completion = CompletionState::new(Some(completion_tx));
+        completion.pool_cooldown_waits = MAX_POOL_COOLDOWN_WAITS;
+        let mut client = SamplingClient::new(config.clone()).expect("client");
+        let should_continue = apply_retry_decision(
+            &err,
+            &mut retry_count,
+            5,
+            &RetryPolicy::default(),
+            &event_tx,
+            &RequestId::from("p382-all-out"),
+            &mut request,
+            &mut client,
+            &mut config,
+            &CancellationToken::new(),
+            &mut completion,
+            &tracing::Span::none(),
+        )
+        .await;
+        assert!(!should_continue, "both slots cooling is terminal");
+
+        let mut failed_info = None;
+        while let Ok(event) = event_rx.try_recv() {
+            if let SamplingEvent::Failed { error, .. } = event {
+                failed_info = Some(error);
+            }
+        }
+        let info = failed_info.expect("AllSlotsOut must emit Failed");
+        assert_ne!(
+            info.kind,
+            SamplingErrorKind::Auth,
+            "AllSlotsOut after server error must not be SamplingError::Auth (kind=auth, status_code=null)"
+        );
+        let kind = info.kind.as_ref();
+        assert!(
+            kind == "api" || kind.contains("pool"),
+            "kind must be api (or pool-out), got {kind}"
+        );
+        assert_eq!(
+            info.status_code,
+            Some(500),
+            "status must be 500 (or last slot status), not null"
+        );
+
+        let collected: CollectedSamplingResult = completion_rx.await.expect("completion");
+        let out_err = collected.result.expect_err("AllSlotsOut is a failure");
+        let from_err = SamplingErrorInfo::from(&out_err);
+        assert_ne!(from_err.kind, SamplingErrorKind::Auth);
+        assert_eq!(from_err.status_code, Some(500));
+    }
+}
+
+#[cfg(test)]
+mod pooled_402_zero_retry_budget_tests {
+    use super::*;
+    use crate::auth::AuthEntry;
+    use crate::handle::CollectedSamplingResult;
+
+    fn api_402() -> SamplingError {
+        SamplingError::Api {
+            status: reqwest::StatusCode::PAYMENT_REQUIRED,
+            message: "monthly additional usage limit".into(),
+            model_metadata: None,
+            retry_after_secs: None,
+            should_retry: None,
+            error_code: None,
+        }
+    }
+
+    /// HTTP 402 with max_retries 0 still walks remaining healthy pool slots
+    /// and then AllSlotsOut. Zero is no same-key transport retry, not "do not
+    /// walk the pool." A one-hop exception is not enough: after the first hop
+    /// retry_count is 1, and 1 >= 0 would still stop. GitHub #382's positive
+    /// finite cap is unchanged.
+    #[tokio::test]
+    async fn pooled_http_402_max_retries_zero_walks_remaining_slots_then_all_slots_out() {
+        let tag = "p402-zero-budget-walk";
+        let mut config =
+            SamplerConfig::test_defaults(format!("http://example-host.invalid/{tag}/v1"));
+        config.auth_pool = (1..=4)
+            .map(|n| AuthEntry {
+                email: String::new(),
+                api_key: format!("{tag}-slot-{n}-key"),
+                user_id: format!("{tag}-user-{n}"),
+            })
+            .collect();
+        config.api_key = Some(format!("{tag}-slot-1-key"));
+        config.max_retries = Some(0);
+        let max_retries = 0_u32;
+        let mut retry_count = 0_u32;
+        let err = api_402();
+        assert!(err.is_credit_exhausted());
+        let mut seen = vec![config.api_key.clone().expect("slot 1 live")];
+        for hop in 0..3 {
+            let (event_tx, _event_rx) = mpsc::unbounded_channel();
+            let mut completion = CompletionState::new(None);
+            let mut request = ConversationRequest::default();
+            let mut client = SamplingClient::new(config.clone()).expect("client");
+            let should_continue = apply_retry_decision(
+                &err,
+                &mut retry_count,
+                max_retries,
+                &RetryPolicy::default(),
+                &event_tx,
+                &RequestId::from("p402-zero-budget"),
+                &mut request,
+                &mut client,
+                &mut config,
+                &CancellationToken::new(),
+                &mut completion,
+                &tracing::Span::none(),
+            )
+            .await;
+            assert!(
+                should_continue,
+                "hop {hop} with max_retries 0 must still send the next healthy pool slot"
+            );
+            seen.push(config.api_key.clone().expect("next slot"));
+        }
+        assert_eq!(
+            retry_count, 3,
+            "three hops must increment retry_count past 0; a one-hop exception still dies at 1 >= 0"
+        );
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let (completion_tx, completion_rx) = oneshot::channel();
+        let mut completion = CompletionState::new(Some(completion_tx));
+        let mut request = ConversationRequest::default();
+        let mut client = SamplingClient::new(config.clone()).expect("client");
+        let should_continue = apply_retry_decision(
+            &err,
+            &mut retry_count,
+            max_retries,
+            &RetryPolicy::default(),
+            &event_tx,
+            &RequestId::from("p402-zero-budget-out"),
+            &mut request,
+            &mut client,
+            &mut config,
+            &CancellationToken::new(),
+            &mut completion,
+            &tracing::Span::none(),
+        )
+        .await;
+        assert!(
+            !should_continue,
+            "fourth HTTP 402 must be AllSlotsOut, not leftover original 402"
+        );
+        let mut failed_info = None;
+        while let Ok(event) = event_rx.try_recv() {
+            if let SamplingEvent::Failed { error, .. } = event {
+                failed_info = Some(error);
+            }
+        }
+        let info = failed_info.expect("AllSlotsOut must emit Failed");
+        assert!(
+            info.message.contains("Every pool slot is out"),
+            "terminal must be AllSlotsOut, not leftover HTTP 402; got {}",
+            info.message
+        );
+        let collected: CollectedSamplingResult = completion_rx.await.expect("completion");
+        let out_err = collected.result.expect_err("AllSlotsOut is a failure");
+        let SamplingError::Api {
+            message, status, ..
+        } = out_err
+        else {
+            panic!("AllSlotsOut must stay SamplingError::Api, got {out_err}");
+        };
+        assert!(
+            message.contains("Every pool slot is out"),
+            "terminal must be AllSlotsOut, not leftover HTTP 402; got {message}"
+        );
+        assert_eq!(status, reqwest::StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(
+            seen,
+            vec![
+                format!("{tag}-slot-1-key"),
+                format!("{tag}-slot-2-key"),
+                format!("{tag}-slot-3-key"),
+                format!("{tag}-slot-4-key"),
+            ]
+        );
     }
 }

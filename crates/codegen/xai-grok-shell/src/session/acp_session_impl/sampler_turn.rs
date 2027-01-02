@@ -1081,6 +1081,11 @@ impl SessionActor {
         if self.startup_hints.is_subagent && sampling.auth_pool.is_empty() {
             self.inherit_pool_snapshot.apply_to(&mut sampling);
         }
+        // Reconstruct zeros pool_token_refresher. Restore the inherit hook when
+        // pins did not reinstall it (disk pool present, apply_to skipped).
+        if sampling.pool_token_refresher.is_none() {
+            sampling.pool_token_refresher = self.inherit_pool_snapshot.pool_token_refresher.clone();
+        }
         if sampling
             .api_key
             .as_ref()
@@ -1891,7 +1896,9 @@ impl SessionActor {
 
         // Every pool slot already returned an exhausted-limit error. This is
         // not a rejected login: do not refresh auth.json or resubmit the turn.
-        if matches!(error.kind, SamplingErrorKind::Auth)
+        // Class 1 may emit Auth or Api; RetryState::Failed still has no status
+        // field, so the pager matches this message as a usage/credit limit.
+        if matches!(error.kind, SamplingErrorKind::Auth | SamplingErrorKind::Api)
             && error.message.starts_with("Every pool slot is out (")
             && error.message.contains("; last: exhausted)")
         {

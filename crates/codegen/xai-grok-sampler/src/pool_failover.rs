@@ -1,9 +1,9 @@
 //! Live failover between SuperGrok pool slots (Grok OSS: pooled mode).
 //!
 //! In pooled mode every pool slot is a peer: there is no primary. When a
-//! live request on a pool slot gets an HTTP 429, an HTTP 500, a credential
-//! rejection (401, or 403/400 with credential-rejected wording) or an
-//! exhausted limit, this module:
+//! live request on a pool slot gets an HTTP 429, an HTTP 500/502/503/529
+//! (or a gateway stream-abort), a credential rejection (401, or 403/400
+//! with credential-rejected wording) or an exhausted limit, this module:
 //!
 //! 1. refreshes that slot once (credential rejection only, when the caller
 //!    wired [SamplerConfig::pool_token_refresher]) and retries on it;
@@ -24,6 +24,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use xai_grok_sampling_types::SamplingError;
+use xai_grok_sampling_types::error::{
+    is_server_or_gateway_outage_status, message_names_server_or_gateway_outage,
+};
 
 use crate::config::SamplerConfig;
 
@@ -70,6 +73,60 @@ pub struct PoolFailoverEvent {
     pub slots: usize,
 }
 
+impl PoolFailoverEvent {
+    /// HTTP status for `limits pool: failover`. Never a key, token, or email.
+    pub fn status_code(&self) -> Option<u16> {
+        failover_http_status_store()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&failover_status_key(self)).copied())
+            .or(match self.reason {
+                "server_error" => Some(500),
+                "rate_limited" => Some(429),
+                "exhausted" => Some(402),
+                "auth_rejected" => Some(401),
+                _ => None,
+            })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct FailoverStatusKey {
+    action: &'static str,
+    from_slot: usize,
+    to_slot: Option<usize>,
+    reason: &'static str,
+    slots: usize,
+}
+
+fn failover_status_key(event: &PoolFailoverEvent) -> FailoverStatusKey {
+    FailoverStatusKey {
+        action: event.action,
+        from_slot: event.from_slot,
+        to_slot: event.to_slot,
+        reason: event.reason,
+        slots: event.slots,
+    }
+}
+
+fn failover_http_status_store() -> &'static Mutex<HashMap<FailoverStatusKey, u16>> {
+    static STORE: OnceLock<Mutex<HashMap<FailoverStatusKey, u16>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember_failover_http_status(event: &PoolFailoverEvent, status_code: Option<u16>) {
+    let Some(code) = status_code else {
+        return;
+    };
+    let Ok(mut map) = failover_http_status_store().lock() else {
+        return;
+    };
+    if map.len() >= 256 {
+        map.clear();
+    }
+    map.insert(failover_status_key(event), code);
+}
+
 /// Refresh one pool slot by user id. Returns the new access token, or None
 /// when the refresh was rejected or failed.
 pub type SharedPoolTokenRefresher = Arc<
@@ -112,14 +169,67 @@ pub fn classify_pool_failure(err: &SamplingError) -> Option<PoolFailure> {
         Some(PoolFailure::RateLimited)
     } else if err.is_auth_error() {
         Some(PoolFailure::AuthRejected)
-    } else if matches!(
-        err,
-        SamplingError::Api { status, .. } if status.as_u16() == 500
-    ) {
+    } else if is_pool_server_error(err) {
         Some(PoolFailure::ServerError)
     } else {
         None
     }
+}
+
+fn is_pool_server_error(err: &SamplingError) -> bool {
+    match err {
+        SamplingError::Api { status, .. } => is_server_or_gateway_outage_status(status.as_u16()),
+        SamplingError::StreamError {
+            error_type,
+            message,
+            ..
+        } => {
+            error_type.eq_ignore_ascii_case("server_error")
+                || message_names_server_or_gateway_outage(message)
+                || err.is_overloaded()
+        }
+        _ => false,
+    }
+}
+
+/// Last HTTP status on a pool failure, when the error names one.
+pub(crate) fn pool_error_http_status(err: &SamplingError) -> Option<u16> {
+    match err {
+        SamplingError::Api { status, .. } => Some(status.as_u16()),
+        SamplingError::Http(e) => e.status().map(|s| s.as_u16()),
+        SamplingError::StreamError { message, .. } | SamplingError::Auth { message, .. } => {
+            named_http_status(message)
+        }
+        _ => None,
+    }
+}
+
+fn named_http_status(message: &str) -> Option<u16> {
+    for code in [529_u16, 504, 503, 502, 500, 429, 403, 402, 401] {
+        let needle = code.to_string();
+        let Some(at) = message.find(&needle) else {
+            continue;
+        };
+        let before = message.get(..at).and_then(|s| s.chars().next_back());
+        let after = message
+            .get(at.saturating_add(needle.len())..)
+            .and_then(|s| s.chars().next());
+        let bounded =
+            before.is_none_or(|c| !c.is_ascii_digit()) && after.is_none_or(|c| !c.is_ascii_digit());
+        if bounded {
+            return Some(code);
+        }
+    }
+    None
+}
+
+fn http_status_for_pool_failure(err: &SamplingError, failure: PoolFailure) -> Option<u16> {
+    pool_error_http_status(err).or(Some(match failure {
+        PoolFailure::RateLimited => 429,
+        PoolFailure::AuthRejected => 401,
+        PoolFailure::Exhausted => 402,
+        PoolFailure::ServerError => 500,
+    }))
 }
 
 fn health() -> &'static Mutex<HashMap<String, Instant>> {
@@ -224,13 +334,15 @@ fn cooldown_for(failure: PoolFailure, err: &SamplingError) -> Duration {
     }
 }
 
-fn emit(config: &SamplerConfig, event: PoolFailoverEvent) {
+fn emit(config: &SamplerConfig, event: PoolFailoverEvent, status_code: Option<u16>) {
+    remember_failover_http_status(&event, status_code);
     tracing::info!(
         action = event.action,
         from_slot = event.from_slot,
         to_slot = event.to_slot,
         reason = event.reason,
         slots = event.slots,
+        status_code,
         "pool failover"
     );
     if let Some(observe) = &config.pool_event_observer {
@@ -286,6 +398,7 @@ pub async fn handle_pooled_failure(config: &mut SamplerConfig, err: &SamplingErr
     let Some(failure) = classify_pool_failure(err) else {
         return PooledStep::NotPooled;
     };
+    let http_status = http_status_for_pool_failure(err, failure);
     let active = config.api_key.as_deref().unwrap_or("").trim().to_owned();
     let from = config
         .auth_pool
@@ -294,7 +407,7 @@ pub async fn handle_pooled_failure(config: &mut SamplerConfig, err: &SamplingErr
     let Some(from) = from else {
         // Live key is not a pool slot. Fail over without marking a pool slot
         // unhealthy for this failure.
-        return fail_over_to_healthy_slot(config, None, failure);
+        return fail_over_to_healthy_slot(config, None, failure, http_status);
     };
     let slots = config.auth_pool.len();
     let Some(failed) = config.auth_pool.get(from).cloned() else {
@@ -324,6 +437,7 @@ pub async fn handle_pooled_failure(config: &mut SamplerConfig, err: &SamplingErr
                 reason: failure.as_str(),
                 slots,
             },
+            http_status,
         );
         return PooledStep::Retry {
             reason: format!(
@@ -335,7 +449,7 @@ pub async fn handle_pooled_failure(config: &mut SamplerConfig, err: &SamplingErr
     }
 
     mark_unhealthy(config, &failed, cooldown_for(failure, err));
-    fail_over_to_healthy_slot(config, Some(from), failure)
+    fail_over_to_healthy_slot(config, Some(from), failure, http_status)
 }
 
 /// Move the live key to the first healthy pool slot in headroom order.
@@ -345,6 +459,7 @@ fn fail_over_to_healthy_slot(
     config: &mut SamplerConfig,
     from: Option<usize>,
     failure: PoolFailure,
+    http_status: Option<u16>,
 ) -> PooledStep {
     let slots = config.auth_pool.len();
     let skip = from.unwrap_or(slots);
@@ -374,6 +489,7 @@ fn fail_over_to_healthy_slot(
                     reason: failure.as_str(),
                     slots,
                 },
+                http_status,
             );
             PooledStep::Retry {
                 reason: format!(
@@ -394,6 +510,7 @@ fn fail_over_to_healthy_slot(
                     reason: failure.as_str(),
                     slots,
                 },
+                http_status,
             );
             // A caller that explicitly set console_api_key opted into console
             // last (the sampler's own pooled tests). The shell never sets it
@@ -535,6 +652,7 @@ pub async fn wait_for_short_pool_cooldown(
             reason: "cooldown_reset",
             slots: config.auth_pool.len(),
         },
+        None,
     );
     PoolCooldownWait::Retry {
         reason: format!("pool cooldown ended; trying pool slot {}", idx + 1),
@@ -699,8 +817,8 @@ mod tests {
     }
 
     /// Grok OSS: HTTP 500 on a pooled request rotates to the next healthy
-    /// pool slot with a 30s cooldown. HTTP 429, 401, exhausted, and 502 are
-    /// not this class.
+    /// pool slot with a 30s cooldown. HTTP 429, 401, and 402 are not this
+    /// class. HTTP 502/503/529 are ServerError (GitHub #382).
     #[tokio::test]
     async fn pooled_http_500_rotates_to_next_healthy_slot() {
         assert_eq!(SERVER_ERROR_COOLDOWN, Duration::from_secs(30));
@@ -722,7 +840,7 @@ mod tests {
             classify_pool_failure(&api_err(402, "credits exhausted")),
             Some(PoolFailure::ServerError)
         );
-        assert_ne!(
+        assert_eq!(
             classify_pool_failure(&api_err(502, "bad gateway")),
             Some(PoolFailure::ServerError)
         );
@@ -922,6 +1040,70 @@ mod tests {
         assert!(
             config_refresh.bearer_resolver.is_none(),
             "pool slot refresh must clear bearer_resolver so the refreshed slot key is sent"
+        );
+    }
+
+    /// GitHub #382: 502/503/529 and a gateway stream-abort are ServerError.
+    /// 429/401/402 stay out of that class (same negatives as the 500 rotate test).
+    #[test]
+    fn pooled_failover_382_classify_502_503_529_as_server_error() {
+        for status in [502_u16, 503, 529] {
+            assert_eq!(
+                classify_pool_failure(&api_err(status, "gateway outage")),
+                Some(PoolFailure::ServerError),
+                "HTTP {status} must classify as ServerError"
+            );
+        }
+        let stream_abort = SamplingError::StreamError {
+            error_type: "server_error".into(),
+            message: "The stream aborted (502 Bad Gateway)".into(),
+            code: None,
+        };
+        assert_eq!(
+            classify_pool_failure(&stream_abort),
+            Some(PoolFailure::ServerError),
+            "gateway stream-abort must classify as ServerError"
+        );
+        assert_ne!(
+            classify_pool_failure(&api_err(429, "rate limited")),
+            Some(PoolFailure::ServerError)
+        );
+        assert_ne!(
+            classify_pool_failure(&api_err(401, "unauthorized")),
+            Some(PoolFailure::ServerError)
+        );
+        assert_ne!(
+            classify_pool_failure(&api_err(402, "credits exhausted")),
+            Some(PoolFailure::ServerError)
+        );
+    }
+
+    /// GitHub #382: failover observer/log carries HTTP status and never a key.
+    #[tokio::test]
+    async fn pooled_failover_382_failover_log_includes_status_code_without_keys() {
+        let mut config = pooled_config("p382-status-log", 2);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        config.pool_event_observer = Some(Arc::new(move |event: &PoolFailoverEvent| {
+            sink.lock().expect("events").push(event.clone());
+        }));
+        let step = handle_pooled_failure(&mut config, &api_err(500, "internal server error")).await;
+        assert!(matches!(step, PooledStep::Retry { .. }), "got {step:?}");
+        let events = events.lock().expect("events").clone();
+        let event = events.first().expect("one failed_over event");
+        assert_eq!(
+            event.status_code(),
+            Some(500),
+            "limits pool: failover must include HTTP status"
+        );
+        let dumped = format!("{event:?}");
+        assert!(
+            !dumped.contains("pool-key"),
+            "failover log must not include keys: {dumped}"
+        );
+        assert!(
+            !dumped.contains("p382-status-log-pool-user"),
+            "failover log must not include user ids: {dumped}"
         );
     }
 }

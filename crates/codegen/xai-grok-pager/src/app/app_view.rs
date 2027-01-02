@@ -4584,6 +4584,10 @@ impl AppView {
                 home.session.is_auto(),
             )
         });
+        let welcome_bus_chip = self.home_session().and_then(|home| {
+            home.bus_arm
+                .painted_status_chip(self.welcome_tick, Instant::now())
+        });
         let welcome_default_yolo = self.default_yolo;
         let welcome_auto_gate = self.auto_mode_gate;
         let Self {
@@ -4724,6 +4728,7 @@ impl AppView {
                                 model_name: &model_name,
                                 model_notice: model_notice.as_ref(),
                                 flags: &flags_vec,
+                                bus_status_chip: welcome_bus_chip.as_deref(),
                                 selected: self.welcome_menu_index,
                                 team_name: self.team_name.as_deref(),
                                 has_access,

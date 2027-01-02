@@ -97,8 +97,16 @@ use terminal_restore::{emit_terminal_teardown_sequences, restore_terminal, set_p
 pub(crate) mod agent_test_fixtures;
 #[cfg(all(test, unix))]
 mod bus_control_tests;
+#[cfg(all(test, unix))]
+mod bus_landing_exclusive_plan_379_followup_tests;
+#[cfg(all(test, unix))]
+mod bus_landing_screen_379_tests;
 #[cfg(test)]
 mod bus_origin_tests;
+#[cfg(all(test, unix))]
+mod bus_plan_soft_submit_377_tests;
+#[cfg(all(test, unix))]
+mod bus_resumed_exclusive_plan_381_followup_tests;
 #[cfg(test)]
 mod bus_visible_control_tests;
 mod turn_completion;

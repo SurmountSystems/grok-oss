@@ -106,6 +106,10 @@ pub(super) fn dispatch_enter_plan_mode(
         // Set optimistic pending state (same pattern as dispatch_cycle_mode).
         agent.stage_plan_mode(true);
         tracing::info!("Plan mode entered via /plan slash command");
+        // Exclusive `/plan <description>` Enter must store last-presented
+        // again while TurnRunning (`thinking`). Unblocking only at
+        // `plan_ready` does not fix GitHub #381. Do not open covering here.
+        crate::app::bus_listen::request_last_presented_refresh(session_id.0.as_ref());
 
         let mode_id = acp::SessionModeId::new("plan");
         (session_id, mode_id)

@@ -217,3 +217,38 @@ async fn single_login_mode_failover_unchanged() {
     );
     assert!(events.lock().expect("events").is_empty(), "no pool steps");
 }
+
+/// GitHub #382: seven slots, 30s server-error cooldown, max_retries 5.
+/// After the cap the turn stops. Cooldown expiry must not keep Retrying.
+#[tokio::test]
+async fn pooled_failover_382_retry_respects_max_retries() {
+    let home = isolated_home();
+    let mock = MockApi::start().await;
+    for n in 1..=7 {
+        let key = format!("p382-pool-key-{n}");
+        mock.on_key(&key, MockResponse::status(500));
+    }
+    let mut cfg = pooled_config(&mock, &home, "p382", 7);
+    cfg.api_key = Some("p382-pool-key-1".into());
+    cfg.max_retries = Some(5);
+    let _events = capture_events(&mut cfg);
+
+    let run = tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        xai_grok_sampler::request_once_for_test(cfg),
+    )
+    .await;
+    let outcome = match run {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(err)) => panic!("turn error: {err}"),
+        Err(_) => panic!(
+            "pooled HTTP 500 failover must stop at max_retries 5, not loop past the 30s cooldown"
+        ),
+    };
+    assert!(!outcome.ok, "seven slots returning 500 must fail the turn");
+    let seen = mock.seen_api_keys().len();
+    assert!(
+        seen <= 6,
+        "max_retries 5 allows the first try plus 5 failovers (6 attempts), got {seen}"
+    );
+}

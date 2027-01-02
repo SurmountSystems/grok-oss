@@ -186,6 +186,9 @@ impl AgentView {
             viewer.kind = crate::views::file_search::line_viewer::LineViewerKind::PlanPreview;
             viewer.plan_mut().selected_cta = None;
         }
+        if let Some(sid) = self.session.session_id.as_ref() {
+            crate::app::bus_listen::request_last_presented_refresh(sid.0.as_ref());
+        }
     }
 
     /// Exclusive `/plan` exclusive-blocks live nested implementers. Marks
@@ -283,7 +286,7 @@ impl AgentView {
     }
 
     /// Exclusive covering is fullscreen `PlanPreview`, not Isolated Preview.
-    fn exclusive_covering_is_open(&self) -> bool {
+    pub(crate) fn exclusive_covering_is_open(&self) -> bool {
         self.line_viewer.as_ref().is_some_and(|viewer| {
             viewer.fullscreen
                 && viewer.kind
@@ -441,18 +444,28 @@ impl AgentView {
 
     fn session_plan_markdown_path(&self, plan_identity: &str) -> Option<std::path::PathBuf> {
         let session_id = self.session.session_id.as_ref()?;
+        if plan_identity.contains('/')
+            || plan_identity.contains('\\')
+            || plan_identity.contains("..")
+        {
+            return None;
+        }
         let cwd_str = self.session.cwd.to_string_lossy();
-        let encoded = urlencoding::encode(&cwd_str);
+        // Inventory joins `GROK_HOME/sessions/<encoded-cwd>/<session-id>/plan.md`.
+        // `grok_home()` is process-cached; exclusive present must write the
+        // live env / thread home so `row.dock_open && path.is_file()`.
+        let grok_home = xai_dirs::resolve_grok_home().unwrap_or_else(xai_grok_config::grok_home);
         Some(
-            xai_grok_shell::util::grok_home::grok_home()
-                .join("sessions")
-                .join(encoded.as_ref())
+            xai_grok_shell::util::grok_home::sessions_cwd_dir_in(&grok_home, &cwd_str)
                 .join(session_id.0.as_ref())
                 .join(plan_identity),
         )
     }
 
-    fn write_session_plan_markdown(&self, plan_identity: &str, body: &str) {
+    /// Exclusive `/plan` session `plan.md` and Isolated Preview leftover
+    /// identity markdown under the session dir. Isolated Preview leftover
+    /// missing slug is not `plan.md`.
+    pub(crate) fn write_session_plan_markdown(&self, plan_identity: &str, body: &str) {
         let Some(path) = self.session_plan_markdown_path(plan_identity) else {
             return;
         };

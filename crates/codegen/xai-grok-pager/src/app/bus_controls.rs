@@ -459,7 +459,9 @@ pub fn bus_visible_controls(app: &AppView, agent: AgentId) -> Vec<BusControl> {
         enabled: !matches!(soft, BusSoftStopLook::Off),
     });
     if let Some(av) = agent_view(app, agent) {
-        if av.plan_approval_view.is_some() || av.line_viewer.is_some() {
+        if av.advertise_exclusive_plan_ctas()
+            && (av.plan_approval_view.is_some() || av.line_viewer.is_some())
+        {
             out.push(BusControl {
                 id: CTRL_PLAN_APPROVE.to_string(),
                 label: "Approve".to_string(),
@@ -631,6 +633,16 @@ pub fn bus_visible_controls(app: &AppView, agent: AgentId) -> Vec<BusControl> {
             out.push(ctrl(id, label, area, true));
         }
     }
+    if let Some(av) = agent_view(app, agent)
+        && !av.advertise_exclusive_plan_ctas()
+    {
+        out.retain(|control| {
+            control.id != CTRL_PLAN_APPROVE
+                && control.id != CTRL_PLAN_REVISE
+                && control.id != CTRL_PLAN_COMMENT
+                && control.id != CTRL_PLAN_EXIT
+        });
+    }
     out
 }
 
@@ -691,17 +703,20 @@ pub fn bus_press_control(
         CTRL_PAUSE_OFF => set_global_pause(app, false),
         CTRL_SOFT_STOP_ON => set_soft_stop(app, true),
         CTRL_SOFT_STOP_OFF => set_soft_stop(app, false),
-        CTRL_PLAN_APPROVE => press_plan_approve(app),
+        CTRL_PLAN_APPROVE => press_plan_approve(app, agent),
         CTRL_PLAN_REVISE => press_plan_cta(
             app,
+            agent,
             crate::views::file_search::line_viewer::SelectedPlanCta::Revise,
         ),
         CTRL_PLAN_COMMENT => press_plan_cta(
             app,
+            agent,
             crate::views::file_search::line_viewer::SelectedPlanCta::Comment,
         ),
         CTRL_PLAN_EXIT => press_plan_cta(
             app,
+            agent,
             crate::views::file_search::line_viewer::SelectedPlanCta::Exit,
         ),
         CTRL_PERM_APPROVE => press_tool_permission(app, true),
@@ -844,46 +859,55 @@ fn set_soft_stop(app: &mut AppView, want_on: bool) -> Vec<Effect> {
 
 fn press_plan_cta(
     app: &mut AppView,
+    agent_id: AgentId,
     cta: crate::views::file_search::line_viewer::SelectedPlanCta,
 ) -> Vec<Effect> {
     use crate::views::file_search::line_viewer::SelectedPlanCta;
     use crate::views::plan_approval_view::PlanPromptIntent;
-    let outcome = match app.active_view {
-        ActiveView::Agent(id) => app.agents.get_mut(&id).map(|agent| match cta {
-            SelectedPlanCta::Revise | SelectedPlanCta::Comment => {
-                if let Some(viewer) = agent.line_viewer.as_mut() {
-                    viewer.plan_mut().selected_cta = Some(cta);
+    let outcome = app.agents.get_mut(&agent_id).map(|agent| match cta {
+        SelectedPlanCta::Revise | SelectedPlanCta::Comment => {
+            if let Some(viewer) = agent.line_viewer.as_mut() {
+                viewer.plan_mut().selected_cta = Some(cta);
+            }
+            let intent = if cta == SelectedPlanCta::Revise {
+                PlanPromptIntent::Revise
+            } else {
+                PlanPromptIntent::Comment
+            };
+            let outcome = agent.focus_plan_prompt(intent);
+            // Isolated Preview after exclusive present must refresh
+            // last-presented so Isolated Preview `touch revise` is visible
+            // on `bus screen`. Isolated Preview leftover `/plan --soft`
+            // still does not request exclusive covering extra store.
+            if agent.exclusive_covering_is_open()
+                || (agent.plan_approval_view.is_some()
+                    && agent.docked_soft_plan_identity().is_none()
+                    && !agent.isolated_preview_shows_secondary_plan)
+            {
+                if let Some(sid) = agent.session.session_id.as_ref() {
+                    crate::app::bus_listen::request_last_presented_refresh(sid.0.as_ref());
                 }
-                let intent = if cta == SelectedPlanCta::Revise {
-                    PlanPromptIntent::Revise
-                } else {
-                    PlanPromptIntent::Comment
-                };
-                agent.focus_plan_prompt(intent)
             }
-            SelectedPlanCta::Exit => {
-                agent.leave_parked_isolated_preview();
-                agent.plan_approval_view = None;
-                InputOutcome::Changed
-            }
-            _ => InputOutcome::Unchanged,
-        }),
-        _ => None,
-    };
+            outcome
+        }
+        SelectedPlanCta::Exit => {
+            agent.leave_parked_isolated_preview();
+            agent.plan_approval_view = None;
+            InputOutcome::Changed
+        }
+        _ => InputOutcome::Unchanged,
+    });
     match outcome {
         Some(o) => apply_input_outcome(app, o),
         None => Vec::new(),
     }
 }
 
-fn press_plan_approve(app: &mut AppView) -> Vec<Effect> {
-    let outcome = match app.active_view {
-        ActiveView::Agent(id) => app
-            .agents
-            .get_mut(&id)
-            .map(|agent| agent.bus_approve_plan()),
-        _ => None,
-    };
+fn press_plan_approve(app: &mut AppView, agent_id: AgentId) -> Vec<Effect> {
+    let outcome = app
+        .agents
+        .get_mut(&agent_id)
+        .map(|agent| agent.bus_approve_plan());
     match outcome {
         Some(o) => apply_input_outcome(app, o),
         None => Vec::new(),

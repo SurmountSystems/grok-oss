@@ -15,10 +15,11 @@ use crate::acp::tracker::TurnActivity;
 use xai_grok_shell::session_bus::act::{self, ActRequest};
 use xai_grok_shell::session_bus::config::load_bus_config;
 use xai_grok_shell::session_bus::listen::{
-    AcceptedBus, BindRequest, PendingSocketAct, PendingSocketExpect, SessionLayer, SessionListener,
-    SessionLookState, TranscriptTurn, TurnSummary, bind_session_socket, bus_prompt_text,
-    set_session_act_armed, set_session_connected_identity, set_session_screen_viewport,
-    set_stored_tui_ocr_encoder, set_stored_tui_png_encoder, update_session_connected_label,
+    AcceptedBus, BindError, BindRequest, PendingSocketAct, PendingSocketExpect, SessionLayer,
+    SessionListener, SessionLookState, TranscriptTurn, TurnSummary, bind_session_socket,
+    bus_prompt_text, set_session_act_armed, set_session_connected_identity,
+    set_session_screen_viewport, set_stored_tui_ocr_encoder, set_stored_tui_png_encoder,
+    update_session_connected_label,
 };
 use xai_grok_shell::session_bus::look_contract::clip_last_line;
 #[cfg(not(test))]
@@ -85,7 +86,7 @@ pub(crate) fn publish_live_sessions(app: &AppView) {
                     Ok(listener) => {
                         map.insert(id.clone(), listener);
                         ensure_stored_tui_png_encoder();
-                        // One-shot `/rebuild` restore. Not every frame.
+                        // One-shot `/rebuild` restore.
                         if agent.bus_arm.is_armed()
                             && agent.bus_arm.connected_session() == Some(id.as_str())
                             && let (Some(client_id), Some(display)) = (
@@ -97,11 +98,10 @@ pub(crate) fn publish_live_sessions(app: &AppView) {
                         }
                     }
                     Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            session_id = %id,
-                            "session-bus bind failed"
-                        );
+                        if matches!(&err, BindError::LiveSocketLockHeld { .. }) {
+                            break;
+                        }
+                        tracing::warn!(error = %err, session_id = %id, "session-bus bind failed");
                         continue;
                     }
                 }
@@ -164,6 +164,55 @@ fn last_presented_map() -> &'static Mutex<HashMap<String, Arc<ratatui::buffer::B
     LAST_PRESENTED.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn last_presented_refresh_map() -> &'static Mutex<HashSet<String>> {
+    static LAST_PRESENTED_REFRESH: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    LAST_PRESENTED_REFRESH.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Exclusive `/plan` Enter while TurnRunning, and exclusive covering /
+/// `plan_ready` park, each request one extra last-presented store so
+/// `bus screen` is not frozen on the post-type composer frame.
+/// Isolated Preview leftover does not request this extra store.
+pub(crate) fn request_last_presented_refresh(session_id: &str) {
+    if session_id.is_empty() {
+        return;
+    }
+    if let Ok(mut set) = last_presented_refresh_map().lock() {
+        set.insert(session_id.to_owned());
+    }
+}
+
+fn last_presented_refresh_pending(session_id: &str) -> bool {
+    if session_id.is_empty() {
+        return false;
+    }
+    last_presented_refresh_map()
+        .lock()
+        .ok()
+        .is_some_and(|set| set.contains(session_id))
+}
+
+fn take_last_presented_refresh(session_id: &str) {
+    if session_id.is_empty() {
+        return;
+    }
+    if let Ok(mut set) = last_presented_refresh_map().lock() {
+        set.remove(session_id);
+    }
+}
+
+fn any_live_session_last_presented_refresh(app: &AppView) -> bool {
+    let Ok(set) = last_presented_refresh_map().lock() else {
+        return false;
+    };
+    app.agents.values().any(|agent| {
+        agent.session.session_id.as_ref().is_some_and(|id| {
+            let id = id.to_string();
+            !id.is_empty() && set.contains(&id)
+        })
+    })
+}
+
 /// On-demand PNG from the stored presented Buffer. Paint never calls this.
 fn encode_stored_presented_png(
     session_id: &str,
@@ -193,6 +242,7 @@ fn forget_session_screen_cache(session_id: &str) {
     if let Ok(mut presented) = last_presented_map().lock() {
         presented.remove(session_id);
     }
+    take_last_presented_refresh(session_id);
     #[cfg(test)]
     {
         let mut work = eager_screen_work_counts()
@@ -322,6 +372,11 @@ fn any_live_turn_running(app: &AppView) -> bool {
 /// Stream and a running turn are not hard skips when no live session has a
 /// stored grid yet: ordinary `bus screen` is `no_presented` until one
 /// snapshot is published. One clone; later paints stay blocked.
+/// Exclusive `/plan` Enter while TurnRunning (GitHub #381) and exclusive
+/// covering / `plan_ready` park (GitHub #379) each request one extra store
+/// so `bus screen` is not frozen on the post-type composer frame. Later
+/// paints stay blocked. Isolated Preview leftover does not request that
+/// extra store.
 /// Paint stores the lightweight Buffer only. PNG/OCR wait for `--png` / `--ocr`.
 pub(crate) fn last_presented_store_blocked(app: &AppView) -> bool {
     if !has_bound_listeners() {
@@ -329,6 +384,9 @@ pub(crate) fn last_presented_store_blocked(app: &AppView) -> bool {
     }
     let g8_busy = app.scroll_state.has_active_stream() || any_live_turn_running(app);
     if !g8_busy {
+        return false;
+    }
+    if any_live_session_last_presented_refresh(app) {
         return false;
     }
     !any_live_session_missing_last_presented(app)
@@ -357,7 +415,8 @@ pub(crate) fn publish_last_presented_from_app(app: &AppView, buffer: &ratatui::b
             continue;
         }
         let missing = last_presented_missing(&id);
-        if g8_busy && !missing {
+        let refresh = last_presented_refresh_pending(&id);
+        if g8_busy && !missing && !refresh {
             continue;
         }
         let stored = stored.get_or_insert_with(|| Arc::new(buffer.clone()));
@@ -366,6 +425,9 @@ pub(crate) fn publish_last_presented_from_app(app: &AppView, buffer: &ratatui::b
             &id,
             super::bus_screen::viewport_from_buffer_inner(stored.as_ref(), false, false),
         );
+        if refresh {
+            take_last_presented_refresh(&id);
+        }
     }
 }
 
@@ -963,10 +1025,12 @@ fn look_live_from_agent(agent: &AgentView) -> SubagentsSnapshot {
 }
 
 fn l1_look_state_token(agent: &AgentView, live: &SubagentsSnapshot) -> String {
-    // Unresolved park or Isolated Preview is Plan ready first, even if a
-    // nested L2 is still running. After Approve/Exit, Isolated Preview can
-    // stay mounted; TUI already leaves chrome unarmed
-    // (`should_arm_plan_decision_chrome`, `plan_loop_status_label`).
+    // Exclusive `/plan` park is Plan ready first, even if a nested L2 is
+    // still running. Isolated Preview without exclusive park must not beat
+    // L1 turn_running / thinking / tool_running (GitHub #377). After
+    // Approve/Exit, Isolated Preview can stay mounted; TUI already leaves
+    // chrome unarmed (`should_arm_plan_decision_chrome`,
+    // `plan_loop_status_label`). Isolated Preview is not exclusive `/plan`.
     if agent.look_reports_plan_ready() {
         return "plan_ready".into();
     }
@@ -3680,3 +3744,7 @@ mod bus_listen_unregister_look_tests;
 #[cfg(test)]
 #[path = "bus_listen_eager_encode_tests.rs"]
 mod bus_listen_eager_encode_tests;
+
+#[cfg(all(test, unix))]
+#[path = "bus_listen_live_lock_380_tests.rs"]
+mod bus_listen_live_lock_380_tests;

@@ -1,5 +1,26 @@
 use super::*;
 
+/// Overlay destination `pool_slot` from a Retrying reason (`trying pool slot N`).
+/// Reconstruct can still name the slot that just failed.
+pub(crate) fn overlay_inference_retry_destination_slot(
+    mut ctx: serde_json::Value,
+    reason: &str,
+) -> serde_json::Value {
+    const MARKER: &str = "trying pool slot ";
+    if let Some(at) = reason.rfind(MARKER)
+        && let Some(rest) = reason.get(at.saturating_add(MARKER.len())..)
+    {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(slot) = digits.parse::<u64>()
+            && slot > 0
+            && let Some(obj) = ctx.as_object_mut()
+        {
+            obj.insert("pool_slot".into(), serde_json::json!(slot));
+        }
+    }
+    ctx
+}
+
 impl SessionActor {
     async fn send_thought_chunk(&self, text: String, chunk_index: u64) {
         self.send_update(
@@ -467,7 +488,7 @@ impl SessionActor {
                 xai_grok_telemetry::unified_log::warn(
                     "shell.turn.inference_retry",
                     Some(self.session_info.id.0.as_ref()),
-                    Some(
+                    Some(overlay_inference_retry_destination_slot(
                         self.with_pooled_slot_log_ctx(serde_json::json!({
                             "sampler_request_id": request_id.as_str(),
                             "attempt": attempt,
@@ -476,7 +497,8 @@ impl SessionActor {
                             "reason": crate::util::truncate(&reason, 300),
                         }))
                         .await,
-                    ),
+                        &reason,
+                    )),
                 );
                 self.send_xai_notification(XaiSessionUpdate::RetryState(
                     crate::extensions::notification::RetryState::Retrying {
@@ -597,3 +619,38 @@ impl SessionActor {
 #[cfg(test)]
 #[path = "sampling_events_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod pooled_failover_382_overlay_tests {
+    use super::overlay_inference_retry_destination_slot;
+
+    /// GitHub #382: shell.turn.inference_retry pool_slot is the destination
+    /// named in `trying pool slot N`, not the reconstructed failed slot.
+    #[test]
+    fn pooled_failover_382_inference_retry_pool_slot_equals_destination_in_reason() {
+        let ctx = serde_json::json!({
+            "pool_slot": 4,
+            "slots": 7,
+            "attempt": 3,
+            "max_retries": 5,
+            "reason": "pool slot 4 server error; trying pool slot 3",
+        });
+        let overlaid = overlay_inference_retry_destination_slot(
+            ctx,
+            "pool slot 4 server error; trying pool slot 3",
+        );
+        assert_eq!(
+            overlaid
+                .get("pool_slot")
+                .and_then(serde_json::Value::as_u64),
+            Some(3),
+            "shell.turn.inference_retry pool_slot must equal destination slot in the reason string"
+        );
+        let dumped = overlaid.to_string();
+        assert!(!dumped.contains("sk-"), "must not include keys: {dumped}");
+        assert!(
+            !dumped.contains("@x.ai"),
+            "must not include emails: {dumped}"
+        );
+    }
+}

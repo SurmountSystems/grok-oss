@@ -184,6 +184,9 @@ identifier that has no matching `fn`.
 - [x] **just check-remote caches a green receipt by source content hash.** `just check-remote` caches a successful receipt by source content hash, excluding `.git`, `target`, and `.grok-git-sha`, with `GROK_CHECK_REMOTE_FORCE=1` bypass (GitHub #364), guarded by `check_remote_caches_green_receipt_by_source_content_hash_with_force_bypass`.
 - [x] **`/plan --soft` shows the drafting placeholder while L1 drafts.** While L1 is drafting, `/plan --soft` shows the drafting placeholder and does not synthesize, persist, or render a canned template; the real plan is persisted when L1 presents it (GitHub #365), guarded by `soft_plan_while_l1_is_drafting_does_not_synthesize_or_persist_canned_template`.
 - [x] **`grok-oss bus plan` returns the newest existing open plan.** `grok-oss bus plan` returns the newest existing open plan, and an inactive or resolved `plan_mode.json` pin does not override a newer descriptive Isolated Preview file (GitHub #366), guarded by `inactive_resolved_plan_mode_pin_does_not_override_newer_descriptive_soft_plan` and `bus_plan_returns_newest_open_soft_plan_over_stale_resolved_plan_mode_pin`.
+- [x] **Isolated Preview is not exclusive `/plan` after bus type+submit of `/plan --soft`.** After `bus type --stdin --submit` of `/plan --soft`, L1 TurnRunning with subagents n: 0 must not park Isolated Preview as exclusive `/plan` (GitHub #377). Look is not `plan_ready`. `dock_open` is not true on a missing `read-...-<ULID>.md`. Controls agree with drawn buttons. Isolated Preview stays a side pane while L1 drafts (GitHub #365). Leftover Isolated Preview drafting still closes when L1 is Idle with nested L2/L3 running (GitHub #375). Guarded by `bus_type_submit_plan_soft_look_is_not_plan_ready_while_l1_turn_running_with_no_subagents`, `bus_type_submit_plan_soft_does_not_open_fullscreen_drafting_placeholder_or_arm_comment_on_missing_file`, `bus_plan_inventory_does_not_report_dock_open_on_missing_read_slug_when_only_zero_byte_plan_ulid_exists`, and `bus_controls_match_visible_soft_plan_ctas_after_plan_soft_submit_with_no_descendants`. KEEP GitHub #365 `soft_plan_while_l1_is_drafting_does_not_synthesize_or_persist_canned_template`. KEEP GitHub #375 `soft_plan_dock_closes_or_undocks_when_l1_spawns_subagents`, `soft_plan_never_shows_work_starts_only_after_approve_while_children_running`, `bus_look_reports_children_running_not_plan_ready_when_descendants_active`, and `bus_controls_agree_with_visible_dock_buttons`.
+- [x] **`bus connect` on Welcome landing paints compact `◉ <client>`.** `bus connect` on the initial Welcome landing (New worktree / Resume session / Changelog / Quit) paints compact `◉ <client>` on Welcome chrome (GitHub #379). Connect does not dismiss landing. Guarded by `bus_connect_paints_armed_chip_while_welcome_landing_is_still_the_main_pane`.
+- [x] **Exclusive `/plan` from Welcome landing dismisses Welcome and shows the plan_ready overlay after present.** `bus type --submit` of exclusive `/plan ...` from that landing dismisses Welcome, reveals the hidden home session, and shows the exclusive plan_ready overlay (Approve / Comment / Revise / Exit) when the planning turn presents (GitHub #379). Covering is not opened at bus type/key submit of `/plan <description>`. Hard `/plan` covering still waits for Approve after present. Isolated Preview leftover (`/plan --soft`) stays leftover, not exclusive covering. Isolated Preview is not exclusive `/plan`. Guarded by `bus_type_submit_exclusive_plan_from_welcome_landing_dismisses_and_shows_plan_ready_overlay`.
 - [x] **UDAX JSON→TOON (T0-T6)**: model-facing structured JSON densifies via
   shared `util/toon` (`GROK_TOOL_RESULT_FORMAT=toon|json|auto`; unset default
   is **toon**; `auto` stays an explicit token). Not a land class. Catalog
@@ -1530,20 +1533,36 @@ Header workspace-path click opens the session folder (`open_path`); header `task
   `plan_row_click_does_not_enter_commenting`,
   `plan_loop_status_does_not_claim_side_panel_when_viewer_closed`.
 - [x] **`/plan --soft` docks Isolated Preview**: does not enter plan mode, does
-  not park L1, does not enqueue a Prompt. Nested L2s stay Working. Hard
-  `/plan` without `--soft` enters plan mode. `--soft` is not the queue hold
-  token. Present is not Approve. Empty Enter never Approves. Comment then
-  Approve carries notes. Soft planning does not reset the primary plan. It
-  makes a secondary plan. Isolated Preview does not immediately pull up
-  leftover current `plan.md`. Comment then Approve still works on a real
-  present of that secondary plan after `exit_plan_mode` writes it. Tests:
+  not park L1, does not enqueue a Prompt. Nested L2s stay Working. Isolated
+  Preview is not exclusive `/plan`. After `bus type --stdin --submit` of
+  `/plan --soft`, L1 TurnRunning with subagents n: 0 must not park Isolated
+  Preview as exclusive `/plan` (look is not `plan_ready`; `dock_open` is not
+  true on a missing `read-...-<ULID>.md`; controls agree with drawn buttons).
+  Isolated Preview stays a side pane while L1 drafts (GitHub #365). Leftover
+  Isolated Preview drafting still closes when L1 is Idle with nested L2/L3
+  running (GitHub #375). GitHub #377. Hard `/plan` without `--soft` enters
+  plan mode. `--soft` is not the queue hold token. Present is not Approve.
+  Empty Enter never Approves. Comment then Approve carries notes. Soft
+  planning does not reset the primary plan. It makes a secondary plan.
+  Isolated Preview does not immediately pull up leftover current `plan.md`.
+  Comment then Approve still works on a real present of that secondary plan
+  after `exit_plan_mode` writes it. Tests:
   `plan_soft_flag_dispatches_isolated_preview_dock_not_plan_mode`,
   `plan_soft_docks_isolated_preview_without_entering_plan_mode`,
   `plan_soft_with_feature_seeds_isolated_preview_and_does_not_enqueue_prompt`,
   `plan_soft_is_not_the_queue_hold_token`,
   `soft_planning_does_not_reset_the_primary_plan_it_makes_a_secondary_plan`,
   `isolated_preview_soft_planning_does_not_pull_up_leftover_current_plan_md`,
-  `user_guide_plan_soft_docks_isolated_preview`.
+  `user_guide_plan_soft_docks_isolated_preview`,
+  `bus_type_submit_plan_soft_look_is_not_plan_ready_while_l1_turn_running_with_no_subagents`,
+  `bus_type_submit_plan_soft_does_not_open_fullscreen_drafting_placeholder_or_arm_comment_on_missing_file`,
+  `bus_plan_inventory_does_not_report_dock_open_on_missing_read_slug_when_only_zero_byte_plan_ulid_exists`,
+  `bus_controls_match_visible_soft_plan_ctas_after_plan_soft_submit_with_no_descendants`.
+  KEEP GitHub #365 `soft_plan_while_l1_is_drafting_does_not_synthesize_or_persist_canned_template`.
+  KEEP GitHub #375 `soft_plan_dock_closes_or_undocks_when_l1_spawns_subagents`,
+  `soft_plan_never_shows_work_starts_only_after_approve_while_children_running`,
+  `bus_look_reports_children_running_not_plan_ready_when_descendants_active`,
+  `bus_controls_agree_with_visible_dock_buttons`.
 - [x] **Isolated Preview re-reads rewritten `plan.md`**: after Revise
   rewrites session `plan.md` and re-presents, Isolated Preview paints the
   current file, not the first-draft `plan_content` snapshot. Opening the

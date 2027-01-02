@@ -327,9 +327,11 @@ impl AgentView {
 
     /// GitHub #375: leftover Isolated Preview drafting dock closes once L1
     /// is Idle after spawning nested L2/L3. Isolated Preview stays docked
-    /// while Isolated Preview drafting is still L1's turn (#365). Hard
-    /// `/plan` covering still waits for Approve. Isolated Preview is not
-    /// exclusive `/plan`.
+    /// while Isolated Preview drafting is still L1's turn (#365, GitHub
+    /// #377 TurnRunning n: 0). Hard `/plan` covering still waits for
+    /// Approve. Isolated Preview is not exclusive `/plan`. Look and CTAs
+    /// for that TurnRunning Isolated Preview live in
+    /// `look_reports_plan_ready` / `advertise_exclusive_plan_ctas`.
     fn close_leftover_isolated_preview_drafting_if_idle_with_nested(&mut self) -> bool {
         if !self.session.state.is_idle() {
             return false;
@@ -546,9 +548,7 @@ pub(crate) enum ImagesDroppedBy {
 }
 
 fn isolated_preview_drafting_copy_is_leftover(body: &str) -> bool {
-    let body = body.trim();
-    body == crate::views::plan_approval_view::SECONDARY_PLAN_DRAFTING_PLACEHOLDER.trim()
-        || body.contains("Work starts only after Approve.")
+    crate::views::plan_approval_view::is_isolated_preview_drafting_placeholder(body)
 }
 
 /// `#1, #3` for a toast.

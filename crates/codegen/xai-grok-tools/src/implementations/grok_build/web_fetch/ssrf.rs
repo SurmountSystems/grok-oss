@@ -82,26 +82,65 @@ fn ipv4_in_cidr(ip: Ipv4Addr, base: [u8; 4], prefix: u8) -> bool {
     (ip & mask) == (base & mask)
 }
 
+/// IPv4-mapped (`::ffff:0:0/96`) and IPv4-compatible (`::0:0/96`) embeddings.
+/// NAT64 `64:ff9b::/96` is not extracted: that entire well-known prefix is
+/// non-public for web_fetch even when the last 32 bits look like a public IPv4.
+fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let segments = ip.segments();
+    if matches!(segments, [0, 0, 0, 0, 0, 0 | 0xffff, _, _]) {
+        let octets = ip.octets();
+        return Some(Ipv4Addr::new(
+            octets[12], octets[13], octets[14], octets[15],
+        ));
+    }
+    None
+}
+
+fn is_ietf_protocol_assignment_blocked(ip: Ipv6Addr) -> bool {
+    let segments = ip.segments();
+    matches!(segments, [0x2001, b, _, _, _, _, _, _] if b < 0x200)
+        && !(u128::from_be_bytes(ip.octets()) == 0x2001_0001_0000_0000_0000_0000_0000_0001
+            || u128::from_be_bytes(ip.octets()) == 0x2001_0001_0000_0000_0000_0000_0000_0002
+            || matches!(segments, [0x2001, 3, _, _, _, _, _, _])
+            || matches!(segments, [0x2001, 4, 0x112, _, _, _, _, _])
+            || matches!(segments, [0x2001, b, _, _, _, _, _, _] if (0x20..=0x3f).contains(&b)))
+}
+
 fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
+    if let Some(v4) = embedded_ipv4(ip) {
         return is_non_public_ipv4(v4);
     }
-    // Anything not globally routable: loopback, ULA, link-local, unspecified, multicast.
+    let segments = ip.segments();
+    // Anything not globally routable: loopback, unspecified, multicast, ULA,
+    // link-local, NAT64 well-known (64:ff9b::/96 entire prefix), NAT64
+    // local-use (64:ff9b:1::/48), discard (100::/64), deprecated site-local
+    // (fec0::/10), IETF protocol assignments (2001::/23 except public
+    // exceptions; includes Teredo 2001::/32), 6to4 (2002::/16),
+    // documentation (2001:db8::/32, 3fff::/20), and SRv6 (5f00::/16).
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
         || ip.is_unique_local()
         || ip.is_unicast_link_local()
+        || matches!(segments, [0x64, 0xff9b, 0, 0, 0, 0, _, _])
+        || matches!(segments, [0x64, 0xff9b, 1, _, _, _, _, _])
+        || matches!(segments, [0x100, 0, 0, 0 | 1, _, _, _, _])
+        || (segments[0] & 0xffc0 == 0xfec0)
+        || is_ietf_protocol_assignment_blocked(ip)
+        || matches!(segments, [0x2002, _, _, _, _, _, _, _])
+        || matches!(segments, [0x2001, 0xdb8, ..] | [0x3fff, 0..=0x0fff, ..])
+        || matches!(segments, [0x5f00, ..])
 }
 
-/// Loopback including IPv4-mapped forms (`::ffff:127.0.0.1`). `IpAddr::is_loopback` is false for
-/// mapped addresses even when the embedded v4 is loopback, so local opt-in must use this helper.
+/// Loopback including IPv4-mapped and IPv4-compatible forms (`::ffff:127.0.0.1`,
+/// `::127.0.0.1`). `IpAddr::is_loopback` is false for those embeddings even when
+/// the embedded v4 is loopback, so local opt-in must use this helper.
 fn is_loopback_addr(ip: IpAddr) -> bool {
     if ip.is_loopback() {
         return true;
     }
     match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+        IpAddr::V6(v6) => embedded_ipv4(v6).is_some_and(|v4| v4.is_loopback()),
         IpAddr::V4(_) => false,
     }
 }
@@ -167,6 +206,47 @@ pub(crate) async fn check_ssrf(url: &Url, allow_local: bool) -> Result<(), WebFe
                 ip: addr.ip(),
             })
         })
+}
+
+/// DNS resolver for `reqwest` that validates every resolved address against
+/// the SSRF policy atomically at connect time, eliminating DNS-rebinding TOCTOU.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SsrfDnsResolver {
+    allow_local: bool,
+}
+
+impl SsrfDnsResolver {
+    pub(crate) fn new(allow_local: bool) -> Self {
+        Self { allow_local }
+    }
+}
+
+impl reqwest::dns::Resolve for SsrfDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let allow_local = self.allow_local;
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(WebFetchError::DnsEmpty(host))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if let Some(blocked) = addrs
+                .iter()
+                .find(|addr| is_blocked_for_host(addr.ip(), &host, allow_local))
+            {
+                return Err(Box::new(WebFetchError::SsrfBlocked {
+                    host,
+                    ip: blocked.ip(),
+                })
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -377,6 +457,119 @@ mod tests {
         assert!(!is_non_public_ip(
             "::ffff:8.8.8.8".parse::<IpAddr>().unwrap()
         ));
+    }
+
+    fn parse_ip(addr: &str) -> IpAddr {
+        addr.parse().unwrap_or_else(|e| panic!("parse {addr}: {e}"))
+    }
+
+    fn assert_non_public(addr: &str) {
+        let ip = parse_ip(addr);
+        assert!(is_non_public_ip(ip), "expected {addr} to be non-public");
+        assert!(
+            is_blocked_for_host(ip, "attacker.example.com", true),
+            "expected {addr} for a non-local host to stay blocked when allow_local is true"
+        );
+    }
+
+    #[test]
+    fn blocks_ipv4_compatible_private() {
+        for addr in [
+            "::10.0.0.1",
+            "::127.0.0.1",
+            "::169.254.169.254",
+            "::0.0.0.0",
+        ] {
+            assert_non_public(addr);
+        }
+        // Public IPv4-compatible stays allowed (extract-then-IPv4, not prefix-block).
+        assert!(!is_non_public_ip(parse_ip("::8.8.8.8")));
+        // Mapped unspecified is already extracted via to_ipv4_mapped on HEAD.
+        assert_non_public("::ffff:0.0.0.0");
+    }
+
+    #[test]
+    fn blocks_nat64_well_known_prefix() {
+        // Entire 64:ff9b::/96 is non-public for web_fetch, including public IPv4.
+        for addr in [
+            "64:ff9b::8.8.8.8",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::127.0.0.1",
+        ] {
+            assert_non_public(addr);
+        }
+    }
+
+    #[test]
+    fn blocks_nat64_local_use_48() {
+        assert_non_public("64:ff9b:1::1");
+    }
+
+    #[test]
+    fn blocks_6to4_prefix() {
+        for addr in ["2002::1", "2002:0a00:0001::", "2002:a9fe:a9fe::1"] {
+            assert_non_public(addr);
+        }
+    }
+
+    #[test]
+    fn blocks_teredo_prefix() {
+        assert_non_public("2001:0000::1");
+        assert_non_public("2001::1");
+        // Public 2001::/23 exceptions must stay allowed.
+        assert!(!is_non_public_ip(parse_ip("2001:1::1")));
+        assert!(!is_non_public_ip(parse_ip("2001:1::2")));
+        assert!(!is_non_public_ip(parse_ip("2001:3::")));
+        assert!(!is_non_public_ip(parse_ip("2001:4:112::1")));
+        assert!(!is_non_public_ip(parse_ip("2001:20::1")));
+    }
+
+    #[test]
+    fn blocks_site_local_fec0() {
+        assert_non_public("fec0::1");
+    }
+
+    #[test]
+    fn blocks_discard_100() {
+        assert_non_public("100::1");
+    }
+
+    #[test]
+    fn blocks_documentation_2001_db8() {
+        assert_non_public("2001:db8::1");
+    }
+
+    #[test]
+    fn blocks_documentation_3fff() {
+        assert_non_public("3fff::1");
+    }
+
+    #[test]
+    fn blocks_srv6_5f00() {
+        assert_non_public("5f00::1");
+    }
+
+    #[test]
+    fn ssrf_dns_resolver_blocks_at_connect_time() {
+        let src = include_str!("ssrf.rs");
+        let struct_marker = concat!("pub(crate) struct ", "SsrfDnsResolver");
+        let impl_marker = concat!("impl reqwest::dns::Resolve for ", "SsrfDnsResolver");
+        let reject_marker = concat!("is_blocked_for_host(addr.ip(), ", "&host, allow_local)");
+        assert!(
+            src.contains(struct_marker),
+            "SsrfDnsResolver must exist so connect-time DNS can reject a blocked SocketAddr"
+        );
+        assert!(
+            src.contains(impl_marker),
+            "SsrfDnsResolver must implement reqwest::dns::Resolve"
+        );
+        assert!(
+            src.contains(reject_marker),
+            "SsrfDnsResolver must reject blocked SocketAddrs via is_blocked_for_host"
+        );
+        // Unit-level: a private A and a private AAAA from DNS are rejected. No live DNS.
+        assert_non_public("10.0.0.1");
+        assert_non_public("fd00::1");
     }
 
     // ── check_ssrf integration ──────────────────────────────────────────

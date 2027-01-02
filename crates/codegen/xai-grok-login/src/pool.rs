@@ -1802,7 +1802,10 @@ impl SuperGrokPool {
                 xai_grok_telemetry::unified_log::warn(
                     "pool slot refresh token rejected; slot needs a new sign-in",
                     None,
-                    Some(serde_json::json!({ "order": slot.order })),
+                    Some(serde_json::json!({
+                        "order": slot.order,
+                        "refresh": "refresh_rejected",
+                    })),
                 );
                 Ok(SlotRefreshOutcome::Dead)
             }
@@ -2241,6 +2244,106 @@ mod pool_refresh_and_rotation_contract_tests {
         assert!(
             order.iter().all(|a| a.slot.user_id != "slot-1"),
             "a dead slot is skipped"
+        );
+    }
+
+    /// A rejected refresh writes `refresh_rejected` into unified.jsonl, keeps
+    /// `slot_is_dead` true until the pass, and never logs a token or `/login`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn pooled_oidc_rejected_refresh_writes_refresh_rejected_slot_is_dead_until_pass_and_logs_outcome_without_token()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("unified.jsonl");
+        let _thread_log = xai_grok_telemetry::unified_log::redirect_this_thread_for_tests(log_path);
+        let pool = SuperGrokPool::open(dir.path());
+        let t0 = Timestamp::now();
+        seed(&pool, 1, t0);
+        let (access, refresh) = pool.read_secrets("slot-0").unwrap();
+        let due = t0 + SignedDuration::from_secs(LIFETIME_SECS * 85 / 100);
+        let mut idp = MockIdp::new(due);
+        idp.reject = vec!["slot-0".into()];
+        let outcomes = pool.refresh_due_slots(due, &idp).await.unwrap();
+        assert_eq!(outcomes[0].1, SlotRefreshOutcome::Dead);
+        let slot = slot_named(&pool, "slot-0");
+        assert_eq!(
+            slot.refresh_blocked_reason.as_deref(),
+            Some("rejected"),
+            "stored lockout reason stays rejected so slot_is_dead still keys on a rejected block"
+        );
+        assert!(
+            slot_is_dead(&slot),
+            "refresh rejected writes a rejected block; slot_is_dead is true until the pass"
+        );
+
+        let snapshot = xai_grok_telemetry::unified_log::snapshot_log().unwrap_or_default();
+        let raw = String::from_utf8_lossy(&snapshot);
+        let lines: Vec<serde_json::Value> = raw
+            .lines()
+            .filter(|line| !line.is_empty())
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let rejected_line = lines.iter().find(|line| {
+            line.get("msg")
+                .and_then(|msg| msg.as_str())
+                .is_some_and(|msg| msg.contains("refresh") && msg.contains("rejected"))
+        });
+        let rejected_line = rejected_line
+            .unwrap_or_else(|| panic!("unified.jsonl must log the rejected refresh, got:\n{raw}"));
+        let ctx = rejected_line
+            .get("ctx")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        assert_eq!(
+            ctx.get("refresh").and_then(|value| value.as_str()),
+            Some("refresh_rejected"),
+            "unified.jsonl must name the refresh outcome refresh_rejected, never a token: {ctx}"
+        );
+        assert!(
+            !raw.contains(&access),
+            "unified.jsonl must never log the access token"
+        );
+        if let Some(refresh) = refresh.as_deref() {
+            assert!(
+                !raw.contains(refresh),
+                "unified.jsonl must never log the refresh token"
+            );
+        }
+        assert!(
+            !raw.contains("slot0@example.com"),
+            "unified.jsonl must never log the slot email"
+        );
+        assert!(
+            !raw.contains("/login"),
+            "never tell Operator to /login: {raw}"
+        );
+
+        let after_until =
+            due + SignedDuration::from_secs(POOL_REFRESH_REJECTED_BLOCK.as_secs() as i64 + 60);
+        let later = pool.refresh_due_slots(after_until, &idp).await.unwrap();
+        assert_eq!(
+            later[0].1,
+            SlotRefreshOutcome::Dead,
+            "clock past until is not the pass"
+        );
+        assert!(
+            slot_is_dead(&slot_named(&pool, "slot-0")),
+            "slot_is_dead stays true until the pass, not until the clock"
+        );
+
+        let pass_issued = after_until + SignedDuration::from_secs(1);
+        pool.refresh_account(
+            "slot-0",
+            &jwt(
+                pass_issued,
+                pass_issued + SignedDuration::from_secs(LIFETIME_SECS),
+                "pass",
+            ),
+            Some("rt-pass"),
+        )
+        .unwrap();
+        assert!(
+            !slot_is_dead(&slot_named(&pool, "slot-0")),
+            "the pass clears the rejected lockout"
         );
     }
 

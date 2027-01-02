@@ -418,9 +418,10 @@ pub(super) fn handle_exit_plan_mode(
             .retain(|draft| draft.identity != *identity);
         agent.isolated_preview_shows_secondary_plan = true;
     } else if let Some(ref body) = state.plan_content {
-        if source == PlanReviewSource::FileBacked {
-            agent.isolated_preview_shows_secondary_plan = false;
-        }
+        // Exclusive Isolated Preview (identity None) is session `plan.md`,
+        // not Isolated Preview leftover. Leftover-return in
+        // persist_session_plan_dock_open must not skip the stamp.
+        agent.isolated_preview_shows_secondary_plan = false;
         agent.persist_session_plan_body(body);
     }
     // Live present re-arms decision CTAs after a prior Approve/Quit and
@@ -474,10 +475,14 @@ pub(super) fn handle_exit_plan_mode(
     crate::appearance::cache::set_plan_approval_force_modal(
         app.current_ui.plan_approval_force_modal(),
     );
-    // A live present docks Isolated Preview. A resume re-park stays shut
-    // unless the pane was already open, `/view-plan` asked for it, or disk
-    // still says this session is awaiting plan approval. That last case is
-    // quit then `--continue`: the shell re-issues `exit_plan_mode`, and the
+    // A live Isolated Preview leftover present docks Isolated Preview.
+    // Exclusive `/plan` (no Isolated Preview identity, plan mode on, live
+    // present) opens exclusive covering so Approve / Comment / Revise /
+    // Exit paint as overlay, not Isolated Preview leftover dock. Isolated
+    // Preview is not exclusive `/plan`. A resume re-park stays shut unless
+    // the pane was already open, `/view-plan` asked for it, or disk still
+    // says this session is awaiting plan approval. That last case is quit
+    // then `--continue`: the shell re-issues `exit_plan_mode`, and the
     // side panel must paint Plan ready so approval chrome returns. A
     // mid-compose draft must not open the pane. A resume with no awaiting
     // flag and no open pane stays shut.
@@ -500,6 +505,26 @@ pub(super) fn handle_exit_plan_mode(
     };
     if dock {
         agent.show_plan_preview_if_available();
+        let exclusive_plan_present = isolated_preview_identity.is_none()
+            && !resume_park
+            && !is_restore
+            && agent.plan_mode_pending.unwrap_or(agent.plan_mode_active);
+        if exclusive_plan_present {
+            // Equivalent fullscreen covering. Do not reread disk here: the
+            // parked present body is already in the viewer. Covering-at-submit
+            // stays leftover. Last UserPrompt paints on covering chrome
+            // because fullscreen covering covers scrollback.
+            agent.open_exclusive_plan_covering();
+        }
+        // Isolated Preview after exclusive present (identity None) must
+        // refresh last-presented so Isolated Preview `touch revise` is
+        // visible on `bus screen`. Isolated Preview leftover `/plan --soft`
+        // (identity Some) still does not request exclusive covering extra.
+        if isolated_preview_identity.is_none() && !resume_park && !is_restore {
+            if let Some(sid) = agent.session.session_id.as_ref() {
+                crate::app::bus_listen::request_last_presented_refresh(sid.0.as_ref());
+            }
+        }
         if let Some(ref mut viewer) = agent.line_viewer {
             viewer.plan_mut().feedback_active = true;
         }

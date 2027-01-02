@@ -9,15 +9,16 @@ use crate::app::agent_view::{ActivePane, PromptMode};
 use crate::app::app_view::tests::test_app_with_agent;
 use crate::app::app_view::{ActiveView, AppView, PasteProvenance};
 use crate::app::bus_controls::{
-    BusControlError, BusQueueAct, bus_press_control, bus_queue_act, bus_queue_rows, look_paused,
-    look_queue_count, look_queue_rows, look_soft_stop,
+    BusControlError, BusQueueAct, bus_press_control, bus_queue_act, bus_queue_rows,
+    bus_visible_controls, look_paused, look_queue_count, look_queue_rows, look_soft_stop,
 };
 use crate::app::bus_origin::InputOrigin;
 use crate::app::cli::{BusCommand, Command, PagerArgs};
 use crate::app::eyes::SessionUiState;
 use crate::scrollback::RenderBlock;
 use crate::scrollback::blocks::SessionEvent;
-use crate::views::file_search::line_viewer::SelectedPlanCta;
+use crate::views::file_search::line_viewer::{LineViewerKind, SelectedPlanCta};
+use crate::views::plan_approval_view::SECONDARY_PLAN_DRAFTING_PLACEHOLDER;
 use clap::Parser;
 use crossterm::event::{Event, KeyCode, KeyModifiers};
 use serial_test::serial;
@@ -29,6 +30,8 @@ use xai_grok_shell::session_bus::listen::{
     AcceptedBus, BindRequest, SendActError, SessionLayer, SessionListener, bind_session_socket,
     send_type,
 };
+use xai_grok_shell::session_bus::look_contract::normalize_look_state;
+use xai_grok_shell::session_bus::methods::{LookRequest, look as bus_look};
 
 const CLIENT: &str = "elephant";
 const SESSION: &str = "sess-e2e-1";
@@ -38,6 +41,9 @@ const NEWLINE_TYPED: &str = "line1\n\nline2\r\ncol\tcol\\n trailing ";
 /// Composer text for the `/plan` slash live-submit contract. Not `/plan --soft`.
 const PLAN_SLASH: &str = "/plan update the auth gate please";
 const PLAN_DESC: &str = "update the auth gate please";
+/// `/plan --soft` stdin whose first word is `Read` (mints `read-...-<ULID>.md`).
+const PLAN_SOFT: &str = "/plan --soft Read the auth module";
+const PLAN_SOFT_DESC: &str = "Read the auth module";
 /// Local-only slash: `/rebuild` parks `RunRebuild` and must not mint a fake turn.
 const REBUILD_SLASH: &str = "/rebuild";
 /// Local compact slash: `/compact` starts `CommandRunning { Compact }` and must not mint a fake turn.

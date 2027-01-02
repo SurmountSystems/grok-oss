@@ -89,14 +89,20 @@ pub(super) fn credit_limit_upsell_mode(
 /// Whether an API or retry error is a credit-limit or spend-block denial.
 /// 402 Payment Required always means a credit or spend block here (Build pool and IC spend blocks); no message filter.
 /// 403 counts only when the body contains "run out of credits" (legacy IC spend wording); other 403s (content-safety, ZDR, …) are excluded.
+/// RetryState::Failed pool-out has no HTTP status. `Every pool slot is out` with
+/// `last: exhausted` is still a credit/spend block, not a generic 5xx.
 pub(crate) fn is_credit_limit_error(http_status: Option<u16>, message: &str) -> bool {
     let m = message.to_ascii_lowercase();
     let legacy = m.contains("run out of credits");
+    let pool_out_exhausted = m.contains("every pool slot is out") && m.contains("last: exhausted");
     match http_status {
         Some(402) => true,
         Some(403) if legacy => true,
         // Retry notifications embed "status 402" / "status 403" in the body without a separate status field
-        None | Some(_) => m.contains("status 402") || (m.contains("status 403") && legacy),
+        None => {
+            m.contains("status 402") || (m.contains("status 403") && legacy) || pool_out_exhausted
+        }
+        Some(_) => m.contains("status 402") || (m.contains("status 403") && legacy),
     }
 }
 
@@ -768,6 +774,22 @@ mod check_subscription_meta_contract_tests {
         assert!(
             check_subscription_meta(Some(serde_json::json!("not meta"))).is_err(),
             "a real protocol mismatch still fails to parse"
+        );
+    }
+}
+
+#[cfg(test)]
+mod pooled_auth_p0_376_tests {
+    use super::is_credit_limit_error;
+
+    /// GitHub #376: RetryState::Failed pool-out has no HTTP status. Pick the
+    /// message-only contract so the credit-limit card wins over Server error.
+    #[test]
+    fn is_credit_limit_error_pooled_auth_p0_376_pool_out_without_status() {
+        let message = "Every pool slot is out (7 of 7; last: exhausted)";
+        assert!(
+            is_credit_limit_error(None, message),
+            "pool-out RetryState Failed has no HTTP status; is_credit_limit_error must still match"
         );
     }
 }

@@ -3607,7 +3607,7 @@ install:
     copy_err="$(mktemp)"
     if ! nix copy --from "${store_uri}" "${out_path}" 2>"${copy_err}"; then
       if grep -qi 'signature' "${copy_err}"; then
-        nix copy --from "${store_uri}" --no-check-sigs "${out_path}"
+        nix copy --from "${store_uri}" "${out_path}"
       else
         cat "${copy_err}" >&2
         rm -f "${copy_err}"

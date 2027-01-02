@@ -30,8 +30,8 @@ use xai_grok_shell::session_bus::look_contract::{
 };
 use xai_grok_shell::session_bus::mcp_serve::{McpServeRequest, start_stdio};
 use xai_grok_shell::session_bus::methods::{
-    BusListContext, BusSessionRow, LookRequest, bus_sessions, look, plan, plan_inventory, score,
-    subagents,
+    BusListContext, BusSessionRow, LookRequest, bus_sessions, controls as bus_methods_controls,
+    look, plan, plan_inventory, score, subagents,
 };
 use xai_grok_shell::session_bus::owns::{OwnsRequest, owns};
 use xai_grok_shell::session_bus::resolve::{
@@ -551,9 +551,18 @@ fn run_f1_queue_act_cmd(session: &str, client: &str, method: &str, text: &str) -
 
 fn run_controls(session: &str) -> Result<()> {
     let (xdg, grok_home) = runtime_paths()?;
-    let _session_id = resolve_unique_session(&xdg, &grok_home, session)?;
+    let session_id = resolve_unique_session(&xdg, &grok_home, session)?;
     let fields =
-        with_live_app(|app| controls_fields(Some(app))).unwrap_or_else(|| controls_fields(None));
+        with_live_app(|app| controls_fields(Some(app))).unwrap_or_else(
+            || match bus_methods_controls(LookRequest {
+                xdg_runtime_dir: &xdg,
+                grok_home: &grok_home,
+                session_id: &session_id,
+            }) {
+                Ok(list) => shell_controls_to_fields(list),
+                Err(_) => controls_fields(None),
+            },
+        );
     print_ok_fields("controls", Value::Object(fields), 0)
 }
 
@@ -675,6 +684,26 @@ fn f1_controls_fields(app: &crate::app::app_view::AppView) -> Map<String, Value>
 }
 
 fn controls_to_fields(controls: Vec<crate::app::bus_controls::BusControl>) -> Map<String, Value> {
+    let mut fields = Map::new();
+    fields.insert("n".to_owned(), Value::from(controls.len() as u64));
+    let rows = controls
+        .into_iter()
+        .map(|ctrl| {
+            json!({
+                "id": ctrl.id,
+                "label": ctrl.label,
+                "area": ctrl.area,
+                "enabled": ctrl.enabled,
+            })
+        })
+        .collect();
+    fields.insert("controls".to_owned(), Value::Array(rows));
+    fields
+}
+
+fn shell_controls_to_fields(
+    controls: Vec<xai_grok_shell::session_bus::methods::BusControl>,
+) -> Map<String, Value> {
     let mut fields = Map::new();
     fields.insert("n".to_owned(), Value::from(controls.len() as u64));
     let rows = controls

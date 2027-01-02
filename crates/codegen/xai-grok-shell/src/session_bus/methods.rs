@@ -157,6 +157,7 @@ fn finish_look(mut state: SessionLookState, grok_home: &Path) -> SessionLookStat
 }
 
 /// Pager `plan_ready` while L2/L3 work is live is Isolated Preview, not exclusive `/plan`.
+/// Isolated Preview drafting copy with no descendants is L1 mid-turn, not exclusive park.
 fn overlay_soft_plan_look(state: &mut SessionLookState) {
     if normalize_look_state(&state.state) != "plan_ready" {
         return;
@@ -166,7 +167,17 @@ fn overlay_soft_plan_look(state: &mut SessionLookState) {
     }
     if descendants_are_active(&state.descendants) {
         state.state = "children_running".into();
+        return;
     }
+    if isolated_preview_drafting_copy(state) {
+        state.state = "thinking".into();
+    }
+}
+
+fn isolated_preview_drafting_copy(state: &SessionLookState) -> bool {
+    state.plan.as_deref().is_some_and(|body| {
+        body.contains("L1 is researching and drafting this plan. Work starts only after Approve.")
+    })
 }
 
 fn plan_approval_is_pending(state: &SessionLookState) -> bool {
@@ -206,8 +217,9 @@ fn look_from_live_meta(session_id: &str, grok_home: &Path) -> Result<SessionLook
 
 /// Controls that must agree with visible dock buttons.
 ///
-/// Empty while a `plan_ready` dock is shown is a fail. Soft Isolated Preview is
-/// not exclusive `/plan`; `look` overlays that to `children_running` first.
+/// Empty while a `plan_ready` dock is shown is a fail. Isolated Preview is not
+/// exclusive `/plan`. `look` overlays Isolated Preview with descendants to
+/// `children_running`, and Isolated Preview drafting with n: 0 to `thinking`.
 pub fn controls(request: LookRequest<'_>) -> Result<Vec<BusControl>, LookError> {
     let state = look(request)?;
     Ok(controls_from_look(&state))
@@ -309,7 +321,7 @@ pub struct PlanInventoryEntry {
 /// List `session_plans` rows for the looked-up session, including
 /// `github_issue` and `github_pr` (`None` until recorded). Does not call
 /// `gh`. Does not invent issue numbers. Missing `grok_oss.db` returns an
-/// empty list.
+/// empty list. `dock_open` is true only when the inventory path is a file.
 pub fn plan_inventory(req: LookRequest<'_>) -> Vec<PlanInventoryEntry> {
     let db = req.grok_home.join(crate::grok_oss::GROK_OSS_DB_FILE);
     if !db.is_file() {
@@ -323,12 +335,16 @@ pub fn plan_inventory(req: LookRequest<'_>) -> Vec<PlanInventoryEntry> {
     };
     let session_dir = session_dir_for(req.grok_home, req.session_id);
     rows.into_iter()
-        .map(|row| PlanInventoryEntry {
-            path: session_dir.join(&row.plan_identity),
-            identity: row.plan_identity,
-            dock_open: row.dock_open,
-            github_issue: row.github_issue,
-            github_pr: row.github_pr,
+        .map(|row| {
+            let path = session_dir.join(&row.plan_identity);
+            let dock_open = row.dock_open && path.is_file();
+            PlanInventoryEntry {
+                identity: row.plan_identity,
+                path,
+                dock_open,
+                github_issue: row.github_issue,
+                github_pr: row.github_pr,
+            }
         })
         .collect()
 }
@@ -1081,6 +1097,17 @@ mod bus_plan_tests {
             )
             .expect("store secondary identity");
         drop(store);
+        fs::write(
+            fx.session_dir.join(crate::grok_oss::SESSION_PLAN_IDENTITY),
+            "# Primary plan\n",
+        )
+        .expect("primary plan file");
+        fs::write(
+            fx.session_dir
+                .join(crate::grok_oss::SECONDARY_PLAN_IDENTITY),
+            "# Secondary Isolated Preview\n",
+        )
+        .expect("secondary Isolated Preview file");
 
         let entries = plan_inventory(look_request(&fx));
         let identities: Vec<&str> = entries.iter().map(|e| e.identity.as_str()).collect();

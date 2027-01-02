@@ -86,6 +86,13 @@ pub const SECONDARY_PLAN_DRAFTING_PLACEHOLDER: &str = "\
 L1 is researching and drafting this plan. Work starts only after Approve.
 ";
 
+/// Isolated Preview drafting copy is not exclusive `/plan` park.
+pub fn is_isolated_preview_drafting_placeholder(body: &str) -> bool {
+    let body = body.trim();
+    body == SECONDARY_PLAN_DRAFTING_PLACEHOLDER.trim()
+        || body.contains("Work starts only after Approve.")
+}
+
 /// Isolated Preview body while a plan-update turn is rewriting `plan.md`.
 pub fn isolated_preview_rewrite_wait_markdown(operator_prompt: &str) -> String {
     let quoted = operator_prompt

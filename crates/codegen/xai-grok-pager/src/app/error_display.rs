@@ -330,6 +330,9 @@ fn is_billing_usage_limit_message(raw: &str) -> bool {
     lower.contains("monthly additional usage limit")
         || lower.contains("usage limit in your billing settings")
         || lower.contains("monthly spending limit")
+        // RetryState::Failed pool-out is wire=Api with status=None. That is a
+        // usage/credit limit, not WireErrorType::Api generic server copy.
+        || (lower.contains("every pool slot is out") && lower.contains("last: exhausted"))
 }
 
 fn http_wire_from_dump(raw: &str) -> Option<WireErrorType> {
@@ -1650,6 +1653,37 @@ mod tests {
             !with_402.detail.contains("Something went wrong on our side"),
             "must not mask 402 as a 5xx server error: {}",
             with_402.detail
+        );
+    }
+
+    /// GitHub #376: RetryState::Failed pool-out is wire=Api and status=None.
+    /// That must be usage/credit limit copy, not a 5xx Server error.
+    #[test]
+    fn format_request_failure_pooled_auth_p0_376_pool_out_is_usage_limit_not_server_error() {
+        let body = "Every pool slot is out (7 of 7; last: exhausted). Wait for a limit to reset, or sign in to a pool slot again with grok-oss login --pool.";
+        let formatted = format_request_failure(None, Some(WireErrorType::Api), body);
+        assert_eq!(formatted.headline, "Usage limit reached");
+        assert!(
+            formatted.detail.contains("Every pool slot is out"),
+            "detail should preserve the pool-out message, got: {}",
+            formatted.detail
+        );
+        assert!(
+            !formatted.headline.contains("Server error"),
+            "must not render pool-out as Server error: {}",
+            formatted.headline
+        );
+        assert!(
+            !formatted
+                .detail
+                .contains("Something went wrong on our side"),
+            "must not mask pool-out as a 5xx server error: {}",
+            formatted.detail
+        );
+        assert!(
+            !formatted.message().contains("/login"),
+            "must not tell Operator to /login: {}",
+            formatted.message()
         );
     }
 }

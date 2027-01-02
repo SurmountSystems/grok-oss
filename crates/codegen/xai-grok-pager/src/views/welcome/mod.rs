@@ -697,6 +697,10 @@ pub struct WelcomeRenderParams<'a> {
     /// The current model's notice, painted directly above the prompt.
     pub model_notice: Option<&'a xai_grok_shell::sampling::types::ModelNotice>,
     pub flags: &'a [PromptFlag<'a>],
+    /// Compact Session Bus chip (`◉ <client>` / pulsing `◎ <client>`) from the
+    /// hidden home session. Painted on the composer info line next to model · plan.
+    /// None when that session is unarmed. Does not bind Welcome's status-line source.
+    pub bus_status_chip: Option<&'a str>,
     pub selected: Option<usize>,
     pub team_name: Option<&'a str>,
     pub has_access: bool,
@@ -756,6 +760,29 @@ pub struct WelcomeRenderParams<'a> {
     pub workspace_mode_ack_pending: bool,
 }
 
+/// Composer info-line flags plus the armed Session Bus chip, when present.
+/// Chip first so a narrow Welcome strip keeps `◉ <client>` before `plan`.
+fn composer_flags_with_bus_chip<'a>(
+    flags: &'a [PromptFlag<'a>],
+    bus_status_chip: Option<&'a str>,
+    theme: &Theme,
+) -> Vec<PromptFlag<'a>> {
+    let mut out = Vec::with_capacity(flags.len() + usize::from(bus_status_chip.is_some()));
+    if let Some(chip) = bus_status_chip {
+        out.push(PromptFlag {
+            text: chip,
+            color: Some(theme.accent_running),
+            bold: false,
+        });
+    }
+    out.extend(flags.iter().map(|flag| PromptFlag {
+        text: flag.text,
+        color: flag.color,
+        bold: flag.bold,
+    }));
+    out
+}
+
 /// Top bar is one row unless the operator hid the header.
 fn welcome_top_bar_height() -> u16 {
     if crate::appearance::cache::load_hide_header() {
@@ -809,9 +836,11 @@ pub fn render_welcome(
             let login_text = format!("Login with {}", label);
             let menu = [("l", login_text.as_str()), ("q", "Quit")];
             let msg = error.as_deref().map(|e| (e, theme.accent_error));
+            let composer_flags =
+                composer_flags_with_bus_chip(params.flags, params.bus_status_chip, &theme);
             let info = PromptInfo {
                 model_name: params.model_name,
-                flags: params.flags,
+                flags: &composer_flags,
                 multiline: false,
                 usage_warning: None,
                 usage_warning_critical: false,
@@ -2262,9 +2291,10 @@ fn render_welcome_done(
             Some((text, critical)) => (Some(text), critical),
             None => (None, false),
         };
+        let composer_flags = composer_flags_with_bus_chip(p.flags, p.bus_status_chip, theme);
         let usage_info = PromptInfo {
             model_name: p.model_name,
-            flags: p.flags,
+            flags: &composer_flags,
             multiline: false,
             usage_warning: usage_warning_text.as_deref(),
             usage_warning_critical,
@@ -2909,6 +2939,7 @@ mod tests {
             model_name: "test",
             model_notice: None,
             flags: &[],
+            bus_status_chip: None,
             selected: None,
             team_name: None,
             has_access: true,

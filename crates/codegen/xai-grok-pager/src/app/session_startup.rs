@@ -4,6 +4,7 @@
 //! Resume, new-with-id, and fork are thus not re-derived in three places.
 use super::cli::PagerArgs;
 use std::path::{Path, PathBuf};
+use xai_grok_shell::session_bus::listen::{BindError, SessionFileLock, lock_path, socket_path};
 pub(crate) fn stamp_phase_traceparent(meta: &mut Option<agent_client_protocol::v1::schema::Meta>) {
     let Some(span) = xai_grok_telemetry::startup::current_phase_span() else {
         return;
@@ -915,11 +916,48 @@ pub async fn materialize_startup_for_cwd(
 ) -> anyhow::Result<MaterializedStartup> {
     Box::pin(materialize_startup_for_cwd_inner(ctx, intent, cwd)).await
 }
+
+/// Path of the live session-bus socket when another process already holds its
+/// exclusive file lock. Probe the lock only: binding then dropping would unlink.
+pub(crate) fn live_session_bus_lock_held(session_id: &str) -> Option<PathBuf> {
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)?;
+    let dest = socket_path(&xdg, session_id);
+    let lock = lock_path(&xdg, session_id);
+    if !lock.exists() {
+        return None;
+    }
+    match SessionFileLock::try_acquire(&lock) {
+        Ok(_) => None,
+        Err(err) if live_socket_file_lock_is_held(&err) => Some(dest),
+        Err(_) => None,
+    }
+}
+
+fn live_socket_file_lock_is_held(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::WouldBlock {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::EAGAIN)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 async fn materialize_startup_for_cwd_inner(
     ctx: MaterializeCtx,
     intent: SessionStartupIntent,
     cwd: &str,
 ) -> anyhow::Result<MaterializedStartup> {
+    fn refuse_resume_if_live_socket_lock_held(session_id: &str) -> anyhow::Result<()> {
+        if let Some(path) = live_session_bus_lock_held(session_id) {
+            anyhow::bail!("{}", BindError::LiveSocketLockHeld { path });
+        }
+        Ok(())
+    }
     if ctx.chat_mode && matches!(intent, SessionStartupIntent::ForkFrom { .. }) {
         anyhow::bail!("{CHAT_MODE_FORK_CONFLICT}");
     }
@@ -931,6 +969,7 @@ async fn materialize_startup_for_cwd_inner(
                         session_id = %id,
                         "startup.open_last_session"
                     );
+                    refuse_resume_if_live_socket_lock_held(&id)?;
                     return Ok(MaterializedStartup::Resume {
                         session_id: id,
                         original_cwd: None,
@@ -964,6 +1003,7 @@ async fn materialize_startup_for_cwd_inner(
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "startup.continue.resolve"
             );
+            refuse_resume_if_live_socket_lock_held(&id)?;
             Ok(MaterializedStartup::Resume {
                 session_id: id,
                 original_cwd: None,
@@ -997,6 +1037,7 @@ async fn materialize_startup_for_cwd_inner(
                 if !valid_conversation_id_shape(&session_id) {
                     anyhow::bail!("invalid conversation id {session_id:?}");
                 }
+                refuse_resume_if_live_socket_lock_held(&session_id)?;
                 return Ok(MaterializedStartup::Resume {
                     session_id,
                     original_cwd: None,
@@ -1006,6 +1047,7 @@ async fn materialize_startup_for_cwd_inner(
                 });
             }
             let r = resolve_existing_session(ctx, &session_id, cwd).await?;
+            refuse_resume_if_live_socket_lock_held(&r.id)?;
             Ok(MaterializedStartup::Resume {
                 session_id: r.id,
                 original_cwd: r.original_cwd,

@@ -3347,3 +3347,70 @@ mod live_l3_depth_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod pooled_auth_p0_376_tests {
+    use super::super::tests::make_session;
+    use super::apply_retry_state;
+    use crate::scrollback::block::RenderBlock;
+    use crate::scrollback::blocks::SessionEvent;
+    use crate::scrollback::state::ScrollbackState;
+    use xai_grok_shell::extensions::notification::RetryState;
+
+    const POOL_OUT: &str = "Every pool slot is out (7 of 7; last: exhausted). Wait for a limit to reset, or sign in to a pool slot again with grok-oss login --pool.";
+
+    /// GitHub #376: RetryState::Failed { error_type: api, pool-out } must not
+    /// push a Server error session event.
+    #[test]
+    fn apply_retry_state_pooled_auth_p0_376_pool_out_failed_does_not_push_server_error() {
+        let mut session = make_session(Some("s1"));
+        let mut scrollback = ScrollbackState::new();
+        apply_retry_state(
+            &RetryState::Failed {
+                error_type: "api".to_string(),
+                message: POOL_OUT.to_string(),
+            },
+            &mut session,
+            &mut scrollback,
+            false,
+        );
+        let dump: String = (0..scrollback.len())
+            .filter_map(|i| {
+                let entry = scrollback.get(i)?;
+                match &entry.block {
+                    RenderBlock::SessionEvent(ev) => Some(format!("{:?}", ev.event)),
+                    other => Some(format!("{other:?}")),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !dump.contains("Server error"),
+            "RetryState::Failed pool-out must not push a Server error session event, got: {dump}"
+        );
+        assert!(
+            !dump.contains("Something went wrong on our side"),
+            "RetryState::Failed pool-out must not mask as a 5xx server error, got: {dump}"
+        );
+        assert!(
+            !dump.contains("/login"),
+            "must not tell Operator to /login: {dump}"
+        );
+        for i in 0..scrollback.len() {
+            if let Some(RenderBlock::SessionEvent(ev)) = scrollback.get(i).map(|e| &e.block)
+                && let SessionEvent::RequestFailed {
+                    headline, detail, ..
+                } = &ev.event
+            {
+                assert!(
+                    !headline.contains("Server error"),
+                    "headline must not be Server error: {headline}"
+                );
+                assert!(
+                    !detail.contains("Something went wrong on our side"),
+                    "detail must not be 5xx copy: {detail}"
+                );
+            }
+        }
+    }
+}

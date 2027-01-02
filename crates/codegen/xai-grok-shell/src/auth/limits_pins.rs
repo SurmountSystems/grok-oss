@@ -1397,18 +1397,25 @@ fn install_pooled_live_failover(
     ));
 }
 
-/// unified.jsonl fields for one pooled failover step: slot order and reason
-/// only, never a key, token or email.
+/// unified.jsonl fields for one pooled failover step: slot order, reason, and
+/// HTTP status. Never a key, token, or email.
 pub(crate) fn pool_failover_log_fields(
     event: &xai_grok_sampler::pool_failover::PoolFailoverEvent,
 ) -> serde_json::Value {
-    serde_json::json!({
+    let mut fields = serde_json::json!({
         "action": event.action,
         "from_slot": event.from_slot,
         "to_slot": event.to_slot,
         "reason": event.reason,
         "slots": event.slots,
-    })
+    });
+    if let Some(status_code) = event.status_code() {
+        fields
+            .as_object_mut()
+            .expect("json! literal is always an Object")
+            .insert("status_code".to_string(), serde_json::json!(status_code));
+    }
+    fields
 }
 
 /// Refresh one pool slot for a live request with that slot's own sign-in
@@ -2483,8 +2490,8 @@ preferred_method = "api_key"
         );
     }
 
-    /// Grok OSS: each failover line in unified.jsonl has slot order and
-    /// reason only.
+    /// Grok OSS: each failover line in unified.jsonl has slot order, reason,
+    /// and HTTP status as an extra field. Never drops those keys.
     #[test]
     fn pool_failover_log_fields_have_order_and_reason_only() {
         let fields =
@@ -2495,15 +2502,56 @@ preferred_method = "api_key"
                 reason: "rate_limited",
                 slots: 4,
             });
+        assert_eq!(fields["action"], "failed_over");
+        assert_eq!(fields["from_slot"], 1);
+        assert_eq!(fields["to_slot"], 2);
+        assert_eq!(fields["reason"], "rate_limited");
+        assert_eq!(fields["slots"], 4);
         assert_eq!(
-            fields,
-            serde_json::json!({
-                "action": "failed_over",
-                "from_slot": 1,
-                "to_slot": 2,
-                "reason": "rate_limited",
-                "slots": 4,
-            })
+            fields["status_code"], 429,
+            "HTTP status is an extra field; action/from_slot/to_slot/reason/slots stay"
+        );
+    }
+
+    /// Failover observer payload keeps action, from_slot, to_slot, reason,
+    /// slots, and adds HTTP status. Never a key, token, email, or `/login`.
+    #[test]
+    fn pooled_oidc_failover_log_fields_include_http_status_without_secrets() {
+        let fields =
+            pool_failover_log_fields(&xai_grok_sampler::pool_failover::PoolFailoverEvent {
+                action: "failed_over",
+                from_slot: 1,
+                to_slot: Some(2),
+                reason: "server_error",
+                slots: 7,
+            });
+        assert_eq!(fields["action"], "failed_over");
+        assert_eq!(fields["from_slot"], 1);
+        assert_eq!(fields["to_slot"], 2);
+        assert_eq!(fields["reason"], "server_error");
+        assert_eq!(fields["slots"], 7);
+        let status = fields
+            .get("status_code")
+            .or_else(|| fields.get("status"))
+            .and_then(|value| value.as_u64());
+        assert!(
+            status.is_some(),
+            "failover observer payload must include HTTP status as an extra field, got {fields}"
+        );
+        let text = fields.to_string();
+        assert!(
+            !text.contains("/login"),
+            "never tell Operator to /login: {text}"
+        );
+        assert!(!text.contains("sk-"), "never a key: {text}");
+        assert!(!text.contains('@'), "never an email: {text}");
+        assert!(
+            !text.to_ascii_lowercase().contains("bearer "),
+            "never a bearer: {text}"
+        );
+        assert!(
+            !text.to_ascii_lowercase().contains("token"),
+            "never a token: {text}"
         );
     }
 

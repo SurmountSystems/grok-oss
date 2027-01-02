@@ -1811,6 +1811,13 @@ pub(crate) async fn run(
             if *suppress_code_restore {
                 app.suppress_code_restore_once = Some(session_id.clone());
             }
+            if let Some(path) = crate::app::session_startup::live_session_bus_lock_held(session_id)
+            {
+                return Err(anyhow::anyhow!(
+                    "{}",
+                    xai_grok_shell::session_bus::listen::BindError::LiveSocketLockHeld { path }
+                ));
+            }
             Some(Action::NewWorktreeSession {
                 load_session_id: Some(session_id.clone()),
                 label: args.worktree.as_ref().filter(|s| !s.is_empty()).cloned(),
@@ -1824,6 +1831,13 @@ pub(crate) async fn run(
         } => {
             if *suppress_code_restore {
                 app.suppress_code_restore_once = Some(session_id.clone());
+            }
+            if let Some(path) = crate::app::session_startup::live_session_bus_lock_held(session_id)
+            {
+                return Err(anyhow::anyhow!(
+                    "{}",
+                    xai_grok_shell::session_bus::listen::BindError::LiveSocketLockHeld { path }
+                ));
             }
             Some(Action::LoadSession(
                 session_id.clone(),
@@ -6703,3 +6717,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "event_loop_resume_live_lock_380_tests.rs"]
+mod event_loop_resume_live_lock_380_tests;

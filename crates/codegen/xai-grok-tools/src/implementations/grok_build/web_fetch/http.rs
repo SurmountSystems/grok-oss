@@ -77,6 +77,12 @@ impl HttpClient {
                 .deflate(true);
             if let Some(proxy) = proxy.clone() {
                 builder = builder.proxy(proxy);
+            } else {
+                // Enforce SSRF atomically at connect-time DNS resolution so a
+                // rebinding host cannot swap in a blocked IP after check_ssrf.
+                builder = builder.dns_resolver(Arc::new(super::ssrf::SsrfDnsResolver::new(
+                    params.allow_local(),
+                )));
             }
             builder
         })
@@ -141,6 +147,23 @@ mod tests {
         assert!(
             err.contains("proxy"),
             "Expected proxy-related error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn ssrf_dns_resolver_attached_when_no_proxy() {
+        let src = include_str!("http.rs");
+        let attach = concat!(
+            "dns_resolver(Arc::new(super::ssrf::",
+            "SsrfDnsResolver::new("
+        );
+        assert!(
+            src.contains(attach),
+            "HttpClient::build must attach SsrfDnsResolver when no explicit HTTP proxy is configured"
+        );
+        assert!(
+            src.contains("if let Some(proxy) = proxy.clone()"),
+            "corporate proxy must still be attached; the resolver is the else branch"
         );
     }
 }

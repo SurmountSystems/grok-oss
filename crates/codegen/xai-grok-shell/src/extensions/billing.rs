@@ -306,6 +306,13 @@ where
 
 fn poll_outcome_class_from_error(err: &str) -> &'static str {
     use crate::auth::SupergrokBillingPollOutcomeKind;
+    // 403 is auth only with credential-rejected wording. Credit-worded 403 is
+    // exhausted and must not refresh. 401 still classifies as auth below.
+    if xai_grok_sampling_types::error::is_credentials_rejected_message(err)
+        && !xai_grok_sampling_types::error::is_credit_exhausted_message(err)
+    {
+        return crate::auth::POLL_OUTCOME_AUTH;
+    }
     match crate::auth::classify_supergrok_billing_poll_error(err) {
         SupergrokBillingPollOutcomeKind::AuthFailed => crate::auth::POLL_OUTCOME_AUTH,
         SupergrokBillingPollOutcomeKind::OtherFailed => {
@@ -537,7 +544,7 @@ impl PoolSlotRefresh {
     pub(crate) fn log_name(&self) -> &'static str {
         match self {
             Self::Refreshed { .. } => "refreshed",
-            Self::Rejected => "rejected",
+            Self::Rejected => "refresh_rejected",
             Self::Network => "network",
             Self::NoRefreshToken => "no_refresh_token",
             Self::MissingSignInDetails => "missing_sign_in_details",
@@ -758,16 +765,29 @@ pub(crate) async fn refresh_pool_slot_with_backoff(
                 refresh_token: new_refresh,
             };
         }
-        let reason = outcome.log_name();
+        let log_name = outcome.log_name();
+        // slot_is_dead keys on a stored "rejected" block, not the log name.
+        let stored_reason = match &outcome {
+            PoolSlotRefresh::Rejected => "rejected",
+            _ => log_name,
+        };
         let until = now + jiff::SignedDuration::from_secs(wait.as_secs() as i64);
-        if pool.set_refresh_block(&slot.user_id, until, reason).is_ok() {
-            // Logged once, when the block is set.
+        if pool
+            .set_refresh_block(&slot.user_id, until, stored_reason)
+            .is_ok()
+        {
+            // Logged once, when the block is set. Never a token, email, or `/login`.
+            let msg = match &outcome {
+                PoolSlotRefresh::Rejected => "limits pool: slot refresh rejected",
+                _ => "limits pool: slot refresh backed off",
+            };
             xai_grok_telemetry::unified_log::warn(
-                "limits pool: slot refresh backed off",
+                msg,
                 None,
                 Some(serde_json::json!({
                     "order": slot.order,
-                    "reason": reason,
+                    "refresh": log_name,
+                    "reason": stored_reason,
                     "retry_after_secs": wait.as_secs(),
                 })),
             );
@@ -3640,7 +3660,7 @@ mod tests {
             Some(crate::auth::limits_snapshot_hub::POLL_OUTCOME_REAUTH)
         );
         assert!(rejected.refreshed.is_none());
-        assert_eq!(rejected.refresh_outcome, "rejected");
+        assert_eq!(rejected.refresh_outcome, "refresh_rejected");
 
         let other = poll_one_pool_slot(
             "pool-user-3",
@@ -4313,6 +4333,346 @@ mod tests {
         assert!(
             fold_auth_json_reading_into_pool_slot(&doc, &by_user, "personal-user", None).is_some(),
             "a personal slot takes the personal row"
+        );
+    }
+
+    #[test]
+    fn pooled_oidc_rejected_refresh_log_name_is_refresh_rejected() {
+        assert_eq!(
+            PoolSlotRefresh::Rejected.log_name(),
+            "refresh_rejected",
+            "rejected refresh must log refresh_rejected, never a token"
+        );
+    }
+
+    /// Rejected OIDC refresh writes `refresh_rejected` in unified.jsonl, keeps
+    /// `slot_is_dead` true until the pass, and never logs a token or `/login`.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // SharedSnapshotEnvGuard serializes GROK_HOME.
+    #[serial_test::serial]
+    async fn pooled_oidc_rejected_refresh_logs_refresh_rejected_slot_is_dead_until_pass_never_token()
+     {
+        let (issuer, bodies) = rejecting_idp().await;
+        let home = tempfile::TempDir::new().expect("temp home");
+        let log_path = home.path().join("unified.jsonl");
+        let _thread_log = xai_grok_telemetry::unified_log::redirect_this_thread_for_tests(log_path);
+        let _guard = crate::auth::limits_snapshot_hub::SharedSnapshotEnvGuard::acquire(home.path());
+        let _force = xai_grok_test_support::EnvGuard::set(
+            crate::auth::credentials_store::FORCE_FILE_ENV,
+            "1",
+        );
+        let pool = xai_grok_login::SuperGrokPool::open(home.path());
+        pool.add_account(
+            &GrokAuth {
+                key: "expired-pool-access".into(),
+                user_id: "oidc-reject-user".into(),
+                email: Some("oidc-reject@example.com".into()),
+                refresh_token: Some("oidc-reject-refresh".into()),
+                oidc_issuer: Some(issuer),
+                oidc_client_id: Some("pool-slot-client".into()),
+                ..Default::default()
+            },
+            &[],
+        )
+        .expect("seed slot");
+        let now = jiff::Timestamp::now();
+        let first = refresh_pool_slot_with_backoff(
+            &pool,
+            &pool.load_slots().expect("slots").remove(0),
+            "expired-pool-access",
+            Some("oidc-reject-refresh"),
+            now,
+        )
+        .await;
+        assert!(matches!(first, PoolSlotRefresh::Rejected), "got {first:?}");
+        assert_eq!(
+            first.log_name(),
+            "refresh_rejected",
+            "rejected refresh must log refresh_rejected, never a token"
+        );
+        assert_eq!(bodies.lock().expect("bodies").len(), 1);
+        let slot = pool.load_slots().expect("slots").remove(0);
+        assert_eq!(
+            slot.refresh_blocked_reason.as_deref(),
+            Some("rejected"),
+            "stored lockout reason stays rejected so slot_is_dead still keys on a rejected block"
+        );
+        assert!(
+            xai_grok_login::pool::slot_is_dead(&slot),
+            "refresh rejected writes a rejected block; slot_is_dead is true until the pass"
+        );
+
+        let snapshot = xai_grok_telemetry::unified_log::snapshot_log().unwrap_or_default();
+        let raw = String::from_utf8_lossy(&snapshot);
+        let lines: Vec<serde_json::Value> = raw
+            .lines()
+            .filter(|line| !line.is_empty())
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let rejected_line = lines.iter().find(|line| {
+            line.get("msg")
+                .and_then(|msg| msg.as_str())
+                .is_some_and(|msg| msg.contains("refresh") && msg.contains("rejected"))
+        });
+        let rejected_line = rejected_line
+            .unwrap_or_else(|| panic!("unified.jsonl must log the rejected refresh, got:\n{raw}"));
+        let ctx = rejected_line
+            .get("ctx")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        assert_eq!(
+            ctx.get("refresh").and_then(|value| value.as_str()),
+            Some("refresh_rejected"),
+            "unified.jsonl must name the refresh outcome refresh_rejected, never a token: {ctx}"
+        );
+        assert!(
+            !raw.contains("expired-pool-access"),
+            "unified.jsonl must never log the access token"
+        );
+        assert!(
+            !raw.contains("oidc-reject-refresh"),
+            "unified.jsonl must never log the refresh token"
+        );
+        assert!(
+            !raw.contains("oidc-reject@example.com"),
+            "unified.jsonl must never log the slot email"
+        );
+        assert!(
+            !raw.contains("/login"),
+            "never tell Operator to /login: {raw}"
+        );
+
+        pool.refresh_account(
+            "oidc-reject-user",
+            "pass-pool-access",
+            Some("pass-pool-refresh"),
+        )
+        .expect("the pass writes new tokens");
+        assert!(
+            !xai_grok_login::pool::slot_is_dead(&pool.load_slots().expect("slots").remove(0)),
+            "the pass clears the rejected lockout"
+        );
+    }
+
+    /// HTTP 401 on a pool slot refresh retries once on the new key. A second
+    /// 401 does not refresh again.
+    #[tokio::test]
+    async fn pooled_oidc_poll_401_retries_once_on_new_key_second_401_does_not_refresh_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        let refresh_calls = Arc::new(AtomicUsize::new(0));
+        let poll_keys = Arc::new(Mutex::new(Vec::<String>::new()));
+        let refresh_calls_poll = Arc::clone(&refresh_calls);
+        let poll_keys_poll = Arc::clone(&poll_keys);
+        let result = poll_one_pool_slot(
+            "oidc-401-user",
+            "expired-pool-access",
+            move |token: String| {
+                let poll_keys = Arc::clone(&poll_keys_poll);
+                async move {
+                    poll_keys.lock().expect("poll keys").push(token);
+                    Err::<BillingConfigResponse, String>(
+                        "billing status: 401 Unauthorized".to_owned(),
+                    )
+                }
+            },
+            move || {
+                let refresh_calls = Arc::clone(&refresh_calls_poll);
+                async move {
+                    refresh_calls.fetch_add(1, Ordering::SeqCst);
+                    PoolSlotRefresh::Refreshed {
+                        key: "fresh-pool-access".into(),
+                        refresh_token: Some("fresh-pool-refresh".into()),
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(
+            refresh_calls.load(Ordering::SeqCst),
+            1,
+            "401 retries once on the new key"
+        );
+        assert_eq!(
+            poll_keys.lock().expect("poll keys").as_slice(),
+            ["expired-pool-access", "fresh-pool-access"]
+        );
+        assert_eq!(
+            result.refreshed.as_ref().map(|(key, _)| key.as_str()),
+            Some("fresh-pool-access")
+        );
+        let outcome = result
+            .row
+            .as_ref()
+            .map(|row| row.poll_outcome.as_str())
+            .unwrap_or("");
+        assert!(
+            !outcome.contains("/login"),
+            "never tell Operator to /login: {outcome}"
+        );
+    }
+
+    /// HTTP 402 is exhausted. Do not call OIDC refresh. Never `/login`.
+    #[tokio::test]
+    async fn pooled_oidc_poll_402_does_not_call_refresh() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let refresh_calls = Arc::new(AtomicUsize::new(0));
+        let refresh_calls_poll = Arc::clone(&refresh_calls);
+        let result = poll_one_pool_slot(
+            "oidc-402-user",
+            "ok-pool-access",
+            |_token: String| async {
+                Err::<BillingConfigResponse, String>(
+                    "billing status: 402 Payment Required".to_owned(),
+                )
+            },
+            move || {
+                let refresh_calls = Arc::clone(&refresh_calls_poll);
+                async move {
+                    refresh_calls.fetch_add(1, Ordering::SeqCst);
+                    PoolSlotRefresh::Rejected
+                }
+            },
+        )
+        .await;
+        assert_eq!(
+            refresh_calls.load(Ordering::SeqCst),
+            0,
+            "402 does not call refresh"
+        );
+        assert!(result.refreshed.is_none());
+        assert_eq!(result.refresh_outcome, "not_needed");
+        let outcome = result
+            .row
+            .as_ref()
+            .map(|row| row.poll_outcome.as_str())
+            .unwrap_or("");
+        assert!(
+            !outcome.contains("/login"),
+            "never tell Operator to /login: {outcome}"
+        );
+    }
+
+    /// HTTP 5xx is a server error. Do not call OIDC refresh. Never `/login`.
+    #[tokio::test]
+    async fn pooled_oidc_poll_5xx_does_not_call_refresh() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let refresh_calls = Arc::new(AtomicUsize::new(0));
+        let refresh_calls_poll = Arc::clone(&refresh_calls);
+        let result = poll_one_pool_slot(
+            "oidc-5xx-user",
+            "ok-pool-access",
+            |_token: String| async {
+                Err::<BillingConfigResponse, String>(
+                    "billing status: 500 Internal Server Error".to_owned(),
+                )
+            },
+            move || {
+                let refresh_calls = Arc::clone(&refresh_calls_poll);
+                async move {
+                    refresh_calls.fetch_add(1, Ordering::SeqCst);
+                    PoolSlotRefresh::Rejected
+                }
+            },
+        )
+        .await;
+        assert_eq!(
+            refresh_calls.load(Ordering::SeqCst),
+            0,
+            "5xx does not call refresh"
+        );
+        assert!(result.refreshed.is_none());
+        assert_eq!(result.refresh_outcome, "not_needed");
+        let outcome = result
+            .row
+            .as_ref()
+            .map(|row| row.poll_outcome.as_str())
+            .unwrap_or("");
+        assert!(
+            !outcome.contains("/login"),
+            "never tell Operator to /login: {outcome}"
+        );
+    }
+
+    /// 403 is auth only with credential-rejected wording. Credit-worded 403
+    /// is exhausted. Never tell Operator to `/login`.
+    #[tokio::test]
+    async fn pooled_oidc_poll_403_credential_rejected_is_auth_credit_worded_is_exhausted() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let auth_calls = Arc::new(AtomicUsize::new(0));
+        let auth_calls_poll = Arc::clone(&auth_calls);
+        let auth = poll_one_pool_slot(
+            "oidc-403-auth-user",
+            "expired-pool-access",
+            |_token: String| async {
+                Err::<BillingConfigResponse, String>(
+                    "billing status: 403 Forbidden unauthenticated:bad-credentials".to_owned(),
+                )
+            },
+            move || {
+                let auth_calls = Arc::clone(&auth_calls_poll);
+                async move {
+                    auth_calls.fetch_add(1, Ordering::SeqCst);
+                    PoolSlotRefresh::Rejected
+                }
+            },
+        )
+        .await;
+        assert_eq!(
+            auth_calls.load(Ordering::SeqCst),
+            1,
+            "credential-rejected 403 is auth and refreshes once"
+        );
+        assert_eq!(
+            auth.refresh_outcome, "refresh_rejected",
+            "rejected refresh must log refresh_rejected, never a token"
+        );
+        let auth_outcome = auth
+            .row
+            .as_ref()
+            .map(|row| row.poll_outcome.as_str())
+            .unwrap_or("");
+        assert!(
+            !auth_outcome.contains("/login"),
+            "never tell Operator to /login: {auth_outcome}"
+        );
+
+        let credit_calls = Arc::new(AtomicUsize::new(0));
+        let credit_calls_poll = Arc::clone(&credit_calls);
+        let credit = poll_one_pool_slot(
+            "oidc-403-credit-user",
+            "ok-pool-access",
+            |_token: String| async {
+                Err::<BillingConfigResponse, String>(
+                    "billing status: 403 Forbidden out of credits".to_owned(),
+                )
+            },
+            move || {
+                let credit_calls = Arc::clone(&credit_calls_poll);
+                async move {
+                    credit_calls.fetch_add(1, Ordering::SeqCst);
+                    PoolSlotRefresh::Rejected
+                }
+            },
+        )
+        .await;
+        assert_eq!(
+            credit_calls.load(Ordering::SeqCst),
+            0,
+            "credit-worded 403 is exhausted and does not call refresh"
+        );
+        assert_eq!(credit.refresh_outcome, "not_needed");
+        let credit_outcome = credit
+            .row
+            .as_ref()
+            .map(|row| row.poll_outcome.as_str())
+            .unwrap_or("");
+        assert!(
+            !credit_outcome.contains("/login"),
+            "never tell Operator to /login: {credit_outcome}"
         );
     }
 }

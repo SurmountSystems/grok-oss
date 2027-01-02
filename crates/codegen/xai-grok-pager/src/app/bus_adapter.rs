@@ -136,6 +136,7 @@ pub(crate) fn poll(app: &mut AppView) -> bool {
 }
 
 /// Apply inbox acts to `target` and restore `active_view`. Drain must not steal focus.
+/// Type/key into the hidden home session from Welcome is first interaction: reveal, do not restore Welcome.
 fn drain_acts_for_agent(app: &mut AppView, target: AgentId, session_id: &str) -> bool {
     let acts = act_inbox::take(session_id);
     if acts.is_empty() {
@@ -144,14 +145,24 @@ fn drain_acts_for_agent(app: &mut AppView, target: AgentId, session_id: &str) ->
     let saved = app.active_view;
     app.active_view = ActiveView::Agent(target);
     let mut drained = false;
+    let mut type_or_key = false;
     for act in acts {
         let (applied, effect) = apply_act(app, target, session_id, &act);
         act_inbox::complete(&act.origin_id, applied, effect);
         if applied {
             drained = true;
+            if matches!(act.method.as_str(), "type" | "key") {
+                type_or_key = true;
+            }
         }
     }
-    if !matches!(saved, ActiveView::Agent(id) if !app.agents.contains_key(&id)) {
+    let reveal_hidden_home = matches!(saved, ActiveView::Welcome)
+        && app.home_session_agent == Some(target)
+        && type_or_key;
+    if reveal_hidden_home {
+        app.active_view = saved;
+        crate::app::dispatch::reveal_home_session(app);
+    } else if !matches!(saved, ActiveView::Agent(id) if !app.agents.contains_key(&id)) {
         app.active_view = saved;
     }
     drained
@@ -503,7 +514,7 @@ fn drain_touch(app: &mut AppView, agent_id: AgentId, label: &str) -> (bool, &'st
         "approve" => "plan.approve",
         other if other.contains('.') => other,
         _ => {
-            return if drain_touch_legacy(app, label) {
+            return if drain_touch_legacy(app, agent_id, label) {
                 (true, "key_sent")
             } else {
                 (false, "not_applied_timeout")
@@ -516,7 +527,7 @@ fn drain_touch(app: &mut AppView, agent_id: AgentId, label: &str) -> (bool, &'st
             (true, "key_sent")
         }
         Err(BusControlError::NoSuchControl) => {
-            if drain_touch_legacy(app, label) {
+            if drain_touch_legacy(app, agent_id, label) {
                 (true, "key_sent")
             } else {
                 (false, "unknown_key")
@@ -526,7 +537,7 @@ fn drain_touch(app: &mut AppView, agent_id: AgentId, label: &str) -> (bool, &'st
     }
 }
 
-fn drain_touch_legacy(app: &mut AppView, label: &str) -> bool {
+fn drain_touch_legacy(app: &mut AppView, agent_id: AgentId, label: &str) -> bool {
     let cta = match label.trim().to_ascii_lowercase().as_str() {
         "revise" => SelectedPlanCta::Revise,
         "comment" => SelectedPlanCta::Comment,
@@ -535,7 +546,11 @@ fn drain_touch_legacy(app: &mut AppView, label: &str) -> bool {
             if !load_bus_config(&live_bus_home()).allow_plan_approve {
                 return false;
             }
-            let Some(outcome) = mut_agent(app).map(|agent| agent.bus_approve_plan()) else {
+            let Some(outcome) = app
+                .agents
+                .get_mut(&agent_id)
+                .map(|agent| agent.bus_approve_plan())
+            else {
                 return false;
             };
             apply_outcome(app, &Event::Key(parse_bus_key("enter")), outcome, 0);
@@ -545,27 +560,37 @@ fn drain_touch_legacy(app: &mut AppView, label: &str) -> bool {
     };
     // Tests have no CTA rects. (0, 0) is not a plan-panel hit. Call the
     // Isolated Preview handlers a real mouse hit uses after geometry matches.
-    let Some(agent) = mut_agent(app) else {
+    let Some(agent) = app.agents.get_mut(&agent_id) else {
         return false;
     };
+    let session_id = agent.session.session_id.as_ref().map(|s| s.0.to_string());
+    let exclusive_refresh = agent.exclusive_covering_is_open()
+        || (agent.plan_approval_view.is_some()
+            && agent.docked_soft_plan_identity().is_none()
+            && !agent.isolated_preview_shows_secondary_plan);
     match cta {
         SelectedPlanCta::Revise => {
-            agent.focus_plan_prompt(PlanPromptIntent::Revise);
             if let Some(viewer) = agent.line_viewer.as_mut() {
                 viewer.plan_mut().selected_cta = Some(SelectedPlanCta::Revise);
             }
+            agent.focus_plan_prompt(PlanPromptIntent::Revise);
         }
         SelectedPlanCta::Comment => {
-            agent.focus_plan_prompt(PlanPromptIntent::Comment);
             if let Some(viewer) = agent.line_viewer.as_mut() {
                 viewer.plan_mut().selected_cta = Some(SelectedPlanCta::Comment);
             }
+            agent.focus_plan_prompt(PlanPromptIntent::Comment);
         }
         SelectedPlanCta::Exit => {
             agent.leave_parked_isolated_preview();
             agent.plan_approval_view = None;
         }
         SelectedPlanCta::Approve | SelectedPlanCta::Clarify => return false,
+    }
+    if exclusive_refresh {
+        if let Some(sid) = session_id {
+            crate::app::bus_listen::request_last_presented_refresh(&sid);
+        }
     }
     true
 }
